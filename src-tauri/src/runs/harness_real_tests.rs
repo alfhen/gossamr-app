@@ -72,8 +72,9 @@ fn login_snapshot(home: &Path, env: &RunEnv, folders: &[&Path]) -> Vec<String> {
 /// The login folder as files, for a test that reads no file of the login: each file's name, size and time, and each
 /// folder's name, and the size and time of the config file that holds folder trust (`~/.claude.json` for the default
 /// login), never what any holds. The login is the one the agent's shell gives, as in `login_snapshot`. It checks less
-/// than `login_snapshot`: a change to the config file shows, but not whether it was a trust entry for the test's
-/// folders, so `_folders` is not read.
+/// than `login_snapshot`. The config file is only shown (`SHOWN`), not compared: Claude Code writes it at each start,
+/// and so does every other Claude session on the machine, so its size and time cannot say whether the run wrote a
+/// trust entry for the test's folders. `_folders` is not read.
 fn login_metadata(home: &Path, env: &RunEnv, _folders: &[&Path]) -> Vec<String> {
     let given = env.get("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
     let config = given.as_ref().map_or_else(|| home.join(".claude.json"), |dir| dir.join(".claude.json"));
@@ -94,10 +95,13 @@ fn login_metadata(home: &Path, env: &RunEnv, _folders: &[&Path]) -> Vec<String> 
         })
         .unwrap_or_default();
     let state = std::fs::metadata(&config).map_or_else(|_| "absent".to_owned(), |meta| format!("{} {:?}", meta.len(), meta.modified().ok()));
-    lines.push(format!("the login's config file {state}"));
+    lines.push(format!("{SHOWN}the login's config file {state}"));
     lines.sort();
     lines
 }
+
+/// What a snapshot line starts with when it is shown at the end but not compared.
+const SHOWN: &str = "shown only: ";
 
 /// How a chain records the login before and after its run.
 type Snapshot = fn(&Path, &RunEnv, &[&Path]) -> Vec<String>;
@@ -373,8 +377,13 @@ impl Chain {
         drop(self.stops);
         let _ = std::fs::remove_dir_all(&self.fixed);
         let after = (self.snapshot)(&self.home, &self.env, &[&self.clone, &self.worktree]);
+        for (when, lines) in [("before", &self.before), ("after", &after)] {
+            lines.iter().filter(|line| line.starts_with(SHOWN)).for_each(|line| eprintln!("{when}: {}", &line[SHOWN.len()..]));
+        }
         // Both ways, so a file that went is a change too.
-        let changed: Vec<&String> = after.iter().filter(|line| !self.before.contains(line)).chain(self.before.iter().filter(|line| !after.contains(line))).collect();
+        let compared = |lines: &[String]| lines.iter().filter(|line| !line.starts_with(SHOWN)).cloned().collect::<Vec<_>>();
+        let (before, after) = (compared(&self.before), compared(&after));
+        let changed: Vec<&String> = after.iter().filter(|line| !before.contains(line)).chain(before.iter().filter(|line| !after.contains(line))).collect();
         assert!(changed.is_empty(), "the login changed: {changed:?}");
     }
 }
