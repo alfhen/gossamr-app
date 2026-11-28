@@ -1139,6 +1139,63 @@ mod tests {
     }
 
     #[test]
+    fn an_acp_answer_must_carry_the_live_id_the_replay_gave_its_request_not_the_recorded_one() {
+        let line = |seq: u64, dir: &str, data: Value| Recorded { seq, ms: 0, dir: dir.into(), data };
+        let asked = json!({"jsonrpc": "2.0", "id": "1", "method": "session/request_permission", "params": {"options": [{"optionId": "allow", "kind": "allow_once"}]}});
+        let allow = |id: &Value| json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}});
+        let recording = vec![
+            line(1, "to_agent", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})),
+            line(2, "from_agent", json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}})),
+            line(3, "from_agent", asked),
+            line(4, "to_agent", allow(&json!("1"))),
+        ];
+        let play = |answer: &dyn Fn(&Value) -> Value| {
+            let (lines, input) = std::sync::mpsc::channel();
+            let played = Arc::new(Mutex::new(vec![]));
+            let send = |text: String| lines.send(Ok(Arrived { text, stamp: 0, at: Instant::now() })).unwrap();
+            send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string());
+            // The request goes out before the driver answers it: the replay writes it while it waits for line 4.
+            let writer = std::thread::spawn({
+                let (played, recording) = (played.clone(), recording.clone());
+                move || {
+                    let mut out = Played(played);
+                    Replay::new(recording).play(&input, &AtomicUsize::new(0), &mut out, &mut vec![])
+                }
+            });
+            let given = Instant::now() + Duration::from_secs(5);
+            let request = loop {
+                let text = String::from_utf8(played.lock().unwrap().clone()).unwrap();
+                if let Some(request) = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|line| line["method"] == "session/request_permission") {
+                    break request;
+                }
+                assert!(Instant::now() < given, "the replay wrote the request");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            send(answer(&request["id"]).to_string());
+            drop(lines);
+            (writer.join().unwrap(), request["id"].clone())
+        };
+        let (with_recorded, live) = play(&|_| allow(&json!("1")));
+        assert_ne!(live, json!("1"), "the replay gave the request a live id of its own");
+        assert!(with_recorded.is_err_and(|why| why.contains("the answer's id")), "the recorded id is refused");
+        assert!(play(&allow).0.is_ok(), "the live id is taken");
+    }
+
+    /// A writer the test can read while the replay still plays.
+    struct Played(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Played {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
     fn an_agents_request_with_a_skipped_config_id_is_still_played() {
         let line = |seq: u64, dir: &str, data: Value| Recorded { seq, ms: 0, dir: dir.into(), data };
         let recording = vec![
