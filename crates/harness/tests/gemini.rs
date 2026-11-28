@@ -663,7 +663,7 @@ async fn gemini_allow_once_goes_by_itself_only_for_an_exact_own_tool_name() {
 #[tokio::test]
 async fn gemini_a_run_whose_turn_ended_with_a_command_running_is_busy_until_the_command_ends() {
     let mut rec = Rec::new();
-    rec.prompt(3, "run it").child(1_500).call(0, "c1", "run_command", "execute").end_turn(0, 3);
+    rec.prompt(3, "run it").call(0, "c1", "run_command", "execute").child(1_500).end_turn(0, 3);
     rec.done(2_500, "c1").close();
     let (rig, id, client) = on(&rec, Some("1")).await;
     rig.harness.send(&id, "run it").unwrap();
@@ -684,7 +684,7 @@ async fn gemini_a_run_whose_turn_ended_with_a_command_running_is_busy_until_the_
 #[tokio::test]
 async fn gemini_stop_kills_a_command_that_outlived_session_cancel() {
     let mut rec = Rec::new();
-    rec.prompt(3, "run it").child(60_000).call(0, "c1", "run_command", "execute");
+    rec.prompt(3, "run it").call(0, "c1", "run_command", "execute").child(60_000);
     rec.client(0, json!({"method": "session/cancel", "params": {"sessionId": SESSION}}));
     rec.agent(0, json!({"id": 3, "result": {"stopReason": "cancelled"}})).stay();
     let (rig, id, client) = on(&rec, None).await;
@@ -971,7 +971,7 @@ async fn gemini_a_helper_that_ran_before_the_session_was_ready_is_no_command() {
 #[tokio::test]
 async fn gemini_a_command_that_left_agys_tree_keeps_the_session_busy_until_it_ends() {
     let mut rec = Rec::new();
-    rec.prompt(3, "run it").detached_child(2_000).call(0, "c1", "run_command", "execute").end_turn(0, 3);
+    rec.prompt(3, "run it").call(0, "c1", "run_command", "execute").detached_child(2_000).end_turn(0, 3);
     rec.done(3_000, "c1").close();
     let (rig, id, client) = on(&rec, Some("1")).await;
     rig.harness.send(&id, "run it").unwrap();
@@ -1025,8 +1025,56 @@ async fn gemini_a_cancel_of_agys_own_turn_does_not_send_a_prompt_held_behind_it(
         said.push(next(&mut link).await);
     }
     assert_eq!(said.last(), Some(&Body::TurnEnded { how: TurnEnd::Cancelled }));
-    assert!(said.iter().any(|body| matches!(body, Body::Notice { text } if text.contains("not sent"))), "{said:?}");
+    assert!(said.iter().any(|body| matches!(body, Body::Notice { text } if text.contains("did not reach agy"))), "{said:?}");
     link.commands.send(Command::Stop).unwrap();
     while tokio::time::timeout(Duration::from_secs(10), link.output.recv()).await.expect("agy goes").is_some() {}
     assert_eq!(std::fs::read_to_string(out.join("report.txt")).unwrap_or_default(), "", "the held prompt never went");
+}
+
+#[tokio::test]
+async fn gemini_a_helper_agy_starts_at_the_first_prompt_with_no_command_running_is_no_command() {
+    // agy connects its MCP servers at the first prompt (H0, `5-mcp`), after the session is ready.
+    let mut rec = Rec::new();
+    rec.prompt(3, "go").child(60_000).end_turn(0, 3).chunk(300, "by myself").close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("agy's own turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 2).await;
+    assert!(process::alive(&rig.child()), "the helper runs on");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(client.count(|body| matches!(body, Body::Background { .. })), 0, "a helper does not make the session busy");
+    closed(&rig, &id, &client).await;
+}
+
+#[tokio::test]
+async fn gemini_a_running_command_does_not_hold_agys_own_turn_or_a_prompt_after_it() {
+    let mut rec = Rec::new();
+    rec.prompt(3, "serve").call(0, "c1", "run_command", "execute").child(60_000).end_turn(0, 3);
+    rec.chunk(300, "tests finished");
+    let said = rec.last();
+    rec.prompt(4, "and now").chunk(0, "ok").end_turn(0, 4).close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "serve").unwrap();
+    rig.played(said).await;
+    rig.harness.send(&id, "and now").unwrap();
+    let given = tokio::time::Instant::now() + Duration::from_secs(2);
+    while client.count(Body::ends_turn) < 3 {
+        assert!(tokio::time::Instant::now() < given, "the prompt's turn did not end within 2 s: {:?}", types(&client.events()));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(process::alive(&rig.child()), "while the command runs");
+    assert_eq!(client.events().iter().filter(|event| matches!(event.body, Body::Background { .. })).map(|event| event.body.clone()).collect::<Vec<_>>(), [Body::Background { running: true }], "busy, and still busy");
+    closed(&rig, &id, &client).await;
+    assert_eq!(turns(&client), ["prompted 5", "turn_started", "turn_ended done", "turn_started", "text 14", "turn_ended done", "prompted 7", "turn_started", "text 2", "turn_ended done"]);
+}
+
+#[tokio::test]
+async fn gemini_a_permission_request_agy_gave_up_on_with_its_call_closes_and_holds_nothing() {
+    let mut rec = after_a_turn(|rec| {
+        rec.chunk(100, "next").call(150, "call_p1", "mcp_other_ping", "other").request(160, "p1", "mcp_other_ping", "other").failed(200, "call_p1");
+    });
+    rec.close();
+    let (rig, id, client) = unprompted(rec, Duration::from_millis(1_200)).await;
+    closed(&rig, &id, &client).await;
+    assert_eq!(client.count(|body| matches!(body, Body::PermissionClosed { .. })), 1, "the request closed with its call");
+    assert_eq!(turns(&client), ["prompted 2", "turn_started", "turn_ended done", "turn_started", "text 4", "turn_ended done"]);
 }

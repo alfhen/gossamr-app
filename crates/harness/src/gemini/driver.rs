@@ -10,11 +10,11 @@
 //! two servers as text and `end_turn` (H0, R1); that turn fails.
 //!
 //! agy may end a turn while a command it started runs, then report the command and write a message by itself, with no
-//! prompt (H0, `r7-background`). The driver notes agy's descendants while it runs. What already ran under agy when its
-//! session became ready is a helper, such as a stdio MCP server of the person's own, not a command. While a command
-//! runs with no prompted turn, even one that has left agy's tree, the session is busy after its turn ended
-//! (`background`). A message agy starts by itself opens a turn of its own, which has no end marker: it ends once agy
-//! has said nothing for `QUIET`, no command runs, and no tool call of it is open
+//! prompt (H0, `r7-background`). The driver notes agy's descendants while it runs. A process is a command only when it
+//! first appears while an `execute` call is open, or under such a process; anything else is a helper, such as a stdio
+//! MCP server of the person's own. While a command runs with no prompted turn, even one that has left agy's tree, the
+//! session is busy after its turn ended (`background`). A message agy starts by itself opens a turn of its own, which
+//! has no end marker: it ends once agy has said nothing for `QUIET`, and no tool call of it that is not a command is open
 //! short of agy's own cut and a margin, and no permission request is open. Each turn's text is masked on its own, so a
 //! secret the pause splits shows its tail unmasked, as in H2's replay; the session's own token is masked where a run of
 //! at least 16 of its characters falls in one turn, so a split can leave up to 15 of them shown. The session sends
@@ -156,7 +156,7 @@ impl GeminiDriver {
         });
         let acp = Acp::new(lines, output, &launch, self.timing);
         let (noted, tree) = tokio::sync::watch::channel(vec![]);
-        let agent = Agent { child: Some(child), process: process.clone(), acp, timing: self.timing, stderr: (stderr, last_said), end, sent: vec![], tree: vec![], noted, helpers: None };
+        let agent = Agent { child: Some(child), process: process.clone(), acp, timing: self.timing, stderr: (stderr, last_said), end, sent: vec![], tree: vec![], noted, commands: vec![] };
         tokio::spawn(agent.run(BufReader::new(stdout), commands_rx));
         Ok(Link { commands, output: output_rx, process: Some(process), tree: Some(tree) })
     }
@@ -207,9 +207,9 @@ struct Agent {
     /// What agy has started, noted while it runs, so what outlives it can be stopped.
     tree: Vec<Process>,
     noted: tokio::sync::watch::Sender<Vec<Process>>,
-    /// What ran under agy when its session became ready: helpers such as a stdio MCP server of the person's own, which
-    /// live as long as agy and are no command of a turn's. None until then.
-    helpers: Option<Vec<Process>>,
+    /// What of `tree` is a command: each first seen while an `execute` call was open, or under one. Anything else under
+    /// agy is a helper, such as a stdio MCP server of the person's own, which agy starts at the first prompt.
+    commands: Vec<Process>,
 }
 
 impl Agent {
@@ -230,7 +230,6 @@ impl Agent {
         loop {
             if self.acp.ready {
                 setup_until = None;
-                self.helpers.get_or_insert_with(|| process::descendants(&self.process));
             }
             tokio::select! {
                 biased;
@@ -341,14 +340,18 @@ impl Agent {
         self.acp.lines = None;
     }
 
-    /// Notes what agy has started, and says whether a command of it runs now: anything noted that is no helper nor a
-    /// helper's, whether or not it is still in agy's tree, since a job a command sent to the background leaves it.
+    /// Notes what agy has started, and says whether a command of it runs now, whether or not it is still in agy's tree,
+    /// since a job a command sent to the background leaves it.
     fn note_tree(&mut self) -> bool {
         self.tree.retain(|left| !process::nothing_has(left.pid) && process::started_of(left.pid).is_none_or(|started| started == left.started));
-        let now = process::descendants(&self.process);
-        for found in &now {
-            if !self.tree.contains(found) {
-                self.tree.push(found.clone());
+        self.commands.retain(|command| self.tree.contains(command));
+        let under: Vec<Process> = self.commands.iter().flat_map(process::descendants).collect();
+        for found in process::descendants(&self.process) {
+            if !self.tree.contains(&found) {
+                if !self.acp.executing.is_empty() || under.contains(&found) {
+                    self.commands.push(found.clone());
+                }
+                self.tree.push(found);
             }
         }
         self.noted.send_if_modified(|noted| {
@@ -356,9 +359,7 @@ impl Agent {
             noted.clone_from(&self.tree);
             changed
         });
-        let Some(helpers) = &self.helpers else { return false };
-        let helpers: Vec<Process> = helpers.iter().flat_map(|helper| std::iter::once(helper.clone()).chain(process::descendants(helper))).collect();
-        self.tree.iter().any(|left| !helpers.contains(left))
+        !self.commands.is_empty()
     }
 
     fn kill(&mut self) {
@@ -400,12 +401,7 @@ impl Turn {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Asked {
-    Initialize,
-    Session,
-    Option,
-    Prompt,
-}
+enum Asked { Initialize, Session, Option, Prompt }
 
 /// The ACP conversation with agy, apart from the process.
 struct Acp {
@@ -433,8 +429,10 @@ struct Acp {
     text: String,
     /// Tool calls with no result yet, of any turn: a command can finish in a later one.
     calls: HashSet<String>,
-    /// agy's open permission requests, by their id, with the options each offered.
-    permissions: HashMap<String, Value>,
+    /// agy's open permission requests, by their id, with the options each offered and its tool call's id.
+    permissions: HashMap<String, (Value, String)>,
+    /// The session's `execute` calls with no final update: what appears under agy meanwhile is a command.
+    executing: HashSet<String>,
     /// The session said it is busy after its turn ended, and has not said it stopped being.
     busy: bool,
     heard: Instant,
@@ -450,28 +448,10 @@ impl Acp {
         }
         let options: Vec<(&'static str, String)> = [("model", chosen(&launch.model)), ("thought_level", chosen(&launch.effort))].into_iter().filter_map(|(id, value)| Some((id, value?))).collect();
         let mut acp = Acp {
-            lines: Some(lines),
-            output,
-            timing,
-            next: 0,
-            asked: HashMap::new(),
-            session_request: Some(session_request(launch)),
-            options_left: options.len(),
-            options,
-            session: None,
-            resumed: launch.resume.clone(),
-            ready: false,
-            loading: false,
-            allowed: launch.tools.allowed.clone(),
-            guard: Some(guard(&launch.tools.tools)),
-            turn: None,
-            held: VecDeque::new(),
-            text: String::new(),
-            calls: HashSet::new(),
-            permissions: HashMap::new(),
-            busy: false,
-            heard: Instant::now(),
-            look: false,
+            lines: Some(lines), output, timing, next: 0, asked: HashMap::new(), session_request: Some(session_request(launch)),
+            options_left: options.len(), options, session: None, resumed: launch.resume.clone(), ready: false, loading: false,
+            allowed: launch.tools.allowed.clone(), guard: Some(guard(&launch.tools.tools)), turn: None, held: VecDeque::new(), text: String::new(),
+            calls: HashSet::new(), permissions: HashMap::new(), executing: HashSet::new(), busy: false, heard: Instant::now(), look: false,
             broken: false,
         };
         let capabilities = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
@@ -584,14 +564,14 @@ impl Acp {
             // A prompt the session sent as agy began its own message waits behind it; the cancel is the person's, so
             // it is not sent after.
             if !std::mem::take(&mut self.held).is_empty() {
-                self.emit(Body::Notice { text: "The prompt sent while agy was writing by itself was not sent: its turn was cancelled.".into() });
+                self.emit(Body::Notice { text: "agy was writing by itself when your message was sent, and the cancel stopped both: the message did not reach agy. If it answered a question, send the answer again as a message.".into() });
             }
             self.end(Body::TurnEnded { how: TurnEnd::Cancelled });
         }
     }
 
     fn answer(&mut self, id: &str, decision: Decision) {
-        let Some(options) = self.permissions.remove(id) else { return };
+        let Some((options, _)) = self.permissions.remove(id) else { return };
         let kind = if decision == Decision::Allow { "allow_once" } else { "reject_once" };
         let option = options.as_array().into_iter().flatten().find(|option| option["kind"] == kind).and_then(|option| option["optionId"].as_str());
         let outcome = option.map_or_else(|| json!({"outcome": "cancelled"}), |option| json!({"outcome": "selected", "optionId": option}));
@@ -622,7 +602,7 @@ impl Acp {
             return self.send(json!({"id": id, "error": {"code": -32601, "message": "not supported by this client"}}));
         }
         let call = &params["toolCall"];
-        let options = params["options"].clone();
+        let options = (params["options"].clone(), field(call, "toolCallId", "tool_call_id").as_str().unwrap_or_default().to_owned());
         let key = id.to_string();
         if call["name"].as_str().is_some_and(|name| self.allowed.iter().any(|own| own == name)) {
             // A call to the session's own endpoint, by its exact full name: allowed without asking the person.
@@ -652,8 +632,10 @@ impl Acp {
                 let id = field(update, "toolCallId", "tool_call_id").as_str().unwrap_or_default().to_owned();
                 self.emit(Body::ToolCall { id: id.clone(), name: acp_tool(update), input: acp_input(update) });
                 self.calls.insert(id.clone());
-                if let Some(turn) = self.turn.as_mut().filter(|_| update["kind"] != "execute") {
-                    turn.open_calls.insert(id, Instant::now());
+                match self.turn.as_mut() {
+                    _ if update["kind"] == "execute" => drop(self.executing.insert(id)),
+                    Some(turn) => drop(turn.open_calls.insert(id, Instant::now())),
+                    None => {}
                 }
                 self.look = true;
                 self.finished(update);
@@ -671,6 +653,13 @@ impl Acp {
         let id = field(update, "toolCallId", "tool_call_id").as_str().unwrap_or_default().to_owned();
         if let Some(turn) = &mut self.turn {
             turn.open_calls.remove(&id);
+        }
+        self.executing.remove(&id);
+        // A request agy gave up on with its call can never be answered, so it holds nothing open.
+        let given_up: Vec<String> = self.permissions.iter().filter(|(_, (_, call))| *call == id).map(|(key, _)| key.clone()).collect();
+        for key in given_up {
+            self.permissions.remove(&key);
+            self.emit(Body::PermissionClosed { id: key });
         }
         if !self.calls.remove(&id) {
             return;
@@ -745,8 +734,9 @@ impl Acp {
     }
 
     /// What the process tree says: whether a command agy started runs. While one runs with no prompted turn the session
-    /// is busy after its turn ended; and a turn agy started by itself ends once it has been quiet with nothing open, no
-    /// permission request among it, since the person answers one with no limit.
+    /// is busy after its turn ended. A turn agy started by itself ends once it has been quiet with nothing open, no
+    /// permission request among it, since the person answers one with no limit; a running command holds it no more
+    /// than it holds a prompted turn, since agy's next message about it opens a turn of its own.
     fn tick(&mut self, running: bool) {
         let prompted = self.turn.as_ref().is_some_and(|turn| turn.request.is_some());
         if running != self.busy && (self.busy || !prompted) {
@@ -756,7 +746,7 @@ impl Acp {
         let now = Instant::now();
         let quiet = now.duration_since(self.heard) >= self.timing.quiet;
         let open = |turn: &Turn| turn.open_calls.values().any(|began| now.duration_since(*began) < self.timing.cut);
-        if quiet && !running && self.permissions.is_empty() && self.turn.as_ref().is_some_and(|turn| turn.request.is_none() && !open(turn)) {
+        if quiet && self.permissions.is_empty() && self.turn.as_ref().is_some_and(|turn| turn.request.is_none() && !open(turn)) {
             self.flush();
             let ended = self.turn.as_ref().map_or(Body::TurnEnded { how: TurnEnd::Done }, Turn::outcome);
             self.end(ended);
