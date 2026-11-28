@@ -655,11 +655,21 @@ impl Stream {
     }
 
     fn end_streaming(&self) {
+        if self.refused {
+            return self.drop_aside();
+        }
         if self.streaming.replace(false) {
             for aside in self.aside.take() {
                 let _ = self.output.send(aside);
             }
         }
+    }
+
+    /// Drops the blocks held beside the main one: an agent that was refused is told to go, and nothing it wrote is passed
+    /// on, held or not.
+    fn drop_aside(&self) {
+        self.streaming.set(false);
+        self.aside.take();
     }
 
     /// Whether a setup answer is still awaited.
@@ -722,6 +732,7 @@ impl Stream {
         match line["type"].as_str() {
             Some("system") if line["subtype"] == "init" => {
                 if let Some(refusal) = self.locked.as_deref().and_then(|allowed| offered_beyond(allowed, &line["tools"])) {
+                    self.drop_aside();
                     self.fail(refusal);
                     self.refused = true;
                     return;
@@ -731,6 +742,7 @@ impl Stream {
                 {
                     // It goes back to Claude as `--resume=<id>` and is stored: only the form Claude's ids have.
                     if !is_session_id(session) {
+                        self.drop_aside();
                         self.fail("Claude named its session in a form it does not use, so it was stopped".into());
                         self.refused = true;
                         return;
@@ -1604,6 +1616,23 @@ mod tests {
         w.agent(result());
         w.stream.prompt("more".into());
         assert_eq!(w.said(), [], "no turn, text or permission for an agent that was told to go");
+    }
+
+    #[test]
+    fn after_a_locked_refusal_a_subagents_block_held_beside_the_main_one_reaches_no_client() {
+        let mut w = locked_wire();
+        w.stream.prompt("go".into());
+        w.agent(json!({"type": "system", "subtype": "init", "session_id": "s-1", "tools": ["mcp__k3x9q2w7e5r1t8__ask"]}));
+        w.said();
+        w.agent(json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Reading "}}, "parent_tool_use_id": null}));
+        w.agent(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "a subagent's note"}]}, "parent_tool_use_id": "toolu_1"}));
+        w.agent(json!({"type": "system", "subtype": "init", "session_id": "s-1", "tools": ["Bash"]}));
+        let said = w.said();
+        assert_eq!(said[0], Body::TextDelta { text: "Reading ".into() });
+        assert_eq!(failed(&said).len(), 1, "{said:?}");
+        w.stream.end_streaming();
+        let notes = |said: &[Body]| said.iter().filter(|body| matches!(body, Body::Text { .. })).count();
+        assert_eq!(notes(&said) + notes(&w.said()), 0, "the held block went out with the refusal or after it");
     }
 
     #[test]
