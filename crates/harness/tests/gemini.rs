@@ -1152,3 +1152,29 @@ async fn gemini_an_agy_that_stops_reading_its_input_fails_the_session_and_goes()
     assert!(said.iter().any(|body| matches!(body, Body::Failed { reason, .. } if reason.contains("stopped reading"))), "{said:?}");
     assert!(!process::alive(&agent), "and agy was stopped");
 }
+
+#[tokio::test]
+async fn gemini_a_command_call_agy_never_closes_does_not_make_a_later_helper_a_command() {
+    let mut rec = Rec::new();
+    // Cancelled with no final update for its call (H0, row 3, 1 run in 3).
+    rec.prompt(3, "run it").call(0, "c1", "run_command", "execute");
+    rec.client(0, json!({"method": "session/cancel", "params": {"sessionId": SESSION}}));
+    rec.agent(0, json!({"id": 3, "result": {"stopReason": "cancelled"}}));
+    let cancelled = rec.last();
+    // At the next prompt agy starts a helper, with no command of this turn's running.
+    rec.prompt(4, "again").child(60_000).end_turn(500, 4).close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "run it").unwrap();
+    client.until("the call", |seen| seen.iter().any(|event| matches!(event.body, Body::ToolCall { .. }))).await;
+    rig.harness.cancel(&id).unwrap();
+    rig.played(cancelled).await;
+    client.until("the cancel", |seen| seen.iter().any(|event| event.body == Body::TurnEnded { how: TurnEnd::Cancelled })).await;
+    // The tree is noted at least once after the cancelled turn's end.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    rig.harness.send(&id, "again").unwrap();
+    client.until("the second turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 2).await;
+    assert!(process::alive(&rig.child()), "the helper runs");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(client.count(|body| matches!(body, Body::Background { .. })), 0, "a helper does not make the session busy");
+    closed(&rig, &id, &client).await;
+}

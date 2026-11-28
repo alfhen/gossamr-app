@@ -247,7 +247,7 @@ impl Agent {
                 // The writer stops by itself only when agy no longer reads stdin: what it sends next never arrives.
                 _ = &mut writer, if writing => {
                     if std::mem::replace(&mut writing, false) && self.acp.lines.is_some() && !going {
-                        going = true;
+                        (going, self.acp.broken) = (true, true);
                         self.acp.fail(FailKind::Provider, "agy stopped reading what the harness sends it".into());
                         self.kill();
                     }
@@ -358,6 +358,11 @@ impl Agent {
                 self.tree.push(found);
             }
         }
+        // Once what was found while a turn ran is classed, its calls go: one agy never closes cannot make later helpers
+        // commands.
+        if std::mem::take(&mut self.acp.turn_went) {
+            self.acp.executing.clear();
+        }
         self.noted.send_if_modified(|noted| {
             let changed = *noted != self.tree;
             noted.clone_from(&self.tree);
@@ -437,6 +442,8 @@ struct Acp {
     permissions: HashMap<String, (Value, String)>,
     /// The session's `execute` calls with no final update: what appears under agy meanwhile is a command.
     executing: HashSet<String>,
+    /// A turn ended or failed since the tree was last noted.
+    turn_went: bool,
     /// The session said it is busy after its turn ended, and has not said it stopped being.
     busy: bool,
     heard: Instant,
@@ -455,7 +462,7 @@ impl Acp {
             lines: Some(lines), output, timing, next: 0, asked: HashMap::new(), session_request: Some(session_request(launch)),
             options_left: options.len(), options, session: None, resumed: launch.resume.clone(), ready: false, loading: false,
             allowed: launch.tools.allowed.clone(), guard: Some(guard(&launch.tools.tools)), turn: None, held: VecDeque::new(), text: String::new(),
-            calls: HashSet::new(), permissions: HashMap::new(), executing: HashSet::new(), busy: false, heard: Instant::now(), look: false,
+            calls: HashSet::new(), permissions: HashMap::new(), executing: HashSet::new(), turn_went: false, busy: false, heard: Instant::now(), look: false,
             broken: false,
         };
         let capabilities = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
@@ -483,7 +490,7 @@ impl Acp {
     }
 
     fn fail(&mut self, kind: FailKind, reason: String) {
-        self.turn = None;
+        (self.turn, self.turn_went) = (None, true);
         self.held.clear();
         self.text.clear();
         self.emit(Body::Failed { kind, reason });
@@ -516,8 +523,7 @@ impl Acp {
 
     fn end(&mut self, body: Body) {
         self.flush();
-        self.turn = None;
-        self.look = true;
+        (self.turn, self.look, self.turn_went) = (None, true, true);
         self.emit(body);
         self.next_prompt();
     }
@@ -527,6 +533,10 @@ impl Acp {
     }
 
     fn prompt(&mut self, text: String) {
+        // A broken session is going: nothing more reaches agy, and no turn opens to end twice.
+        if self.broken {
+            return;
+        }
         let Some(session) = self.session.clone().filter(|_| self.ready && self.turn.is_none()) else {
             self.held.push_back(text);
             return;
@@ -542,6 +552,9 @@ impl Acp {
     }
 
     fn cancel(&mut self) {
+        if self.broken {
+            return;
+        }
         if self.turn.is_none() {
             if self.held.pop_front().is_some() {
                 // A prompt that waits never reaches agy: its turn ends cancelled, as a sent one's would.
@@ -774,4 +787,46 @@ fn usage(usage: &Value) -> Option<Body> {
     let count = |field: &str| usage[field].as_u64().unwrap_or(0);
     let (input_tokens, output_tokens) = (count("inputTokens"), count("outputTokens"));
     usage.is_object().then(|| Body::Usage { input_tokens, output_tokens, cache_read_tokens: count("cachedReadTokens"), cache_creation_tokens: count("cachedWriteTokens"), cost_usd: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An `Acp` whose session is up, with an unprompted turn of agy's running, whose stdin writer has gone.
+    fn broken_with_a_turn_of_agys() -> (Acp, UnboundedReceiver<Body>) {
+        let (lines, written) = mpsc::unbounded_channel();
+        drop(written);
+        let (output, said) = mpsc::unbounded_channel();
+        let launch = Launch {
+            cwd: "/nowhere".into(),
+            locked: false,
+            model: None,
+            login: None,
+            effort: None,
+            permissions: Default::default(),
+            resume: None,
+            tools_token: crate::driver::Secret::random(),
+            tools: crate::tools::ToolsEndpoint::unattached(),
+            result_schema: None,
+            env: vec![],
+        };
+        let mut acp = Acp::new(lines, output, &launch, Timing::default());
+        (acp.session, acp.ready, acp.turn) = (Some("s".into()), true, Some(Turn::default()));
+        acp.fail(FailKind::Provider, "agy stopped reading what the harness sends it".into());
+        acp.broken = true;
+        acp.turn = Some(Turn::default());
+        (acp, said)
+    }
+
+    #[test]
+    fn once_broken_neither_a_prompt_nor_a_cancel_opens_or_ends_a_turn() {
+        let (mut acp, mut said) = broken_with_a_turn_of_agys();
+        let _ = std::iter::from_fn(|| said.try_recv().ok()).count();
+        acp.cancel();
+        acp.turn = None;
+        acp.prompt("again".into());
+        let after: Vec<Body> = std::iter::from_fn(|| said.try_recv().ok()).collect();
+        assert_eq!(after, [], "nothing more is said, so no turn ends twice");
+    }
 }
