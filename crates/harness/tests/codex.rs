@@ -356,7 +356,21 @@ async fn codex_grant_root_permissions_commands_and_elicitations_are_never_auto_a
         let run = Run::new();
         let request = asked(&asked_and_answered(&run, method, &[], Decision::Deny).await);
         assert!(!request.may_be_auto_allowed(), "{method} never is");
+        assert_eq!(request.lasting_root(), None, "{method} asks for no root");
     }
+}
+
+#[tokio::test]
+async fn codex_a_file_change_that_asks_for_a_root_says_which_and_an_allow_is_still_a_plain_accept() {
+    let run = Run::new();
+    let said = asked_and_answered(&run, "item/fileChange/requestApproval", &[("FAKE_APP_SERVER_GRANT_ROOT", "/scratch")], Decision::Allow).await;
+    let request = said.iter().find(|body| matches!(body, Body::Permission { .. })).expect("a permission request");
+    assert_eq!(request.lasting_root(), Some("/scratch"), "the client can say an Allow may cover writes under it for the session");
+    assert_eq!(answer_to_900(&run).map(|answer| answer["result"].clone()), Some(serde_json::json!({"decision": "accept"})), "the narrowest Allow Codex takes");
+    let run = Run::new();
+    let said = asked_and_answered(&run, "item/fileChange/requestApproval", &[], Decision::Allow).await;
+    let plain = said.iter().find(|body| matches!(body, Body::Permission { .. })).expect("a permission request");
+    assert_eq!(plain.lasting_root(), None, "a file change with no grantRoot lasts for itself alone");
 }
 
 #[tokio::test]
