@@ -394,6 +394,11 @@ pub struct Stream {
     taken: u64,
     /// The cost Claude's last `result` gave, a running total, for a `result` that does not say its turn's own.
     cost_so_far: f64,
+    /// The main thread has streamed pieces of a block whose own `text` has not come yet.
+    streaming: std::cell::Cell<bool>,
+    /// Other threads' blocks (a subagent's) that came while the main thread streamed: they go after its block, so
+    /// no other text comes between a block's pieces and its own text.
+    aside: std::cell::RefCell<Vec<Body>>,
 }
 
 impl Agent {
@@ -467,6 +472,8 @@ impl Agent {
                 }
             }
         }
+        // A subagent's block held beside a main block the agent never finished is kept, as the turn's end keeps it.
+        self.stream.end_streaming();
         // Whatever of the group is left goes too. The child is not reaped yet, so its group id is still the agent's. Not
         // counted as sent: the agent is most likely gone already, and its end is its own.
         let _ = process::kill_group(&self.process);
@@ -515,7 +522,8 @@ impl Stream {
         let (locked, refused) = (None, false);
         let cost_so_far = 0.0;
         let (permissions, unchecked, switches, confirmed, confirmed_mode, taken) = (None, None, VecDeque::new(), None, None, 0);
-        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far }
+        let (streaming, aside) = (Default::default(), Default::default());
+        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside }
     }
 
     /// Closes stdin, which is how Claude is told to go.
@@ -636,9 +644,32 @@ impl Stream {
     }
 
     fn emit(&self, body: Body) {
-        if !self.refused {
-            let _ = self.output.send(body);
+        if self.refused {
+            return;
         }
+        // A turn that ends with a block unfinished lets what waited beside it go first.
+        if body.ends_turn() {
+            self.end_streaming();
+        }
+        let _ = self.output.send(body);
+    }
+
+    fn end_streaming(&self) {
+        if self.refused {
+            return self.drop_aside();
+        }
+        if self.streaming.replace(false) {
+            for aside in self.aside.take() {
+                let _ = self.output.send(aside);
+            }
+        }
+    }
+
+    /// Drops the blocks held beside the main one: an agent that was refused is told to go, and nothing it wrote is passed
+    /// on, held or not.
+    fn drop_aside(&self) {
+        self.streaming.set(false);
+        self.aside.take();
     }
 
     /// Whether a setup answer is still awaited.
@@ -701,6 +732,7 @@ impl Stream {
         match line["type"].as_str() {
             Some("system") if line["subtype"] == "init" => {
                 if let Some(refusal) = self.locked.as_deref().and_then(|allowed| offered_beyond(allowed, &line["tools"])) {
+                    self.drop_aside();
                     self.fail(refusal);
                     self.refused = true;
                     return;
@@ -710,6 +742,7 @@ impl Stream {
                 {
                     // It goes back to Claude as `--resume=<id>` and is stored: only the form Claude's ids have.
                     if !is_session_id(session) {
+                        self.drop_aside();
                         self.fail("Claude named its session in a form it does not use, so it was stopped".into());
                         self.refused = true;
                         return;
@@ -736,11 +769,34 @@ impl Stream {
                 }
                 self.begin();
             }
+            // A piece of the main thread's text as it streams; its whole block follows as `assistant`.
+            Some("stream_event")
+                if line["parent_tool_use_id"].is_null()
+                    && line["event"]["type"] == "content_block_delta"
+                    && line["event"]["delta"]["type"] == "text_delta" =>
+            {
+                if let Some(text) = line["event"]["delta"]["text"].as_str().filter(|text| !text.is_empty()) {
+                    self.begin();
+                    self.streaming.set(true);
+                    self.emit(Body::TextDelta { text: text.to_owned() });
+                }
+            }
             Some("assistant") => {
                 self.begin();
+                let main = line["parent_tool_use_id"].is_null();
                 for block in line["message"]["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str() {
-                        Some("text") => self.emit(Body::Text { text: block["text"].as_str().unwrap_or_default().to_owned() }),
+                        Some("text") => {
+                            let text = Body::Text { text: block["text"].as_str().unwrap_or_default().to_owned() };
+                            if !main && self.streaming.get() {
+                                self.aside.borrow_mut().push(text);
+                            } else {
+                                self.emit(text);
+                                if main {
+                                    self.end_streaming();
+                                }
+                            }
+                        }
                         Some("tool_use") => self.emit(Body::ToolCall {
                             id: block["id"].as_str().unwrap_or_default().to_owned(),
                             name: block["name"].as_str().unwrap_or("tool").to_owned(),
@@ -928,6 +984,49 @@ mod tests {
             w.agent(line);
         }
         assert_eq!(w.said(), Vec::<Body>::new());
+    }
+
+    #[test]
+    fn a_streamed_piece_of_the_main_threads_text_is_a_text_delta_and_a_subagents_or_a_thought_is_not() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let delta = |delta: Value, parent: Value| json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": delta}, "parent_tool_use_id": parent});
+        w.agent(delta(json!({"type": "text_delta", "text": "Read"}), Value::Null));
+        w.agent(delta(json!({"type": "text_delta", "text": "ing"}), json!("toolu_1")));
+        w.agent(delta(json!({"type": "thinking_delta", "thinking": "hm"}), Value::Null));
+        w.agent(delta(json!({"type": "text_delta", "text": ""}), Value::Null));
+        w.agent(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Read"}]}}));
+        assert_eq!(w.said(), [Body::TextDelta { text: "Read".into() }, Body::Text { text: "Read".into() }]);
+    }
+
+    #[test]
+    fn a_subagents_block_that_comes_while_the_main_thread_streams_goes_after_the_main_threads_own() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let delta = |text: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}, "parent_tool_use_id": null});
+        let block = |text: &str, parent: Value| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}, "parent_tool_use_id": parent});
+        w.agent(delta("Here: ghp_ABC"));
+        w.agent(block("Here: ghp_ABC and more from a subagent", json!("toolu_1")));
+        w.agent(delta("DEF and on."));
+        w.agent(block("Here: ghp_ABCDEF and on.", Value::Null));
+        w.agent(block("the subagent again", json!("toolu_1")));
+        let texts = |text: &str| Body::Text { text: text.into() };
+        let deltas = |text: &str| Body::TextDelta { text: text.into() };
+        assert_eq!(
+            w.said(),
+            [deltas("Here: ghp_ABC"), deltas("DEF and on."), texts("Here: ghp_ABCDEF and on."), texts("Here: ghp_ABC and more from a subagent"), texts("the subagent again")]
+        );
+        w.agent(delta("cut short"));
+        w.agent(block("aside", json!("toolu_1")));
+        w.agent(result());
+        let said = w.said();
+        let aside = said.iter().position(|body| *body == texts("aside")).expect("the aside goes when the turn ends");
+        let ended = said.iter().position(|body| matches!(body, Body::TurnEnded { .. })).expect("the turn ends");
+        assert!(said[0] == deltas("cut short") && aside < ended, "a turn that ends first lets it go before the end: {said:?}");
     }
 
     fn can_use_tool(id: &str, tool: &str) -> Value {
@@ -1517,6 +1616,23 @@ mod tests {
         w.agent(result());
         w.stream.prompt("more".into());
         assert_eq!(w.said(), [], "no turn, text or permission for an agent that was told to go");
+    }
+
+    #[test]
+    fn after_a_locked_refusal_a_subagents_block_held_beside_the_main_one_reaches_no_client() {
+        let mut w = locked_wire();
+        w.stream.prompt("go".into());
+        w.agent(json!({"type": "system", "subtype": "init", "session_id": "s-1", "tools": ["mcp__k3x9q2w7e5r1t8__ask"]}));
+        w.said();
+        w.agent(json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Reading "}}, "parent_tool_use_id": null}));
+        w.agent(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "a subagent's note"}]}, "parent_tool_use_id": "toolu_1"}));
+        w.agent(json!({"type": "system", "subtype": "init", "session_id": "s-1", "tools": ["Bash"]}));
+        let said = w.said();
+        assert_eq!(said[0], Body::TextDelta { text: "Reading ".into() });
+        assert_eq!(failed(&said).len(), 1, "{said:?}");
+        w.stream.end_streaming();
+        let notes = |said: &[Body]| said.iter().filter(|body| matches!(body, Body::Text { .. })).count();
+        assert_eq!(notes(&said) + notes(&w.said()), 0, "the held block went out with the refusal or after it");
     }
 
     #[test]
