@@ -808,16 +808,14 @@ async fn codex_on_linux_what_a_command_orphans_stays_in_app_servers_tree() {
     gone(&inner, "the orphaned sleep").await;
 }
 
-/// The fake copied to `at`, as an install puts a binary in place: written and closed under a name of its own, with
-/// `modified` as its modification time, then renamed. A thread that forked while the copy was open for writing keeps
-/// that handle until it execs, and on Linux the copy cannot run meanwhile (ETXTBSY), so this waits until it can.
+/// The fake copied to `at`, with `modified` as its modification time. A thread that forked while the copy was open for
+/// writing keeps that handle until it execs, whatever the file is called, and on Linux the copy cannot run meanwhile
+/// (ETXTBSY), so this waits until it can.
 fn installed(at: &Path, modified: Option<std::time::SystemTime>) {
-    let part = at.with_extension("part");
-    std::fs::copy(FAKE, &part).unwrap();
+    std::fs::copy(FAKE, at).unwrap();
     if let Some(modified) = modified {
-        std::fs::File::options().write(true).open(&part).unwrap().set_modified(modified).unwrap();
+        std::fs::File::options().write(true).open(at).unwrap().set_modified(modified).unwrap();
     }
-    std::fs::rename(&part, at).unwrap();
     harness::repo::testing::wait_until_executable(at);
 }
 
