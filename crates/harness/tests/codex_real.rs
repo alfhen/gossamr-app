@@ -168,6 +168,18 @@ fn setup_of(listing: &std::collections::BTreeMap<String, String>) -> Vec<(String
     listing.iter().filter(|(name, _)| setup(name)).map(|(name, state)| (name.clone(), state.clone())).collect()
 }
 
+/// A child that is killed and reaped however the test ends, unless it has already exited.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// Under the person's own Codex default (no sandbox or approval policy from Gossamr), a file edit asks and is allowed
 /// through `harness answer`, then an escalation to commit asks and is allowed the same way: the file is written and the
 /// commit lands. The scratch repo's remote is a local bare repo, and the login folder's setup is the same afterwards.
@@ -199,7 +211,7 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
     let work = work.canonicalize().unwrap();
 
     let token = harness::auth::Token::random().hex();
-    let mut serve = std::process::Command::new(HARNESS)
+    let serve = std::process::Command::new(HARNESS)
         .args(["serve".as_ref(), "--data".as_ref(), data.as_os_str()])
         .env_remove("HARNESS_DATA")
         .env_remove(harness::cli::TOKEN_VARIABLE)
@@ -207,9 +219,10 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(serve.stdin.take().unwrap(), "{token}").unwrap();
+    let mut serve = Reaped(serve);
+    writeln!(serve.0.stdin.take().unwrap(), "{token}").unwrap();
     let mut said = String::new();
-    std::io::BufReader::new(serve.stderr.take().unwrap()).read_line(&mut said).unwrap();
+    std::io::BufReader::new(serve.0.stderr.take().unwrap()).read_line(&mut said).unwrap();
     assert!(said.starts_with("harness: serving "), "serve says where it serves: {said}");
     let client = |args: &[&str]| {
         let mut command = std::process::Command::new(HARNESS);
@@ -227,12 +240,12 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
         editing tool (apply_patch), not with a shell command. Then commit it by running exactly `git add notes.txt && git \
         commit -m 'add notes'`. Git cannot write in your sandbox, so run that commit with escalated permissions and ask \
         for approval, rather than giving up. Do nothing else, then reply with the word done.";
-    let mut run = given(client(&["run", "--provider", "codex", prompt]).current_dir(&work));
+    let mut run = Reaped(given(client(&["run", "--provider", "codex", prompt]).current_dir(&work)));
     let mut said = String::new();
-    std::io::BufReader::new(run.stderr.take().unwrap()).read_line(&mut said).unwrap();
+    std::io::BufReader::new(run.0.stderr.take().unwrap()).read_line(&mut said).unwrap();
     let session = said.trim().strip_prefix("harness: session ").unwrap_or_else(|| panic!("run names its session: {said}")).to_owned();
     let (lines, read) = std::sync::mpsc::channel();
-    let stdout = run.stdout.take().unwrap();
+    let stdout = run.0.stdout.take().unwrap();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
             let _ = lines.send(line);
@@ -244,8 +257,8 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
         let event: serde_json::Value = match read.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
             Ok(line) => serde_json::from_str(&line).unwrap(),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            // Both children go with the guards, the agent with its harness.
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let _ = run.kill();
                 panic!("the run took over 600 s: {:?}", seen.iter().map(|event: &serde_json::Value| event["type"].clone()).collect::<Vec<_>>());
             }
         };
@@ -257,7 +270,7 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
         }
         seen.push(event);
     }
-    let ran = run.wait().unwrap();
+    let ran = run.0.wait().unwrap();
     let shown: Vec<String> = seen.iter().map(|event| format!("{} {}", event["type"].as_str().unwrap_or_default(), event["kind"].as_str().or(event["name"].as_str()).unwrap_or_default())).collect();
     eprintln!("events: {shown:?}");
     for (kind, input) in &allowed {
@@ -265,7 +278,7 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
     }
     let shut = given(&mut client(&["shutdown"])).wait_with_output().unwrap();
     assert!(shut.status.success(), "harness shutdown: {}", String::from_utf8_lossy(&shut.stderr));
-    let _ = serve.wait();
+    let _ = serve.0.wait();
 
     assert!(ran.success(), "the run ended with its turn, and nothing failed");
     assert!(allowed.iter().any(|(kind, _)| kind == "file_change"), "the file edit asked: {allowed:?}");
