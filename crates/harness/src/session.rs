@@ -2938,6 +2938,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_text_the_pieces_an_agent_sends_as_it_stops_still_go_out_live_masked() {
+        for end in ["stop", "the client left", "hand-over", "shutdown"] {
+            let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
+            let (harness, mut events, id) = in_a_turn(&tmp, &hand).await;
+            let pieces = ["Here: ghp_ABCDEFGHIJK", "LMNOPQRSTUVWXYZ0123456789 and on."];
+            hand.on_stop.lock().unwrap().extend(pieces.map(|text| Body::TextDelta { text: text.into() }).into_iter().chain([Body::TurnEnded { how: TurnEnd::Cancelled }]));
+            match end {
+                "stop" => harness.close(&id).unwrap(),
+                "the client left" => harness.client_left(&id).unwrap(),
+                "hand-over" => harness.hand_over(&id).unwrap(),
+                _ => assert!(harness.shutdown().await.is_empty()),
+            }
+            let seen = events_until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
+            let live: String = seen.iter().filter_map(|body| match body { Body::TextDelta { text } => Some(text.as_str()), _ => None }).collect();
+            assert_eq!(live, format!("Here: {} and on.", redact::MASK), "what the agent wrote as it went at a {end} is shown, masked");
+        }
+    }
+
+    #[tokio::test]
     async fn live_text_a_driver_that_breaks_its_turns_drops_what_was_held_so_the_next_block_starts_clean() {
         let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
         let (_harness, mut events, _) = in_a_turn(&tmp, &hand).await;
