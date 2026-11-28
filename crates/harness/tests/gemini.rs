@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use harness::driver::{Capabilities, Driver, EndReport, Launch, Link, OpenError, Secret};
+use harness::driver::{Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, Secret};
 use harness::event::{Body, Decision, Event, FailKind, TurnEnd};
 use harness::gemini::driver::{GeminiDriver, Timing};
 use harness::process::{self, Listing, Process};
@@ -287,7 +287,9 @@ async fn play_to(fixture: &Path, pace: Option<&str>, shut: bool) -> (Rig, String
 }
 
 /// The recordings with a turn, each by name and the pace it is played at: those whose turns agy starts by itself at
-/// a tenth of their recorded pace, so the quiet end is compared.
+/// a tenth of their recorded pace, so the quiet end is compared. `r8` matches its golden file only because the replay
+/// holds agy's later lines until the driver's prompt comes: with real agy the session holds that prompt until the quiet
+/// end, so the rest of agy's message stays in agy's own turn (`docs/harness-findings.md`, row H8).
 fn fixtures() -> Vec<(PathBuf, Option<&'static str>)> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(acp()).unwrap().map(|entry| entry.unwrap().path()).collect();
     files.retain(|file| file.extension().is_some_and(|ext| ext == "jsonl") && !file.to_string_lossy().ends_with(".mcp-log.jsonl"));
@@ -556,7 +558,11 @@ impl Rec {
     }
 
     fn ask(&mut self, ms: u64, id: &str, name: &str) -> &mut Rec {
-        let call = json!({"toolCallId": format!("call_{id}"), "name": name, "args": {}, "kind": "other", "status": "pending"});
+        self.request(ms, id, name, "other")
+    }
+
+    fn request(&mut self, ms: u64, id: &str, name: &str, kind: &str) -> &mut Rec {
+        let call = json!({"toolCallId": format!("call_{id}"), "name": name, "args": {}, "kind": kind, "status": "pending"});
         let options = json!([{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]);
         self.agent(ms, json!({"id": id, "method": "session/request_permission", "params": {"sessionId": SESSION, "toolCall": call, "options": options}}))
     }
@@ -567,6 +573,25 @@ impl Rec {
 
     fn child(&mut self, ms: u64) -> &mut Rec {
         self.line(0, "driver", json!({"note": "spawn_child", "detail": {"ms": ms}}))
+    }
+
+    /// A command that a shell sends to the background and leaves, so it is no longer in agy's tree.
+    fn detached_child(&mut self, ms: u64) -> &mut Rec {
+        self.line(0, "driver", json!({"note": "spawn_child", "detail": {"ms": ms, "detached": true}}))
+    }
+
+    fn failed(&mut self, ms: u64, id: &str) -> &mut Rec {
+        self.update(ms, json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "failed", "rawOutput": {"output": ""}}))
+    }
+
+    /// The setup, with a process under agy from before its session is ready, as a stdio MCP server of the person's own
+    /// is: a stand-in that runs `ms`.
+    fn with_helper(ms: u64) -> Rec {
+        let mut rec = Rec::new();
+        let answer = rec.lines.pop().unwrap();
+        rec.line(0, "driver", json!({"note": "spawn_child", "detail": {"ms": ms}}));
+        rec.agent(0, answer["data"].clone());
+        rec
     }
 
     fn close(&mut self) -> &mut Rec {
@@ -868,4 +893,140 @@ async fn gemini_a_leftover_agy_from_a_dead_harness_is_stopped_by_its_stored_pid_
 fn rig_at_with(data: &Path, fixture: &Path, store: Store) -> Harness {
     let env = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned()), ("WIRE_REPLAY_FIXTURE".to_owned(), fixture.display().to_string())];
     harness_on(data, store, GeminiDriver::new(REPLAY.into()).with_timing(timing()), env)
+}
+
+/// The id of the session's first permission request.
+fn first_request(client: &Client) -> String {
+    client.events().iter().find_map(|event| match &event.body {
+        Body::Permission { id, .. } => Some(id.clone()),
+        _ => None,
+    }).expect("a permission request")
+}
+
+#[tokio::test]
+async fn gemini_agys_own_turn_does_not_end_while_a_permission_request_waits_for_the_person() {
+    let mut rec = after_a_turn(|rec| {
+        rec.chunk(100, "next").call(150, "c2", "run_command", "execute").request(160, "p1", "run_command", "execute");
+    });
+    rec.answered("p1", "allow").done(0, "c2").chunk(0, "ran").close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("the request", |seen| seen.iter().any(|event| matches!(event.body, Body::Permission { .. }))).await;
+    // The person takes over twice the quiet period to answer.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(client.count(Body::ends_turn), 1, "agy's own turn is still open: {:?}", types(&client.events()));
+    rig.harness.answer(&id, &first_request(&client), Decision::Allow, None).expect("the answer is taken");
+    client.until("agy's own turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 2).await;
+    closed(&rig, &id, &client).await;
+    assert_eq!(turns(&client), ["prompted 2", "turn_started", "turn_ended done", "turn_started", "text 4", "text 3", "turn_ended done"]);
+}
+
+#[tokio::test]
+async fn gemini_a_deny_in_agys_own_turn_ends_it_denied_and_no_carry_on_may_follow() {
+    let mut rec = after_a_turn(|rec| {
+        rec.chunk(100, "next").call(150, "c2", "run_command", "execute").request(160, "p1", "run_command", "execute");
+    });
+    // agy says nothing after a deny (H0, row 2).
+    rec.answered("p1", "deny").failed(0, "c2").close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("the request", |seen| seen.iter().any(|event| matches!(event.body, Body::Permission { .. }))).await;
+    rig.harness.answer(&id, &first_request(&client), Decision::Deny, None).unwrap();
+    client.until("agy's own turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 2).await;
+    assert_eq!(client.events().iter().rev().find(|event| event.body.ends_turn()).map(|event| event.body.clone()), Some(Body::TurnEnded { how: TurnEnd::Denied }));
+    rig.harness.shutdown().await;
+    client.closed().await;
+    let again = rig_at(&rig.data, reopen(&rig.data).await, &rec.write(rig.recs.path()));
+    match again.harness.resume_with(&id, Some("carry on".into())).await {
+        Err(harness::error::Error::Refused(why)) => assert!(why.contains("a deny ended its last turn"), "{why}"),
+        other => panic!("carry on was not refused: {:?}", other.is_ok()),
+    }
+}
+
+#[tokio::test]
+async fn gemini_agys_own_turn_with_the_tool_name_conflict_text_fails() {
+    let rec = after_a_turn(|rec| {
+        rec.chunk(100, &format!("\n⚠ {}: multiple tools resolved with name \"mcp_a_b_c\"\n", harness::gemini::driver::CONFLICT)).close();
+    });
+    let (rig, id, client) = unprompted(rec, Duration::from_millis(1_200)).await;
+    closed(&rig, &id, &client).await;
+    let last = client.events().iter().rev().find(|event| event.body.ends_turn()).map(|event| event.body.clone());
+    assert!(matches!(&last, Some(Body::Failed { kind: FailKind::Provider, reason }) if reason.contains("tool name conflict")), "{last:?}");
+}
+
+#[tokio::test]
+async fn gemini_a_helper_that_ran_before_the_session_was_ready_is_no_command() {
+    // A stand-in for a stdio MCP server of the person's own, which runs under agy as long as agy does.
+    let mut rec = Rec::with_helper(60_000);
+    rec.prompt(3, "go").end_turn(0, 3).chunk(100, "by myself").close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("agy's own turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 2).await;
+    assert!(process::alive(&rig.child()), "the helper runs on");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(client.count(|body| matches!(body, Body::Background { .. })), 0, "a helper does not make the session busy");
+    closed(&rig, &id, &client).await;
+}
+
+#[tokio::test]
+async fn gemini_a_command_that_left_agys_tree_keeps_the_session_busy_until_it_ends() {
+    let mut rec = Rec::new();
+    rec.prompt(3, "run it").detached_child(2_000).call(0, "c1", "run_command", "execute").end_turn(0, 3);
+    rec.done(3_000, "c1").close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "run it").unwrap();
+    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true })).await;
+    // Its shell has exited by now, so the job is no longer in agy's tree.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let job = rig.child();
+    assert!(process::alive(&job), "the job runs");
+    assert_eq!(client.count(|body| *body == Body::Background { running: false }), 0, "still busy while it runs");
+    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false })).await;
+    assert!(!process::alive(&job), "no longer busy once it ended");
+    client.until("its result", |seen| seen.iter().any(|event| matches!(event.body, Body::ToolResult { .. }))).await;
+    closed(&rig, &id, &client).await;
+}
+
+#[tokio::test]
+async fn gemini_a_cancel_of_agys_own_turn_does_not_send_a_prompt_held_behind_it() {
+    let mut rec = after_a_turn(|rec| {
+        rec.chunk(100, "mine");
+    });
+    rec.client(0, json!({"method": "session/cancel", "params": {"sessionId": SESSION}})).close();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let env = [("PATH", "/usr/bin:/bin".to_owned()), ("WIRE_REPLAY_FIXTURE", rec.write(tmp.path()).display().to_string()), ("WIRE_REPLAY_OUT", out.display().to_string())];
+    let mut tools = ToolsEndpoint::unattached();
+    tools.tools = vec!["ask".into()];
+    let launch = Launch {
+        cwd: tmp.path().into(),
+        locked: false,
+        model: None,
+        login: None,
+        effort: None,
+        permissions: Default::default(),
+        resume: None,
+        tools_token: Secret::random(),
+        tools,
+        result_schema: None,
+        env: env.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+    };
+    let mut link = GeminiDriver::new(REPLAY.into()).with_timing(timing()).open(launch).unwrap();
+    let next = async |link: &mut Link| tokio::time::timeout(Duration::from_secs(10), link.output.recv()).await.expect("the driver says more").expect("it runs");
+    link.commands.send(Command::Prompt("go".into())).unwrap();
+    while !matches!(next(&mut link).await, Body::TurnEnded { .. }) {}
+    // agy begins its own message; a prompt the session sent just then waits behind it, and the person cancels.
+    while next(&mut link).await != Body::TurnStarted {}
+    link.commands.send(Command::Prompt("late".into())).unwrap();
+    link.commands.send(Command::Cancel).unwrap();
+    let mut said = vec![];
+    while !matches!(said.last(), Some(Body::TurnEnded { .. })) {
+        said.push(next(&mut link).await);
+    }
+    assert_eq!(said.last(), Some(&Body::TurnEnded { how: TurnEnd::Cancelled }));
+    assert!(said.iter().any(|body| matches!(body, Body::Notice { text } if text.contains("not sent"))), "{said:?}");
+    link.commands.send(Command::Stop).unwrap();
+    while tokio::time::timeout(Duration::from_secs(10), link.output.recv()).await.expect("agy goes").is_some() {}
+    assert_eq!(std::fs::read_to_string(out.join("report.txt")).unwrap_or_default(), "", "the held prompt never went");
 }

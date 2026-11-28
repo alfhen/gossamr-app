@@ -38,7 +38,8 @@
 //! which the replay replaces with the server name the driver gave. `WIRE_REPLAY_PACE` (a factor, 1 for the recorded
 //! pace) writes each agent line no sooner than its recorded `ms` times the factor after the start. A `driver` note
 //! `spawn_child` with `detail.ms` starts a `sleep` of that long as the replay's own child, in a group of its own, and
-//! writes its pid to `child.pid`, as agy's command would be its child.
+//! writes its pid to `child.pid`, as agy's command would be its child; with `detail.detached` a shell sends it to the
+//! background and exits, so it leaves the replay's tree.
 //!
 //! When a line may come: a prompt follows the `result` before it, and an interrupt the last agent line before it that is
 //! not a `stream_event`. Before the replay writes such a line it waits until stdin has been quiet for
@@ -448,7 +449,7 @@ impl Replay {
                     closed = true;
                 }
                 ("driver", Some("still_running_killing")) => stays = true,
-                ("driver", Some("spawn_child")) => self.spawn_child(line.data["detail"]["ms"].as_u64().unwrap_or(0))?,
+                ("driver", Some("spawn_child")) => self.spawn_child(line.data["detail"]["ms"].as_u64().unwrap_or(0), line.data["detail"]["detached"] == true)?,
                 // What came after a signal is the signal's doing, not the driver's.
                 ("driver", Some("signal")) => break,
                 _ => {}
@@ -686,13 +687,27 @@ impl Replay {
         Value::from(self.ids.recorded_session.clone())
     }
 
-    fn spawn_child(&mut self, ms: u64) -> Result<(), String> {
+    fn spawn_child(&mut self, ms: u64, detached: bool) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
-        // In a group of its own, so only the driver's noted tree leads to it, not the agent's group.
-        let mut command = std::process::Command::new("/bin/sleep");
-        command.arg(format!("{}", ms as f64 / 1000.0)).process_group(0);
-        let mut child = command.spawn().map_err(|e| format!("cannot start the child: {e}"))?;
-        std::fs::write(self.out.join("child.pid"), child.id().to_string()).map_err(|e| format!("cannot write child.pid: {e}"))?;
+        let (seconds, pid_file) = (format!("{}", ms as f64 / 1000.0), self.out.join("child.pid"));
+        // In a group of its own, so only the driver's noted tree leads to it, not the agent's group. A detached one is
+        // sent to the background by a shell that exits 300 ms later, so it leaves the replay's tree as a job does.
+        let mut command = match detached {
+            true => {
+                let mut shell = std::process::Command::new("/bin/sh");
+                shell.arg("-c").arg(r#"/bin/sleep "$1" & echo $! > "$2.part" && mv "$2.part" "$2"; /bin/sleep 0.3"#).args(["sh", &seconds]).arg(&pid_file);
+                shell
+            }
+            false => {
+                let mut sleep = std::process::Command::new("/bin/sleep");
+                sleep.arg(&seconds);
+                sleep
+            }
+        };
+        let mut child = command.process_group(0).spawn().map_err(|e| format!("cannot start the child: {e}"))?;
+        if !detached {
+            std::fs::write(&pid_file, child.id().to_string()).map_err(|e| format!("cannot write child.pid: {e}"))?;
+        }
         std::thread::spawn(move || child.wait());
         Ok(())
     }

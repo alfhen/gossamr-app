@@ -539,12 +539,12 @@ fn descendants(note: &Value) -> usize {
 }
 
 /// The tool's identifier. With none, a fixed word: ACP's title is often the command line, which must not be kept as
-/// a name after clean-up, so it goes into the input instead.
-fn acp_tool(call: &Value) -> String {
+/// a name after clean-up, so it goes into the input instead. The Gemini driver reads a call the same way.
+pub(crate) fn acp_tool(call: &Value) -> String {
     call["name"].as_str().unwrap_or("tool").to_owned()
 }
 
-fn acp_input(call: &Value) -> Value {
+pub(crate) fn acp_input(call: &Value) -> Value {
     let input = [&call["rawInput"], &call["args"]].into_iter().find(|v| !v.is_null()).cloned().unwrap_or_default();
     match (call["name"].is_null(), call["title"].as_str()) {
         (true, Some(title)) => match input {
