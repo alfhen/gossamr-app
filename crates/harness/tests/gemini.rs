@@ -33,18 +33,15 @@ fn lines_of(fixture: &Path) -> Vec<Value> {
     std::fs::read_to_string(fixture).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
-/// Wraps the driver and keeps each launch's token and endpoint, writing the token where the replay reads it, so a test
-/// can call the endpoint as the agent would and the replay can say where the token went.
+/// Wraps the driver and keeps each launch's token and endpoint in memory, so a test can call the endpoint as the agent
+/// would. The replay learns the token from the header it gets and says where else it went.
 struct Seeing {
     inner: GeminiDriver,
     seen: Arc<Mutex<Vec<(Secret, ToolsEndpoint)>>>,
-    secret_file: PathBuf,
 }
 
 impl Seeing {
-    fn see(&self, mut launch: Launch) -> Launch {
-        std::fs::write(&self.secret_file, launch.tools_token.expose()).unwrap();
-        launch.env.push(("WIRE_REPLAY_SECRET_FILE".into(), self.secret_file.clone().into()));
+    fn see(&self, launch: Launch) -> Launch {
         self.seen.lock().unwrap().push((launch.tools_token.clone(), launch.tools.clone()));
         launch
     }
@@ -107,7 +104,7 @@ fn rig_with(fixture: &Path, pace: Option<&str>, extra: &[(&str, &str)]) -> Rig {
         }
     });
     let seen = Arc::new(Mutex::new(vec![]));
-    let driver = Seeing { inner: GeminiDriver::new(REPLAY.into()).with_timing(timing()), seen: seen.clone(), secret_file: tmp.path().join("secret") };
+    let driver = Seeing { inner: GeminiDriver::new(REPLAY.into()).with_timing(timing()), seen: seen.clone() };
     let harness = harness_on(&data, Store::open(&data).unwrap(), driver, env);
     Rig { tmp, out, data, harness, written, seen, recs: tempfile::tempdir().unwrap() }
 }
@@ -423,6 +420,12 @@ async fn gemini_a_load_resumes_by_session_id_with_a_fresh_token_and_a_token_is_r
     let again = rig_at(&rig.data, reopen(&rig.data).await, &held);
     let mut events = again.harness.resume_with(&id, None).await.unwrap();
     until(&mut events, |body| matches!(body, Body::Started { .. })).await;
+    // A resume says it started before it loads the session: the load, with its header, has gone once agy has it.
+    let given = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !again.sent().iter().any(|line| line["method"] == "session/load") {
+        assert!(tokio::time::Instant::now() < given, "the driver loaded the session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (new, endpoint) = again.seen.lock().unwrap()[0].clone();
     assert_ne!(new, old, "a fresh token");
     assert!(refused(endpoint.call(old.expose(), "nothing", json!({})).await), "the old token is refused");
@@ -445,7 +448,7 @@ fn rig_at(data: &Path, store: Store, fixture: &Path) -> Rig {
         ("WIRE_REPLAY_OUT".to_owned(), out.display().to_string()),
     ];
     let seen = Arc::new(Mutex::new(vec![]));
-    let driver = Seeing { inner: GeminiDriver::new(REPLAY.into()).with_timing(timing()), seen: seen.clone(), secret_file: tmp.path().join("secret") };
+    let driver = Seeing { inner: GeminiDriver::new(REPLAY.into()).with_timing(timing()), seen: seen.clone() };
     let harness = harness_on(data, store, driver, env);
     let (_, written) = tokio::sync::watch::channel(0);
     Rig { tmp, out, data: data.to_path_buf(), harness, written, seen, recs: tempfile::tempdir().unwrap() }
@@ -562,7 +565,12 @@ impl Rec {
     }
 
     fn request(&mut self, ms: u64, id: &str, name: &str, kind: &str) -> &mut Rec {
-        let call = json!({"toolCallId": format!("call_{id}"), "name": name, "args": {}, "kind": kind, "status": "pending"});
+        self.request_as(ms, json!(id), &format!("call_{id}"), name, kind)
+    }
+
+    /// A permission request with the JSON-RPC id `id`, a number or a string, for the tool call `call`.
+    fn request_as(&mut self, ms: u64, id: Value, call: &str, name: &str, kind: &str) -> &mut Rec {
+        let call = json!({"toolCallId": call, "name": name, "args": {}, "kind": kind, "status": "pending"});
         let options = json!([{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]);
         self.agent(ms, json!({"id": id, "method": "session/request_permission", "params": {"sessionId": SESSION, "toolCall": call, "options": options}}))
     }
@@ -1077,4 +1085,38 @@ async fn gemini_a_permission_request_agy_gave_up_on_with_its_call_closes_and_hol
     closed(&rig, &id, &client).await;
     assert_eq!(client.count(|body| matches!(body, Body::PermissionClosed { .. })), 1, "the request closed with its call");
     assert_eq!(turns(&client), ["prompted 2", "turn_started", "turn_ended done", "turn_started", "text 4", "turn_ended done"]);
+}
+
+#[tokio::test]
+async fn gemini_a_cancel_answers_an_open_request_by_its_own_numeric_id() {
+    let mut rec = Rec::new();
+    rec.prompt(3, "go").call(0, "c1", "run_command", "execute").request_as(0, json!(7), "c1", "run_command", "execute");
+    rec.client(0, json!({"method": "session/cancel", "params": {"sessionId": SESSION}}));
+    rec.client(0, json!({"id": 7, "result": {"outcome": {"outcome": "cancelled"}}}));
+    rec.agent(0, json!({"id": 3, "result": {"stopReason": "cancelled"}})).close();
+    let (rig, id, client) = on(&rec, None).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("the request", |seen| seen.iter().any(|event| matches!(event.body, Body::Permission { .. }))).await;
+    rig.harness.cancel(&id).unwrap();
+    client.until("the turn's end", |seen| seen.iter().any(|event| event.body == Body::TurnEnded { how: TurnEnd::Cancelled })).await;
+    closed(&rig, &id, &client).await;
+}
+
+#[tokio::test]
+async fn gemini_an_approved_calls_allowance_starts_when_it_is_approved() {
+    let mut rec = after_a_turn(|rec| {
+        rec.chunk(100, "next").call(150, "call_p1", "mcp_other_ping", "other").request(160, "p1", "mcp_other_ping", "other");
+    });
+    rec.answered("p1", "allow").done(2_600, "call_p1").chunk(2_650, "pinged").close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("the request", |seen| seen.iter().any(|event| matches!(event.body, Body::Permission { .. }))).await;
+    // The person answers past the call's cut and margin.
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    rig.harness.answer(&id, &first_request(&client), Decision::Allow, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(client.count(Body::ends_turn), 1, "the approved call holds agy's own turn: {:?}", types(&client.events()));
+    client.until("agy's own turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 2).await;
+    closed(&rig, &id, &client).await;
+    assert_eq!(turns(&client), ["prompted 2", "turn_started", "turn_ended done", "turn_started", "text 4", "text 6", "turn_ended done"]);
 }

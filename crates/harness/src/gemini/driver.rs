@@ -462,8 +462,9 @@ impl Acp {
 
     fn send(&mut self, mut line: Value) {
         line["jsonrpc"] = Value::from("2.0");
-        if let Some(lines) = &self.lines {
-            let _ = lines.send(line.to_string());
+        // Its writer stops only when agy no longer reads stdin: what was sent, a prompt among it, will never arrive.
+        if !self.lines.as_ref().is_none_or(|lines| lines.send(line.to_string()).is_ok()) && !self.broken {
+            self.setup_failed(FailKind::Provider, "agy stopped reading what the harness sends it".into());
         }
     }
 
@@ -557,7 +558,7 @@ impl Acp {
         }
         // ACP: a client that cancels answers each open permission request `cancelled`.
         for (id, _) in std::mem::take(&mut self.permissions) {
-            self.send(json!({"id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
+            self.send(json!({"id": rpc_id(&id), "result": {"outcome": {"outcome": "cancelled"}}}));
             self.emit(Body::PermissionClosed { id });
         }
         if !prompted {
@@ -571,12 +572,15 @@ impl Acp {
     }
 
     fn answer(&mut self, id: &str, decision: Decision) {
-        let Some((options, _)) = self.permissions.remove(id) else { return };
+        let Some((options, call)) = self.permissions.remove(id) else { return };
+        // agy's cut of an MCP call runs once it may run, not while it waited for the person.
+        if let Some(began) = self.turn.as_mut().and_then(|turn| turn.open_calls.get_mut(&call)).filter(|_| decision == Decision::Allow) {
+            *began = Instant::now();
+        }
         let kind = if decision == Decision::Allow { "allow_once" } else { "reject_once" };
         let option = options.as_array().into_iter().flatten().find(|option| option["kind"] == kind).and_then(|option| option["optionId"].as_str());
         let outcome = option.map_or_else(|| json!({"outcome": "cancelled"}), |option| json!({"outcome": "selected", "optionId": option}));
-        let key: Value = serde_json::from_str(id).unwrap_or_else(|_| Value::from(id));
-        self.send(json!({"id": key, "result": {"outcome": outcome}}));
+        self.send(json!({"id": rpc_id(id), "result": {"outcome": outcome}}));
         if let Some(turn) = self.turn.as_mut().filter(|_| decision == Decision::Deny) {
             turn.denied = true;
         }
@@ -752,6 +756,11 @@ impl Acp {
             self.end(ended);
         }
     }
+}
+
+/// A request id of agy's as it sent it, a number or a string, from the key it is kept by.
+fn rpc_id(key: &str) -> Value {
+    serde_json::from_str(key).unwrap_or_else(|_| Value::from(key))
 }
 
 /// A field agy sends in camelCase, or its snake_case copy.

@@ -150,6 +150,7 @@ fn main() -> ExitCode {
     (replay.deadline, replay.quiet, replay.heard, replay.progress) = (deadline, quiet, heard, progress);
     replay.pace = std::env::var("WIRE_REPLAY_PACE").ok().and_then(|pace| pace.parse().ok());
     replay.out = out.clone();
+    replay.launched = (vars.clone(), argv.clone());
     match replay.play(&input, &written, &mut std::io::stdout().lock(), &mut std::io::stderr().lock()) {
         Ok(End::Exit) => ExitCode::SUCCESS,
         Ok(End::Stay) => {
@@ -328,13 +329,15 @@ struct Replay {
     out: PathBuf,
     /// The server name the driver gave its endpoint in `session/new` or `session/load`.
     endpoint_name: Option<String>,
+    /// The replay's own variables and arguments, to say where a learned token is.
+    launched: (Vec<(String, String)>, Vec<String>),
 }
 
 impl Replay {
     fn new(lines: Vec<Recorded>) -> Replay {
         let (ids, asked) = (Ids::default(), HashMap::new());
         let (begun, out) = (Instant::now(), PathBuf::new());
-        Replay { lines, deadline: DEADLINE, quiet: QUIET, heard: Heard::default(), progress: None, played: vec![], ids, skipped: HashSet::new(), asked, endpoint: false, prompted: false, rpc: false, acp: false, pace: None, begun, out, endpoint_name: None }
+        Replay { lines, deadline: DEADLINE, quiet: QUIET, heard: Heard::default(), progress: None, played: vec![], ids, skipped: HashSet::new(), asked, endpoint: false, prompted: false, rpc: false, acp: false, pace: None, begun, out, endpoint_name: None, launched: (vec![], vec![]) }
     }
 
     /// Waits until stdin has been quiet for `quiet`, so a driver that reacts to a line already written has sent what it
@@ -601,7 +604,10 @@ impl Replay {
         let Some(method) = want["method"].as_str() else {
             // The answer to a request of the agent's: its id as the replay sent it, and the same decision.
             let keys = |value: &Value| value["result"].as_object().map(|fields| fields.keys().cloned().collect::<BTreeSet<_>>());
-            return match (sent.get("method"), sent["id"] == want["id"] || self.ids.maps(&want["id"], &sent["id"])) {
+            // The replay's own id where it gave the request one, else the recorded one, a number say.
+            let live = want["id"].as_str().and_then(|id| self.ids.to.get(id));
+            let same = live.map_or(sent["id"] == want["id"], |live| sent["id"].as_str() == Some(live.as_str()));
+            return match (sent.get("method"), same) {
                 (Some(_), _) => Err(format!("line {at}: the driver sent {} where the recording has {}", what(sent), what(want))),
                 (None, false) => differs("the answer's id"),
                 _ if keys(want) != keys(sent) => differs("the answer's fields"),
@@ -650,6 +656,7 @@ impl Replay {
                     };
                     self.endpoint = true;
                     self.endpoint_name = server["name"].as_str().map(str::to_owned);
+                    self.learn_token(server);
                 }
                 if method == "session/load" {
                     if let (Some(recorded), Some(live)) = (want["sessionId"].as_str(), sent["sessionId"].as_str()) {
@@ -685,6 +692,16 @@ impl Replay {
     /// The recording's own session id: the first a `session/prompt` names, or the one `session/load` loads.
     fn recorded_session(&self) -> Value {
         Value::from(self.ids.recorded_session.clone())
+    }
+
+    /// With no secret file, the token is learned from the endpoint's header, so no test writes it down, and
+    /// `secret.json` says where else it is: in which variables, and in how many arguments.
+    fn learn_token(&self, server: &Value) {
+        let header = server["headers"].as_array().into_iter().flatten().find(|header| header["name"] == "Authorization");
+        let token = header.and_then(|header| header["value"].as_str()?.strip_prefix("Bearer "));
+        if let Some(token) = token.filter(|_| !self.out.join("secret.json").exists()) {
+            let _ = std::fs::write(self.out.join("secret.json"), holding(token, &self.launched.0, &self.launched.1).to_string());
+        }
     }
 
     fn spawn_child(&mut self, ms: u64, detached: bool) -> Result<(), String> {

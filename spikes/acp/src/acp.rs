@@ -174,7 +174,7 @@ pub fn run(o: &Common) {
         // While idle: what the agent sends unprompted, and its process tree every 5 s.
         let mut last = std::time::Instant::now();
         // H8: a prompt sent while the agent writes a message it started by itself, and what it does with it.
-        let mut late: Option<(String, Option<i64>, Turn)> = o.prompt_when_unprompted.clone().map(|p| (p, None, Turn::new(o.prompt.len(), o)));
+        let mut late: Option<(String, Option<i64>, Option<Turn>)> = o.prompt_when_unprompted.clone().map(|p| (p, None, None));
         rpc.pump(Duration::from_secs_f64(o.keep_open), &mut |r, m| {
             if last.elapsed() >= Duration::from_secs(5) {
                 last = std::time::Instant::now();
@@ -182,8 +182,10 @@ pub fn run(o: &Common) {
             }
             let chunk = m.is_some_and(|m| m["method"] == "session/update" && m["params"]["update"]["sessionUpdate"] == "agent_message_chunk");
             match &mut late {
-                Some((text, sent @ None, _)) if chunk => {
+                Some((text, sent @ None, turn)) if chunk => {
                     r.a.t.note("prompt_during_unprompted", json!({ "after": "agent_message_chunk" }));
+                    // Timed from the send, so its first text counts from the prompt, not from the idle wait.
+                    *turn = Some(Turn::new(o.prompt.len(), o));
                     *sent = Some(r.request("session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] })));
                     r.a.note_processes("prompt_during_unprompted");
                 }
@@ -196,7 +198,7 @@ pub fn run(o: &Common) {
                 _ => {}
             }
             match &mut late {
-                Some((_, Some(_), turn)) => side(r, m, o, Some((turn, &mut Vec::new()))),
+                Some((_, Some(_), Some(turn))) => side(r, m, o, Some((turn, &mut Vec::new()))),
                 _ => side(r, m, o, None),
             }
             false

@@ -549,7 +549,8 @@ pub(crate) fn acp_input(call: &Value) -> Value {
     match (call["name"].is_null(), call["title"].as_str()) {
         (true, Some(title)) => match input {
             Value::Object(mut fields) => {
-                fields.insert("title".into(), json!(title));
+                // An argument of the tool's own named `title` is what it runs with, so it is kept.
+                fields.entry("title").or_insert_with(|| json!(title));
                 Value::Object(fields)
             }
             other => json!({ "title": title, "input": other }),
