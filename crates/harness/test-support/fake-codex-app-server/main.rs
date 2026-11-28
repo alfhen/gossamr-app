@@ -27,8 +27,10 @@
 //! keeps the turn running until `turn/interrupt`, as Codex does when it withdraws one; set to `unresolved`, it completes
 //! the turn at once and never resolves it. A file change's request follows its item's `item/started`, whose `changes`
 //! write `/scratch/wt/item-<n>.txt`; with `FAKE_APP_SERVER_TWO_CHANGES` set, two items start, `a` then `b`, and are
-//! asked for as 900 (`b`) and 901 (`a`). With `FAKE_APP_SERVER_REPEAT` set, request 900 is followed by a permissions
-//! request under the same id, and the turn completes at the second answer to 900.
+//! asked for as 900 (`b`) and 901 (`a`). `FAKE_APP_SERVER_UNSEEN` set to `late` sends no `item/started` before it, and
+//! set to `number` names the item by a number. With `FAKE_APP_SERVER_REPEAT` set, request 900 is followed by a
+//! permissions request under the same id (an elicitation that asks for a field, with `elicit-field`), and the turn
+//! completes at the second answer to 900.
 //!
 //! `sleep <seconds> [<pid file> [<child's pid file>]]` only sleeps, with no `FAKE_APP_SERVER_OUT` needed, once it has
 //! written its pid to the file. With a second file it first starts a child of its own that does the same with that
@@ -257,7 +259,11 @@ impl Fake {
                 params["startedAtMs"] = Value::from(1_700_000_000_000u64);
             }
             let two = std::env::var_os("FAKE_APP_SERVER_TWO_CHANGES").is_some();
-            if method == "item/fileChange/requestApproval" {
+            let unseen = std::env::var("FAKE_APP_SERVER_UNSEEN").ok();
+            if unseen.as_deref() == Some("number") {
+                params["itemId"] = Value::from(7);
+            }
+            if method == "item/fileChange/requestApproval" && unseen.as_deref() != Some("late") {
                 let items = if two { vec!["a".to_owned(), "b".to_owned()] } else { vec![format!("item-{n}")] };
                 for item in &items {
                     let change = json!([{"path": format!("/scratch/wt/{item}.txt"), "kind": {"type": "add"}, "diff": format!("{item}\n")}]);
@@ -272,10 +278,20 @@ impl Fake {
             } else {
                 self.say(json!({"id": 900, "method": method, "params": params}));
             }
-            if std::env::var_os("FAKE_APP_SERVER_REPEAT").is_some() {
-                let mut again = approval("item/permissions/requestApproval");
-                (again["threadId"], again["turnId"], again["itemId"]) = (thread.clone(), Value::from(turn.as_str()), Value::from(format!("item-again-{n}")));
-                self.say(json!({"id": 900, "method": "item/permissions/requestApproval", "params": again}));
+            if let Ok(repeat) = std::env::var("FAKE_APP_SERVER_REPEAT") {
+                let (method, mut again) = match repeat.as_str() {
+                    "elicit-field" => {
+                        let mut form = approval("mcpServer/elicitation/request");
+                        form["requestedSchema"]["properties"] = json!({"name": {"type": "string"}});
+                        ("mcpServer/elicitation/request", form)
+                    }
+                    _ => ("item/permissions/requestApproval", approval("item/permissions/requestApproval")),
+                };
+                (again["threadId"], again["turnId"]) = (thread.clone(), Value::from(turn.as_str()));
+                if method != "mcpServer/elicitation/request" {
+                    again["itemId"] = Value::from(format!("item-again-{n}"));
+                }
+                self.say(json!({"id": 900, "method": method, "params": again}));
             }
             match std::env::var("FAKE_APP_SERVER_RESOLVE").as_deref() {
                 Ok("first") => self.notify("serverRequest/resolved", json!({"threadId": thread, "requestId": 900})),

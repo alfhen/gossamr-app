@@ -362,28 +362,56 @@ async fn codex_grant_root_permissions_commands_and_elicitations_are_never_auto_a
     }
 }
 
-#[tokio::test]
-async fn codex_a_file_change_that_asks_for_a_root_can_only_be_denied() {
+/// A file change the fake asks for with `extra`, through a session: what refusing an Allow said, and every answer
+/// that reached Codex once the person denied it.
+async fn allow_refused_then_denied(extra: &[(&str, &str)]) -> (String, Vec<Value>) {
     let (tmp, data) = data_dir();
     let out = tmp.path().join("out");
     std::fs::create_dir_all(&out).unwrap();
-    let extra = [("FAKE_APP_SERVER_TURN", "approval"), ("FAKE_APP_SERVER_APPROVAL", "item/fileChange/requestApproval"), ("FAKE_APP_SERVER_GRANT_ROOT", "/scratch")];
-    let harness = harness_on(&data, Store::open(&data).unwrap(), &extra, &out);
+    let mut env = vec![("FAKE_APP_SERVER_TURN", "approval"), ("FAKE_APP_SERVER_APPROVAL", "item/fileChange/requestApproval")];
+    env.extend_from_slice(extra);
+    let harness = harness_on(&data, Store::open(&data).unwrap(), &env, &out);
     let (id, mut events) = harness.open(Open { provider: "codex".into(), cwd: tmp.path().to_path_buf(), ..Open::default() }).await.unwrap();
     harness.send(&id, "go").unwrap();
     let seen = until(&mut events, |body| matches!(body, Body::Permission { .. })).await;
-    let request = &seen.last().unwrap().body;
-    assert_eq!(request.lasting_root().as_deref(), Some("/scratch"), "it names the root");
-    let Body::Permission { id: asked, .. } = request else { unreachable!() };
-    let refused = harness.answer(&id, asked, Decision::Allow, None);
-    assert!(matches!(&refused, Err(harness::error::Error::Refused(why)) if why.contains("/scratch") && why.ends_with("it can only be denied")), "{refused:?}");
+    let Body::Permission { id: asked, .. } = &seen.last().unwrap().body else { unreachable!() };
+    let refused = match harness.answer(&id, asked, Decision::Allow, None) {
+        Err(harness::error::Error::Refused(why)) => why,
+        other => panic!("{extra:?}: Allow was taken: {other:?}"),
+    };
     harness.answer(&id, asked, Decision::Deny, None).unwrap();
     until(&mut events, Body::ends_turn).await;
     harness.close(&id).unwrap();
     until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
     let requests: Vec<Value> = std::fs::read_to_string(out.join("requests.jsonl")).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let answers: Vec<&Value> = requests.iter().filter(|line| line["id"] == 900 && line.get("method").is_none()).map(|line| &line["result"]).collect();
-    assert_eq!(answers, [&serde_json::json!({"decision": "decline"})], "only the deny reached Codex");
+    let answers = requests.into_iter().filter(|line| line["id"] == 900 && line.get("method").is_none()).map(|line| line["result"].clone()).collect();
+    (refused, answers)
+}
+
+#[tokio::test]
+async fn codex_a_file_change_that_asks_for_a_root_can_only_be_denied() {
+    let (refused, answers) = allow_refused_then_denied(&[("FAKE_APP_SERVER_GRANT_ROOT", "/scratch")]).await;
+    assert!(refused.contains("asks to write under /scratch for the rest of the session") && refused.ends_with("it can only be denied"), "{refused}");
+    assert_eq!(answers, [serde_json::json!({"decision": "decline"})], "only the deny reached Codex");
+}
+
+#[tokio::test]
+async fn codex_an_empty_root_is_named_a_folder_codex_didnt_name() {
+    let (refused, answers) = allow_refused_then_denied(&[("FAKE_APP_SERVER_GRANT_ROOT", "")]).await;
+    assert!(refused.contains("asks to write under a folder Codex didn't name for the rest of the session"), "{refused}");
+    assert_eq!(answers, [serde_json::json!({"decision": "decline"})]);
+}
+
+#[tokio::test]
+async fn codex_a_file_change_whose_item_was_never_seen_can_only_be_denied() {
+    for unseen in ["late", "number"] {
+        let (refused, answers) = allow_refused_then_denied(&[("FAKE_APP_SERVER_UNSEEN", unseen)]).await;
+        assert!(refused.contains("not all it asks is shown") && refused.ends_with("it can only be denied"), "{unseen}: {refused}");
+        assert_eq!(answers, [serde_json::json!({"decision": "decline"})], "{unseen}: only the deny reached Codex");
+        let run = Run::new();
+        asked_and_answered(&run, "item/fileChange/requestApproval", &[("FAKE_APP_SERVER_UNSEEN", unseen)], Decision::Allow).await;
+        assert_eq!(answer_to_900(&run).map(|answer| answer["result"].clone()), Some(serde_json::json!({"decision": "decline"})), "{unseen}: an Allow that reaches the driver is declined");
+    }
 }
 
 #[tokio::test]
@@ -417,6 +445,16 @@ async fn codex_a_request_under_the_id_of_one_still_open_is_declined_and_never_ta
     assert!(said.iter().any(|body| matches!(body, Body::Notice { text } if text == "Codex asked again under the id of a request still open, so the second was declined.")), "{said:?}");
     let answers: Vec<Value> = run.requests().into_iter().filter(|line| line["id"] == 900 && line.get("method").is_none()).map(|line| line["result"].clone()).collect();
     assert_eq!(answers, [serde_json::json!({"permissions": {}, "scope": "turn"}), serde_json::json!({"decision": "accept"})], "the second declined in its shape, your Allow sent for the first in its own");
+}
+
+#[tokio::test]
+async fn codex_a_form_under_the_id_of_a_request_still_open_is_declined_as_a_second_request() {
+    let run = Run::new();
+    let said = asked_and_answered(&run, "item/commandExecution/requestApproval", &[("FAKE_APP_SERVER_REPEAT", "elicit-field")], Decision::Allow).await;
+    let notices: Vec<&str> = said.iter().filter_map(|body| match body { Body::Notice { text } => Some(text.as_str()), _ => None }).collect();
+    assert_eq!(notices, ["Codex asked again under the id of a request still open, so the second was declined."], "it says the id was reused");
+    let answers: Vec<Value> = run.requests().into_iter().filter(|line| line["id"] == 900 && line.get("method").is_none()).map(|line| line["result"].clone()).collect();
+    assert_eq!(answers, [serde_json::json!({"action": "decline", "content": null}), serde_json::json!({"decision": "accept"})]);
 }
 
 #[tokio::test]

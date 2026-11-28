@@ -200,11 +200,17 @@ impl Body {
         match self {
             Body::Permission { kind: PermissionKind::FileChange, input, .. } => match &input["grantRoot"] {
                 Value::Null => None,
-                Value::String(root) => Some(root.clone()),
-                other => Some(other.to_string()),
+                Value::String(root) if !root.is_empty() => Some(root.clone()),
+                _ => Some(UNNAMED_ROOT.to_owned()),
             },
             _ => None,
         }
+    }
+
+    /// A file change that names an item (Codex's `itemId`) whose changes it does not hold, because the driver never saw
+    /// that item start: the person would be asked to allow writes they cannot see, so it can only be denied.
+    pub fn hides_its_changes(&self) -> bool {
+        matches!(self, Body::Permission { kind: PermissionKind::FileChange, input, .. } if input.get("itemId").is_some() && input.get("changes").is_none())
     }
 
     /// The event without its private fields.
@@ -220,6 +226,9 @@ impl Body {
         Body::Withheld { of, kept }
     }
 }
+
+/// How a lasting root reads when the request names none that can be shown: empty, or not text.
+pub const UNNAMED_ROOT: &str = "a folder Codex didn't name";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,6 +311,17 @@ pub enum FailKind {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_root_that_is_empty_or_not_text_reads_as_one_codex_didnt_name_and_still_blocks_the_auto_allow() {
+        let change = |root: Value| Body::Permission { id: "p".into(), kind: PermissionKind::FileChange, tool: "file_change".into(), input: json!({"grantRoot": root, "changes": []}) };
+        for root in [json!(""), json!(7), json!({"path": "/scratch"})] {
+            assert_eq!(change(root.clone()).lasting_root().as_deref(), Some(UNNAMED_ROOT), "{root}");
+            assert!(!change(root).may_be_auto_allowed());
+        }
+        assert_eq!(change(json!("/scratch")).lasting_root().as_deref(), Some("/scratch"));
+        assert_eq!(change(Value::Null).lasting_root(), None);
+    }
 
     /// Where each variant's sample sits. The match is exhaustive, so a new variant needs an arm here, and the test
     /// then fails until `samples` has one at that place.
