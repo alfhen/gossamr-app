@@ -808,20 +808,32 @@ async fn codex_on_linux_what_a_command_orphans_stays_in_app_servers_tree() {
     gone(&inner, "the orphaned sleep").await;
 }
 
+/// The fake copied to `at`, as an install puts a binary in place: written and closed under a name of its own, with
+/// `modified` as its modification time, then renamed. A thread that forked while the copy was open for writing keeps
+/// that handle until it execs, and on Linux the copy cannot run meanwhile (ETXTBSY), so this waits until it can.
+fn installed(at: &Path, modified: Option<std::time::SystemTime>) {
+    let part = at.with_extension("part");
+    std::fs::copy(FAKE, &part).unwrap();
+    if let Some(modified) = modified {
+        std::fs::File::options().write(true).open(&part).unwrap().set_modified(modified).unwrap();
+    }
+    std::fs::rename(&part, at).unwrap();
+    harness::repo::testing::wait_until_executable(at);
+}
+
 #[tokio::test]
 async fn codex_a_binary_installed_again_with_the_same_modification_time_is_checked_again() {
     // As npm unpacks every file of every version with one fixed modification time.
     let dir = tempfile::tempdir().unwrap();
     let codex = dir.path().join("codex");
-    std::fs::copy(FAKE, &codex).unwrap();
+    installed(&codex, None);
     let written = std::fs::metadata(&codex).unwrap().modified().unwrap();
     let driver = CodexDriver::new(codex.clone()).with_graces(Duration::from_millis(300), Duration::from_millis(1_500));
     let first = Run::new();
     let mut link = driver.open(first.launch(&[], None, None, None)).unwrap();
     stopped(&mut link).await;
     std::fs::remove_file(&codex).unwrap();
-    std::fs::copy(FAKE, &codex).unwrap();
-    std::fs::File::options().write(true).open(&codex).unwrap().set_modified(written).unwrap();
+    installed(&codex, Some(written));
     assert_eq!(std::fs::metadata(&codex).unwrap().modified().unwrap(), written, "the same modification time");
     let second = Run::new();
     let refused = driver.open(second.launch(&[("FAKE_APP_SERVER_MISSING", "turn/interrupt")], None, None, None)).err().expect("checked again, and refused");
@@ -1127,4 +1139,32 @@ async fn codex_every_app_server_fixture_projects_as_its_golden_file() {
     }
     let names: Vec<&String> = differ.iter().map(|(name, ..)| name).collect();
     assert!(differ.is_empty(), "the driver's projection differs from the golden file for {names:?}");
+}
+
+/// On Linux a binary still open for writing cannot run; the shape check waits for it rather than call the version
+/// unsupported, and one that stays busy fails the start as a provider error that a retry can clear.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_a_binary_still_being_written_is_waited_for_and_never_called_an_unsupported_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = dir.path().join("codex");
+    installed(&codex, None);
+    let driver = CodexDriver::new(codex.clone()).with_graces(Duration::from_millis(300), Duration::from_millis(1_500));
+    let writing = std::fs::File::options().write(true).open(&codex).unwrap();
+    let released = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(writing);
+    });
+    let run = Run::new();
+    let mut link = driver.open(run.launch(&[], None, None, None)).expect("started once the install closed it");
+    stopped(&mut link).await;
+    released.join().unwrap();
+
+    let other = dir.path().join("codex-busy");
+    installed(&other, None);
+    let _writing = std::fs::File::options().write(true).open(&other).unwrap();
+    let run = Run::new();
+    let refused = CodexDriver::new(other).open(run.launch(&[], None, None, None)).err().expect("still busy");
+    assert_eq!(refused.kind, FailKind::Provider, "{}", refused.message);
+    assert!(refused.message.contains("try again"), "{}", refused.message);
 }

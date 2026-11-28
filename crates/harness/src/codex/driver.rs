@@ -61,6 +61,9 @@ const TREE_EVERY: Duration = Duration::from_secs(1);
 /// How long the schema the shape check reads may take to write.
 const SCHEMA_WITHIN: Duration = Duration::from_secs(20);
 
+/// How long the shape check waits for a `codex` that is still open for writing before it gives up for this start.
+const BUSY_FOR_UP_TO: Duration = Duration::from_secs(2);
+
 const STDERR_KEPT: usize = 500;
 
 pub struct CodexDriver {
@@ -142,23 +145,43 @@ fn missing_names(binary: &Path, launch: &Launch) -> Result<Vec<String>, OpenErro
     let wrote = schema(binary, launch, &out);
     let lists: Result<Vec<HashSet<String>>, String> = NEEDED.iter().map(|(file, _)| methods(&out.join(file))).collect();
     let _ = std::fs::remove_dir_all(&out);
-    let lists = wrote.and(lists).map_err(unreadable)?;
+    let wrote = wrote.map_err(|unread| match unread {
+        Unread::Busy => OpenError { kind: FailKind::Provider, message: "codex is still being written, by an install or an update, so it could not start: try again".into() },
+        Unread::Failed(why) => unreadable(why),
+    });
+    let lists = wrote.and(lists.map_err(unreadable))?;
     Ok(NEEDED.iter().zip(&lists).flat_map(|((_, names), have)| names.iter().filter(|name| !have.contains(**name)).map(|name| (*name).to_owned())).collect())
 }
 
-fn schema(binary: &Path, launch: &Launch, out: &Path) -> Result<(), String> {
+/// Why the schema could not be read: the binary is still open for writing, or anything else.
+enum Unread {
+    Busy,
+    Failed(String),
+}
+
+fn schema(binary: &Path, launch: &Launch, out: &Path) -> Result<(), Unread> {
     let mut command = std::process::Command::new(binary);
     command.args(["app-server", "generate-json-schema", "--out"]).arg(out).env_clear().envs(launch.env.iter().map(|(k, v)| (k, v)));
-    let mut child = command.current_dir(&launch.cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    command.current_dir(&launch.cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // On Linux a file open for writing cannot run (ETXTBSY), as when an install is still writing it. That passes.
+    let busy_until = std::time::Instant::now() + BUSY_FOR_UP_TO;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && std::time::Instant::now() < busy_until => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => return Err(Unread::Busy),
+            Err(e) => return Err(Unread::Failed(e.to_string())),
+        }
+    };
     let until = std::time::Instant::now() + SCHEMA_WITHIN;
     loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
+        match child.try_wait().map_err(|e| Unread::Failed(e.to_string()))? {
             Some(status) if status.success() => return Ok(()),
-            Some(status) => return Err(format!("it exited with {status}")),
+            Some(status) => return Err(Unread::Failed(format!("it exited with {status}"))),
             None if std::time::Instant::now() >= until => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("it took over {} s", SCHEMA_WITHIN.as_secs()));
+                return Err(Unread::Failed(format!("it took over {} s", SCHEMA_WITHIN.as_secs())));
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }
