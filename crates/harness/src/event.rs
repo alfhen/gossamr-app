@@ -207,10 +207,12 @@ impl Body {
         }
     }
 
-    /// A file change that names an item (Codex's `itemId`) whose changes it does not hold, because the driver never saw
-    /// that item start: the person would be asked to allow writes they cannot see, so it can only be denied.
+    /// A Codex file change (tool `file_change`) that holds no `changes`, whatever its `itemId` says: its request names
+    /// only an item, and the driver never saw that one start. The person would be asked to allow writes they cannot
+    /// see, so it can only be denied. Other providers' file changes show their writes in their own fields (Claude's
+    /// `file_path` and `content`), so they are not this.
     pub fn hides_its_changes(&self) -> bool {
-        matches!(self, Body::Permission { kind: PermissionKind::FileChange, input, .. } if input.get("itemId").is_some() && input.get("changes").is_none())
+        matches!(self, Body::Permission { kind: PermissionKind::FileChange, tool, input, .. } if tool == CODEX_FILE_CHANGE && input.get("changes").is_none())
     }
 
     /// The event without its private fields.
@@ -226,6 +228,9 @@ impl Body {
         Body::Withheld { of, kept }
     }
 }
+
+/// The tool name the Codex driver gives a file change.
+pub const CODEX_FILE_CHANGE: &str = "file_change";
 
 /// How a lasting root reads when the request names none that can be shown: empty, or not text.
 pub const UNNAMED_ROOT: &str = "a folder Codex didn't name";
@@ -321,6 +326,15 @@ mod tests {
         }
         assert_eq!(change(json!("/scratch")).lasting_root().as_deref(), Some("/scratch"));
         assert_eq!(change(Value::Null).lasting_root(), None);
+    }
+
+    #[test]
+    fn only_a_codex_file_change_without_its_changes_hides_them() {
+        let asked = |tool: &str, input: Value| Body::Permission { id: "p".into(), kind: PermissionKind::FileChange, tool: tool.into(), input };
+        assert!(asked(CODEX_FILE_CHANGE, json!({"grantRoot": null, "reason": null})).hides_its_changes(), "no itemId and no changes");
+        assert!(asked(CODEX_FILE_CHANGE, json!({"itemId": "x"})).hides_its_changes());
+        assert!(!asked(CODEX_FILE_CHANGE, json!({"itemId": "x", "changes": []})).hides_its_changes());
+        assert!(!asked("Write", json!({"file_path": "a.txt", "content": "a"})).hides_its_changes(), "Claude's edit shows its write");
     }
 
     /// Where each variant's sample sits. The match is exhaustive, so a new variant needs an arm here, and the test

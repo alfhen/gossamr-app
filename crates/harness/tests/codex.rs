@@ -274,12 +274,20 @@ fn answer_to_900(run: &Run) -> Option<Value> {
 
 /// One turn of the fake asking `method` (with `extra`), answered `decision` once it asks: every event of the turn.
 async fn asked_and_answered(run: &Run, method: &str, extra: &[(&str, &str)], decision: Decision) -> Vec<Body> {
+    asked_and_answered_after(run, method, extra, decision, |_| true).await
+}
+
+/// As `asked_and_answered`, with the answer held until the driver says what `ready` takes, after it asked.
+async fn asked_and_answered_after(run: &Run, method: &str, extra: &[(&str, &str)], decision: Decision, ready: impl Fn(&Body) -> bool) -> Vec<Body> {
     let mut env = vec![("FAKE_APP_SERVER_TURN", "approval"), ("FAKE_APP_SERVER_APPROVAL", method)];
     env.extend_from_slice(extra);
     let mut link = driver().open(run.launch(&env, None, None, None)).unwrap();
     link.commands.send(Command::Prompt("go".into())).unwrap();
     let mut said = said_until(&mut link, |body| matches!(body, Body::Permission { .. })).await;
     let Some(Body::Permission { id, .. }) = said.last().cloned() else { unreachable!() };
+    if !said.iter().any(&ready) {
+        said.extend(said_until(&mut link, &ready).await);
+    }
     link.commands.send(Command::Answer { id, decision, message: Some("not now".into()) }).unwrap();
     said.extend(said_until(&mut link, Body::ends_turn).await);
     stopped(&mut link).await;
@@ -413,7 +421,7 @@ async fn codex_a_root_that_is_not_text_is_named_a_folder_codex_didnt_name_and_ca
 
 #[tokio::test]
 async fn codex_a_file_change_whose_item_was_never_seen_can_only_be_denied() {
-    for unseen in ["late", "number"] {
+    for unseen in ["late", "number", "absent"] {
         let (refused, answers) = allow_refused_then_denied(&[("FAKE_APP_SERVER_UNSEEN", unseen)]).await;
         assert!(refused.contains("not all it asks is shown") && refused.ends_with("it can only be denied"), "{unseen}: {refused}");
         assert_eq!(answers, [serde_json::json!({"decision": "decline"})], "{unseen}: only the deny reached Codex");
@@ -445,10 +453,16 @@ async fn codex_a_file_change_request_shows_the_paths_and_the_diff_of_its_own_ite
     assert_eq!(shown, [("b", "/scratch/wt/b.txt", "b\n"), ("a", "/scratch/wt/a.txt", "a\n")], "each request shows its own item's change");
 }
 
+/// The driver's word that a request came under the id of one still open. The answer waits for it: an answer read
+/// first would close the first request, and the second would then be a request of its own.
+fn reused(body: &Body) -> bool {
+    matches!(body, Body::Notice { text } if text == "Codex asked again under the id of a request still open, so the second was declined.")
+}
+
 #[tokio::test]
 async fn codex_a_request_under_the_id_of_one_still_open_is_declined_and_never_takes_its_answer() {
     let run = Run::new();
-    let said = asked_and_answered(&run, "item/commandExecution/requestApproval", &[("FAKE_APP_SERVER_REPEAT", "1")], Decision::Allow).await;
+    let said = asked_and_answered_after(&run, "item/commandExecution/requestApproval", &[("FAKE_APP_SERVER_REPEAT", "1")], Decision::Allow, reused).await;
     let asked: Vec<&Body> = said.iter().filter(|body| matches!(body, Body::Permission { .. })).collect();
     assert!(matches!(asked[..], [Body::Permission { kind: PermissionKind::Command, .. }]), "only the first is a request: {said:?}");
     assert!(said.iter().any(|body| matches!(body, Body::Notice { text } if text == "Codex asked again under the id of a request still open, so the second was declined.")), "{said:?}");
@@ -459,7 +473,7 @@ async fn codex_a_request_under_the_id_of_one_still_open_is_declined_and_never_ta
 #[tokio::test]
 async fn codex_a_form_under_the_id_of_a_request_still_open_is_declined_as_a_second_request() {
     let run = Run::new();
-    let said = asked_and_answered(&run, "item/commandExecution/requestApproval", &[("FAKE_APP_SERVER_REPEAT", "elicit-field")], Decision::Allow).await;
+    let said = asked_and_answered_after(&run, "item/commandExecution/requestApproval", &[("FAKE_APP_SERVER_REPEAT", "elicit-field")], Decision::Allow, reused).await;
     let notices: Vec<&str> = said.iter().filter_map(|body| match body { Body::Notice { text } => Some(text.as_str()), _ => None }).collect();
     assert_eq!(notices, ["Codex asked again under the id of a request still open, so the second was declined."], "it says the id was reused");
     let answers: Vec<Value> = run.requests().into_iter().filter(|line| line["id"] == 900 && line.get("method").is_none()).map(|line| line["result"].clone()).collect();

@@ -28,7 +28,7 @@
 //! the turn at once and never resolves it. A file change's request follows its item's `item/started`, whose `changes`
 //! write `/scratch/wt/item-<n>.txt`; with `FAKE_APP_SERVER_TWO_CHANGES` set, two items start, `a` then `b`, and are
 //! asked for as 900 (`b`) and 901 (`a`). `FAKE_APP_SERVER_UNSEEN` set to `late` sends no `item/started` before it, and
-//! set to `number` names the item by a number. With `FAKE_APP_SERVER_REPEAT` set, request 900 is followed by a
+//! set to `number` names the item by a number, and set to `absent` names none. With `FAKE_APP_SERVER_REPEAT` set, request 900 is followed by a
 //! permissions request under the same id (an elicitation that asks for a field, with `elicit-field`), and the turn
 //! completes at the second answer to 900.
 //!
@@ -260,8 +260,10 @@ impl Fake {
             }
             let two = std::env::var_os("FAKE_APP_SERVER_TWO_CHANGES").is_some();
             let unseen = std::env::var("FAKE_APP_SERVER_UNSEEN").ok();
-            if unseen.as_deref() == Some("number") {
-                params["itemId"] = Value::from(7);
+            match unseen.as_deref() {
+                Some("number") => params["itemId"] = Value::from(7),
+                Some("absent") => _ = params.as_object_mut().map(|fields| fields.remove("itemId")),
+                _ => {}
             }
             if method == "item/fileChange/requestApproval" && unseen.as_deref() != Some("late") {
                 let items = if two { vec!["a".to_owned(), "b".to_owned()] } else { vec![format!("item-{n}")] };

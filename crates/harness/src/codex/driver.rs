@@ -647,7 +647,7 @@ impl Rpc {
     fn asks(&mut self, method: &str, id: Value, params: &Value) {
         let (kind, tool, shape) = match method {
             "item/commandExecution/requestApproval" => (PermissionKind::Command, "command".to_owned(), Shape::Decision),
-            "item/fileChange/requestApproval" => (PermissionKind::FileChange, "file_change".to_owned(), Shape::Decision),
+            "item/fileChange/requestApproval" => (PermissionKind::FileChange, crate::event::CODEX_FILE_CHANGE.to_owned(), Shape::Decision),
             "item/permissions/requestApproval" => (PermissionKind::Permissions, "permissions".to_owned(), Shape::Grant(params["permissions"].clone())),
             "mcpServer/elicitation/request" => (PermissionKind::Tool, params["serverName"].as_str().unwrap_or_default().to_owned(), Shape::Action),
             _ => return self.send(json!({"id": id, "error": {"code": -32601, "message": "not supported by this client"}})),
