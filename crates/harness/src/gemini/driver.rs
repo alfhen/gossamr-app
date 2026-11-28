@@ -840,6 +840,22 @@ mod tests {
     }
 
     #[test]
+    fn a_held_prompt_released_by_a_quiet_end_keeps_its_own_execute_call_through_the_next_note() {
+        let (mut acp, _said) = broken_with_a_turn_of_agys();
+        (acp.broken, acp.timing.quiet) = (false, Duration::ZERO);
+        let call = |id: &str| json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "run_command", "kind": "execute", "status": "in_progress"});
+        acp.updated(&call("c1"));
+        // A prompt waits behind agy's own turn, which then ends by the quiet period and lets it go.
+        acp.held.push_back("next".into());
+        acp.tick(false);
+        assert!(acp.turn.as_ref().is_some_and(|turn| turn.request.is_some()), "the held prompt's turn runs");
+        // Its call comes before the tree is noted again.
+        acp.updated(&call("c2"));
+        acp.calls_ended();
+        assert_eq!(acp.executing, HashSet::from(["c2".to_owned()]), "the ended turn's call went, the released prompt's stayed");
+    }
+
+    #[test]
     fn once_broken_neither_a_prompt_nor_a_cancel_opens_or_ends_a_turn() {
         let (mut acp, mut said) = broken_with_a_turn_of_agys();
         let _ = std::iter::from_fn(|| said.try_recv().ok()).count();
