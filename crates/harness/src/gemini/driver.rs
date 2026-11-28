@@ -358,11 +358,7 @@ impl Agent {
                 self.tree.push(found);
             }
         }
-        // Once what was found while a turn ran is classed, its calls go: one agy never closes cannot make later helpers
-        // commands.
-        if std::mem::take(&mut self.acp.turn_went) {
-            self.acp.executing.clear();
-        }
+        self.acp.calls_ended();
         self.noted.send_if_modified(|noted| {
             let changed = *noted != self.tree;
             noted.clone_from(&self.tree);
@@ -442,8 +438,8 @@ struct Acp {
     permissions: HashMap<String, (Value, String)>,
     /// The session's `execute` calls with no final update: what appears under agy meanwhile is a command.
     executing: HashSet<String>,
-    /// A turn ended or failed since the tree was last noted.
-    turn_went: bool,
+    /// The `execute` calls open when a turn ended or failed since the tree was last noted.
+    ended_calls: Vec<String>,
     /// The session said it is busy after its turn ended, and has not said it stopped being.
     busy: bool,
     heard: Instant,
@@ -462,7 +458,7 @@ impl Acp {
             lines: Some(lines), output, timing, next: 0, asked: HashMap::new(), session_request: Some(session_request(launch)),
             options_left: options.len(), options, session: None, resumed: launch.resume.clone(), ready: false, loading: false,
             allowed: launch.tools.allowed.clone(), guard: Some(guard(&launch.tools.tools)), turn: None, held: VecDeque::new(), text: String::new(),
-            calls: HashSet::new(), permissions: HashMap::new(), executing: HashSet::new(), turn_went: false, busy: false, heard: Instant::now(), look: false,
+            calls: HashSet::new(), permissions: HashMap::new(), executing: HashSet::new(), ended_calls: vec![], busy: false, heard: Instant::now(), look: false,
             broken: false,
         };
         let capabilities = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
@@ -490,7 +486,8 @@ impl Acp {
     }
 
     fn fail(&mut self, kind: FailKind, reason: String) {
-        (self.turn, self.turn_went) = (None, true);
+        self.turn = None;
+        self.ended_calls.extend(self.executing.iter().cloned());
         self.held.clear();
         self.text.clear();
         self.emit(Body::Failed { kind, reason });
@@ -523,7 +520,8 @@ impl Acp {
 
     fn end(&mut self, body: Body) {
         self.flush();
-        (self.turn, self.look, self.turn_went) = (None, true, true);
+        (self.turn, self.look) = (None, true);
+        self.ended_calls.extend(self.executing.iter().cloned());
         self.emit(body);
         self.next_prompt();
     }
@@ -743,6 +741,14 @@ impl Acp {
         }
     }
 
+    /// Once what was found while a turn ran is classed, the `execute` calls open at its end go, so one agy never closes
+    /// cannot make later helpers commands; a later turn's own calls stay.
+    fn calls_ended(&mut self) {
+        for call in std::mem::take(&mut self.ended_calls) {
+            self.executing.remove(&call);
+        }
+    }
+
     fn options_done(&mut self) {
         if self.options_left == 0 && self.session.is_some() && !self.ready {
             self.ready = true;
@@ -817,6 +823,19 @@ mod tests {
         acp.broken = true;
         acp.turn = Some(Turn::default());
         (acp, said)
+    }
+
+    #[test]
+    fn a_turns_end_clears_only_its_own_execute_calls_not_those_of_the_next_turn() {
+        let (mut acp, _said) = broken_with_a_turn_of_agys();
+        acp.broken = false;
+        let call = |id: &str| json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "run_command", "kind": "execute", "status": "in_progress"});
+        acp.updated(&call("c1"));
+        acp.end(Body::TurnEnded { how: TurnEnd::Cancelled });
+        // The next turn's call comes before the tree is noted again.
+        acp.updated(&call("c2"));
+        acp.calls_ended();
+        assert_eq!(acp.executing, HashSet::from(["c2".to_owned()]), "the ended turn's call went, the new one's stayed");
     }
 
     #[test]
