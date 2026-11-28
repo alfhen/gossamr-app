@@ -273,6 +273,9 @@ async fn play_to(fixture: &Path, pace: Option<&str>, shut: bool) -> (Rig, String
     rig.played(cut.and_then(|line| line["seq"].as_u64()).unwrap_or(0)).await;
     let killed = !lines.iter().any(|line| line["data"]["note"] == "close_stdin");
     if !killed {
+        // The replay has written its last line, which the driver may not have read: past the quiet period, a turn of
+        // agy's own that it opens has started and ended.
+        tokio::time::sleep(timing().quiet * 2).await;
         client.until("end of every turn", |seen| seen.iter().filter(|event| event.body == Body::TurnStarted).count() == seen.iter().filter(|event| event.body.ends_turn()).count()).await;
     }
     match shut {
