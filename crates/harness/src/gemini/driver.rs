@@ -350,7 +350,8 @@ impl Agent {
         self.tree.retain(|left| !process::nothing_has(left.pid) && process::started_of(left.pid).is_none_or(|started| started == left.started));
         self.commands.retain(|command| self.tree.contains(command));
         let under: Vec<Process> = self.commands.iter().flat_map(process::descendants).collect();
-        for found in process::descendants(&self.process) {
+        // What a command started after it left agy's tree is found under the command.
+        for found in process::descendants(&self.process).into_iter().chain(under.iter().cloned()) {
             if !self.tree.contains(&found) {
                 if !self.acp.executing.is_empty() || under.contains(&found) {
                     self.commands.push(found.clone());

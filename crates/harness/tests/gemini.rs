@@ -583,6 +583,11 @@ impl Rec {
         self.line(0, "driver", json!({"note": "spawn_child", "detail": {"ms": ms}}))
     }
 
+    /// A job that has left agy's tree and then starts the stand-in, and exits a second later.
+    fn grandchild(&mut self, ms: u64) -> &mut Rec {
+        self.line(0, "driver", json!({"note": "spawn_child", "detail": {"ms": ms, "detached": "grandchild"}}))
+    }
+
     /// A command that a shell sends to the background and leaves, so it is no longer in agy's tree.
     fn detached_child(&mut self, ms: u64) -> &mut Rec {
         self.line(0, "driver", json!({"note": "spawn_child", "detail": {"ms": ms, "detached": true}}))
@@ -1176,5 +1181,29 @@ async fn gemini_a_command_call_agy_never_closes_does_not_make_a_later_helper_a_c
     assert!(process::alive(&rig.child()), "the helper runs");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(client.count(|body| matches!(body, Body::Background { .. })), 0, "a helper does not make the session busy");
+    closed(&rig, &id, &client).await;
+}
+
+#[tokio::test]
+async fn gemini_what_a_command_starts_after_it_left_agys_tree_keeps_the_session_busy_until_it_ends() {
+    let mut rec = Rec::new();
+    rec.prompt(3, "run it").call(0, "c1", "run_command", "execute").grandchild(3_000).end_turn(0, 3);
+    rec.done(5_000, "c1").close();
+    let (rig, id, client) = on(&rec, Some("1")).await;
+    rig.harness.send(&id, "run it").unwrap();
+    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true })).await;
+    // The job that left exits a second after it starts the sleep; the sleep runs on.
+    let given = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !rig.out.join("child.pid").exists() {
+        assert!(tokio::time::Instant::now() < given, "the job started its sleep");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sleep = rig.child();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(process::alive(&sleep), "the sleep runs");
+    assert_eq!(client.count(|body| *body == Body::Background { running: false }), 0, "still busy while it runs");
+    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false })).await;
+    assert!(!process::alive(&sleep), "no longer busy once it ended");
+    client.until("its result", |seen| seen.iter().any(|event| matches!(event.body, Body::ToolResult { .. }))).await;
     closed(&rig, &id, &client).await;
 }

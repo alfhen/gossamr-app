@@ -39,7 +39,9 @@
 //! pace) writes each agent line no sooner than its recorded `ms` times the factor after the start. A `driver` note
 //! `spawn_child` with `detail.ms` starts a `sleep` of that long as the replay's own child, in a group of its own, and
 //! writes its pid to `child.pid`, as agy's command would be its child; with `detail.detached` a shell sends it to the
-//! background and exits, so it leaves the replay's tree.
+//! background and exits, so it leaves the replay's tree; with `detail.detached` `grandchild` the job that left starts
+//! the sleep only after that, in a session of its own (`wire-replay setsid-sleep <seconds> <pid file>`), and exits a
+//! second later, so only the job led to it.
 //!
 //! When a line may come: a prompt follows the `result` before it, and an interrupt the last agent line before it that is
 //! not a `stream_event`. Before the replay writes such a line it waits until stdin has been quiet for
@@ -93,6 +95,17 @@ enum End {
 fn main() -> ExitCode {
     // The Codex driver's shape check, before it starts app-server: every name it relies on is there.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A stand-in that leaves every group and session it was in, as `setsid` does, then sleeps.
+    if let [mode, seconds, pid_file] = &args[..]
+        && mode == "setsid-sleep"
+    {
+        // SAFETY: setsid takes no pointer and only changes this process's own session.
+        unsafe { libc::setsid() };
+        let part = format!("{pid_file}.part");
+        let _ = std::fs::write(&part, std::process::id().to_string()).and_then(|()| std::fs::rename(&part, pid_file));
+        std::thread::sleep(Duration::from_secs_f64(seconds.parse().unwrap_or(1.0)));
+        return ExitCode::SUCCESS;
+    }
     if let [sub, generate, flag, folder] = &args[..]
         && (sub.as_str(), generate.as_str(), flag.as_str()) == ("app-server", "generate-json-schema", "--out")
     {
@@ -452,7 +465,7 @@ impl Replay {
                     closed = true;
                 }
                 ("driver", Some("still_running_killing")) => stays = true,
-                ("driver", Some("spawn_child")) => self.spawn_child(line.data["detail"]["ms"].as_u64().unwrap_or(0), line.data["detail"]["detached"] == true)?,
+                ("driver", Some("spawn_child")) => self.spawn_child(line.data["detail"]["ms"].as_u64().unwrap_or(0), line.data["detail"]["detached"].as_str().or(line.data["detail"]["detached"].as_bool().filter(|d| *d).map(|_| "job")))?,
                 // What came after a signal is the signal's doing, not the driver's.
                 ("driver", Some("signal")) => break,
                 _ => {}
@@ -704,25 +717,31 @@ impl Replay {
         }
     }
 
-    fn spawn_child(&mut self, ms: u64, detached: bool) -> Result<(), String> {
+    fn spawn_child(&mut self, ms: u64, detached: Option<&str>) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         let (seconds, pid_file) = (format!("{}", ms as f64 / 1000.0), self.out.join("child.pid"));
         // In a group of its own, so only the driver's noted tree leads to it, not the agent's group. A detached one is
         // sent to the background by a shell that exits 300 ms later, so it leaves the replay's tree as a job does.
-        let mut command = match detached {
-            true => {
+        // A `grandchild` job leaves the tree first, then starts the sleep 500 ms later and waits a second more.
+        let script = match detached {
+            Some("grandchild") => Some(r#"( /bin/sleep 0.5; "$3" setsid-sleep "$1" "$2" & /bin/sleep 1 ) & /bin/sleep 0.3"#),
+            Some(_) => Some(r#"/bin/sleep "$1" & echo $! > "$2.part" && mv "$2.part" "$2"; /bin/sleep 0.3"#),
+            None => None,
+        };
+        let mut command = match script {
+            Some(script) => {
                 let mut shell = std::process::Command::new("/bin/sh");
-                shell.arg("-c").arg(r#"/bin/sleep "$1" & echo $! > "$2.part" && mv "$2.part" "$2"; /bin/sleep 0.3"#).args(["sh", &seconds]).arg(&pid_file);
+                shell.arg("-c").arg(script).args(["sh", &seconds]).arg(&pid_file).arg(std::env::current_exe().map_err(|e| e.to_string())?);
                 shell
             }
-            false => {
+            None => {
                 let mut sleep = std::process::Command::new("/bin/sleep");
                 sleep.arg(&seconds);
                 sleep
             }
         };
         let mut child = command.process_group(0).spawn().map_err(|e| format!("cannot start the child: {e}"))?;
-        if !detached {
+        if detached.is_none() {
             std::fs::write(&pid_file, child.id().to_string()).map_err(|e| format!("cannot write child.pid: {e}"))?;
         }
         std::thread::spawn(move || child.wait());
