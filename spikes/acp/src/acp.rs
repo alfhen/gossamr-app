@@ -188,6 +188,9 @@ pub fn run(o: &Common) {
                     *turn = Some(Turn::new(o.prompt.len(), o));
                     *sent = Some(r.request("session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] })));
                     r.a.note_processes("prompt_during_unprompted");
+                    // The chunk that set it off came before the prompt, so it is no text of the prompt's turn.
+                    side(r, m, o, None);
+                    return false;
                 }
                 Some((_, Some(id), _)) if m.is_some_and(|m| m.get("method").is_none() && m["id"] == *id) => {
                     r.a.t.note("turn_end", json!({ "turn": o.prompt.len(), "answer": m.cloned(), "during_unprompted": true }));

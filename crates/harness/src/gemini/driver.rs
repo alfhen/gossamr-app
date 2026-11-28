@@ -75,13 +75,9 @@ const STDERR_KEPT: usize = 500;
 /// The waits the driver keeps; tests shorten them.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    pub term_after: Duration,
-    pub stop_takes_up_to: Duration,
-    pub setup_within: Duration,
-    pub quiet: Duration,
+    pub term_after: Duration, pub stop_takes_up_to: Duration, pub setup_within: Duration, pub quiet: Duration, pub tree_every: Duration,
     /// How long an open MCP call holds an unprompted turn: agy's cut and the margin.
     pub cut: Duration,
-    pub tree_every: Duration,
 }
 
 impl Default for Timing {
@@ -141,7 +137,7 @@ impl GeminiDriver {
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (output, output_rx) = mpsc::unbounded_channel();
         let (lines, lines_rx) = mpsc::unbounded_channel();
-        tokio::spawn(write(stdin, lines_rx));
+        let writer = tokio::spawn(write(stdin, lines_rx));
         let last_said = Arc::new(Mutex::new(None::<String>));
         let keeping = last_said.clone();
         let secrets = [launch.tools_token.expose().to_owned()];
@@ -157,7 +153,7 @@ impl GeminiDriver {
         let acp = Acp::new(lines, output, &launch, self.timing);
         let (noted, tree) = tokio::sync::watch::channel(vec![]);
         let agent = Agent { child: Some(child), process: process.clone(), acp, timing: self.timing, stderr: (stderr, last_said), end, sent: vec![], tree: vec![], noted, commands: vec![] };
-        tokio::spawn(agent.run(BufReader::new(stdout), commands_rx));
+        tokio::spawn(agent.run(BufReader::new(stdout), commands_rx, writer));
         Ok(Link { commands, output: output_rx, process: Some(process), tree: Some(tree) })
     }
 }
@@ -213,12 +209,12 @@ struct Agent {
 }
 
 impl Agent {
-    async fn run(mut self, stdout: BufReader<tokio::process::ChildStdout>, mut commands: UnboundedReceiver<Command>) {
+    async fn run(mut self, stdout: BufReader<tokio::process::ChildStdout>, mut commands: UnboundedReceiver<Command>, mut writer: tokio::task::JoinHandle<()>) {
         let at = |after: Duration| Some(Instant::now() + after);
         let mut stdout = Lines::new(stdout);
         let mut child = self.child.take().expect("run once");
         let (mut term_at, mut kill_at, mut setup_until) = (None, None, at(self.timing.setup_within));
-        let (mut going, mut listening) = (false, true);
+        let (mut going, mut listening, mut writing) = (false, true, true);
         let mut exited = None;
         let mut tree_every = tokio::time::interval(self.timing.tree_every);
         let until = |when: Option<Instant>| async move {
@@ -248,6 +244,14 @@ impl Agent {
                     }
                     Ok(None) | Err(_) => break,
                 },
+                // The writer stops by itself only when agy no longer reads stdin: what it sends next never arrives.
+                _ = &mut writer, if writing => {
+                    if std::mem::replace(&mut writing, false) && self.acp.lines.is_some() && !going {
+                        going = true;
+                        self.acp.fail(FailKind::Provider, "agy stopped reading what the harness sends it".into());
+                        self.kill();
+                    }
+                }
                 status = child.wait() => {
                     exited = status.ok();
                     break;
@@ -462,9 +466,8 @@ impl Acp {
 
     fn send(&mut self, mut line: Value) {
         line["jsonrpc"] = Value::from("2.0");
-        // Its writer stops only when agy no longer reads stdin: what was sent, a prompt among it, will never arrive.
-        if !self.lines.as_ref().is_none_or(|lines| lines.send(line.to_string()).is_ok()) && !self.broken {
-            self.setup_failed(FailKind::Provider, "agy stopped reading what the harness sends it".into());
+        if let Some(lines) = &self.lines {
+            let _ = lines.send(line.to_string());
         }
     }
 
@@ -493,8 +496,7 @@ impl Acp {
 
     fn flush(&mut self) {
         if self.text.trim().is_empty() {
-            self.text.clear();
-            return;
+            return self.text.clear();
         }
         let text = std::mem::take(&mut self.text);
         self.unprompted_turn();
@@ -521,9 +523,7 @@ impl Acp {
     }
 
     fn next_prompt(&mut self) {
-        if let Some(text) = self.held.pop_front() {
-            self.prompt(text);
-        }
+        self.held.pop_front().into_iter().for_each(|text| self.prompt(text));
     }
 
     fn prompt(&mut self, text: String) {

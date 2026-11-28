@@ -1120,3 +1120,35 @@ async fn gemini_an_approved_calls_allowance_starts_when_it_is_approved() {
     closed(&rig, &id, &client).await;
     assert_eq!(turns(&client), ["prompted 2", "turn_started", "turn_ended done", "turn_started", "text 4", "text 6", "turn_ended done"]);
 }
+
+#[tokio::test]
+async fn gemini_an_agy_that_stops_reading_its_input_fails_the_session_and_goes() {
+    use std::os::unix::fs::PermissionsExt;
+    // It answers `initialize`, then closes its stdin and stays, so the driver's `session/new` can never arrive.
+    let tmp = tempfile::tempdir().unwrap();
+    let agy = tmp.path().join("agy");
+    let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}});
+    std::fs::write(&agy, format!("#!/bin/sh\nread line\nexec 0<&-\necho '{answer}'\nexec /bin/sleep 30\n")).unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = Launch {
+        cwd: tmp.path().into(),
+        locked: false,
+        model: None,
+        login: None,
+        effort: None,
+        permissions: Default::default(),
+        resume: None,
+        tools_token: Secret::random(),
+        tools: ToolsEndpoint::unattached(),
+        result_schema: None,
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+    };
+    let mut link = GeminiDriver::new(agy).with_timing(timing()).open(launch).unwrap();
+    let agent = link.process.clone().expect("the agent's process");
+    let mut said = vec![];
+    while let Some(body) = tokio::time::timeout(Duration::from_secs(5), link.output.recv()).await.expect("the driver says why and goes") {
+        said.push(body);
+    }
+    assert!(said.iter().any(|body| matches!(body, Body::Failed { reason, .. } if reason.contains("stopped reading"))), "{said:?}");
+    assert!(!process::alive(&agent), "and agy was stopped");
+}
