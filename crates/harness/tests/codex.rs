@@ -298,9 +298,11 @@ async fn codex_each_approval_kind_is_a_permission_request_answered_allow_and_den
             });
             let (got_kind, got_tool, input) = asked.unwrap_or_else(|| panic!("{method} became a permission request: {said:?}"));
             assert_eq!((got_kind, got_tool.as_str()), (kind, tool), "{method}");
-            for id in ["threadId", "turnId", "itemId", "startedAtMs", "environmentId"] {
+            for id in ["threadId", "turnId", "startedAtMs", "environmentId"] {
                 assert!(input.get(id).is_none(), "{method}: the request holds no {id}");
             }
+            // A file change keeps the id of the item whose changes it asks for.
+            assert_eq!(input.get("itemId").is_some(), kind == PermissionKind::FileChange, "{method}");
             assert_eq!(answer_to_900(&run).map(|answer| answer["result"].clone()), Some(want), "{method} answered {decision:?}");
             assert!(!said.iter().any(|body| matches!(body, Body::PermissionClosed { .. })), "{method}: an answered request is not closed");
             assert_eq!(said.last(), Some(&Body::TurnEnded { how: TurnEnd::Done }), "{method}: the turn went on to its end");
@@ -361,16 +363,60 @@ async fn codex_grant_root_permissions_commands_and_elicitations_are_never_auto_a
 }
 
 #[tokio::test]
-async fn codex_a_file_change_that_asks_for_a_root_says_which_and_an_allow_is_still_a_plain_accept() {
+async fn codex_a_file_change_that_asks_for_a_root_can_only_be_denied() {
+    let (tmp, data) = data_dir();
+    let out = tmp.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let extra = [("FAKE_APP_SERVER_TURN", "approval"), ("FAKE_APP_SERVER_APPROVAL", "item/fileChange/requestApproval"), ("FAKE_APP_SERVER_GRANT_ROOT", "/scratch")];
+    let harness = harness_on(&data, Store::open(&data).unwrap(), &extra, &out);
+    let (id, mut events) = harness.open(Open { provider: "codex".into(), cwd: tmp.path().to_path_buf(), ..Open::default() }).await.unwrap();
+    harness.send(&id, "go").unwrap();
+    let seen = until(&mut events, |body| matches!(body, Body::Permission { .. })).await;
+    let request = &seen.last().unwrap().body;
+    assert_eq!(request.lasting_root().as_deref(), Some("/scratch"), "it names the root");
+    let Body::Permission { id: asked, .. } = request else { unreachable!() };
+    let refused = harness.answer(&id, asked, Decision::Allow, None);
+    assert!(matches!(&refused, Err(harness::error::Error::Refused(why)) if why.contains("/scratch") && why.ends_with("it can only be denied")), "{refused:?}");
+    harness.answer(&id, asked, Decision::Deny, None).unwrap();
+    until(&mut events, Body::ends_turn).await;
+    harness.close(&id).unwrap();
+    until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
+    let requests: Vec<Value> = std::fs::read_to_string(out.join("requests.jsonl")).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let answers: Vec<&Value> = requests.iter().filter(|line| line["id"] == 900 && line.get("method").is_none()).map(|line| &line["result"]).collect();
+    assert_eq!(answers, [&serde_json::json!({"decision": "decline"})], "only the deny reached Codex");
+}
+
+#[tokio::test]
+async fn codex_an_allow_that_reaches_the_driver_for_a_rooted_file_change_is_sent_as_a_decline() {
     let run = Run::new();
-    let said = asked_and_answered(&run, "item/fileChange/requestApproval", &[("FAKE_APP_SERVER_GRANT_ROOT", "/scratch")], Decision::Allow).await;
-    let request = said.iter().find(|body| matches!(body, Body::Permission { .. })).expect("a permission request");
-    assert_eq!(request.lasting_root(), Some("/scratch"), "the client can say an Allow may cover writes under it for the session");
-    assert_eq!(answer_to_900(&run).map(|answer| answer["result"].clone()), Some(serde_json::json!({"decision": "accept"})), "the narrowest Allow Codex takes");
+    asked_and_answered(&run, "item/fileChange/requestApproval", &[("FAKE_APP_SERVER_GRANT_ROOT", "/scratch")], Decision::Allow).await;
+    assert_eq!(answer_to_900(&run).map(|answer| answer["result"].clone()), Some(serde_json::json!({"decision": "decline"})));
+}
+
+#[tokio::test]
+async fn codex_a_file_change_request_shows_the_paths_and_the_diff_of_its_own_item_with_two_at_once() {
     let run = Run::new();
-    let said = asked_and_answered(&run, "item/fileChange/requestApproval", &[], Decision::Allow).await;
-    let plain = said.iter().find(|body| matches!(body, Body::Permission { .. })).expect("a permission request");
-    assert_eq!(plain.lasting_root(), None, "a file change with no grantRoot lasts for itself alone");
+    let env = [("FAKE_APP_SERVER_TURN", "approval"), ("FAKE_APP_SERVER_APPROVAL", "item/fileChange/requestApproval"), ("FAKE_APP_SERVER_TWO_CHANGES", "1")];
+    let mut link = driver().open(run.launch(&env, None, None, None)).unwrap();
+    link.commands.send(Command::Prompt("go".into())).unwrap();
+    let mut said = said_until(&mut link, |body| matches!(body, Body::Permission { .. })).await;
+    said.extend(said_until(&mut link, |body| matches!(body, Body::Permission { .. })).await);
+    link.commands.send(Command::Cancel).unwrap();
+    stopped(&mut link).await;
+    let asked: Vec<Value> = said.iter().filter_map(|body| match body { Body::Permission { input, .. } => Some(input.clone()), _ => None }).collect();
+    let shown: Vec<(&str, &str, &str)> = asked.iter().map(|input| (input["itemId"].as_str().unwrap(), input["changes"][0]["path"].as_str().unwrap(), input["changes"][0]["diff"].as_str().unwrap())).collect();
+    assert_eq!(shown, [("b", "/scratch/wt/b.txt", "b\n"), ("a", "/scratch/wt/a.txt", "a\n")], "each request shows its own item's change");
+}
+
+#[tokio::test]
+async fn codex_a_request_under_the_id_of_one_still_open_is_declined_and_never_takes_its_answer() {
+    let run = Run::new();
+    let said = asked_and_answered(&run, "item/commandExecution/requestApproval", &[("FAKE_APP_SERVER_REPEAT", "1")], Decision::Allow).await;
+    let asked: Vec<&Body> = said.iter().filter(|body| matches!(body, Body::Permission { .. })).collect();
+    assert!(matches!(asked[..], [Body::Permission { kind: PermissionKind::Command, .. }]), "only the first is a request: {said:?}");
+    assert!(said.iter().any(|body| matches!(body, Body::Notice { text } if text == "Codex asked again under the id of a request still open, so the second was declined.")), "{said:?}");
+    let answers: Vec<Value> = run.requests().into_iter().filter(|line| line["id"] == 900 && line.get("method").is_none()).map(|line| line["result"].clone()).collect();
+    assert_eq!(answers, [serde_json::json!({"permissions": {}, "scope": "turn"}), serde_json::json!({"decision": "accept"})], "the second declined in its shape, your Allow sent for the first in its own");
 }
 
 #[tokio::test]
@@ -418,9 +464,10 @@ async fn codex_an_answer_that_comes_after_codex_resolved_its_request_is_not_sent
     let Some(Body::PermissionClosed { id }) = said.last().cloned() else { unreachable!() };
     link.commands.send(Command::Answer { id, decision: Decision::Allow, message: None }).unwrap();
     link.commands.send(Command::Cancel).unwrap();
-    said_until(&mut link, Body::ends_turn).await;
+    let said = said_until(&mut link, Body::ends_turn).await;
     stopped(&mut link).await;
     assert_eq!(answer_to_900(&run), None, "the late answer never reached Codex");
+    assert!(said.iter().any(|body| matches!(body, Body::Notice { text } if text == "Codex withdrew a request before your answer reached it, so the answer was not sent.")), "and it says so: {said:?}");
 }
 
 #[tokio::test]

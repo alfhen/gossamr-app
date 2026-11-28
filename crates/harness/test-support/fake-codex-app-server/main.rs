@@ -25,7 +25,10 @@
 //! push; a file change carries `FAKE_APP_SERVER_GRANT_ROOT` as its `grantRoot`, if set; an elicitation asks for a field
 //! with `FAKE_APP_SERVER_ELICIT_FIELD` set. `FAKE_APP_SERVER_RESOLVE` set to `first` resolves the request at once and
 //! keeps the turn running until `turn/interrupt`, as Codex does when it withdraws one; set to `unresolved`, it completes
-//! the turn at once and never resolves it.
+//! the turn at once and never resolves it. A file change's request follows its item's `item/started`, whose `changes`
+//! write `/scratch/wt/item-<n>.txt`; with `FAKE_APP_SERVER_TWO_CHANGES` set, two items start, `a` then `b`, and are
+//! asked for as 900 (`b`) and 901 (`a`). With `FAKE_APP_SERVER_REPEAT` set, request 900 is followed by a permissions
+//! request under the same id, and the turn completes at the second answer to 900.
 //!
 //! `sleep <seconds> [<pid file> [<child's pid file>]]` only sleeps, with no `FAKE_APP_SERVER_OUT` needed, once it has
 //! written its pid to the file. With a second file it first starts a child of its own that does the same with that
@@ -102,7 +105,7 @@ fn serve(out: &Path, argv: &[String]) -> ExitCode {
     let _ = std::fs::write(out.join("env.json"), Value::Object(env).to_string());
     let _ = std::fs::write(out.join("pid"), std::process::id().to_string());
     let Ok(mut requests) = std::fs::File::create(out.join("requests.jsonl")) else { return ExitCode::from(1) };
-    let mut fake = Fake { out: out.to_owned(), turns: 0, turn: None, headers: 0 };
+    let mut fake = Fake { out: out.to_owned(), turns: 0, turn: None, headers: 0, answers: 0 };
     let stdin = std::io::stdin();
     for line in stdin.lock().lines().map_while(Result::ok) {
         let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
@@ -162,6 +165,8 @@ struct Fake {
     /// The running turn's id.
     turn: Option<String>,
     headers: usize,
+    /// Answers to request 900 so far.
+    answers: usize,
 }
 
 impl Fake {
@@ -202,6 +207,7 @@ impl Fake {
             }
             Some(_) if !id.is_null() => self.say(json!({"id": id, "error": {"code": -32601, "message": "unknown method"}})),
             // The answer to the approval it asked: the turn goes on to its end.
+            None if *id == 900 && std::env::var_os("FAKE_APP_SERVER_REPEAT").is_some() && self.answers == 0 => self.answers += 1,
             None if *id == 900 => {
                 self.notify("serverRequest/resolved", json!({"threadId": "thr-fake-1", "requestId": 900}));
                 if let Some(turn) = self.turn.take() {
@@ -250,7 +256,27 @@ impl Fake {
                 params["itemId"] = Value::from(format!("item-{n}"));
                 params["startedAtMs"] = Value::from(1_700_000_000_000u64);
             }
-            self.say(json!({"id": 900, "method": method, "params": params}));
+            let two = std::env::var_os("FAKE_APP_SERVER_TWO_CHANGES").is_some();
+            if method == "item/fileChange/requestApproval" {
+                let items = if two { vec!["a".to_owned(), "b".to_owned()] } else { vec![format!("item-{n}")] };
+                for item in &items {
+                    let change = json!([{"path": format!("/scratch/wt/{item}.txt"), "kind": {"type": "add"}, "diff": format!("{item}\n")}]);
+                    self.notify("item/started", json!({"threadId": thread, "turnId": turn, "item": {"type": "fileChange", "id": item, "changes": change, "status": "inProgress"}}));
+                }
+            }
+            if two {
+                params["itemId"] = Value::from("b");
+                self.say(json!({"id": 900, "method": method, "params": params}));
+                params["itemId"] = Value::from("a");
+                self.say(json!({"id": 901, "method": method, "params": params}));
+            } else {
+                self.say(json!({"id": 900, "method": method, "params": params}));
+            }
+            if std::env::var_os("FAKE_APP_SERVER_REPEAT").is_some() {
+                let mut again = approval("item/permissions/requestApproval");
+                (again["threadId"], again["turnId"], again["itemId"]) = (thread.clone(), Value::from(turn.as_str()), Value::from(format!("item-again-{n}")));
+                self.say(json!({"id": 900, "method": "item/permissions/requestApproval", "params": again}));
+            }
             match std::env::var("FAKE_APP_SERVER_RESOLVE").as_deref() {
                 Ok("first") => self.notify("serverRequest/resolved", json!({"threadId": thread, "requestId": 900})),
                 Ok("unresolved") => {

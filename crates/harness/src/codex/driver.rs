@@ -10,7 +10,9 @@
 //!
 //! Each approval Codex asks for (a command, a file change, more permissions, another MCP server's tool) is a permission
 //! request, answered in its own shape and never wider than once: no `acceptForSession`, no execpolicy amendment, no
-//! `scope: session`. A `serverRequest/resolved` before the answer closes the request.
+//! `scope: session`. A file change that asks for a root (`grantRoot`) is never allowed, since Codex has no Allow that
+//! leaves the root out. A file change shows its item's changes. A `serverRequest/resolved` before the answer closes the
+//! request.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::process::ExitStatusExt;
@@ -499,6 +501,8 @@ enum Asked {
 struct Pending {
     id: Value,
     shape: Shape,
+    /// It asks for writes under a root for the rest of the session, so an Allow is never sent for it.
+    rooted: bool,
 }
 
 enum Shape {
@@ -534,6 +538,8 @@ struct Rpc {
     item_started: bool,
     /// Requests that wait for the person, by the driver's id of each: the JSON text of Codex's id.
     pending: HashMap<String, Pending>,
+    /// What each running file change item changes, by its id: its approval request names only the item.
+    changes: HashMap<String, Value>,
 }
 
 impl Rpc {
@@ -556,6 +562,7 @@ impl Rpc {
             broken: false,
             item_started: false,
             pending: HashMap::new(),
+            changes: HashMap::new(),
         };
         // No `capabilities`, so `experimentalApi` is never set.
         let client = json!({"name": "gossamr", "title": "Gossamr", "version": env!("CARGO_PKG_VERSION")});
@@ -649,28 +656,45 @@ impl Rpc {
             }
             _ => return self.send(json!({"id": id, "error": {"code": -32601, "message": "not supported by this client"}})),
         };
+        let request = id.to_string();
+        if self.pending.contains_key(&request) {
+            // A second request under an open one's id: an answer to either could reach the other, so it is declined.
+            self.send(json!({"id": id, "result": refusal(&shape)}));
+            return self.emit(Body::Notice { text: "Codex asked again under the id of a request still open, so the second was declined.".into() });
+        }
         let mut input = params.clone();
         if let Some(fields) = input.as_object_mut() {
-            for gone in ["threadId", "turnId", "itemId", "startedAtMs", "environmentId"] {
+            for gone in ["threadId", "turnId", "startedAtMs", "environmentId"] {
                 fields.remove(gone);
             }
+            // A file change's request names its item, whose changes are what it asks to write.
+            match kind {
+                PermissionKind::FileChange => {
+                    if let Some(changes) = params["itemId"].as_str().and_then(|item| self.changes.get(item)) {
+                        fields.insert("changes".into(), changes.clone());
+                    }
+                }
+                _ => {
+                    fields.remove("itemId");
+                }
+            }
         }
-        let request = id.to_string();
-        self.pending.insert(request.clone(), Pending { id, shape });
+        let rooted = kind == PermissionKind::FileChange && !params["grantRoot"].is_null();
+        self.pending.insert(request.clone(), Pending { id, shape, rooted });
         self.emit(Body::Permission { id: request, kind, tool, input });
     }
 
-    /// The person's answer, in the request's own shape and for it alone. A request Codex has resolved is not answered.
+    /// The person's answer, in the request's own shape and for it alone. A request Codex has resolved is not answered,
+    /// and a rooted one is never allowed: the session refuses that Allow before it gets here.
     fn answer(&mut self, request: &str, decision: Decision) {
-        let Some(Pending { id, shape }) = self.pending.remove(request) else { return };
-        let allow = decision == Decision::Allow;
-        let result = match (shape, allow) {
+        let Some(Pending { id, shape, rooted }) = self.pending.remove(request) else {
+            return self.emit(Body::Notice { text: "Codex withdrew a request before your answer reached it, so the answer was not sent.".into() });
+        };
+        let result = match (shape, decision == Decision::Allow && !rooted) {
             (Shape::Decision, true) => json!({"decision": "accept"}),
-            (Shape::Decision, false) => json!({"decision": "decline"}),
             (Shape::Grant(asked), true) => json!({"permissions": asked, "scope": "turn"}),
-            (Shape::Grant(_), false) => json!({"permissions": {}, "scope": "turn"}),
             (Shape::Action, true) => json!({"action": "accept", "content": {}}),
-            (Shape::Action, false) => json!({"action": "decline", "content": null}),
+            (shape, false) => refusal(&shape),
         };
         self.send(json!({"id": id, "result": result}));
     }
@@ -749,11 +773,17 @@ impl Rpc {
                     Some("mcpToolCall") => (format!("{}/{}", item["server"].as_str().unwrap_or_default(), item["tool"].as_str().unwrap_or_default()), item["arguments"].clone()),
                     _ => return,
                 };
+                if let (Some("fileChange"), Some(id)) = (item["type"].as_str(), item["id"].as_str()) {
+                    self.changes.insert(id.to_owned(), item["changes"].clone());
+                }
                 self.emit(Body::ToolCall { id: item["id"].as_str().unwrap_or_default().to_owned(), name, input });
             }
             "item/completed" => match item["type"].as_str() {
                 Some("agentMessage") => self.emit(Body::Text { text: item["text"].as_str().unwrap_or_default().to_owned() }),
                 Some("commandExecution" | "fileChange" | "mcpToolCall") => {
+                    if let Some(id) = item["id"].as_str() {
+                        self.changes.remove(id);
+                    }
                     let output = [&item["aggregatedOutput"], &item["result"], &item["error"]].into_iter().find(|output| !output.is_null()).cloned().unwrap_or_else(|| item["status"].clone());
                     self.emit(Body::ToolResult { id: item["id"].as_str().unwrap_or_default().to_owned(), output, error: item["status"] != "completed" });
                 }
@@ -800,6 +830,15 @@ impl Rpc {
         if let Some(text) = self.held.pop_front() {
             self.prompt(text);
         }
+    }
+}
+
+/// A request's deny, in its own shape.
+fn refusal(shape: &Shape) -> Value {
+    match shape {
+        Shape::Decision => json!({"decision": "decline"}),
+        Shape::Grant(_) => json!({"permissions": {}, "scope": "turn"}),
+        Shape::Action => json!({"action": "decline", "content": null}),
     }
 }
 

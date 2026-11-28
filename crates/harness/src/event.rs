@@ -186,20 +186,23 @@ impl Body {
     /// rest of the session. A command, more permissions and a tool call, another server's elicitation among them,
     /// always go to the person.
     pub fn may_be_auto_allowed(&self) -> bool {
-        // Its own check, not `lasting_root`: a `grantRoot` that is not a string is still one.
         match self {
-            Body::Permission { kind: PermissionKind::FileChange, input, .. } => input.get("grantRoot").is_none_or(Value::is_null),
+            Body::Permission { kind: PermissionKind::FileChange, .. } => self.lasting_root().is_none(),
             _ => false,
         }
     }
 
     /// The folder an Allow of this request may let the agent write under for the rest of the session: Codex's
     /// `grantRoot` on a file change. Codex has no narrower answer (0.171.0 offers `accept`, `acceptForSession`,
-    /// `decline` and `cancel`) and its schema says it is unclear whether `accept` honours the root, so the person is
-    /// told of the root before they allow it.
-    pub fn lasting_root(&self) -> Option<&str> {
+    /// `decline` and `cancel`) and its schema says it is unclear whether `accept` honours the root, so the session
+    /// takes only a deny for it until that is checked.
+    pub fn lasting_root(&self) -> Option<String> {
         match self {
-            Body::Permission { kind: PermissionKind::FileChange, input, .. } => input["grantRoot"].as_str(),
+            Body::Permission { kind: PermissionKind::FileChange, input, .. } => match &input["grantRoot"] {
+                Value::Null => None,
+                Value::String(root) => Some(root.clone()),
+                other => Some(other.to_string()),
+            },
             _ => None,
         }
     }

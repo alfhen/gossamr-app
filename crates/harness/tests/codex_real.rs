@@ -161,10 +161,10 @@ fn listing(folder: &std::path::Path) -> std::collections::BTreeMap<String, Strin
     found
 }
 
-/// What a login folder holds of the person's setup and sign-in, as opposed to what Codex records of its own runs
-/// (sessions, logs, its databases, caches).
+/// What a login folder holds of the person's setup, as opposed to its sign-in, which Codex may refresh by itself, and
+/// what Codex records of its own runs (sessions, logs, its databases, caches).
 fn setup_of(listing: &std::collections::BTreeMap<String, String>) -> Vec<(String, String)> {
-    let setup = |name: &str| ["config.toml", "auth.json", "AGENTS.md", "hooks.json", "rules", "prompts"].iter().any(|kept| name == *kept || name.starts_with(&format!("{kept}/")));
+    let setup = |name: &str| ["config.toml", "AGENTS.md", "hooks.json", "rules", "prompts"].iter().any(|kept| name == *kept || name.starts_with(&format!("{kept}/")));
     listing.iter().filter(|(name, _)| setup(name)).map(|(name, state)| (name.clone(), state.clone())).collect()
 }
 
@@ -281,9 +281,14 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
     let _ = serve.0.wait();
 
     assert!(ran.success(), "the run ended with its turn, and nothing failed");
-    assert!(allowed.iter().any(|(kind, _)| kind == "file_change"), "the file edit asked: {allowed:?}");
-    let commit = allowed.iter().find(|(kind, input)| kind == "command" && input["command"].as_str().is_some_and(|command| command.contains("git commit")));
-    assert!(commit.is_some(), "the commit asked to escalate, with its whole command: {allowed:?}");
+    let edit = allowed.iter().find(|(kind, _)| kind == "file_change").map(|(_, input)| input);
+    let paths: Vec<&str> = edit.and_then(|input| input["changes"].as_array()).into_iter().flatten().filter_map(|change| change["path"].as_str()).collect();
+    assert!(paths.iter().any(|path| path.ends_with("/notes.txt")), "the file edit asked, showing what it writes: {edit:?}");
+    // Codex runs a command through the login shell: `/bin/zsh -lc "<command>"`.
+    let asked: Vec<&str> = allowed.iter().filter(|(kind, _)| kind == "command").filter_map(|(_, input)| input["command"].as_str()).collect();
+    let unquoted = |run: &str| ["\"", "'"].iter().find_map(|quote| run.strip_prefix(quote)?.strip_suffix(quote)).unwrap_or(run).to_owned();
+    let whole = |command: &str| command.split_once(" -lc ").map_or(command.to_owned(), |(_, run)| unquoted(run)) == "git add notes.txt && git commit -m 'add notes'";
+    assert!(asked.iter().any(|command| whole(command)), "the commit asked to escalate, with its whole command: {asked:?}");
     assert_eq!(std::fs::read_to_string(work.join("notes.txt")).unwrap().trim_end(), "hello from codex", "the file was written");
     assert_eq!(git(&["-C", work.to_str().unwrap(), "log", "-1", "--format=%s"]), "add notes", "the commit landed");
     assert_eq!(git(&["-C", work.to_str().unwrap(), "show", "--format=", "--name-only", "HEAD"]), "notes.txt");
@@ -291,6 +296,6 @@ fn codex_approvals_real_a_file_edit_and_an_escalation_to_commit_are_allowed_thro
 
     let after = listing(&codex_home);
     let changed: Vec<&String> = after.keys().chain(before.keys()).filter(|name| before.get(*name) != after.get(*name)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    eprintln!("the login folder: {} entries before, {} after; Codex's own records that changed: {changed:?}", before.len(), after.len());
-    assert_eq!(setup_of(&after), setup_of(&before), "the login folder's setup and sign-in are the same, config.toml among them");
+    eprintln!("the login folder: {} entries before, {} after; what changed: {changed:?}", before.len(), after.len());
+    assert_eq!(setup_of(&after), setup_of(&before), "the login folder's setup is the same, config.toml among them");
 }
