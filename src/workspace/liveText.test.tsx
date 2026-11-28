@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { RunEvent } from "../types";
-import { NO_FILTERS, streamedLine } from "./agentsLogic";
+import { NO_FILTERS, spokenPart, streamedLine } from "./agentsLogic";
 import { RunTimeline } from "./RunTimeline";
 import { useRuns } from "./runsStore";
 
@@ -74,6 +74,23 @@ describe("live text on the page", () => {
   it("a card shows the last line of the block, the one being written", () => {
     expect(streamedLine("First line\n\nNow the second  \n ")).toBe("Now the second");
     expect(streamedLine("  \n")).toBeNull();
+  });
+
+  it("a screen reader hears the last finished sentence of a block, never a word as it comes", () => {
+    expect(spokenPart("Now the code")).toBe("");
+    expect(spokenPart("Read the ticket. Now the code")).toBe("Read the ticket.");
+    expect(spokenPart("Read the ticket. Now the code, then the totals! And")).toBe("Now the code, then the totals!");
+    expect(spokenPart("One line\nand more")).toBe("One line");
+  });
+
+  it("keeps an ended block for the open sheet when its run stops working, until the sheet reads its row", async () => {
+    const id = await working();
+    s().openRun(id);
+    backend.runs.stream(id, "Writing it up");
+    backend.runs.advance(id);
+    await settle();
+    expect(backend.runs.get(id)?.state).not.toBe("working");
+    expect(s().live[id]).toEqual({ text: "Writing it up", ended: true });
   });
 
   it("the timeline shows the streamed block after its rows in place of the line that says it works", () => {

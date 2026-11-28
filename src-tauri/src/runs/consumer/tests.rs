@@ -919,3 +919,13 @@ fn a_failed_between_turns_of_a_finished_run_says_so_and_leaves_it_done_but_a_set
     setup.play([Body::Failed { kind: FailKind::Provider, reason: "claude wouldn't start".into() }]);
     assert_eq!(setup.run.state, RunState::Failed, "a run that never began a turn still fails");
 }
+
+#[test]
+fn live_text_a_secret_the_cut_would_split_is_masked_whole_first_as_a_row_is() {
+    let token = format!("gsr_{}", "0123456789abcdef".repeat(2));
+    let block = format!("{} {token} and on", "x".repeat(LIVE_KEPT - 10));
+    let shown = live_text(&block);
+    assert_eq!(shown.chars().count(), LIVE_KEPT, "cut as its row is");
+    assert!(!shown.contains("gsr_0123"), "the start of the token shows");
+    assert!(live_text(&format!("see {token} then")).contains(super::super::redact::MASK), "a whole one is masked");
+}

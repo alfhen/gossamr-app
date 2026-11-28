@@ -2308,7 +2308,8 @@ async fn live_text_a_streamed_secret_split_anywhere_reaches_no_client_and_none_o
         let mut leaks = windows(example, *marker);
         leaks.extend(windows(next, *next_marker));
         let mut splits: Vec<(String, Vec<usize>)> = vec![];
-        for block in [format!("Here: {example} and on."), format!("Here: {example}{next} and on.")] {
+        // Each ends on a word, which waits for more, so a turn that ends leaves it held.
+        for block in [format!("Here: {example} and on"), format!("Here: {example}{next} and on")] {
             let glue = start + example.len();
             let near = |at: usize| at.abs_diff(start) <= marker + 10 || at.abs_diff(glue) <= next_marker + 10;
             for one in (1..block.len()).filter(|at| near(*at) || at % 13 == 0) {

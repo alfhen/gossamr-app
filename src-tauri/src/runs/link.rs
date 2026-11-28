@@ -794,6 +794,7 @@ impl Inner {
     /// harness that ran it went with no shutdown, so nothing recorded its end. Pip is not woken.
     async fn agent_lost(&self, session: &str) -> Result<(), String> {
         let now = Utc::now();
+        self.stream_ended(session, now.timestamp_millis());
         let lost = self.core.apply_session(session, |run, follow| consumer::agent_lost(run, follow, now));
         if let Some(applied) = lost.await.map_err(|e| e.to_string())? {
             self.after(&applied.before, &applied.run);
@@ -841,7 +842,8 @@ impl Inner {
             return Ok(());
         }
         // Said before the block's row is, so the page never shows the block twice.
-        if matches!(event.body, Body::Text { .. } | Body::TurnEnded { .. } | Body::Failed { .. } | Body::Closed { .. } | Body::HandedOver) {
+        // A block never outlives its turn, nor its start.
+        if matches!(event.body, Body::Text { .. } | Body::TurnEnded { .. } | Body::Failed { .. } | Body::Closed { .. } | Body::HandedOver | Body::Started { .. } | Body::TurnStarted) {
             self.stream_ended(session, event.ms);
         }
         if let Some(of) = consumer::unreadable(&event.body) {

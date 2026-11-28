@@ -186,6 +186,12 @@ export function streamedLine(text: string): string | null {
   return text.split("\n").map((line) => line.trim()).filter(Boolean).pop() ?? null;
 }
 
+/** What a screen reader is told of a block as it streams: its last finished sentence, so it hears a sentence at a time, never a word. */
+export function spokenPart(text: string): string {
+  const sentences = text.match(/[^.!?\n]*[.!?\n]/g) ?? [];
+  return sentences.map((sentence) => sentence.trim()).filter(Boolean).pop() ?? "";
+}
+
 /** The Work screen's one filter: only what has something waiting on the person, Needs you's one list. */
 export interface AgentFilters {
   needs: boolean;

@@ -1647,7 +1647,6 @@ impl Task {
                         }
                         self.emit(question);
                     }
-                    Some(Body::TextDelta { text }) => self.delta(&text),
                     Some(body @ Body::Started { .. }) => {
                         if !self.started(body) {
                             by = ClosedBy::Harness;
@@ -1669,7 +1668,6 @@ impl Task {
                             slot = None;
                             self.open_requests().clear();
                             release(&mut held_ask);
-                            self.live_text().reset();
                         }
                         // Kept before the turn's end is, so no record shows the deny or the cancel without it.
                         if let Some(why) = no_carry_on_after(&body).or(open_when_cut.then_some(crate::store::OPEN_REQUEST_STOPPED))
@@ -2231,11 +2229,21 @@ impl Task {
     /// clients get one `failed` event and the last `closed`, numbered 0 since no number could be given, and the
     /// session stops; nothing is written after that, even if the store would take it again.
     fn emit(&self, body: Body) -> bool {
-        // What was held of the block goes out before the block, which replaces it. A text that is not the streamed
-        // block's (a driver that streams one thread and reports another) leaves it streaming.
-        if let Body::Text { text } = &body {
-            let rest = Some(self.live_text()).filter(|live| live.is_start_of(text)).map(|mut live| live.end());
-            self.send_delta(rest.unwrap_or_default());
+        match &body {
+            // Every path to the store comes here, a stop's drain among them, so a piece never reaches it.
+            Body::TextDelta { text } => {
+                self.delta(text);
+                return true;
+            }
+            // What was held of the block goes out before the block, which replaces it. A text that is not the
+            // streamed block's (a driver that streams one thread and reports another) leaves it streaming.
+            Body::Text { text } => {
+                let rest = Some(self.live_text()).filter(|live| live.is_start_of(text)).map(|mut live| live.end());
+                self.send_delta(rest.unwrap_or_default());
+            }
+            // A block never outlives its turn: what it held is dropped.
+            body if body.ends_turn() || *body == Body::TurnStarted => self.live_text().reset(),
+            _ => {}
         }
         // Cut after redaction, so a secret cut in half is masked whole first.
         let (body, cut) = crate::event::fit(redact::body(body, &self.secrets), crate::event::EVENT_MAX);
@@ -2779,6 +2787,22 @@ mod tests {
         assert_eq!(seen.last(), Some(&Body::Closed { by: ClosedBy::HandOver }));
         assert!(harness.inner.with_store(|store| store.session(&id)).unwrap().handed_over, "marked, so a resume is refused");
         assert!(matches!(harness.resume(&id).await, Err(Error::HandedOver(_))));
+    }
+
+    #[tokio::test]
+    async fn live_text_the_pieces_an_agent_sends_as_it_stops_are_masked_and_never_stored() {
+        let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
+        let (harness, mut events, id) = in_a_turn(&tmp, &hand).await;
+        let token = hand.tools.lock().unwrap().as_ref().unwrap().1.clone();
+        let pieces = [format!("see {}", &token[..8]), token[8..16].to_owned(), token[16..24].to_owned(), " then".to_owned()];
+        hand.on_stop.lock().unwrap().extend(pieces.into_iter().map(|text| Body::TextDelta { text }).chain([Body::TurnEnded { how: TurnEnd::Cancelled }]));
+        harness.close(&id).unwrap();
+        let seen = events_until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
+        let shown = serde_json::to_string(&seen).unwrap();
+        for window in token.as_bytes().windows(8) {
+            assert!(!shown.contains(std::str::from_utf8(window).unwrap()), "8 characters of the token reached the client");
+        }
+        assert!(harness.events(&id, 0).unwrap().iter().all(|event| !matches!(event.body, Body::TextDelta { .. })), "a piece was stored");
     }
 
     #[tokio::test]

@@ -602,10 +602,14 @@ fn cut(text: &str, max: usize) -> String {
 /// The most of a streamed block the page is sent: as much as its row keeps.
 const LIVE_KEPT: usize = TEXT_KEPT + DETAIL_KEPT;
 
-/// A streamed block as the page shows it until its row comes: masked, and cut as its row is.
+/// A streamed block as the page shows it until its row comes: masked, and cut as its row is. Masked before it is cut,
+/// as a row is, so a secret the cut would split is masked whole; the margin is longer than any shape it masks.
 pub fn live_text(text: &str) -> String {
-    redact(&cut(text, LIVE_KEPT))
+    cut(&redact(&cut(text, LIVE_KEPT + LIVE_MARGIN)), LIVE_KEPT)
 }
+
+/// How much past what the page is sent the redactor reads, so a secret that starts before the cut is seen whole.
+const LIVE_MARGIN: usize = 1_024;
 
 fn first_line(text: &str) -> Option<String> {
     text.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| cut(&redact(line), 200))

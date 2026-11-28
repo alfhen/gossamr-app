@@ -3,6 +3,7 @@ import type { RunEvent } from "../types";
 import { Icon } from "./AgentIcons";
 import { MONO_BLOCK } from "./AgentSheet";
 import { timelineIcon, timelineTone, type TimelineTone } from "./runSheetLogic";
+import { spokenPart } from "./agentsLogic";
 
 const DOT: Record<TimelineTone, string> = {
   plain: "bg-ws-hover text-ws-ink2 border-ws-sep",
@@ -70,8 +71,13 @@ export function RunTimeline({ events, live, streamed = null }: { events: readonl
           <span aria-hidden className="grid size-[22px] place-items-center rounded-full bg-ws-accent-soft text-ws-accent">
             <Icon name="retry" className="size-3 animate-spin motion-reduce:animate-none" />
           </span>
-          <div aria-live="off" className="min-w-0 whitespace-pre-wrap text-ws-ink2 [overflow-wrap:anywhere]">
-            {streamed}
+          <div className="min-w-0 whitespace-pre-wrap text-ws-ink2 [overflow-wrap:anywhere]">
+            <span data-streamed-text="" aria-hidden>
+              {streamed}
+            </span>
+            <span role="status" className="sr-only">
+              {spokenPart(streamed)}
+            </span>
           </div>
         </li>
       ) : (

@@ -200,9 +200,12 @@ const DISMISSABLE: readonly Run["state"][] = ["failed", "stopped", "unknown"];
 /** Every open permission request on the page, in order, to tell when one was added, answered or withdrawn. */
 const openRequestIds = (runs: readonly Run[]) => runs.flatMap((run) => (run.permissions ?? []).map((p) => answeringKey(run.id, p.id))).join("\n");
 
-/** What streams still shows once the runs are read again: a run's block while it works, and an ended one only on the open sheet, which settles it. */
+/**
+ * What streams still shows once the runs are read again: a run's block while it works, and an ended one only on the open
+ * sheet, whatever the run does now, until the sheet reads the block's row and settles it.
+ */
 function liveOf(live: Readonly<Record<string, LiveBlock>>, runs: readonly Run[], sheet: RunSheetTarget | null): Readonly<Record<string, LiveBlock>> {
-  const kept = Object.entries(live).filter(([id, block]) => runs.some((r) => r.id === id && r.state === "working") && (!block.ended || (sheet?.type === "run" && sheet.id === id)));
+  const kept = Object.entries(live).filter(([id, block]) => (block.ended ? sheet?.type === "run" && sheet.id === id : runs.some((r) => r.id === id && r.state === "working")));
   return kept.length === Object.keys(live).length ? live : Object.fromEntries(kept);
 }
 

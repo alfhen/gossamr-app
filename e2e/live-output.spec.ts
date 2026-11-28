@@ -27,7 +27,7 @@ const say = (page: Page, id: string, text: string) =>
   );
 
 const timeline = (page: Page) => runSheet(page).getByRole("list", { name: "What the agent did" });
-const streamed = (page: Page) => timeline(page).locator("li[data-streamed]");
+const streamed = (page: Page) => timeline(page).locator("li[data-streamed] [data-streamed-text]");
 /** Each row of the timeline as its text reads, the streamed block last, without the line that says the run is working. */
 const rows = (page: Page) => timeline(page).locator(":scope > li:not([data-progress])").allInnerTexts();
 

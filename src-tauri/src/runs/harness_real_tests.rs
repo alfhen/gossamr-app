@@ -364,7 +364,8 @@ impl Chain {
         drop(self.stops);
         let _ = std::fs::remove_dir_all(&self.fixed);
         let after = (self.snapshot)(&self.home, &self.env, &[&self.clone, &self.worktree]);
-        let changed: Vec<&String> = after.iter().filter(|line| !self.before.contains(line)).collect();
+        // Both ways, so a file that went is a change too.
+        let changed: Vec<&String> = after.iter().filter(|line| !self.before.contains(line)).chain(self.before.iter().filter(|line| !after.contains(line))).collect();
         assert!(changed.is_empty(), "the login changed: {changed:?}");
     }
 }
@@ -478,6 +479,7 @@ async fn claude_on_harness_real_streams_a_block_to_the_page_within_a_second_of_t
     const LIVE_BRANCH: &str = "h15-live";
     let chain = chain("gossamr-h15", LIVE_BRANCH, login_metadata).await;
     let Chain { fx, clone, link, svc, before, .. } = &chain;
+    assert!(!before.is_empty(), "the login folder lists its files");
     eprintln!("the login folder holds {} entries; they are compared by name, size and time only", before.len());
     // The page: each block so far, and how long after the harness sent its piece the app had it for the page.
     let heard = Arc::new(std::sync::Mutex::new(Vec::<(String, i64)>::new()));

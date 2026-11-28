@@ -191,6 +191,23 @@ async fn a_streamed_block_reaches_the_page_as_it_comes_and_its_end_is_said_befor
     bed.end().await;
 }
 
+#[tokio::test]
+async fn a_lost_agent_ends_the_block_it_was_streaming() {
+    let bed = Bed::new("{\"prompt\": null}\n{\"delta\": \"Looking \"}\n{\"sleep\": 60000}").await;
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lives = heard.clone();
+    bed.link.on_live_text(Arc::new(move |block| lives.lock().unwrap().push(block.text.to_owned())));
+    let (_, session) = bed.started().await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while heard.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the piece never came");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    bed.link.inner.agent_lost(&session).await.unwrap();
+    assert_eq!(*heard.lock().unwrap(), ["Looking ", ""], "the page hears the block ended, so the next turn's does not run on from it");
+    bed.end().await;
+}
+
 const ASKS: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
 {"prompt": null}
 {"call": {"name": "ask", "input": {"question": "Which colour should the button be?"}}}

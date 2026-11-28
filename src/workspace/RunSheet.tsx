@@ -396,7 +396,7 @@ export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide
       {outcome?.change && <Changes change={outcome.change} on={on} />}
 
       <Sec title="What it did" count={events ? `${events.length} ${events.length === 1 ? "entry" : "entries"}` : undefined}>
-        <RunTimeline events={events} live={live} streamed={run.state === "working" ? streamed : null} />
+        <RunTimeline events={events} live={live} streamed={streamed} />
       </Sec>
 
       <RunWhere run={run} disk={disk} onReveal={on.reveal} />
