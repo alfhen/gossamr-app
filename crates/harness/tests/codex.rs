@@ -403,6 +403,15 @@ async fn codex_an_empty_root_is_named_a_folder_codex_didnt_name() {
 }
 
 #[tokio::test]
+async fn codex_a_root_that_is_not_text_is_named_a_folder_codex_didnt_name_and_can_only_be_denied() {
+    for root in ["7", r#"{"path": "/scratch"}"#] {
+        let (refused, answers) = allow_refused_then_denied(&[("FAKE_APP_SERVER_GRANT_ROOT_JSON", root)]).await;
+        assert!(refused.contains("asks to write under a folder Codex didn't name for the rest of the session"), "{root}: {refused}");
+        assert_eq!(answers, [serde_json::json!({"decision": "decline"})], "{root}: only the deny reached Codex");
+    }
+}
+
+#[tokio::test]
 async fn codex_a_file_change_whose_item_was_never_seen_can_only_be_denied() {
     for unseen in ["late", "number"] {
         let (refused, answers) = allow_refused_then_denied(&[("FAKE_APP_SERVER_UNSEEN", unseen)]).await;

@@ -334,7 +334,14 @@ fn approval(method: &str) -> Value {
             "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["/bin/zsh", "-lc", "printf 'pushed' > pushed.txt"]}}, "cancel"],
             "environmentId": null,
         }),
-        "item/fileChange/requestApproval" => json!({"grantRoot": std::env::var("FAKE_APP_SERVER_GRANT_ROOT").ok(), "reason": null}),
+        "item/fileChange/requestApproval" => {
+            // `FAKE_APP_SERVER_GRANT_ROOT_JSON` gives a root that is not text, as JSON.
+            let root = match std::env::var("FAKE_APP_SERVER_GRANT_ROOT_JSON") {
+                Ok(json) => serde_json::from_str(&json).unwrap_or(Value::Null),
+                Err(_) => std::env::var("FAKE_APP_SERVER_GRANT_ROOT").map_or(Value::Null, Value::from),
+            };
+            json!({"grantRoot": root, "reason": null})
+        }
         "item/permissions/requestApproval" => json!({
             "cwd": "/scratch/wt",
             "reason": "May I have write access to the current workspace folder?",
