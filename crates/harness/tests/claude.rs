@@ -531,6 +531,33 @@ async fn claude_a_withdrawn_permission_closes_and_a_later_answer_is_refused() {
 }
 
 #[tokio::test]
+async fn claude_a_subagents_block_held_while_the_main_thread_streams_is_stored_masked_when_the_agent_is_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = "2c2d2e2f-3a3b-4c3d-8e9f-c0c1c2c3c4c5";
+    let token = format!("ghp_{}", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+    let line = |seq: u64, dir: &str, data: Value| json!({"seq": seq, "ms": seq, "dir": dir, "data": data});
+    let fixture = written(tmp.path(), &[
+        line(1, "to_agent", json!({"type": "control_request", "request_id": "spike-1", "request": {"subtype": "initialize"}})),
+        line(2, "from_agent", json!({"type": "control_response", "response": {"subtype": "success", "request_id": "spike-1", "response": {}}})),
+        line(3, "to_agent", json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "go"}]}})),
+        line(4, "from_agent", json!({"type": "system", "subtype": "init", "session_id": session})),
+        line(5, "from_agent", json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Reading the notes. "}}, "parent_tool_use_id": null})),
+        line(6, "from_agent", json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("A subagent found {token} here.")}]}, "parent_tool_use_id": "toolu_1"})),
+        line(7, "driver", json!({"note": "close_stdin"})),
+    ]);
+    let rig = rig(&fixture, &[]);
+    let (id, mut events) = rig.open(false, None).await;
+    rig.harness.send(&id, "go").unwrap();
+    until(&mut events, |body| matches!(body, Body::TextDelta { .. })).await;
+    rig.harness.close(&id).unwrap();
+    let seen = until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
+    let aside = Body::Text { text: format!("A subagent found {} here.", harness::redact::MASK) };
+    assert!(seen.iter().any(|event| event.body == aside && event.seq > 0), "the subagent's block is kept, masked: {:?}", types(&seen));
+    assert!(!serde_json::to_string(&seen).unwrap().contains("ABCDEFGH"), "the token reached the client");
+    assert!(rig.harness.events(&id, 0).unwrap().iter().any(|event| event.body == aside), "and stored");
+}
+
+#[tokio::test]
 async fn claude_cancel_sends_interrupt() {
     let (rig, seen) = play(&native().join("3-cancel.jsonl")).await;
     let interrupts = rig.sent().iter().filter(|line| line["request"]["subtype"] == "interrupt").count();

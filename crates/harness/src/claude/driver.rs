@@ -472,6 +472,8 @@ impl Agent {
                 }
             }
         }
+        // A subagent's block held beside a main block the agent never finished is kept, as the turn's end keeps it.
+        self.stream.end_streaming();
         // Whatever of the group is left goes too. The child is not reaped yet, so its group id is still the agent's. Not
         // counted as sent: the agent is most likely gone already, and its end is its own.
         let _ = process::kill_group(&self.process);

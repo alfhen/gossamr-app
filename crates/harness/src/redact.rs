@@ -406,17 +406,20 @@ pub struct LiveText {
     /// How much of `raw` has gone out.
     sent: usize,
     caches: Vec<Cache>,
+    /// A block's text was not its pieces joined, so what streams next may be that block going on: it is held whole
+    /// until its own text comes, or the turn's end drops it.
+    wary: bool,
 }
 
 impl LiveText {
     pub fn new(secrets: &[String]) -> LiveText {
         let secrets = secrets.iter().filter(|secret| !secret.is_empty()).cloned().collect();
-        LiveText { secrets, raw: String::new(), sent: 0, caches: GROWING.iter().map(DFA::create_cache).collect() }
+        LiveText { secrets, raw: String::new(), sent: 0, caches: GROWING.iter().map(DFA::create_cache).collect(), wary: false }
     }
 
     pub fn push(&mut self, piece: &str) -> String {
         self.raw.push_str(piece);
-        if self.raw.len() - self.sent > HOLD_MOST {
+        if self.wary || self.raw.len() - self.sent > HOLD_MOST {
             return String::new();
         }
         let cut = cut(&self.raw, self.sent, &self.secrets, &mut self.caches);
@@ -430,6 +433,14 @@ impl LiveText {
         out
     }
 
+    /// A block's text came that is not what streamed: what was held is dropped, never sent, and the next block is held
+    /// whole until its own text, since its pieces may be this one going on.
+    pub fn mismatched(&mut self) {
+        self.raw.clear();
+        self.sent = 0;
+        self.wary = true;
+    }
+
     /// Whether `block` is what was streamed, as the block a driver sends after its pieces is.
     pub fn is_whole(&self, block: &str) -> bool {
         self.raw == block
@@ -439,6 +450,7 @@ impl LiveText {
     pub fn reset(&mut self) {
         self.raw.clear();
         self.sent = 0;
+        self.wary = false;
     }
 
     fn release(&mut self, cut: usize) -> String {

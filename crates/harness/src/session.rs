@@ -2334,11 +2334,21 @@ impl Task {
             // A piece is never stored. The run loop and the drain send pieces live themselves; one that reaches here
             // anyway is refused.
             Body::TextDelta { .. } => return false,
-            // What was held of the block goes out before the block, which replaces it. Only the very text that
-            // streamed ends it: another thread's block, even one that starts the same, leaves it streaming.
+            // What was held of the block goes out before the block, which replaces it, when the block is what streamed.
+            // One that is not drops what was held, fail closed, and holds the next block whole until its own text.
             Body::Text { text } => {
-                let rest = Some(self.live_text()).filter(|live| live.is_whole(text)).map(|mut live| live.end());
-                self.send_delta(rest.unwrap_or_default());
+                let rest = {
+                    let mut live = self.live_text();
+                    if live.is_whole(text) {
+                        live.end()
+                    } else {
+                        if !live.is_whole("") {
+                            live.mismatched();
+                        }
+                        String::new()
+                    }
+                };
+                self.send_delta(rest);
             }
             // A block never outlives its turn: what it held is dropped.
             body if body.ends_turn() || *body == Body::TurnStarted => self.live_text().reset(),
@@ -2951,7 +2961,22 @@ mod tests {
         hand.say(Body::Text { text: whole.into() });
         let seen = events_until(&mut events, |body| *body == Body::Text { text: format!("Here: {} and on.", redact::MASK) }).await;
         let live: String = seen.iter().filter_map(|body| match body { Body::TextDelta { text } => Some(text.as_str()), _ => None }).collect();
-        assert_eq!(live, format!("Here: {} and on.", redact::MASK), "the pieces, joined, are the block as stored");
+        assert_eq!(live, "Here: ", "what was held is dropped, and the rest is held until a block's own text: none comes");
+    }
+
+    #[tokio::test]
+    async fn live_text_a_block_whose_text_is_not_its_pieces_drops_what_was_held_and_the_next_block_shows_at_its_end() {
+        let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
+        let (_harness, mut events, _) = in_a_turn(&tmp, &hand).await;
+        hand.say(Body::TextDelta { text: "Here: ghp_ABCDEFGHIJK".into() });
+        hand.say(Body::Text { text: "A block that is not what streamed.".into() });
+        hand.say(Body::TextDelta { text: "Then the ".into() });
+        hand.say(Body::TextDelta { text: "next block. ".into() });
+        hand.say(Body::Text { text: "Then the next block. ".into() });
+        hand.say(Body::TextDelta { text: "And one more. ".into() });
+        let seen = events_until(&mut events, |body| matches!(body, Body::TextDelta { text } if text.starts_with("And"))).await;
+        let live: Vec<&str> = seen.iter().filter_map(|body| match body { Body::TextDelta { text } => Some(text.as_str()), _ => None }).collect();
+        assert_eq!(live, ["Here: ", "Then the next block. ", "And one more. "], "nothing held goes out, the next block shows whole at its end, and the one after streams again");
     }
 
     #[tokio::test]
