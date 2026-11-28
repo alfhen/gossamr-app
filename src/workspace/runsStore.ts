@@ -114,9 +114,11 @@ interface RunsState {
    * read again (`settleLive`), which then holds the block's row in its place, so the block never shows twice or not at all.
    */
   live: Readonly<Record<string, LiveBlock>>;
+  /** Counts what streamed text the page has heard, so a read can tell whether it began after a block ended. */
+  liveHeard: number;
   hearLive(live: RunText): void;
-  /** The run's timeline was read again: a block that ended is in it now. */
-  settleLive(id: string): void;
+  /** The run's timeline was read again, by a read that began when `liveHeard` was `from`: a block that ended before then is in it now. */
+  settleLive(id: string, from: number): void;
   init(backend: Backend): void;
   dispose(): void;
   reload(): Promise<void>;
@@ -176,9 +178,11 @@ interface RunsState {
 export interface LiveBlock {
   text: string;
   ended: boolean;
+  /** `liveHeard` when it ended. */
+  endedAt?: number;
 }
 
-const idle = { live: {} as Readonly<Record<string, LiveBlock>>, runs: [] as Run[], archived: [] as Run[], launching: new Set<string>() as ReadonlySet<string>, status: "idle" as const, error: null, selectedId: null, sheet: null as RunSheetTarget | null, browseOrder: null };
+const idle = { live: {} as Readonly<Record<string, LiveBlock>>, liveHeard: 0, runs: [] as Run[], archived: [] as Run[], launching: new Set<string>() as ReadonlySet<string>, status: "idle" as const, error: null, selectedId: null, sheet: null as RunSheetTarget | null, browseOrder: null };
 
 // Set by needsActions, which can read Needs you; this store cannot import it without a cycle.
 let noticeOpener: ((runId: string) => void) | null = null;
@@ -290,12 +294,15 @@ export const useRuns = create<RunsState>((set, get) => ({
 
   hearLive({ runId, text }) {
     const was = get().live[runId];
-    if (!text && !was) return;
-    set({ live: { ...get().live, [runId]: text ? { text, ended: false } : { text: was.text, ended: true } } });
+    const heard = get().liveHeard + 1;
+    if (!text && !was) return set({ liveHeard: heard });
+    set({ liveHeard: heard, live: { ...get().live, [runId]: text ? { text, ended: false } : { text: was.text, ended: true, endedAt: heard } } });
   },
 
-  settleLive(id) {
-    if (!get().live[id]?.ended) return;
+  settleLive(id, from) {
+    // A read that began before the block ended may not hold its row.
+    const block = get().live[id];
+    if (!block?.ended || (block.endedAt ?? 0) > from) return;
     const { [id]: _settled, ...rest } = get().live;
     set({ live: rest });
   },

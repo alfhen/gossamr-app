@@ -1647,6 +1647,7 @@ impl Task {
                         }
                         self.emit(question);
                     }
+                    Some(Body::TextDelta { text }) => self.delta(&text),
                     Some(body @ Body::Started { .. }) => {
                         if !self.started(body) {
                             by = ClosedBy::Harness;
@@ -2009,6 +2010,11 @@ impl Task {
                 };
                 match &body {
                     Body::Permission { .. } | Body::PermissionClosed { .. } => continue,
+                    // What the agent writes as it stops is live text, as it was before the stop.
+                    Body::TextDelta { text } => {
+                        self.delta(text);
+                        continue;
+                    }
                     Body::Started { .. } => {
                         self.started(body);
                         continue;
@@ -2230,15 +2236,13 @@ impl Task {
     /// session stops; nothing is written after that, even if the store would take it again.
     fn emit(&self, body: Body) -> bool {
         match &body {
-            // Every path to the store comes here, a stop's drain among them, so a piece never reaches it.
-            Body::TextDelta { text } => {
-                self.delta(text);
-                return true;
-            }
-            // What was held of the block goes out before the block, which replaces it. A text that is not the
-            // streamed block's (a driver that streams one thread and reports another) leaves it streaming.
+            // A piece is never stored. The run loop and the drain send pieces live themselves; one that reaches here
+            // anyway is refused.
+            Body::TextDelta { .. } => return false,
+            // What was held of the block goes out before the block, which replaces it. Only the very text that
+            // streamed ends it: another thread's block, even one that starts the same, leaves it streaming.
             Body::Text { text } => {
-                let rest = Some(self.live_text()).filter(|live| live.is_start_of(text)).map(|mut live| live.end());
+                let rest = Some(self.live_text()).filter(|live| live.is_whole(text)).map(|mut live| live.end());
                 self.send_delta(rest.unwrap_or_default());
             }
             // A block never outlives its turn: what it held is dropped.
@@ -2789,20 +2793,70 @@ mod tests {
         assert!(matches!(harness.resume(&id).await, Err(Error::HandedOver(_))));
     }
 
+    /// Every byte of every file in `dir`.
+    fn on_disk(dir: &std::path::Path) -> Vec<u8> {
+        std::fs::read_dir(dir).unwrap().flatten().filter(|entry| entry.path().is_file()).flat_map(|entry| std::fs::read(entry.path()).unwrap()).collect()
+    }
+
+    /// Whether `shown` holds 8 characters in a row of `secret` from `from` on.
+    fn shows(shown: &[u8], secret: &str, from: usize) -> bool {
+        secret.as_bytes()[from..].windows(8).any(|window| shown.windows(8).any(|seen| seen == window))
+    }
+
     #[tokio::test]
-    async fn live_text_the_pieces_an_agent_sends_as_it_stops_are_masked_and_never_stored() {
-        let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
-        let (harness, mut events, id) = in_a_turn(&tmp, &hand).await;
-        let token = hand.tools.lock().unwrap().as_ref().unwrap().1.clone();
-        let pieces = [format!("see {}", &token[..8]), token[8..16].to_owned(), token[16..24].to_owned(), " then".to_owned()];
-        hand.on_stop.lock().unwrap().extend(pieces.into_iter().map(|text| Body::TextDelta { text }).chain([Body::TurnEnded { how: TurnEnd::Cancelled }]));
-        harness.close(&id).unwrap();
-        let seen = events_until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
-        let shown = serde_json::to_string(&seen).unwrap();
-        for window in token.as_bytes().windows(8) {
-            assert!(!shown.contains(std::str::from_utf8(window).unwrap()), "8 characters of the token reached the client");
+    async fn live_text_the_pieces_an_agent_sends_as_it_stops_reach_no_client_and_no_file_raw_however_it_stops() {
+        let ghp = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        for end in ["stop", "the client left", "hand-over", "shutdown"] {
+            for case in ["token", "ghp"] {
+                let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
+                let (harness, mut events, id) = in_a_turn(&tmp, &hand).await;
+                let token = hand.tools.lock().unwrap().as_ref().unwrap().1.clone();
+                let (pieces, secret, from) = match case {
+                    "token" => (vec![format!("see {}", &token[..8]), token[8..16].to_owned(), token[16..24].to_owned(), " then".to_owned()], token[..24].to_owned(), 0),
+                    _ => (vec!["Here: ghp_ABCDEFGHIJK".to_owned(), "LMNOPQRSTUVWXYZ0123456789".to_owned()], ghp.to_owned(), 4),
+                };
+                hand.on_stop.lock().unwrap().extend(pieces.into_iter().map(|text| Body::TextDelta { text }).chain([Body::TurnEnded { how: TurnEnd::Cancelled }]));
+                match end {
+                    "stop" => harness.close(&id).unwrap(),
+                    "the client left" => harness.client_left(&id).unwrap(),
+                    "hand-over" => harness.hand_over(&id).unwrap(),
+                    _ => assert!(harness.shutdown().await.is_empty()),
+                }
+                let seen = events_until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
+                assert!(!shows(serde_json::to_string(&seen).unwrap().as_bytes(), &secret, from), "{case} reached the client at a {end}");
+                drop(harness);
+                let stored = reopened(&tmp.path().join("data")).await.events(&id, 0).unwrap();
+                assert!(stored.iter().all(|event| !matches!(event.body, Body::TextDelta { .. })), "a piece was stored at a {end}");
+                assert!(!shows(&on_disk(&tmp.path().join("data")), &secret, from), "{case} is in the store's files after a {end}");
+            }
         }
-        assert!(harness.events(&id, 0).unwrap().iter().all(|event| !matches!(event.body, Body::TextDelta { .. })), "a piece was stored");
+    }
+
+    #[tokio::test]
+    async fn live_text_a_driver_that_breaks_its_turns_drops_what_was_held_so_the_next_block_starts_clean() {
+        let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
+        let (_harness, mut events, _) = in_a_turn(&tmp, &hand).await;
+        hand.say(Body::TextDelta { text: "Here: ghp_ABCDEFGHIJK".into() });
+        // A turn started while one runs: the session says the driver failed, and the turn starts again.
+        hand.say(Body::TurnStarted);
+        hand.say(Body::TextDelta { text: "Fresh text. ".into() });
+        let seen = events_until(&mut events, |body| matches!(body, Body::TextDelta { text } if text != "Here: ")).await;
+        assert!(seen.iter().any(|body| matches!(body, Body::Failed { kind: FailKind::Driver, .. })), "{seen:?}");
+        assert_eq!(seen.last(), Some(&Body::TextDelta { text: "Fresh text. ".into() }), "nothing held before the break goes out with it");
+    }
+
+    #[tokio::test]
+    async fn live_text_another_threads_text_that_starts_like_the_streamed_block_releases_nothing_it_holds() {
+        let (tmp, hand) = (tempfile::tempdir().unwrap(), Hand::default());
+        let (_harness, mut events, _) = in_a_turn(&tmp, &hand).await;
+        let whole = "Here: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 and on.";
+        hand.say(Body::TextDelta { text: "Here: ghp_ABCDEFGHIJK".into() });
+        hand.say(Body::Text { text: "Here: ghp_ABCDEFGHIJK and more from a subagent".into() });
+        hand.say(Body::TextDelta { text: "LMNOPQRSTUVWXYZ0123456789 and on.".into() });
+        hand.say(Body::Text { text: whole.into() });
+        let seen = events_until(&mut events, |body| *body == Body::Text { text: format!("Here: {} and on.", redact::MASK) }).await;
+        let live: String = seen.iter().filter_map(|body| match body { Body::TextDelta { text } => Some(text.as_str()), _ => None }).collect();
+        assert_eq!(live, format!("Here: {} and on.", redact::MASK), "the pieces, joined, are the block as stored");
     }
 
     #[tokio::test]

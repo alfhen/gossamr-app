@@ -430,9 +430,9 @@ impl LiveText {
         out
     }
 
-    /// Whether `block` goes on from what was streamed, as the block a driver sends after its pieces does.
-    pub fn is_start_of(&self, block: &str) -> bool {
-        block.starts_with(&self.raw)
+    /// Whether `block` is what was streamed, as the block a driver sends after its pieces is.
+    pub fn is_whole(&self, block: &str) -> bool {
+        self.raw == block
     }
 
     /// The block ended with no text of its own (its turn ended or failed first): what was held is dropped.
@@ -748,9 +748,12 @@ mod tests {
         assert_eq!(shown, format!("{MASK} "));
         let shown = live(&["see 90ab", "cdef1234", "5678fedc", " then"], std::slice::from_ref(&token));
         assert_eq!(shown, format!("see {MASK} then"));
-        // A secret with punctuation in it, where a word may end: a copy cut there is held, then masked whole.
-        let dotted = "a1b2.c3d4.e5f6.g7h8.i9j0".to_owned();
-        let shown = live(&["see a1b2.c3d4.", "e5f6.g7h8 then"], std::slice::from_ref(&dotted));
+        // The same case with punctuation in the token, where a word may end, so a piece can end inside the copy: the
+        // copy (`90ab.cdef.1234.5678`, which holds the token's first characters again) is held, then masked whole.
+        let dotted = format!("1234.5678.90ab.cdef.1234.5678.fedc.ba98.{}", "1111.".repeat(4));
+        let shown = live(&["90ab.", "cdef.1234.", "5678 "], std::slice::from_ref(&dotted));
+        assert_eq!(shown, format!("{MASK} "));
+        let shown = live(&["see 90ab.", "cdef.", "1234.5678", " then"], std::slice::from_ref(&dotted));
         assert_eq!(shown, format!("see {MASK} then"));
         let mut held = LiveText::new(std::slice::from_ref(&token));
         assert_eq!(held.push("so: 90abcdef12345678"), "so: ", "a copy that may still grow waits");
@@ -765,6 +768,27 @@ mod tests {
         assert_eq!(shown, "", "held, the JWT's start may still grow");
         assert_eq!(live.push(". more"), "", "past the most it holds, even what decides it waits");
         assert_eq!(live.end(), text(&format!("eyJ{blob}. more"), &[]), "the rest goes out with the block's end, as stored");
+    }
+
+    #[test]
+    fn live_text_cuts_text_of_any_script_only_between_characters_and_masks_it_as_the_store_does() {
+        let key = (SHAPES[1].example)();
+        let blocks = [
+            (format!("Voilà, naïve café: {key} 😀 and on"), vec![]),
+            (format!("日本語のテキスト {}。次へ", (SHAPES[2].example)()), vec![]),
+            (format!("é😀sk-ÿ {key}ü"), vec![]),
+            ("bearer 😀é".to_owned(), vec![]),
+            // A copy whose first character is not the secret's but ends in the same byte, as `û` and `Ļ` do.
+            ("un ûlée.crème.1234.abcd fin é".to_owned(), vec!["Ļlée.crème.1234.abcd".to_owned()]),
+            ("so: pässwörd.ünïcode.1234 😀".to_owned(), vec!["pässwörd.ünïcode.1234".to_owned()]),
+        ];
+        for (block, secrets) in blocks {
+            let mut live = LiveText::new(&secrets);
+            let stored = text(&block, &secrets);
+            for shown in every_split(&block, &mut live, true) {
+                assert!(shown == stored, "a split of {block:?} joined is not the block as stored: {shown:?}");
+            }
+        }
     }
 
     #[test]
@@ -802,6 +826,7 @@ mod tests {
     /// piece is pushed once, each second piece once from each place a first one left, and each end once from each
     /// place: every split is one path through these. `cross_check` also runs every split from scratch, to show it.
     fn every_split(block: &str, live: &mut LiveText, cross_check: bool) -> std::collections::BTreeSet<String> {
+        let secrets = live.secrets.clone();
         // From `sent` of `block` gone out, the next piece, to `upto`: what it shows and how much has gone out after it.
         let mut from = |sent: usize, upto: usize| {
             live.reset();
@@ -829,18 +854,14 @@ mod tests {
         if cross_check {
             let mut fresh = std::collections::BTreeSet::new();
             for &one in &cuts {
-                fresh.insert(live_pieces(&[&block[..one], &block[one..]]));
+                fresh.insert(self::live(&[&block[..one], &block[one..]], &secrets));
                 for &two in cuts.iter().filter(|two| **two > one) {
-                    fresh.insert(live_pieces(&[&block[..one], &block[one..two], &block[two..]]));
+                    fresh.insert(self::live(&[&block[..one], &block[one..two], &block[two..]], &secrets));
                 }
             }
             assert_eq!(fresh, shown, "the paths are not what splitting {block:?} from scratch shows");
         }
         shown
-    }
-
-    fn live_pieces(pieces: &[&str]) -> String {
-        live(pieces, &[])
     }
 
     /// Every shape's example, and every two of them glued, in prose, split anywhere into two pieces and into three. No
@@ -849,10 +870,13 @@ mod tests {
     #[test]
     fn live_text_every_secret_and_glued_pair_cut_anywhere_into_two_or_three_shows_nothing_past_its_marker() {
         let examples = examples();
+        // Some blocks end right after the secret, so the block ends while it may still grow.
         let mut blocks: Vec<(String, Vec<&(String, usize)>)> = examples.iter().map(|one| (format!("Here: {} and on.", one.0), vec![one])).collect();
+        blocks.extend(examples.iter().map(|one| (format!("Here: {}", one.0), vec![one])));
         for a in &examples {
             for b in &examples {
                 blocks.push((format!("Here: {}{} and on.", a.0, b.0), vec![a, b]));
+                blocks.push((format!("Here: {}{}", a.0, b.0), vec![a, b]));
             }
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));

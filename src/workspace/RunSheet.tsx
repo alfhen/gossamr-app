@@ -463,9 +463,10 @@ export function RunSheet({ id }: { id: string }) {
   const progress = run ? `${run.state}:${run.lastProgressAt}:${run.lastDetail ?? ""}` : "";
   useEffect(() => {
     let live = true;
+    const from = useRuns.getState().liveHeard;
     backend?.runsEvents(id).then(
-      // The rows read now hold a block that ended while it streamed, so it shows once, as its row.
-      (list) => live && (setEvents(list), useRuns.getState().settleLive(id)),
+      // The rows read now hold a block that ended before the read began, so it shows once, as its row.
+      (list) => live && (setEvents(list), useRuns.getState().settleLive(id, from)),
       () => live && setEvents([]),
     );
     return () => {

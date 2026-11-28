@@ -38,7 +38,7 @@ describe("live text on the page", () => {
     backend.runs.stream(id, "code");
     expect(s().live[id]).toEqual({ text: "Reading the code", ended: false });
     backend.runs.say(id, "Reading the code.");
-    expect(s().live[id]).toEqual({ text: "Reading the code", ended: true });
+    expect(s().live[id]).toMatchObject({ text: "Reading the code", ended: true });
     await settle();
     expect(s().live[id], "no sheet holds it, so the read of the runs drops it").toBeUndefined();
   });
@@ -49,8 +49,20 @@ describe("live text on the page", () => {
     backend.runs.stream(id, "Checking");
     backend.runs.say(id, "Checked.");
     await settle();
-    expect(s().live[id]).toEqual({ text: "Checking", ended: true });
-    s().settleLive(id);
+    expect(s().live[id]).toMatchObject({ text: "Checking", ended: true });
+    s().settleLive(id, s().liveHeard);
+    expect(s().live[id]).toBeUndefined();
+  });
+
+  it("a read that began before the block ended settles nothing, since its row may not be in it", async () => {
+    const id = await working();
+    s().openRun(id);
+    backend.runs.stream(id, "Checking");
+    const from = s().liveHeard;
+    backend.runs.say(id, "Checked.");
+    s().settleLive(id, from);
+    expect(s().live[id]).toMatchObject({ text: "Checking", ended: true });
+    s().settleLive(id, s().liveHeard);
     expect(s().live[id]).toBeUndefined();
   });
 
@@ -59,7 +71,7 @@ describe("live text on the page", () => {
     s().hearLive({ runId: "elsewhere", text: "" });
     expect(s().live.elsewhere).toBeUndefined();
     backend.runs.stream(id, "Still writing");
-    s().settleLive(id);
+    s().settleLive(id, s().liveHeard);
     expect(s().live[id]).toEqual({ text: "Still writing", ended: false });
   });
 
@@ -90,7 +102,7 @@ describe("live text on the page", () => {
     backend.runs.advance(id);
     await settle();
     expect(backend.runs.get(id)?.state).not.toBe("working");
-    expect(s().live[id]).toEqual({ text: "Writing it up", ended: true });
+    expect(s().live[id]).toMatchObject({ text: "Writing it up", ended: true });
   });
 
   it("the timeline shows the streamed block after its rows in place of the line that says it works", () => {

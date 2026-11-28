@@ -10,8 +10,10 @@
 //! test refuses to run unless the agent's own git would push there. Each permission request is read, and only the
 //! edit and the git line the brief asks for are allowed.
 //!
-//! `claude_on_harness_real_streams` times a streamed block from the harness to the page. Its snapshot of the login is
-//! of metadata only: the login folder's file names, sizes and times, never what a file holds.
+//! `claude_on_harness_real_streams` times a streamed block from the harness's send of each piece to the link's sink,
+//! which the app hands to `wire::live_text` at once; no page runs here, so the page's own event is not timed. Its
+//! snapshot of the login is of metadata only: the login folder's file names, sizes and times, and the size and time
+//! of its config file, never what a file holds.
 //!
 //! `auto_mode_real` runs a brief in auto mode, the default, and records what auto mode does with a pipe to `sh` and a
 //! push to another remote: `cargo test -p gossamr -- --ignored auto_mode_real --nocapture`. Each request that reaches
@@ -68,9 +70,14 @@ fn login_snapshot(home: &Path, env: &RunEnv, folders: &[&Path]) -> Vec<String> {
 }
 
 /// The login folder as files, for a test that reads no file of the login: each file's name, size and time, and each
-/// folder's name, never what any holds. The login is the one the agent's shell gives, as in `login_snapshot`.
+/// folder's name, and the size and time of the config file that holds folder trust (`~/.claude.json` for the default
+/// login), never what any holds. The login is the one the agent's shell gives, as in `login_snapshot`. It checks less
+/// than `login_snapshot`: a change to the config file shows, but not whether it was a trust entry for the test's
+/// folders, so `_folders` is not read.
 fn login_metadata(home: &Path, env: &RunEnv, _folders: &[&Path]) -> Vec<String> {
-    let folder = env.get("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".claude"));
+    let given = env.get("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let config = given.as_ref().map_or_else(|| home.join(".claude.json"), |dir| dir.join(".claude.json"));
+    let folder = given.unwrap_or_else(|| home.join(".claude"));
     let mut lines: Vec<String> = std::fs::read_dir(&folder)
         .map(|entries| {
             entries
@@ -86,6 +93,8 @@ fn login_metadata(home: &Path, env: &RunEnv, _folders: &[&Path]) -> Vec<String> 
                 .collect()
         })
         .unwrap_or_default();
+    let state = std::fs::metadata(&config).map_or_else(|_| "absent".to_owned(), |meta| format!("{} {:?}", meta.len(), meta.modified().ok()));
+    lines.push(format!("the login's config file {state}"));
     lines.sort();
     lines
 }

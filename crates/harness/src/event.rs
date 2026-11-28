@@ -40,7 +40,8 @@ pub enum Body {
     /// A piece of a block as it streams, for live clients only: it is never stored, and is numbered 0. A driver cuts
     /// it at character boundaries. The harness sends it masked, and holds what could still become a secret until more
     /// text decides it, so live text can trail the turn's other events. It is provisional: the block's `text` always
-    /// follows, unless the turn ends first, and replaces the pieces.
+    /// follows, unless the turn ends first, and replaces the pieces. A driver that streams one thread sends no other
+    /// thread's `text` between a block's pieces and its own `text`, which must be the pieces joined.
     TextDelta { text: String },
     ToolCall { id: String, name: String, input: Value },
     /// A call to a tool the client declared. The client posts its result.
