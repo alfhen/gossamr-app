@@ -318,7 +318,9 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             if run.failure == Some(RunFailure::SigningNeedsYou) {
                 run.error = Some(SIGNING_NEEDS_YOU_CLOSED.into());
             }
-            match (by, follow.cut.take()) {
+            // A failed protocol check is why the run stopped, whatever an earlier start cut: its reason stands.
+            let kept = follow.cut.take().filter(|_| !matches!(run.failure, Some(RunFailure::VersionNotSupported { .. })));
+            match (by, kept) {
                 // A Stop or a hand-over from elsewhere is someone's choice, which "carry on" must not undo.
                 (ClosedBy::Stop | ClosedBy::HandOver, _) | (_, None) => {}
                 // The agent's own end (a crash, a kill from outside) or the harness giving up on it: a failure the

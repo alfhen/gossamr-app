@@ -970,3 +970,22 @@ fn a_codex_that_fails_the_protocol_check_as_resume_here_starts_it_fails_the_run_
     q.play([Body::TurnEnded { how: TurnEnd::Done }, Body::Failed { kind: FailKind::Provider, reason: "gone".into() }]);
     assert_eq!(q.run.state, RunState::Done);
 }
+
+#[test]
+fn a_cut_kept_from_an_earlier_start_never_replaces_a_failed_protocol_check_when_the_session_closes() {
+    let reason = "this Codex version is not supported: its initialize answer names no version";
+    for by in [ClosedBy::Agent, ClosedBy::Harness, ClosedBy::Shutdown] {
+        let mut p = Played::new();
+        p.play(started());
+        p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }]);
+        assert!(p.follow.cut.is_some(), "the cut is kept for a carry on");
+        p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into() }, Body::Closed { by }]);
+        assert_eq!((p.run.state, p.run.failure.clone(), p.run.error.as_deref()), (RunState::Failed, Some(RunFailure::VersionNotSupported { version: None }), Some(reason)), "{by:?}");
+    }
+    // Any other failure keeps what a kept cut does at the close.
+    let mut p = Played::new();
+    p.play(started());
+    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }]);
+    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::Provider, reason: "overloaded".into() }, Body::Closed { by: ClosedBy::Agent }]);
+    assert_eq!((p.run.failure.clone(), p.run.error.as_deref()), (Some(RunFailure::Other), Some("the agent stopped in the middle of a turn")));
+}
