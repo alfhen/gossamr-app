@@ -518,7 +518,8 @@ impl RunService {
         if run.state != before.state {
             match run.state {
                 RunState::NeedsAnswer | RunState::NeedsPermission | RunState::SystemBlocked => self.notify_run(&run, Attention::Needs),
-                RunState::Done if before.continued_at.is_none() => self.notify_run(&run, Attention::Done),
+                // Every finish, one after a continuation too: only Pip's waker hears it, and it wakes once per finish.
+                RunState::Done => self.notify_run(&run, Attention::Done),
                 RunState::Failed => self.notify_run(&run, Attention::Failed),
                 RunState::Stopped => self.notifier.stopped(&run),
                 _ => {}

@@ -945,6 +945,9 @@ fn spawn_sync_loop(app: AppHandle, core: CoreState) {
                         core.set_error(&connection_id, None);
                         if synced.changed {
                             cache_changed(&app, &synced.connection_id);
+                            if let Some(supervisor) = app.try_state::<SupervisorState>() {
+                                supervisor.items_synced(&synced.connection_id).await;
+                            }
                         }
                         if synced.proposals_changed {
                             proposals_changed(&app, &synced.connection_id);

@@ -5,8 +5,8 @@
 //! run tracker, called while `RunService.launching` is held, so it only ever spawns). It checks a workstream's runs
 //! itself only when nothing else would tell it: once when Gossamr starts, for what happened while it was closed; once
 //! when a workstream is resumed or reopened, for what happened while it was paused; and on a timer for a wake it gave
-//! back, when the backoff ends, and for a stop it held while a run was settling after a resume. A run the person or
-//! Pip stopped wakes nobody.
+//! back, when the backoff ends, and for a stop it held while a run was settling after a resume. A sync that changed a
+//! connection's cache has its workstreams' tickets checked for drift. A run the person or Pip stopped wakes nobody.
 //!
 //! A wake is Pip's ordinary turn in the workstream's conversation, asked with a prompt Rust writes from ids, roles,
 //! states and counts only (`event_line`), never an agent's words. Each `(workstream, run, state)` wakes
@@ -352,6 +352,24 @@ impl Supervisor {
         self.agent.get().and_then(Weak::upgrade)
     }
 
+    /// Notes the drift of every open workstream's ticket on `connection_id`, after a sync of its cache changed it: a
+    /// ticket edited in the tracker is news with no run event to bring it.
+    pub async fn items_synced(&self, connection_id: &str) {
+        let Ok(scope) = self.core.scope_of(connection_id).await else { return };
+        let Ok(views) = self.core.workstreams(&scope, false).await else { return };
+        let _one = self.work.lock().await;
+        let mut drifted = false;
+        for ws in views.iter().map(|view| &view.workstream).filter(|ws| ws.closed_at.is_none() && ws.paused_reason.is_none() && ws.item_key.is_some()) {
+            match self.core.note_basis_drift(&scope, &ws.id).await {
+                Ok(changed) => drifted |= changed,
+                Err(e) => eprintln!("couldn't check the ticket of workstream {} for changes: {e}", ws.id),
+            }
+        }
+        if drifted {
+            (self.changed)(connection_id);
+        }
+    }
+
     /// Checks workstream `ws_id` once, in a task of its own: what a resume or a reopen does, for what its runs did while
     /// it was paused or closed.
     pub fn resumed(&self, scope: &Scope, ws_id: &str) {
@@ -420,9 +438,10 @@ impl Supervisor {
         self.handle(scope, &ws.id, facts, now).await;
     }
 
-    /// Whether `run` stopped just after a resume, within this supervisor's settle window.
+    /// Whether `run` stopped just after a resume, within this supervisor's settle window. A resume that reads as later
+    /// than now, after the clock was set back, has settled: otherwise it would be held, and checked again, until then.
     fn settling(&self, run: &Run, now: DateTime<Utc>) -> bool {
-        run.error.is_none() && run.continued_at.is_some_and(|at| now.signed_duration_since(at).to_std().map_or(true, |age| age < self.settle))
+        run.error.is_none() && run.continued_at.is_some_and(|at| now.signed_duration_since(at).to_std().is_ok_and(|age| age < self.settle))
     }
 
     async fn linked(&self, scope: &Scope, ws: &str) -> Result<Vec<Run>> {

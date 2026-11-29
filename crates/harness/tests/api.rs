@@ -1557,3 +1557,37 @@ async fn open_locked_refuses_an_image_that_is_not_one_and_a_session_to_go_on_fro
     let fine = client.call(open_locked(vec![image("image/png", "iVBORw0KGgo=")], None)).await;
     assert!(fine.is_ok(), "{fine:?}");
 }
+
+#[tokio::test]
+async fn open_locked_takes_calls_only_from_the_connection_that_opened_it() {
+    let served = serve("{\"prompt\": null}\n{\"call\": {\"name\": \"read_ticket\", \"input\": {\"key\": \"T-1\"}}}\n{\"end\": \"done\"}\n{\"prompt\": null}");
+    let mut owner = connect(&served).await;
+    let opened = owner.call(open_locked(vec![], None)).await.unwrap();
+    let session = opened["session"].as_str().unwrap().to_owned();
+    owner.call(Op::Send { session: session.clone(), text: "go".into(), permissions: None }).await.unwrap();
+    let mut said = vec![];
+    let call = loop {
+        match tokio::time::timeout(WAIT, owner.push()).await.expect("a push within the wait").unwrap() {
+            Some(Push::Event { event: Event { body: Body::ClientToolCall { id, .. }, .. }, .. }) => break id,
+            Some(Push::Event { event, .. }) => said.push(event),
+            other => panic!("{other:?} after {said:?}"),
+        }
+    };
+    let mut other = connect(&served).await;
+    let refusals = [
+        Op::ToolResult { session: session.clone(), call: call.clone(), output: json!("from another client"), error: false },
+        Op::Send { session: session.clone(), text: "prompted by another client".into(), permissions: None },
+        Op::Answer { session: session.clone(), request: "p1".into(), decision: Decision::Allow, message: None },
+        Op::Cancel { session: session.clone() },
+        Op::Watch { session: session.clone(), after: 0 },
+        Op::HandOver { session: session.clone() },
+    ];
+    for op in refusals {
+        let refused = other.call(op.clone()).await.expect_err("another connection is refused");
+        assert!(refused.to_string().contains("only from the connection that opened it"), "{op:?}: {refused}");
+    }
+    owner.call(Op::ToolResult { session: session.clone(), call, output: json!({"title": "T"}), error: false }).await.unwrap();
+    let mut normal = connect(&served).await;
+    let open = open(&mut normal).await;
+    other.call(Op::Watch { session: open, after: 0 }).await.expect("a session opened the usual way is any client's");
+}

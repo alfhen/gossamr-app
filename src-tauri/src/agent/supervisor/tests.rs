@@ -360,6 +360,23 @@ async fn a_run_finishing_wakes_pip_once_whatever_repeats_it() {
 }
 
 #[tokio::test]
+async fn a_run_that_finishes_again_after_a_message_wakes_pip_once_for_that_finish_from_its_notice() {
+    let t = setup().await;
+    let first = t.run("r1", "investigate", RunState::Done, |_| {}).await;
+    t.noticed(&first, Attention::Done).await;
+    let mut again = first.clone();
+    again.continued_at = Some(Utc::now() - chrono::Duration::minutes(5));
+    t.fx.core.save_run(&again).await.unwrap();
+    t.noticed(&again, Attention::Done).await;
+    t.noticed(&again, Attention::Done).await;
+    let woken = t.wake_turns().await;
+    assert_eq!(woken.len(), 2, "the first finish and the one after the message, each once: {:?}", woken.iter().map(|w| &w.prompt).collect::<Vec<_>>());
+    let keys: Vec<String> = t.wakes().await.into_iter().map(|(_, key)| key).collect();
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0] == "done" && keys[1].starts_with("done@"), "{keys:?}");
+}
+
+#[tokio::test]
 async fn a_stop_from_outside_and_a_silent_finish_after_a_continuation_are_caught_by_the_sweep() {
     let t = setup().await;
     let first = t.run("r1", "investigate", RunState::Done, |_| {}).await;
@@ -940,6 +957,21 @@ async fn the_ticket_changing_is_noted_once_and_pauses_nothing() {
 }
 
 #[tokio::test]
+async fn a_ticket_edited_with_no_run_event_is_noted_once_its_connections_cache_syncs() {
+    let t = setup().await;
+    t.sweep().await;
+    t.fx.edit_item("CA-1", |i| i.body = Doc::paragraph("Someone rewrote the ticket")).await;
+    t.sup.items_synced(&t.fx.scope.connection_id).await;
+    let noted: Vec<Option<String>> = t.actions().await.into_iter().filter(|(a, action, _)| *a == Actor::Supervisor && action == "basis_drifted").map(|(_, _, d)| d).collect();
+    assert_eq!(noted, [Some("description".to_string())], "noted at the sync, with no sweep and no run");
+    assert!(t.wake_turns().await.is_empty(), "a note, not a wake");
+    t.pause().await;
+    t.fx.edit_item("CA-1", |i| i.title = "Retitled while paused".into()).await;
+    t.sup.items_synced(&t.fx.scope.connection_id).await;
+    assert_eq!(t.actions().await.iter().filter(|(_, action, _)| action == "basis_drifted").count(), 1, "a paused workstream is checked once it is resumed, as before");
+}
+
+#[tokio::test]
 async fn a_move_to_done_is_noted_and_a_move_to_in_progress_is_not() {
     let t = setup().await;
     t.sweep().await;
@@ -1289,6 +1321,14 @@ async fn a_stop_held_while_its_run_settles_after_a_resume_wakes_pip_once_the_win
     t.idle().await;
     assert!(t.wake_turns().await.is_empty(), "a stop just after a resume may be the resume settling");
     t.until("woken once it had settled", |turns| turns.iter().any(|turn| turn.kind == "wake" && turn.status == "done")).await;
+}
+
+#[tokio::test]
+async fn a_stop_after_a_resume_that_reads_as_later_than_now_is_settled_and_wakes_pip_at_once() {
+    let t = setup().await;
+    let run = t.run("r1", "investigate", RunState::Stopped, |r| r.continued_at = Some(Utc::now() + chrono::Duration::hours(1))).await;
+    RunNotifier::stopped(&*t.sup, &run);
+    t.until("woken for the stop, with the clock set back", |turns| turns.iter().any(|turn| turn.kind == "wake" && turn.status == "done")).await;
 }
 
 #[tokio::test]
