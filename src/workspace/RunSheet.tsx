@@ -8,7 +8,8 @@ import { roleLabel } from "../lib/roles";
 import { Icon } from "./AgentIcons";
 import { Box, BoxTitle, Btn, CodeBox, Details, Sec, SheetFrame } from "./AgentSheet";
 import { RunsOnLine, SignInCommand, StateChip, useSlotQueue, type TrustState } from "./AgentParts";
-import { useRunInstance } from "./runInstance";
+import { useOpensInTerminal, useRunInstance } from "./runInstance";
+import { opensInTerminal, unclearHint } from "./providerLogic";
 import { agentGroups, ageText, formatTokens, ordinal, progressText, quietMinutes, quietText, repoName, runTitle, slotPosition } from "./agentsLogic";
 import { useStateView } from "./useStateView";
 import { openTicket } from "./jump";
@@ -115,11 +116,16 @@ function AnswerSent({ run }: { run: Run }) {
 }
 
 function OpenInTerminal({ run, on, filled = true }: { run: Run; on: RunSheetActions; filled?: boolean }) {
+  if (!useOpensInTerminal(run)) return null;
   return (
     <Btn tone={filled ? "primary" : "plain"} icon="term" disabled={!run.shortId && !run.harnessSession} title={run.shortId || run.harnessSession ? undefined : "There is no session to open yet"} onClick={on.attach}>
       Open in Terminal
     </Btn>
   );
+}
+
+function UnclearTitle({ run }: { run: Run }) {
+  return <>{unclearHint(useRunInstance(run))}</>;
 }
 
 /** A run blocked on Claude's sign-in: what to do, and the way into Terminal to do it. The run sheet and the Needs you decision show the same box. */
@@ -132,11 +138,13 @@ export function SignInBox({ run, onAttach }: { run: Run; onAttach(): void }) {
       </BoxTitle>
       <p className="m-0 text-sm text-ws-ink2">Sign in in Terminal. The run carries on once {instance.name} is signed in again.</p>
       {instance.signIn && <SignInCommand command={instance.signIn} />}
-      <div>
-        <Btn tone="primary" icon="term" disabled={!run.shortId} title={run.shortId ? undefined : "There is no session to open yet"} onClick={onAttach}>
-          Open in Terminal
-        </Btn>
-      </div>
+      {opensInTerminal(instance) && (
+        <div>
+          <Btn tone="primary" icon="term" disabled={!run.shortId} title={run.shortId ? undefined : "There is no session to open yet"} onClick={onAttach}>
+            Open in Terminal
+          </Btn>
+        </div>
+      )}
     </Box>
   );
 }
@@ -175,7 +183,7 @@ function Attention({ run, label, opened, trust, answering, slotPlace, on }: { ru
       return (
         <Box tone="warn" label="State unclear">
           <BoxTitle icon="help" tone="warn">
-            Open in Terminal to look
+            <UnclearTitle run={run} />
           </BoxTitle>
           <p className="m-0 text-ws-ink2">{run.needs?.trim() || run.lastDetail?.trim() || "Gossamr can't tell what this session is doing."}</p>
           <div>

@@ -148,6 +148,12 @@ impl Provider {
         self != Self::Gemini
     }
 
+    /// The command that signs in from inside a session, where the CLI has one (Claude's `/login`): Terminal then opens
+    /// the CLI in the run's own folder, as the run's login.
+    pub fn sign_in_in_session(self) -> Option<&'static str> {
+        (self == Self::Claude).then_some("/login")
+    }
+
     /// What a person runs to sign out of a login, where the CLI has a command for it.
     pub fn sign_out(self) -> Option<&'static str> {
         match self {

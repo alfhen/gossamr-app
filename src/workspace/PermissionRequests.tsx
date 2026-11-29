@@ -9,6 +9,7 @@ import { PERMISSIONS_WARNING, answeringKey, canAllow, denyOnlyWhy, openPermissio
 import { RequestInput } from "./RequestInput";
 import { providerKind } from "../lib/providerKinds";
 import { useRunInstance } from "./runInstance";
+import { opensInTerminal } from "./providerLogic";
 import { useRuns, type PermissionHover } from "./runsStore";
 
 type Size = "sm" | "md";
@@ -61,7 +62,7 @@ export function PermissionItem({ run, request, label, size, where, index = 0 }: 
   };
   return (
     <div ref={root} onPointerEnter={note} onPointerDown={note} onPointerLeave={leave}>
-      <PermissionItemView name={name} ordinal={requestOrdinal(run, request.id)} request={request} answering={answering ?? null} held={held} unread={!seen} tall={tall} bands={bands} refused={refused} hint={hint} size={size} denyEndsTurn={providerKind(instance.driver)?.denyEndsTurn ?? false} onAnswer={onAnswer} onMissed={(byKey) => setHint(byKey ? AIM_BY_KEY : AIM_BY_POINTER)} onTakeOver={run.harnessSession ? () => void useRuns.getState().takeOver(run.id) : undefined} />
+      <PermissionItemView name={name} ordinal={requestOrdinal(run, request.id)} request={request} answering={answering ?? null} held={held} unread={!seen} tall={tall} bands={bands} refused={refused} hint={hint} size={size} denyEndsTurn={providerKind(instance.driver)?.denyEndsTurn ?? false} onAnswer={onAnswer} onMissed={(byKey) => setHint(byKey ? AIM_BY_KEY : AIM_BY_POINTER)} onTakeOver={run.harnessSession && opensInTerminal(instance) ? () => void useRuns.getState().takeOver(run.id) : undefined} />
     </div>
   );
 }

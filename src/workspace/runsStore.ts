@@ -4,6 +4,7 @@ import { labelsByRun } from "../lib/workstreamStage";
 import { HANDED_OVER_ASK, RESUMED_HERE, type CleanupResult, type ClearFilter, type DeleteResult, type ItemRef, type ModelChoice, type Run, type RunText } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { clearSentence } from "../lib/archiveRuns";
+import { providerKind } from "../lib/providerKinds";
 import { STILL_UNTRUSTED, failureHelp, installUrl, type FailureAct } from "./failureHelp";
 import { NO_FILTERS, agentGroups, stepRun, stopAllText, type AgentFilters, type NeedsScope } from "./agentsLogic";
 import { openTicket, showMe } from "./jump";
@@ -547,8 +548,8 @@ export const useRuns = create<RunsState>((set, get) => ({
       if (failure?.type === "versionNotSupported") await backend.runsTakeOver(id).finally(() => void get().reload());
       else if (failure?.type === "modeRefused") await backend.runsAcceptMode(id, failure.mode);
       else if (failure?.type === "notSignedIn")
-        // Claude signs in with /login in the run's own folder; another CLI signs in with its own command.
-        await (instanceOf(useWorkspace.getState().connections, instanceId).driver === "claude" ? backend.runsSignIn(id) : backend.connectionOpenTerminal(instanceId));
+        // A CLI that signs in from inside a session (Claude's /login) opens in the run's own folder; another signs in with its own command.
+        await (providerKind(instanceOf(useWorkspace.getState().connections, instanceId).driver)?.signInInSession ? backend.runsSignIn(id) : backend.connectionOpenTerminal(instanceId));
       else await backend.runsTrustFolder(id);
       get().noteCopied(id);
     } catch (e) {

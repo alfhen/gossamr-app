@@ -89,6 +89,12 @@ export interface RunInstance {
 
 export const DEFAULT_INSTANCE = "claude";
 
+/** Whether a run's provider can resume its session in Terminal, so Open in Terminal and Take over are offered. agy can't. */
+export const opensInTerminal = (instance: Pick<RunInstance, "driver">) => providerKind(instance.driver)?.resumesInTerminal ?? true;
+
+/** What a run whose state is unclear says to do. */
+export const unclearHint = (instance: Pick<RunInstance, "driver">) => (opensInTerminal(instance) ? "Open in Terminal to look" : "Gossamr can't tell what this session is doing");
+
 /** The provider row `instanceId` names, or its id alone when the row is gone. The probe's own fix is the sign-in command when it has one. */
 export function instanceOf(connections: readonly Pick<ConnectionInfo, "kind" | "instanceId" | "displayName" | "driver" | "configDir" | "status">[], instanceId: string): RunInstance {
   const row = connections.find((c) => c.kind === "provider" && c.instanceId === instanceId);

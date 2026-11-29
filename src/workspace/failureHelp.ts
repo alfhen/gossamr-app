@@ -157,8 +157,8 @@ function launchHelp(run: Run, refusal: string | null, instance: RunInstance | nu
     case "untrustedFolder":
       return untrusted(run, failure.path, refusal, name);
     case "notSignedIn": {
-      const kind = providerKind(instance?.driver);
-      if (instance && kind && instance.driver !== "claude") {
+      const kind = providerKind(instance?.driver ?? "claude");
+      if (instance && kind && !kind.signInInSession) {
         return {
           kind: "notSignedIn",
           summary: `${name} isn't signed in.`,
@@ -172,9 +172,9 @@ function launchHelp(run: Run, refusal: string | null, instance: RunInstance | nu
       return {
         kind: "notSignedIn",
         summary: `${name} isn't signed in.`,
-        detail: `Terminal opens with ${name} in this run's folder. Type /login, finish signing in, then close it and retry.`,
+        detail: `Terminal opens with ${name} in this run's folder. Type ${kind?.signInInSession ?? "/login"}, finish signing in, then close it and retry.`,
         primary: { label: "Open Terminal to sign in", act: "terminal" },
-        command: instance?.signIn ? { text: instance.signIn, note: null } : { text: "claude", note: "Then type /login." },
+        command: instance?.signIn ? { text: instance.signIn, note: null } : { text: kind?.binary ?? "claude", note: `Then type ${kind?.signInInSession ?? "/login"}.` },
         retryNeedsTerminal: true,
         retry: true,
       };

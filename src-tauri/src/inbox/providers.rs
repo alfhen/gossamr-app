@@ -33,6 +33,8 @@ pub struct ProviderKind {
     pub resumes_in_terminal: bool,
     pub sign_in: &'static str,
     pub sign_out: Option<&'static str>,
+    /// Claude's `/login`: signed in from inside a session, in the run's own folder.
+    pub sign_in_in_session: Option<&'static str>,
     pub install_url: &'static str,
     pub install_hint: &'static str,
     /// None where the CLI has one login and no folder of its own.
@@ -67,6 +69,7 @@ impl ProviderKind {
             resumes_in_terminal: driver.resume_in_terminal("").is_some(),
             sign_in: driver.sign_in(),
             sign_out: driver.sign_out(),
+            sign_in_in_session: driver.sign_in_in_session(),
             install_url: install.url,
             install_hint: install.hint,
             folder: driver.folder_variable().zip(driver.folder_name()).map(|(variable, name)| KindFolder { variable, name }),

@@ -1,5 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useWorkspace } from "../workspaceStore";
+import { OpenInTerminal, rowText } from "./AgentParts";
+import { PermissionItem } from "./PermissionRequests";
+import { RunAnswer, forgetKeptAnswers } from "./RunAnswer";
+import { RunSheetView, type RunSheetActions } from "./RunSheet";
+import type { Run } from "../types";
 import { MockBackend } from "../backend/mock";
 import { GEMINI_UNCHECKED } from "../backend/mockProviders";
 import { STOPPED_AFTER_DENY } from "../backend/mockRuns";
@@ -46,5 +52,47 @@ describe("a provider this build doesn't know", () => {
     const row = { id: "llama", instanceId: "llama", kind: "provider" as const, driver: "llama", error: "This Gossamr doesn't know the provider “llama”." };
     expect(canSwitch(row)).toBe(false);
     expect(canSwitch({ ...row, driver: "gemini", error: null })).toBe(true);
+  });
+});
+
+describe("a Gemini run's Terminal", () => {
+  const NOW = Date.parse("2026-11-29T12:00:00Z");
+  const asking = (over: Partial<Run> = {}): Run => ({ ...runOf(backend(), "CA-407"), ...over });
+  const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), adoptSession: vi.fn(() => Promise.resolve()), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
+  const sheet = (run: Run) => renderToStaticMarkup(<RunSheetView run={run} now={NOW} ticketTitle={null} place={null} wide={false} onWide={vi.fn()} events={[]} disk={null} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} />);
+  const on = (instanceId: string, run: Run): Run => ({ ...run, runsOn: { instanceId, model: "default" } });
+
+  beforeEach(async () => {
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    forgetKeptAnswers();
+    // Server rendering reads a store's initial state.
+    const kept = useWorkspace.getInitialState().connections;
+    useWorkspace.getInitialState().connections = await backend().connectionsList();
+    return () => void (useWorkspace.getInitialState().connections = kept);
+  });
+
+  it("offers no Open in Terminal in the answer box, the row or the sheet, and Claude's run still does", () => {
+    const answer = asking({ state: "needsAnswer", permissions: undefined, needs: "Which colour?", asking: true });
+    for (const html of [renderToStaticMarkup(<RunAnswer run={answer} answering={false} on={{ answer: vi.fn(), attach: vi.fn() }} />), renderToStaticMarkup(<OpenInTerminal run={answer} onOpen={vi.fn()} />), sheet(answer)]) {
+      expect(html).not.toContain("Open in Terminal");
+    }
+    expect(renderToStaticMarkup(<OpenInTerminal run={on("claude", answer)} onOpen={vi.fn()} />)).toContain("Open in Terminal");
+    expect(renderToStaticMarkup(<RunAnswer run={on("claude", answer)} answering={false} on={{ answer: vi.fn(), attach: vi.fn() }} />)).toContain("Open in Terminal");
+  });
+
+  it("says nothing of Terminal for a state it can't read", () => {
+    const unclear = asking({ state: "unknown", permissions: undefined, needs: null, lastDetail: null });
+    expect(rowText(unclear, NOW, [], { name: "Gemini", driver: "gemini", signIn: null })).toBe("Gossamr can't tell what this session is doing");
+    expect(sheet(unclear)).not.toContain("Terminal");
+    expect(rowText(unclear, NOW, [], { name: "Claude", driver: "claude", signIn: null })).toBe("Open in Terminal to look");
+  });
+
+  it("offers no Take over for a request it can only deny, so Deny ends this turn is the answer", () => {
+    const run = asking();
+    const masked = { ...run.permissions![0], denyOnly: true, why: "is cut short, so not all it asks is shown: it can only be denied" };
+    const html = renderToStaticMarkup(<PermissionItem run={{ ...run, permissions: [masked] }} request={masked} />);
+    expect(buttons(html)).toEqual(["Deny ends this turn"]);
+    const claude = renderToStaticMarkup(<PermissionItem run={on("claude", { ...run, permissions: [masked] })} request={masked} />);
+    expect(buttons(claude)).toEqual(["Deny", "Take over in Terminal"]);
   });
 });

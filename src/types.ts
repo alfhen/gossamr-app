@@ -942,6 +942,8 @@ export interface ProviderKind {
   resumesInTerminal: boolean;
   signIn: string;
   signOut: string | null;
+  /** Claude's `/login`: signed in from inside a session, in the run's own folder. */
+  signInInSession: string | null;
   installUrl: string;
   installHint: string;
   /** Null where the CLI has one login and no folder of its own. */

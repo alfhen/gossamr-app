@@ -88,18 +88,22 @@ pub struct ForeignProvider {
     pub display_name: String,
     pub driver: String,
     pub raw: serde_json::Value,
+    /// The entry names no id, so `id` is made up for its row and is never retired.
+    pub made_up_id: bool,
 }
 
 impl ForeignProvider {
-    /// The entry, when it names an id and a driver that isn't in the table. Any other entry is read as an instance.
+    /// The entry, when it names a driver that isn't in the table. Any other entry is read as an instance. One with no
+    /// id gets one made up from its place, which no instance id can be (`next_id` gives none with a `-`).
     pub fn of(at: usize, entry: &serde_json::Value) -> Option<Self> {
         let driver = entry.get("driver")?.as_str()?;
-        let id = entry.get("id")?.as_str()?;
         if Driver::named(driver).is_some() {
             return None;
         }
-        let display_name = entry.get("displayName").and_then(|name| name.as_str()).unwrap_or(id);
-        Some(Self { at, id: id.into(), display_name: display_name.into(), driver: driver.into(), raw: entry.clone() })
+        let given = entry.get("id").and_then(|id| id.as_str());
+        let id = given.map_or_else(|| format!("unnamed-{at}"), str::to_owned);
+        let display_name = entry.get("displayName").and_then(|name| name.as_str()).map_or_else(|| driver.to_owned(), str::to_owned);
+        Some(Self { at, id, display_name, driver: driver.into(), raw: entry.clone(), made_up_id: given.is_none() })
     }
 
     pub fn problem(&self) -> String {
@@ -299,7 +303,9 @@ pub fn add_provider(config: &mut AppConfig, driver: Driver, display_name: String
 /// Removes the provider instance `id` and retires its id, and clears the Settings defaults that named it. Nothing on disk is touched, including its config folder.
 pub fn remove_provider(config: &mut AppConfig, id: &str) -> bool {
     if let Some(at) = config.foreign_providers.iter().position(|p| p.id == id) {
-        config.foreign_providers.remove(at);
+        if config.foreign_providers.remove(at).made_up_id {
+            return true;
+        }
     } else {
         let Some(at) = config.providers.iter().position(|p| p.id == id) else { return false };
         config.providers.remove(at);

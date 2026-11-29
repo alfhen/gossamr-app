@@ -4,6 +4,7 @@ import type { Run } from "../types";
 import { Btn, CodeBox } from "./AgentSheet";
 import { permissionRequest } from "./agentsLogic";
 import { useRuns } from "./runsStore";
+import { useOpensInTerminal } from "./runInstance";
 
 export const PERMISSION_NOTE = "Claude Code asks in its own prompt, so you answer it in Terminal.";
 
@@ -19,6 +20,7 @@ export function PermissionAsk({ run, onAttach, label }: { run: Run; onAttach(): 
   const name = useMemo(() => label ?? labelsByRun(runs).get(run.id) ?? "Claude", [label, runs, run.id]);
   const ask = permissionRequest(run.needs);
   const root = useRef<HTMLDivElement>(null);
+  const opens = useOpensInTerminal(run);
   // Opened from Needs you, the sheet has focus on itself; the answer is what the person came for, so the keyboard starts there.
   useEffect(() => {
     const frame = requestAnimationFrame(() => focusDecision(root.current, document.activeElement));
@@ -32,9 +34,11 @@ export function PermissionAsk({ run, onAttach, label }: { run: Run; onAttach(): 
       <p className="m-0 text-sm text-ws-ink2">{PERMISSION_NOTE}</p>
       {/* The card behind takes a click or Enter as opening the run; this button is an answer of its own. */}
       <div data-permission-decisions className="flex flex-wrap items-center gap-2" onClick={(ev) => ev.stopPropagation()} onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && ev.stopPropagation()}>
-        <Btn tone="primary" icon="term" disabled={!run.shortId} title={run.shortId ? undefined : "There is no session to open yet"} onClick={onAttach}>
-          Open in Terminal
-        </Btn>
+        {opens && (
+          <Btn tone="primary" icon="term" disabled={!run.shortId} title={run.shortId ? undefined : "There is no session to open yet"} onClick={onAttach}>
+            Open in Terminal
+          </Btn>
+        )}
       </div>
     </div>
   );

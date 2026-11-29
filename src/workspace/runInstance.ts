@@ -2,7 +2,7 @@ import { staticModels } from "../lib/models";
 import { instanceModelLabel } from "../lib/modelPicker";
 import type { ModelChoice, Run } from "../types";
 import { useWorkspace } from "../workspaceStore";
-import { DEFAULT_INSTANCE, instanceOf, type RunInstance } from "./providerLogic";
+import { DEFAULT_INSTANCE, instanceOf, opensInTerminal, type RunInstance } from "./providerLogic";
 
 export { instanceOf, type RunInstance };
 
@@ -17,4 +17,9 @@ export function runsOnText(run: Pick<Run, "state" | "shortId" | "runsOn">, insta
 export function useRunInstance(run: Pick<Run, "runsOn">): RunInstance {
   const connections = useWorkspace((s) => s.connections);
   return instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE);
+}
+
+/** Whether the run's provider can open its session in Terminal (`opensInTerminal`). */
+export function useOpensInTerminal(run: Pick<Run, "runsOn">): boolean {
+  return opensInTerminal(useRunInstance(run));
 }

@@ -1119,10 +1119,18 @@ fn gemini_paths(input: &Value) -> Vec<String> {
     fields.iter().filter(|(key, _)| key.contains("Path") || key.contains("File")).filter_map(|(_, value)| value.as_str().map(str::to_owned)).collect()
 }
 
-/// A path inside the worktree, given in full, with no `..` to climb out.
+/// A path inside the worktree, given in full, with no `..` to climb out, nothing under `.git` (the worktree's `.git`
+/// file points git at its repository), and no link on the way to it.
 fn in_worktree(path: &str, worktree: &Path) -> bool {
     let path = Path::new(path);
-    path.starts_with(worktree) && !path.components().any(|part| part == std::path::Component::ParentDir)
+    let Ok(inside) = path.strip_prefix(worktree) else { return false };
+    let parts: Vec<_> = inside.components().collect();
+    let plain = !parts.is_empty() && parts.iter().all(|part| matches!(part, std::path::Component::Normal(name) if *name != ".git"));
+    let mut at = worktree.to_path_buf();
+    plain && parts.iter().all(|part| {
+        at.push(part);
+        at.symlink_metadata().map_or(true, |meta| !meta.file_type().is_symlink())
+    })
 }
 
 /// One git command that works on the worktree's own repository and nothing else: no other repository, work tree or
@@ -1195,6 +1203,13 @@ fn the_gemini_runs_rule_allows_worktree_edits_and_git_on_the_worktree_and_denies
     let edit = |path: &str| gemini_allowed("file_change", &serde_json::json!({ "Path": path, "Replacement": "Blue" }), worktree);
     assert!(edit("/w/h13-colour/NOTES.md") && edit("/w/h13-colour/src/cart.ts"));
     assert!(!edit("/w/elsewhere/NOTES.md") && !edit("/w/h13-colour/../elsewhere") && !edit("NOTES.md"));
+    assert!(!edit("/w/h13-colour/.git") && !edit("/w/h13-colour/.git/config") && !edit("/w/h13-colour"), "never the worktree's git link, or the worktree itself");
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().canonicalize().unwrap().join("wt");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(tmp.path(), real.join("out")).unwrap();
+    assert!(!in_worktree(&real.join("out/NOTES.md").to_string_lossy(), &real), "never through a link");
+    assert!(in_worktree(&real.join("NOTES.md").to_string_lossy(), &real));
     assert!(!gemini_allowed("file_change", &serde_json::json!({ "Content": "no path" }), worktree), "a change that names no path");
     assert!(!gemini_allowed("tool", &serde_json::json!({ "Url": "https://example.invalid" }), worktree));
 }

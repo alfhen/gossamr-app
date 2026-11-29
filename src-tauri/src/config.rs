@@ -726,7 +726,7 @@ mod tests {
     #[test]
     fn a_providers_list_that_cant_be_read_is_kept_copied_and_reported_while_the_connections_still_load() {
         for (name, providers) in [
-            ("driver", r#"[{"driver":"llama","displayName":"X","enabled":true,"config":{}}]"#),
+            ("type", r#"[{"id":"x","driver":"claude","displayName":"X","enabled":"yes","config":{}}]"#),
             ("unknown twice", r#"[{"id":"claude","driver":"claude","displayName":"A","enabled":true,"config":{}},{"id":"claude","driver":"llama","displayName":"B"}]"#),
             ("shape", r#"{"claude":true}"#),
             ("field", r#"[{"id":"claude","driver":"claude","enabled":true,"config":{}}]"#),
@@ -770,6 +770,24 @@ mod tests {
         assert_eq!(connections::add_provider(&mut config, connections::Driver::Codex, "Codex".into(), None), "codex_2", "its id is taken");
         assert!(connections::remove_provider(&mut config, "codex"));
         assert_eq!((config.foreign_providers.len(), config.retired_ids.last().map(String::as_str)), (0, Some("codex")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_provider_with_no_id_disables_that_entry_alone_and_is_saved_back_as_it_was() {
+        let dir = scratch("providers-foreign-no-id");
+        let nameless = serde_json::json!({ "driver": "llama", "enabled": true });
+        let providers = serde_json::json!([nameless, { "id": "claude", "driver": "claude", "displayName": "Claude", "enabled": true, "config": {} }]);
+        std::fs::write(dir.join(FILE), format!(r#"{{{INSTANCES},"providers":{providers}}}"#)).unwrap();
+        let loaded = AppConfig::load(&dir);
+        assert_eq!((loaded.providers_error.clone(), loaded.providers.len()), (None, 1), "the list is not locked");
+        let foreign = &loaded.foreign_providers[0];
+        assert_eq!((foreign.id.as_str(), foreign.display_name.as_str(), foreign.made_up_id), ("unnamed-0", "llama", true));
+        AppConfig::update(&dir, |c| c.providers[0].display_name = "Work".into()).unwrap();
+        assert_eq!(saved_value(&dir)["providers"][0], nameless, "saved back as it was, with no id added");
+        let mut config = AppConfig::load(&dir);
+        assert!(connections::remove_provider(&mut config, "unnamed-0"));
+        assert!(config.foreign_providers.is_empty() && !config.retired_ids.iter().any(|id| id == "unnamed-0"), "a made-up id is not retired");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
