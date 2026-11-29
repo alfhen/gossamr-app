@@ -348,7 +348,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     const backend = get().backend;
     if (!backend) return;
     try {
-      if (providerKinds().length === 0) setProviderKinds(await backend.providerKinds());
+      // A table that can't be read is asked for again at the next refresh, and holds no connection back.
+      if (providerKinds().length === 0) await backend.providerKinds().then(setProviderKinds, (e) => console.error("couldn't read the provider table", e));
       const connections = shownConnections(await backend.connectionsList(refresh));
       if (backend !== get().backend) return;
       set({ connections, connectionsLoaded: true });

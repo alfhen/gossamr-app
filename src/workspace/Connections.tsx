@@ -46,10 +46,10 @@ export function StatusLine({ line }: { line: { text: string; tone: LineTone } })
 }
 
 /** Where a label's first two letters would read badly. */
-const BADGES: Record<string, string> = { codex: "CX" };
+const BADGES = new Map<string, string>([["codex", "CX"]]);
 
 export function badgeText(c: ConnectionInfo) {
-  if (c.kind === "provider") return BADGES[c.driver ?? ""] ?? driverLabel(c.driver ?? "?").slice(0, 2).toUpperCase();
+  if (c.kind === "provider") return BADGES.get(c.driver ?? "") ?? driverLabel(c.driver ?? "?").slice(0, 2).toUpperCase();
   return c.kind === "mock" ? "SD" : keyInitials(c.workspace.replace(/^https?:\/\//, ""));
 }
 

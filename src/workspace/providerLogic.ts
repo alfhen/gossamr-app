@@ -1,6 +1,6 @@
 import type { Backend } from "../backend/types";
 import type { Driver } from "../lib/models";
-import { providerKind } from "../lib/providerKinds";
+import { providerKind, providerKinds } from "../lib/providerKinds";
 import type { ConnectionInfo } from "../types";
 
 const SLUG_LIMIT = 40;
@@ -39,7 +39,10 @@ export const signOutCommand = (driver: Driver, folder?: string) => {
 };
 
 /** The login a ready provider's message names: "alf@acme.com", "ChatGPT". */
-export const accountOf = (c: Pick<ConnectionInfo, "status">) => (c.status?.state === "ready" ? c.status.message.replace(/^Authenticated · /, "") : null);
+const AUTHENTICATED = "Authenticated · ";
+
+/** None where the CLI can't say who is signed in (agy), whose ready message names no one. */
+export const accountOf = (c: Pick<ConnectionInfo, "status">) => (c.status?.state === "ready" && c.status.message.startsWith(AUTHENTICATED) ? c.status.message.slice(AUTHENTICATED.length) : null);
 
 /**
  * What a provider's Account line says. "Not signed in" is only for an answer that found no login; an instance that is off
@@ -90,15 +93,23 @@ export interface RunInstance {
 export const DEFAULT_INSTANCE = "claude";
 
 /** Whether a run's provider can resume its session in Terminal, so Open in Terminal and Take over are offered. agy can't. */
-export const opensInTerminal = (instance: Pick<RunInstance, "driver">) => providerKind(instance.driver)?.resumesInTerminal ?? true;
+export const opensInTerminal = (instance: Pick<RunInstance, "driver">) => providerKind(instance.driver)?.resumesInTerminal ?? false;
 
 /** What a run whose state is unclear says to do. */
 export const unclearHint = (instance: Pick<RunInstance, "driver">) => (opensInTerminal(instance) ? "Open in Terminal to look" : "Gossamr can't tell what this session is doing");
 
+/**
+ * The driver an instance id names when its row isn't there (not read yet, or removed): ids are made from their driver's
+ * id (`gemini`, `codex_2`), and the default Claude's is `claude`. Unknown when the table hasn't come or names none.
+ */
+export function driverOfId(instanceId: string): Driver {
+  return providerKinds().find((k) => instanceId === k.id || new RegExp(`^${k.id}_\\d+$`).test(instanceId))?.id ?? (instanceId === DEFAULT_INSTANCE ? "claude" : instanceId);
+}
+
 /** The provider row `instanceId` names, or its id alone when the row is gone. The probe's own fix is the sign-in command when it has one. */
 export function instanceOf(connections: readonly Pick<ConnectionInfo, "kind" | "instanceId" | "displayName" | "driver" | "configDir" | "status">[], instanceId: string): RunInstance {
   const row = connections.find((c) => c.kind === "provider" && c.instanceId === instanceId);
-  if (!row) return { name: instanceId === DEFAULT_INSTANCE ? "Claude" : instanceId, driver: "claude", signIn: null };
+  if (!row) return { name: instanceId === DEFAULT_INSTANCE ? "Claude" : instanceId, driver: driverOfId(instanceId), signIn: null };
   const driver = row.driver ?? "claude";
   return { name: row.displayName, driver, signIn: row.status?.fix ?? (row.configDir ? signInCommand(driver, row.configDir) : null) };
 }

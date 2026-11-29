@@ -35,6 +35,8 @@ pub struct ProviderKind {
     pub sign_out: Option<&'static str>,
     /// Claude's `/login`: signed in from inside a session, in the run's own folder.
     pub sign_in_in_session: Option<&'static str>,
+    /// Its CLI can say whether a login is signed in. agy can't, so a run is what finds it signed out.
+    pub checks_sign_in: bool,
     pub install_url: &'static str,
     pub install_hint: &'static str,
     /// None where the CLI has one login and no folder of its own.
@@ -70,6 +72,7 @@ impl ProviderKind {
             sign_in: driver.sign_in(),
             sign_out: driver.sign_out(),
             sign_in_in_session: driver.sign_in_in_session(),
+            checks_sign_in: driver.checks_sign_in(),
             install_url: install.url,
             install_hint: install.hint,
             folder: driver.folder_variable().zip(driver.folder_name()).map(|(variable, name)| KindFolder { variable, name }),

@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { claudeSnapshot } from "../backend/mockProbes";
+import { GEMINI_UNCHECKED } from "../backend/mockProviders";
 import type { ConnectionInfo } from "../types";
 import { ProviderFormView, SignInStepView, type ProviderFormProps, type SignInStepProps } from "./ProviderSheet";
 
@@ -83,6 +84,16 @@ describe("the Add Claude form", () => {
 });
 
 describe("the sign-in step", () => {
+  it("calls an added Gemini neither authenticated nor signed out, and offers agy's sign-in in Terminal", () => {
+    const gemini = row("ready", { id: "gemini", instanceId: "gemini", displayName: "Gemini", driver: "gemini", configDir: undefined, status: { ...claudeSnapshot("ready", CHECKED), account: null, message: GEMINI_UNCHECKED } });
+    const out = step(gemini);
+    expect(out).not.toContain("Authenticated");
+    expect(out).toContain(`${GEMINI_UNCHECKED.replace("'", "&#x27;")} To sign in now, run this in Terminal.`);
+    expect(out).toContain(">agy</code>");
+    expect(out).toContain("Open Terminal");
+    expect(out).not.toContain("check again");
+  });
+
   it("shows the command with Copy, Open Terminal, the check and Done while the Claude is signed out", () => {
     const out = step(row("notSignedIn", { status: { ...claudeSnapshot("notSignedIn", CHECKED), fix: "CLAUDE_CONFIG_DIR=~/.claude-work claude auth login" } }));
     expect(out).toContain("Sign in as this Claude. Run this in Terminal, then check again.");

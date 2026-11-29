@@ -10,9 +10,10 @@ import { MockBackend } from "../backend/mock";
 import { GEMINI_UNCHECKED } from "../backend/mockProviders";
 import { STOPPED_AFTER_DENY } from "../backend/mockRuns";
 import { canSwitch } from "./connectionsLogic";
+import { badgeText } from "./Connections";
 import { failureHelp } from "./failureHelp";
 import { PermissionItemView } from "./PermissionRequests";
-import { instanceOf } from "./providerLogic";
+import { instanceOf, opensInTerminal } from "./providerLogic";
 
 const backend = () => new MockBackend({ runs: { seed: "gemini" } });
 const runOf = (b: MockBackend, key: string) => b.runs.list().find((r) => r.item?.key === key)!;
@@ -27,6 +28,16 @@ describe("Gemini runs", () => {
     expect(buttons(renderToStaticMarkup(<PermissionItemView name="The agent" request={request} answering={null} onAnswer={() => {}} />))).toEqual(["Allow", "Deny"]);
     const denied = await b.runsAnswerPermission(run.id, request.id, "deny");
     expect([denied.state, denied.lastDetail]).toEqual(["stopped", STOPPED_AFTER_DENY]);
+  });
+
+  it("free their slot when a deny ends the turn, so a run waiting for one starts", async () => {
+    const live = backend().runs.list().filter((r) => ["launching", "working", "needsAnswer", "needsPermission", "systemBlocked"].includes(r.state)).length;
+    const b = new MockBackend({ runs: { seed: "gemini", cap: live } });
+    const waiting = b.runs.start({ ...runOf(b, "CA-407").spec, name: "ca-407-another-1a1a" }, null);
+    expect([waiting.state, !!waiting.slotWaitSince]).toEqual(["queued", true]);
+    const run = runOf(b, "CA-407");
+    await b.runsAnswerPermission(run.id, run.permissions![0].id, "deny");
+    expect(b.runs.get(waiting.id)?.state).toBe("launching");
   });
 
   it("are not handed over to Terminal, since agy has no resume there", async () => {
@@ -60,7 +71,21 @@ describe("Gemini runs", () => {
   });
 });
 
+describe("a run whose provider row is missing", () => {
+  it("takes its driver from its instance id, and is offered no Terminal until its provider is known", () => {
+    expect(["gemini", "gemini_2", "codex_3", "claude", "claude_2"].map((id) => instanceOf([], id).driver)).toEqual(["gemini", "gemini", "codex", "claude", "claude"]);
+    expect([opensInTerminal(instanceOf([], "gemini_2")), opensInTerminal(instanceOf([], "claude_2")), opensInTerminal({ driver: "llama" })]).toEqual([false, true, false]);
+    expect(instanceOf([], "llama").driver).toBe("llama");
+  });
+});
+
 describe("a provider this build doesn't know", () => {
+  it("gets a badge of its own, whatever its driver is called", () => {
+    const row = { id: "x", instanceId: "x", kind: "provider" as const, driver: "__proto__", displayName: "X", workspace: "" } as unknown as Parameters<typeof badgeText>[0];
+    expect(badgeText(row)).toBe("__");
+    expect(badgeText({ ...row, driver: "codex" })).toBe("CX");
+  });
+
   it("can't be turned on from its row", () => {
     const row = { id: "llama", instanceId: "llama", kind: "provider" as const, driver: "llama", error: "This Gossamr doesn't know the provider “llama”." };
     expect(canSwitch(row)).toBe(false);

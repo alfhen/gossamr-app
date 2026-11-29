@@ -127,6 +127,10 @@ export function SignInStepView({ row, checking, copied, onCopy, onOpenTerminal, 
   const label = driverLabel(row?.driver ?? "claude");
   const status = row?.status ?? null;
   const account = row ? accountOf(row) : null;
+  // agy can't say who is signed in, so a ready Gemini is not called authenticated and keeps its sign-in.
+  const kind = providerKind(row?.driver);
+  const unchecked = status?.state === "ready" && kind?.checksSignIn === false;
+  const command = status?.state === "notSignedIn" ? status.fix : unchecked ? (kind?.signIn ?? null) : null;
   const group = useRef<HTMLDivElement>(null);
   // The form's Name input is gone by now; with focus on the body, Escape would reach the page's handler instead of the sheet's.
   useEffect(() => group.current?.focus({ preventScroll: true }), []);
@@ -134,7 +138,11 @@ export function SignInStepView({ row, checking, copied, onCopy, onOpenTerminal, 
     <div ref={group} tabIndex={-1} aria-label={`Sign in to ${row?.displayName ?? label}`} role="group" className="grid gap-3.5 outline-none">
       <div>
         <h2 className="font-display m-0 text-lg font-semibold">{row?.displayName ?? label} is added</h2>
-        {status?.state === "ready" ? (
+        {unchecked ? (
+          <p role="status" className="mt-1 mb-0 text-ws-ink2">
+            {status?.message} To sign in now, run this in Terminal.
+          </p>
+        ) : status?.state === "ready" ? (
           <p role="status" className="mt-1 mb-0 text-ws-ink">
             Authenticated · {account}
           </p>
@@ -142,10 +150,10 @@ export function SignInStepView({ row, checking, copied, onCopy, onOpenTerminal, 
           <p className="mt-1 mb-0 text-ws-ink2">{status?.state === "notSignedIn" ? `Sign in as this ${label}. Run this in Terminal, then check again.` : (status?.message ?? "Checking…")}</p>
         )}
       </div>
-      {status?.state === "notSignedIn" && status.fix && (
+      {command && (
         <div className="flex flex-wrap items-center gap-2">
-          <code className="selectable rounded bg-ws-sel px-1.5 py-0.5 font-mono text-xs [overflow-wrap:anywhere]">{status.fix}</code>
-          <Button size="sm" onClick={() => onCopy(status.fix as string)}>
+          <code className="selectable rounded bg-ws-sel px-1.5 py-0.5 font-mono text-xs [overflow-wrap:anywhere]">{command}</code>
+          <Button size="sm" onClick={() => onCopy(command)}>
             {copied ? "Copied" : "Copy"}
           </Button>
           <Button size="sm" onClick={onOpenTerminal}>

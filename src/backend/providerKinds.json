@@ -38,7 +38,8 @@
     "signOut": "claude auth logout",
     "denyEndsTurn": false,
     "resumesInTerminal": true,
-    "signInInSession": "/login"
+    "signInInSession": "/login",
+    "checksSignIn": true
   },
   {
     "agents": "with its own Codex settings. Only danger-full-access lets them commit and push.",
@@ -79,7 +80,8 @@
     "signOut": "codex logout",
     "denyEndsTurn": false,
     "resumesInTerminal": true,
-    "signInInSession": null
+    "signInInSession": null,
+    "checksSignIn": true
   },
   {
     "agents": "with its own agy settings. agy asks you in Needs you before the edits and commands its settings don't allow.",
@@ -101,6 +103,7 @@
     "signOut": null,
     "denyEndsTurn": true,
     "resumesInTerminal": false,
-    "signInInSession": null
+    "signInInSession": null,
+    "checksSignIn": false
   }
 ]

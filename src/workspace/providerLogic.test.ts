@@ -124,6 +124,8 @@ describe("the login a run is on", () => {
   it("carries the driver, and the sign-in command of a Codex login in its own folder", () => {
     expect(instanceOf(rows, "codex_2")).toEqual({ name: "Codex work", driver: "codex", signIn: "CODEX_HOME=~/.codex-work codex login" });
     expect(instanceOf(rows, "claude")).toEqual({ name: "Claude", driver: "claude", signIn: null });
-    expect(instanceOf(rows, "gone").driver).toBe("claude");
+    // A row that is gone keeps the driver its id names, and an id that names none is no Claude.
+    expect(instanceOf(rows, "claude_9").driver).toBe("claude");
+    expect(instanceOf(rows, "gone").driver).toBe("gone");
   });
 });

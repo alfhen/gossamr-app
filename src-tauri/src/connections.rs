@@ -92,16 +92,24 @@ pub struct ForeignProvider {
     pub made_up_id: bool,
 }
 
+/// `unnamed-` and the start of the entry's digest, lengthened until no other entry names it.
+fn made_up_id(entry: &serde_json::Value, taken: &std::collections::HashSet<String>) -> String {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(entry.to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    (8..=digest.len()).step_by(4).map(|len| format!("unnamed-{}", &digest[..len])).find(|id| !taken.contains(id)).unwrap_or_else(|| format!("unnamed-{digest}-{}", taken.len()))
+}
+
 impl ForeignProvider {
     /// The entry, when it names a driver that isn't in the table. Any other entry is read as an instance. One with no
-    /// id gets one made up from its place, which no instance id can be (`next_id` gives none with a `-`).
-    pub fn of(at: usize, entry: &serde_json::Value) -> Option<Self> {
+    /// id gets one made up from what it holds, not where it is, so a removal asked for it can't reach another entry once
+    /// the list changes; `taken` are the ids the list's other entries name, which it never takes.
+    pub fn of(at: usize, entry: &serde_json::Value, taken: &std::collections::HashSet<String>) -> Option<Self> {
         let driver = entry.get("driver")?.as_str()?;
         if Driver::named(driver).is_some() {
             return None;
         }
         let given = entry.get("id").and_then(|id| id.as_str());
-        let id = given.map_or_else(|| format!("unnamed-{at}"), str::to_owned);
+        let id = given.map_or_else(|| made_up_id(entry, taken), str::to_owned);
         let display_name = entry.get("displayName").and_then(|name| name.as_str()).map_or_else(|| driver.to_owned(), str::to_owned);
         Some(Self { at, id, display_name, driver: driver.into(), raw: entry.clone(), made_up_id: given.is_none() })
     }

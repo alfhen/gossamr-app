@@ -944,6 +944,8 @@ export interface ProviderKind {
   signOut: string | null;
   /** Claude's `/login`: signed in from inside a session, in the run's own folder. */
   signInInSession: string | null;
+  /** Its CLI can say whether a login is signed in. agy can't, so a run is what finds it signed out. */
+  checksSignIn: boolean;
   installUrl: string;
   installHint: string;
   /** Null where the CLI has one login and no folder of its own. */

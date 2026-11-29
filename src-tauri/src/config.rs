@@ -168,9 +168,14 @@ impl AppConfig {
             return;
         };
         let (mut known, mut foreign) = (Vec::new(), Vec::new());
+        // Every id an entry names, so an id made up for one with none takes none of them.
+        let mut taken: std::collections::HashSet<String> = stored.as_array().into_iter().flatten().filter_map(|entry| entry.get("id")?.as_str().map(str::to_owned)).collect();
         for (at, entry) in stored.as_array().into_iter().flatten().enumerate() {
-            match connections::ForeignProvider::of(at, entry) {
-                Some(entry) => foreign.push(entry),
+            match connections::ForeignProvider::of(at, entry, &taken) {
+                Some(entry) => {
+                    taken.insert(entry.id.clone());
+                    foreign.push(entry);
+                }
                 None => known.push(entry.clone()),
             }
         }
@@ -781,13 +786,36 @@ mod tests {
         std::fs::write(dir.join(FILE), format!(r#"{{{INSTANCES},"providers":{providers}}}"#)).unwrap();
         let loaded = AppConfig::load(&dir);
         assert_eq!((loaded.providers_error.clone(), loaded.providers.len()), (None, 1), "the list is not locked");
-        let foreign = &loaded.foreign_providers[0];
-        assert_eq!((foreign.id.as_str(), foreign.display_name.as_str(), foreign.made_up_id), ("unnamed-0", "llama", true));
+        let foreign = loaded.foreign_providers[0].clone();
+        assert!(foreign.id.starts_with("unnamed-") && foreign.made_up_id, "{}", foreign.id);
+        assert_eq!(foreign.display_name, "llama");
         AppConfig::update(&dir, |c| c.providers[0].display_name = "Work".into()).unwrap();
         assert_eq!(saved_value(&dir)["providers"][0], nameless, "saved back as it was, with no id added");
+        // Another nameless entry put before it moves its place, not its id, and gets an id of its own.
+        let other = serde_json::json!({ "driver": "mistral" });
+        let moved = serde_json::json!([other, nameless, { "id": "claude", "driver": "claude", "displayName": "Claude", "enabled": true, "config": {} }]);
+        std::fs::write(dir.join(FILE), format!(r#"{{{INSTANCES},"providers":{moved}}}"#)).unwrap();
         let mut config = AppConfig::load(&dir);
-        assert!(connections::remove_provider(&mut config, "unnamed-0"));
-        assert!(config.foreign_providers.is_empty() && !config.retired_ids.iter().any(|id| id == "unnamed-0"), "a made-up id is not retired");
+        let ids: Vec<&str> = config.foreign_providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!((ids.len(), ids[1]), (2, foreign.id.as_str()), "the same entry, the same id");
+        assert_ne!(ids[0], ids[1]);
+        assert!(connections::remove_provider(&mut config, &foreign.id));
+        assert_eq!(config.foreign_providers.iter().map(|p| p.display_name.as_str()).collect::<Vec<_>>(), ["mistral"], "only that entry went");
+        assert!(!config.retired_ids.contains(&foreign.id), "a made-up id is not retired");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_id_made_up_for_a_nameless_entry_never_takes_one_another_entry_names() {
+        let dir = scratch("providers-foreign-taken");
+        let nameless = serde_json::json!({ "driver": "llama" });
+        let first = connections::ForeignProvider::of(0, &nameless, &Default::default()).unwrap().id;
+        let providers = serde_json::json!([nameless, { "id": first, "driver": "claude", "displayName": "Claude", "enabled": true, "config": {} }]);
+        std::fs::write(dir.join(FILE), format!(r#"{{{INSTANCES},"providers":{providers}}}"#)).unwrap();
+        let loaded = AppConfig::load(&dir);
+        assert_eq!(loaded.providers_error, None, "the list is not locked");
+        assert_eq!(loaded.providers[0].id, first);
+        assert!(loaded.foreign_providers[0].id != first && loaded.foreign_providers[0].id.starts_with(&first), "{}", loaded.foreign_providers[0].id);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

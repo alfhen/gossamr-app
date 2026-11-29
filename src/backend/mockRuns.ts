@@ -948,6 +948,8 @@ export class MockRuns {
     // A provider whose deny ends the turn (agy) stops, as the consumer's `STOPPED_AFTER_DENY` says.
     if (decision === "deny" && providerKind(this.providers.driverOf(run.runsOn?.instanceId ?? "claude"))?.denyEndsTurn) {
       const next = this.update(id, { state: "stopped", needs: null, permissions: undefined, lastDetail: STOPPED_AFTER_DENY, endedAt: this.now(), lastProgressAt: this.now() });
+      // Its slot is free, as after `stop`.
+      this.launchWaiting();
       this.changed();
       return next;
     }

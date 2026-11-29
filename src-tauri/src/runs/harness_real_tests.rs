@@ -1133,19 +1133,23 @@ fn in_worktree(path: &str, worktree: &Path) -> bool {
     })
 }
 
-/// One git command that works on the worktree's own repository and nothing else: no other repository, work tree or
-/// config (`-C`, `-c`, `--git-dir`, `--work-tree`), nothing written or read outside it (`--output`, `--no-index`,
-/// `--exec`, an absolute path, `..`, `~`, a `rev:path`), no push, a fetch of `origin main` only, and a commit as the
-/// strict rule allows one: `-m <message>`, nothing that skips a hook or signing.
+/// One git command that works on the worktree's own repository and nothing else: only the options named below, so none
+/// that reads or writes a file of its own (`-O<file>`, `--output`, `--no-index`) or points git elsewhere (`-C`, `-c`,
+/// `--git-dir`); no absolute path, `..`, `~` or `rev:path`; no push; a fetch of `origin main` only; and a commit as
+/// the strict rule allows one: `-m <message>`, nothing that skips a hook or signing.
 fn worktree_git(segment: &str) -> bool {
-    const BARRED: [&str; 9] = ["-C", "-c", "--git-dir", "--work-tree", "--output", "--no-index", "--exec", "--upload-pack", "--receive-pack"];
+    const OPTIONS: [&str; 16] = ["--stat", "--oneline", "-n", "--short", "-sb", "-s", "--cached", "--staged", "--left-right", "--count", "--name-only", "--name-status", "--porcelain", "--abbrev-ref", "--decorate", "-A"];
     const REFS: [&str; 4] = ["HEAD...origin/main", "origin/main...HEAD", "HEAD..origin/main", "origin/main..HEAD"];
     let Some(words) = words(segment) else { return false };
     if words.iter().any(|(_, quoted)| *quoted) {
         return allowed_command(segment) && segment.starts_with("git commit ");
     }
     let plain: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
-    let arg_ok = |word: &&str| REFS.contains(word) || !(BARRED.iter().any(|barred| word.starts_with(barred)) || word.starts_with('/') || word.starts_with('~') || word.contains("..") || word.contains(':'));
+    let count = |word: &str| word.strip_prefix('-').is_some_and(|n| (1..=2).contains(&n.len()) && n.chars().all(|c| c.is_ascii_digit()));
+    let arg_ok = |word: &&str| match word.starts_with('-') {
+        true => OPTIONS.contains(word) || count(word),
+        false => REFS.contains(word) || !(word.starts_with('~') || word.contains("..") || word.contains(':')) && !word.starts_with('/'),
+    };
     match plain.as_slice() {
         ["git", "fetch", "origin", "main"] => true,
         ["git", "commit", ..] => allowed_command(segment),
@@ -1193,6 +1197,9 @@ fn the_gemini_runs_rule_allows_worktree_edits_and_git_on_the_worktree_and_denies
         "git diff ../elsewhere/secret",
         "git show HEAD:../secret",
         "git log --output=/tmp/x",
+        "git diff -O/etc/hosts",
+        "git diff --stat -O/etc/hosts",
+        "git log --format=%H --exec=x",
         "git commit -m \"x\" --no-verify",
         "rm NOTES.md",
         "git status | sh",
