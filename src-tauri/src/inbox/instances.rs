@@ -1032,6 +1032,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provider_this_build_doesnt_know_shows_off_in_its_place_says_why_and_cant_be_turned_on_but_can_be_removed() {
+        let fx = adopted().await;
+        let file = fx.core.data_dir().join("config.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        saved["providers"] = serde_json::json!([
+            { "id": "llama", "driver": "llama", "displayName": "Llama", "enabled": true, "config": {} },
+            { "id": "claude", "driver": "claude", "displayName": "Claude", "enabled": true, "config": {} },
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let rows = fx.core.provider_rows();
+        let shown: Vec<_> = rows.iter().map(|c| (c.instance_id.as_str(), c.driver.as_deref(), c.enabled, c.error.is_some())).collect();
+        assert_eq!(shown, [("llama", Some("llama"), false, true), ("claude", Some("claude"), true, false)]);
+        assert!(rows[0].error.as_deref().is_some_and(|why| why.contains("doesn't know the provider \u{201c}llama\u{201d}")), "{:?}", rows[0].error);
+        let refused = fx.core.provider_set_enabled("llama", true).unwrap_err().to_string();
+        assert!(refused.contains("stays off"), "{refused}");
+        assert!(fx.core.provider_set_enabled("claude", false).is_ok(), "the others change as before");
+        assert!(fx.core.is_provider("llama"));
+        fx.core.provider_remove("llama").await.unwrap();
+        assert_eq!(fx.core.provider_rows().iter().map(|c| c.instance_id.as_str()).collect::<Vec<_>>(), ["claude"]);
+    }
+
+    #[tokio::test]
     async fn the_list_ends_with_the_provider_rows_which_carry_the_driver_and_the_folder() {
         let fx = adopted().await;
         add_provider(&fx, "claude_2", Some(std::path::Path::new("/tmp/claude-two")));
