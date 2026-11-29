@@ -53,20 +53,26 @@ export function Dot({ tone, live }: { tone: Tone; live: boolean }) {
   return <span aria-hidden className={`size-2 shrink-0 rounded-full bg-current ${TONE[tone].text} ${live ? "ws-live" : ""}`} />;
 }
 
+/** Its children, only where the run's provider can open its session in Terminal. */
+export function TerminalGate({ run, children }: { run: Run; children: ReactNode }) {
+  return useOpensInTerminal(run) ? <>{children}</> : null;
+}
+
 /** The one way to answer anything from here: Terminal, where the person's own Claude asks. */
 export function OpenInTerminal({ run, onOpen, filled = true }: { run: Run; onOpen(): void; filled?: boolean }) {
-  if (!useOpensInTerminal(run)) return null;
   return (
-    <Button
-      variant={filled ? "primary" : "plain"}
-      size="sm"
-      disabled={!run.shortId && !run.harnessSession}
-      title={run.shortId || run.harnessSession ? undefined : "There is no session to open yet"}
-      onClick={(ev) => (ev.stopPropagation(), onOpen())}
-    >
-      <Icon name="term" />
-      Open in Terminal
-    </Button>
+    <TerminalGate run={run}>
+      <Button
+        variant={filled ? "primary" : "plain"}
+        size="sm"
+        disabled={!run.shortId && !run.harnessSession}
+        title={run.shortId || run.harnessSession ? undefined : "There is no session to open yet"}
+        onClick={(ev) => (ev.stopPropagation(), onOpen())}
+      >
+        <Icon name="term" />
+        Open in Terminal
+      </Button>
+    </TerminalGate>
   );
 }
 
