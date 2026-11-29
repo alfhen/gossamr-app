@@ -46,6 +46,27 @@ fn resume_words(driver: Driver, id: &str) -> Vec<String> {
     }
 }
 
+/// How long an old-path agent with no backend to stop it has after SIGINT before its group gets SIGKILL, as the old
+/// Codex path gave it.
+const OLD_AGENT_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Stops an old-path agent by the pid and start time its run stored: SIGINT to its group, then SIGKILL once it went or
+/// `within` passed. A pid that is no longer the run's process is sent nothing.
+async fn stop_recorded(process: &crate::domain::RunProcess, within: std::time::Duration) -> std::io::Result<()> {
+    use harness::process::{alive, kill_led_group, signal_group};
+    match signal_group(process, libc::SIGINT) {
+        Ok(false) => return Ok(()),
+        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => return Err(e),
+        _ => {}
+    }
+    let deadline = std::time::Instant::now() + within;
+    while alive(process) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    kill_led_group(process);
+    Ok(())
+}
+
 /// The harness's reason when the provider failed its protocol check, from the refusal of an open or a resume.
 pub(super) fn not_supported_reason(why: &str) -> Option<&str> {
     why.split_once("(VersionNotSupported): ").map(|(_, reason)| reason)
@@ -442,29 +463,33 @@ impl RunService {
                 all_stopped = false;
                 continue;
             };
-            // A login that can't be read, as when its instance was removed, can't stop the agent either: the run is
-            // marked interrupted all the same, so the move can finish, and its clean-up goes by git alone.
+            // A login that can't be read, as when its instance was removed, gives no backend: the run is still marked
+            // interrupted, so the move can finish, and its clean-up goes by git alone. Its driver is then what the run
+            // recorded: only the old Codex path stored its agent's process.
             let tc = match self.observing_toolchain(run).await {
                 Ok(tc) => Some(tc),
                 Err(e) => {
-                    eprintln!("the move to the harness marks run {} interrupted without stopping its agent: its login can't be read: {e}", run.id);
+                    eprintln!("the move to the harness can't read the login of run {}: {e}", run.id);
                     None
                 }
             };
-            if let Some(tc) = &tc {
-                if tc.driver != driver {
-                    continue;
-                }
-                match tc.backend.stop(&session).await {
-                    Ok(()) => {}
+            let of = tc.as_ref().map_or(if run.process.is_some() { Driver::Codex } else { Driver::Claude }, |tc| tc.driver);
+            if of != driver {
+                continue;
+            }
+            let stopped = match (&tc, &run.process) {
+                (Some(tc), _) => match tc.backend.stop(&session).await {
                     // `claude stop` of a job it no longer has: the agent is gone already.
-                    Err(e) if e.to_string().contains("No job matching") => {}
-                    Err(e) => {
-                        left(run, &format!("its agent couldn't be stopped: {e}"));
-                        all_stopped = false;
-                        continue;
-                    }
-                }
+                    Err(e) if e.to_string().contains("No job matching") => Ok(()),
+                    other => other.map_err(|e| e.to_string()),
+                },
+                (None, Some(process)) => stop_recorded(process, OLD_AGENT_STOPS_WITHIN).await.map_err(|e| e.to_string()),
+                (None, None) => Ok(()),
+            };
+            if let Err(e) = stopped {
+                left(run, &format!("its agent couldn't be stopped: {e}"));
+                all_stopped = false;
+                continue;
             }
             let mut run = match self.load(&run.id).await {
                 Ok(run) => run,

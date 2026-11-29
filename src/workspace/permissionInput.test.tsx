@@ -46,6 +46,11 @@ describe("a Codex file change", () => {
     expect(textOf(fields[5])).toEqual(["+export const FREE = true;"], );
   });
 
+  it("reads --- and +++ as file headers only before the first hunk, so a removed -- comment is a removed line", () => {
+    const fields = inputFields("file_change", { changes: [{ path: "db/q.sql", kind: { type: "update", move_path: null }, diff: "--- a/db/q.sql\n+++ b/db/q.sql\n@@ -1,2 +1,2 @@\n--- the old comment\n+++ the new comment\n select 1;" }] });
+    expect(textOf(fields[2])).toEqual([" |--- a/db/q.sql", " |+++ b/db/q.sql", " |@@ -1,2 +1,2 @@", "−|--- the old comment", "+|+++ the new comment", " | select 1;"]);
+  });
+
   it("marks each diff line for a screen reader by what it removes or adds", () => {
     const html = renderToStaticMarkup(<RequestInput kind="file_change" input={input} />);
     expect(shown(html)).toContain("Removed: -export const SHIPPING = 495;");

@@ -261,23 +261,18 @@ fn says_not_supported(run: &Run, reason: &str) {
     assert_eq!((run.state, run.failure.clone()), (RunState::Failed, Some(RunFailure::VersionNotSupported { version: Some("0.180.0".into()) })));
     let error = run.error.clone().unwrap_or_default();
     assert!(error.starts_with(&format!("T{}", &reason[1..])), "the harness's words: {error}");
-    assert!(error.contains("(Codex 0.180.0 is installed)") && error.ends_with("Take over in Terminal to go on with it there."), "{error}");
+    assert!(error.contains("(Gossamr last saw Codex 0.180.0 installed)") && error.ends_with("Take over in Terminal to go on with it there."), "{error}");
 }
 
 #[tokio::test]
-async fn a_codex_that_fails_the_protocol_check_at_the_start_fails_its_run_naming_the_version_and_take_over_opens_codex_in_the_clone() {
+async fn a_codex_that_fails_the_protocol_check_at_the_start_fails_its_run_naming_the_version_and_take_over_opens_nothing_in_the_shared_clone() {
     let (_repo, _served, _git, rig) = unsupported(Fails::AtStart).await;
     let run = rig.launched(1).await;
     says_not_supported(&rig.get(&run).await, NO_TURN_START);
     assert!(rig.svc.message_agent(&run.id, "Go.", crate::domain::Actor::Person).await.is_err(), "nothing to message");
-    rig.svc.take_over(&run.id).await.unwrap();
-    let opened = rig.opened.0.lock().unwrap().last().cloned().expect("Terminal opened");
-    let script = std::fs::read_to_string(&opened).unwrap();
-    assert!(script.contains(&format!("cd '{}'", rig.clone.display())), "in the run's clone: {script}");
-    assert!(script.trim_end().lines().last().is_some_and(|line| line.starts_with("exec '") && line.ends_with('\'')), "the program alone, with no words: {script}");
-
-    let other = rig.set(&rig.launched(2).await, |r| r.failure = Some(RunFailure::Other)).await;
-    assert!(rig.svc.take_over(&other.id).await.is_err(), "only a run whose version isn't supported");
+    let refused = rig.svc.take_over(&run.id).await.unwrap_err().to_string();
+    assert_eq!(refused, crate::runs::control::NEVER_STARTED);
+    assert!(rig.opened.0.lock().unwrap().is_empty(), "no Terminal, in the clone or anywhere");
 }
 
 #[tokio::test]
@@ -322,7 +317,7 @@ async fn a_codex_that_fails_the_protocol_check_at_a_resume_fails_its_run_and_the
     .await
     .expect("the restart closed it");
     let refused = rig.svc.message_agent(&run.id, "Once more.", crate::domain::Actor::Person).await.unwrap_err().to_string();
-    assert!(refused.contains("This Codex version is not supported") && refused.contains("Codex 0.180.0 is installed"), "{refused}");
+    assert!(refused.contains("This Codex version is not supported") && refused.contains("Gossamr last saw Codex 0.180.0 installed"), "{refused}");
     says_not_supported(&rig.get(&run).await, NO_TURN_START);
 }
 
@@ -387,6 +382,60 @@ async fn the_move_stops_each_codex_agent_the_old_path_has_going_by_its_stored_pi
     rig.set(&going, |r| r.state = RunState::Working).await;
     rig.svc.move_to_harness().await;
     assert_eq!(rig.get(&going).await.state, RunState::Working, "once");
+    let _ = reused.kill();
+    let _ = reused.wait();
+}
+
+/// A toolchain source that knows no instance, as after the run's instance was removed.
+struct Removed;
+
+#[async_trait::async_trait]
+impl crate::runs::toolchain::ToolchainSource for Removed {
+    async fn get(&self) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        Err(crate::runs::toolchain::ToolchainError::UnknownInstance("gone".into()))
+    }
+
+    async fn for_instance(&self, id: &str) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        Err(crate::runs::toolchain::ToolchainError::UnknownInstance(id.into()))
+    }
+
+    async fn observe_instance(&self, id: &str) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        Err(crate::runs::toolchain::ToolchainError::UnknownInstance(id.into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_move_stops_a_live_codex_run_whose_instance_was_removed_by_its_stored_pid_and_start_time_in_codexs_own_pass() {
+    let served = Served::new(WORKS_LONG, 4);
+    let tune = |mut svc: RunService| {
+        svc.tools = Arc::new(Removed);
+        svc
+    };
+    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, tune).await;
+    let (live, process) = old_codex();
+    // Reaped as it goes, so the stop sees it gone.
+    let reaped = std::thread::spawn(move || {
+        let mut live = live;
+        live.wait()
+    });
+    let (mut reused, theirs) = old_codex();
+    let codex = rig.set(&old_path(&rig, 1, RunState::Working).await, |r| r.process = Some(process.clone())).await;
+    let stale = rig.set(&old_path(&rig, 2, RunState::Working).await, |r| r.process = Some(crate::domain::RunProcess { started: theirs.started - 1, ..theirs.clone() })).await;
+    let claude = old_path(&rig, 3, RunState::Working).await;
+    // Claude's pass is done already, so only Codex's runs: one with no process is Claude's, and left alone.
+    rig.fx.core.mark_harness_moved("claude").await.unwrap();
+    rig.svc.move_to_harness().await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while !reaped.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "the run's codex exec was stopped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reused.try_wait().unwrap().is_none(), "a pid that is no longer the run's is never signalled");
+    for run in [&codex, &stale] {
+        assert_eq!((rig.get(run).await.state, rig.get(run).await.failure), (RunState::Failed, Some(RunFailure::Interrupted)));
+    }
+    assert_eq!(rig.get(&claude).await.state, RunState::Working, "Claude's run is its own pass's");
+    assert!(rig.fx.core.harness_moved("codex").await.unwrap());
     let _ = reused.kill();
     let _ = reused.wait();
 }

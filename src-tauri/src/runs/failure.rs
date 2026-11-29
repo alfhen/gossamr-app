@@ -40,13 +40,13 @@ pub enum Failure {
     VersionNotSupported { version: Option<String>, reason: String },
 }
 
-/// The run's reason when its Codex failed the harness's protocol check: the harness's words, the installed version
-/// when Gossamr knows it, and the way on.
+/// The run's reason when its Codex failed the harness's protocol check: the harness's words, the version Gossamr last
+/// saw installed, which an update since may have changed, and the way on.
 pub fn not_supported(version: Option<&str>, reason: &str) -> String {
     let said = reason.trim().trim_end_matches('.');
     let mut chars = said.chars();
     let said: String = chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default();
-    let installed = version.map_or_else(String::new, |version| format!(" (Codex {version} is installed)"));
+    let installed = version.map_or_else(String::new, |version| format!(" (Gossamr last saw Codex {version} installed)"));
     format!("{said}{installed}. Take over in Terminal to go on with it there.")
 }
 

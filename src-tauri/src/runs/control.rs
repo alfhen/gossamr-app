@@ -26,6 +26,9 @@ use crate::error::{Error, Result};
 const DISK_LIMIT: Duration = Duration::from_secs(3);
 const ATTACH_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const ATTACH_DIR: &str = "attach";
+/// Why Take over refuses a run whose Codex failed the protocol check before its session started.
+pub const NEVER_STARTED: &str = "Its session never started, so there is nothing to take over. Update Codex to a version Gossamr supports, then ask Pip to start it again.";
+
 /// Why a run stopped while it waited for a slot.
 pub const NOT_STARTED: &str = "Stopped before it started";
 
@@ -219,7 +222,6 @@ impl Purpose {
     fn allows(self, failure: Option<&RunFailure>) -> bool {
         matches!((self, failure), (Purpose::Trust, Some(RunFailure::UntrustedFolder { .. })) | (Purpose::SignIn, Some(RunFailure::NotSignedIn)))
             || matches!((self, failure), (Purpose::Mode(wanted), Some(RunFailure::ModeRefused { mode })) if wanted == *mode)
-            || matches!((self, failure), (Purpose::TakeOver, Some(RunFailure::VersionNotSupported { .. })))
     }
 
     fn refusal(self) -> &'static str {
@@ -227,7 +229,6 @@ impl Purpose {
             Purpose::Trust => "Terminal can be opened to trust a folder only for a run that failed because Claude doesn't trust it.",
             Purpose::SignIn => "Terminal can be opened to sign in only for a run that failed because Claude isn't signed in.",
             Purpose::Mode(_) => "Terminal can be opened to accept a permission mode only for a run that failed because Claude refused that mode.",
-            Purpose::TakeOver => "Only a run on the harness can be taken over in Terminal.",
         }
     }
 }
@@ -483,12 +484,12 @@ impl RunService {
             return handed;
         }
         if take_over {
-            // A session the harness never opened, for a Codex it can't drive: Codex in the clone, for you to run it.
-            if run.state != RunState::Failed || !Purpose::TakeOver.allows(run.failure.as_ref()) {
-                return Err(refuse(Purpose::TakeOver.refusal()));
+            // No session started, and the clone is shared by every run of the repository: there is nothing of its own
+            // to open.
+            if matches!(run.failure, Some(RunFailure::VersionNotSupported { .. })) {
+                return Err(refuse(NEVER_STARTED));
             }
-            let tc = self.acting_toolchain(&run).await?;
-            return self.open_claude_in(&tc, &run.spec.clone_path, Purpose::TakeOver).await;
+            return Err(refuse("Only a run on the harness can be taken over in Terminal."));
         }
         let session = Session::of(&run).ok_or_else(|| refuse("This run has no session to open yet."))?;
         let tc = self.observing_toolchain(&run).await?;

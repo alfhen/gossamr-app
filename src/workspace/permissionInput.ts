@@ -115,16 +115,25 @@ function editFields(prefix: string, edit: Record<string, unknown>): InputField[]
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
-/** A unified diff's lines in order; a line's own first character stays in its text, and only marks it. */
-const diff = (name: string, value: string): InputField => ({
-  name: segments(name),
-  type: "diff",
-  lines: lines(value).map((segs) => {
-    const first = segs[0] && "text" in segs[0] ? segs[0].text : "";
-    const mark = first.startsWith("+") && !first.startsWith("+++") ? "+" : first.startsWith("-") && !first.startsWith("---") ? "−" : null;
-    return { mark, segs };
-  }),
-});
+/**
+ * A unified diff's lines in order; a line's own first character stays in its text, and only marks it. `---` and `+++`
+ * are the file headers only before the first `@@`: inside a hunk they are a removed or added line that starts with `--`
+ * or `++`, as a removed SQL comment does.
+ */
+function diff(name: string, value: string): InputField {
+  let inHunk = false;
+  return {
+    name: segments(name),
+    type: "diff",
+    lines: lines(value).map((segs) => {
+      const first = segs[0] && "text" in segs[0] ? segs[0].text : "";
+      inHunk ||= first.startsWith("@@");
+      const header = !inHunk && (first.startsWith("---") || first.startsWith("+++"));
+      const mark = header ? null : first.startsWith("+") ? "+" : first.startsWith("-") ? "−" : null;
+      return { mark, segs };
+    }),
+  };
+}
 
 /**
  * One of a Codex file change's `changes`: its path first, then what it does, then its diff, and anything else it carries by

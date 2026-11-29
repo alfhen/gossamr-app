@@ -55,23 +55,23 @@ describe("Codex's approvals in Needs you", () => {
 });
 
 describe("a Codex version the harness can't drive", () => {
-  it("fails the run naming the version, and offers Take over in Terminal whether or not its session opened", () => {
+  it("fails the run naming the version last seen, and offers Take over only where its session started", () => {
     const b = backend();
     for (const key of ["DEVOPS-473", "WEB-101"]) {
       const run = runOf(b, key);
       expect(run.error).toContain("This Codex version is not supported");
-      expect(run.error).toContain("Codex 0.180.0 is installed");
-      const help = failureHelp(run)!;
-      expect(help).toMatchObject({ kind: "versionNotSupported", primary: { label: "Take over in Terminal", act: "terminal" }, retry: false });
-      expect(help.summary).toContain("Codex 0.180.0");
+      expect(run.error).toContain("Gossamr last saw Codex 0.180.0 installed");
+      expect(failureHelp(run)!.detail).toContain("Gossamr last saw Codex 0.180.0 installed.");
     }
+    expect(failureHelp(runOf(b, "DEVOPS-473"))).toMatchObject({ kind: "versionNotSupported", primary: { label: "Take over in Terminal", act: "terminal" }, retry: false });
+    expect(failureHelp(runOf(b, "WEB-101"))).toMatchObject({ kind: "versionNotSupported", primary: { act: "pip" }, retry: false });
   });
 
-  it("takes over a run whose session opened with Codex's resume, and one whose session never opened with Codex in the clone", async () => {
+  it("takes over a run whose session opened with Codex's resume, and refuses one whose session never opened", async () => {
     const b = backend();
     await b.runsTakeOver(runOf(b, "DEVOPS-473").id);
-    await b.runsTakeOver(runOf(b, "WEB-101").id);
-    expect(b.runs.attachCommands).toEqual(["codex resume", "codex"]);
+    await expect(b.runsTakeOver(runOf(b, "WEB-101").id)).rejects.toThrow("Its session never started");
+    expect(b.runs.attachCommands).toEqual(["codex resume"]);
     expect(runOf(b, "DEVOPS-473").handedOver).toBe(true);
   });
 });

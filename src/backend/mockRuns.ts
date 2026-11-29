@@ -512,6 +512,9 @@ const HARNESS_SEEDS: Seed[] = [
   { key: "CA-406", name: "ca-406-translate-footer-4e5f", state: "failed", minutesAgo: 12, over: { error: "The harness couldn't start the agent: the session limit is reached", failure: { type: "other" } } },
 ];
 
+/** Why Take over refuses a run whose session never started, as `NEVER_STARTED` in src-tauri/src/runs/control.rs. */
+const NEVER_STARTED = "Its session never started, so there is nothing to take over. Update Codex to a version Gossamr supports, then ask Pip to start it again.";
+
 /** A Codex file change's diff, as `changes[].diff` holds it for a file it updates. */
 export const CODEX_DIFF = "@@ -1,3 +1,3 @@\n import { total } from \"./cart\";\n-export const SHIPPING = 495;\n+export const SHIPPING = 0;\n";
 
@@ -535,8 +538,8 @@ const CODEX_SEEDS: Seed[] = [
   { key: "WEB-100", name: "web-100-page-speed-2a3b", state: "needsPermission", minutesAgo: 5, over: { ...onCodex, ...asking(22, [ask("perm-32", "file_change", "file_change", '{"changes":[…]}', { changes: [{ path: "src/a.ts", kind: { type: "add" }, diff: "a\n" }], grantRoot: "/Users/you/Gossamr/agents/acme/webshop", reason: "Write the cart fix" }, { denyOnly: true, why: GRANT_ROOT_WHY })]) } },
   { key: "SUP-13", name: "sup-13-delivery-address-5c6e", state: "needsPermission", minutesAgo: 6, over: { ...onCodex, ...asking(23, [ask("perm-33", "file_change", "file_change", '{"grantRoot":null}', { grantRoot: null, reason: null }, { denyOnly: true, why: "names changes the agent never showed, so not all it asks is shown: it can only be denied" })]) } },
   { key: "DEVOPS-472", name: "devops-472-dead-letter-8a9b", state: "needsPermission", minutesAgo: 7, over: { ...onCodex, ...asking(24, [ask("perm-34", "permissions", "permissions", '{"network":{"enabled":true}}', { permissions: { network: { enabled: true } }, reason: "Fetch the dead-letter queue" })]) } },
-  { key: "DEVOPS-473", name: "devops-473-duplicate-events-0c1d", state: "failed", minutesAgo: 8, over: { ...onCodex, ...harnessOf(25), error: "This Codex version is not supported: its initialize answer names no version (Codex 0.180.0 is installed). Take over in Terminal to go on with it there.", failure: { type: "versionNotSupported", version: "0.180.0" } } },
-  { key: "WEB-101", name: "web-101-lazy-swatches-4c5d", state: "failed", minutesAgo: 9, over: { ...onCodex, error: "This Codex version is not supported: it has no turn/start (Codex 0.180.0 is installed). Take over in Terminal to go on with it there.", failure: { type: "versionNotSupported", version: "0.180.0" } } },
+  { key: "DEVOPS-473", name: "devops-473-duplicate-events-0c1d", state: "failed", minutesAgo: 8, over: { ...onCodex, ...harnessOf(25), error: "This Codex version is not supported: its initialize answer names no version (Gossamr last saw Codex 0.180.0 installed). Take over in Terminal to go on with it there.", failure: { type: "versionNotSupported", version: "0.180.0" } } },
+  { key: "WEB-101", name: "web-101-lazy-swatches-4c5d", state: "failed", minutesAgo: 9, over: { ...onCodex, error: "This Codex version is not supported: it has no turn/start (Gossamr last saw Codex 0.180.0 installed). Take over in Terminal to go on with it there.", failure: { type: "versionNotSupported", version: "0.180.0" } } },
 ];
 
 /** Two failed launches that come from Gossamr's work folder: a run set up in the person's own clone, and a folder in the way of Gossamr's. */
@@ -1316,8 +1319,8 @@ export class MockRuns {
   attach(id: string, takeOver = false) {
     const run = this.get(id);
     if (run?.harnessSession) return this.handOver(run, takeOver);
-    // A Codex the harness couldn't drive, before its session opened: Codex opens in the clone.
-    if (takeOver && run?.state === "failed" && run.failure?.type === "versionNotSupported") return void this.attachCommands.push("codex");
+    // A Codex the harness couldn't drive, before its session opened: nothing of its own to open, as `NEVER_STARTED`.
+    if (takeOver && run?.failure?.type === "versionNotSupported") throw new Error(NEVER_STARTED);
     if (takeOver) throw new Error("Only a run on the harness can be taken over in Terminal.");
     if (!run?.shortId) throw new Error("that run has no session to attach to yet");
     if (run.runsOn && !this.providers.has(run.runsOn.instanceId)) throw new Error("That Claude was removed. Pick another.");

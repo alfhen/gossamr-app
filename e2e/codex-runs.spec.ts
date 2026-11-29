@@ -42,7 +42,8 @@ test("a Codex request for more permissions says it is for this turn", async ({ p
 test("a run whose Codex version isn't supported names it, and Take over hands it to Terminal, which Resume here asks about first", async ({ page }) => {
   await openRunOf(page, "DEVOPS-473");
   const sheet = runSheet(page);
-  await expect(sheet).toContainText("Codex 0.180.0 isn't supported");
+  await expect(sheet).toContainText("This Codex version isn't supported, so the agent stopped.");
+  await expect(sheet).toContainText("Gossamr last saw Codex 0.180.0 installed.");
   await sheet.getByRole("button", { name: "Take over in Terminal" }).first().click();
   const box = sheet.getByRole("group", { name: "Handed over to Terminal" });
   await expect(box.locator("code")).toContainText("'resume'");

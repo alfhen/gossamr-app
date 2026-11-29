@@ -102,14 +102,16 @@ function endedHelp(run: Run): FailureHelp | null {
         primary: START_AGAIN,
       };
     case "versionNotSupported": {
-      const installed = run.failure.version ? `Codex ${run.failure.version}` : "This Codex version";
-      // A run whose session started goes on in its own worktree; one that never started opens Codex in the clone.
-      const where = run.harnessSession ? "resumes the agent's session in its worktree" : "opens Codex in the run's clone, for you to give it the brief";
+      const seen = run.failure.version ? ` Gossamr last saw Codex ${run.failure.version} installed.` : "";
+      const why = `Gossamr's harness can't drive this Codex: it failed the harness's protocol check.${seen}`;
+      // Only a session that started has something of its own to open: its thread, in its worktree.
+      if (!run.harnessSession)
+        return { ...ended, kind: "versionNotSupported", summary: "This Codex version isn't supported, so the agent didn't start.", detail: `${why} Update Codex to a version Gossamr supports, then ask Pip to start it again.`, primary: START_AGAIN };
       return {
         ...ended,
         kind: "versionNotSupported",
-        summary: `${installed} isn't supported, so the agent stopped.`,
-        detail: `Gossamr's harness can't drive ${installed}: it failed the harness's protocol check. Take over in Terminal ${where}, and go on with it there. Updating or downgrading Codex to a tested version lets Pip start agents on it again.`,
+        summary: "This Codex version isn't supported, so the agent stopped.",
+        detail: `${why} Take over in Terminal resumes the agent's session in its worktree, to go on with it there. Updating Codex to a version Gossamr supports lets Pip start agents on it again.`,
         primary: { label: "Take over in Terminal", act: "terminal" },
       };
     }
