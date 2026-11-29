@@ -1336,6 +1336,9 @@ export class MockRuns {
   attach(id: string, takeOver = false) {
     const run = this.get(id);
     if (run?.harnessSession) return this.handOver(run, takeOver);
+    // As the app: a Gemini run has no Terminal of any kind.
+    const kind = providerKind(this.providers.driverOf(run?.runsOn?.instanceId ?? "claude") ?? "claude");
+    if (kind && !kind.resumesInTerminal) throw new Error(`${kind.binary} has no command to resume a session in Terminal, so this run stays in Gossamr.`);
     // A Codex the harness couldn't drive, before its session opened: nothing of its own to open, as `NEVER_STARTED`.
     if (takeOver && run?.failure?.type === "versionNotSupported") throw new Error(NEVER_STARTED);
     if (takeOver) throw new Error("Only a run on the harness can be taken over in Terminal.");

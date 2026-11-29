@@ -36,6 +36,19 @@ describe("Gemini runs", () => {
     expect(b.runs.attachCommands).toEqual([]);
   });
 
+  it("started by Pip, record no Terminal command, as the app opens none", async () => {
+    const b = new MockBackend({ runs: { seed: "empty" } });
+    await b.providerAdd("gemini", "Gemini");
+    const agents = { instanceId: "gemini", model: "default" };
+    await b.modelSetDefaults({ ...(await b.modelDefaults()), agents });
+    const run = b.runs.pipStart({ workstream: null, role: "investigator", brief: "Look into it.", repo: null, item: { connectionId: "mock", externalId: "CA-401", key: "CA-401" } }, "gemini-start");
+    expect(run.runsOn?.instanceId).toBe("gemini");
+    for (let i = 0; i < 10 && !b.runs.get(run.id)?.shortId; i++) b.runs.advance(run.id);
+    expect(b.runs.get(run.id)?.shortId).toBeTruthy();
+    await expect(b.runsAttach(run.id)).rejects.toThrow("agy has no command to resume a session in Terminal");
+    expect(b.runs.attachCommands).toEqual([]);
+  });
+
   it("signed out, tell you to run agy in Terminal, and Terminal opens it though agy never said it was signed out", async () => {
     const b = backend();
     const rows = await b.connectionsList();
