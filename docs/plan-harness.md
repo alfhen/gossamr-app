@@ -198,6 +198,14 @@ H0 showed the person's own setup only partly for Codex and Gemini, because the p
 - **Regression test:** a message to a handed-over run is refused; "Resume here" reopens the session by id.
 - **Acceptance:** `cargo test -p gossamr hand_over` passes, and `pnpm e2e e2e/take-over.spec.ts` passes: the run reads "handed over", a message to it is refused, and "Resume here" reopens it.
 
+### T1. GitHub Projects as a tracker
+
+- **Serves:** the goal "work with the tools you already use" (`docs/goals.md`). A repo planned in a GitHub Project, Gossamr's own among them, has no Jira project to give its work items.
+- **Touches:** `tracker/` (a `github_project` tracker beside `jira`, and `ConnectionKind`), `tracker/mod.rs`, `connections.rs`, Settings (add a project to a GitHub connection), the board, Inbox and peek where they assume Jira, the mock and e2e.
+- **Does:** a GitHub Project (Projects v2, owned by a user or an organisation) becomes a tracker connection on the same `gh` login as the code host, with the token from `gh auth token -u` as for Gossamr's other GitHub writes. Reading needs the `read:project` scope and writing needs `project`. A missing scope disables that connection alone and says "Run `gh auth refresh -s project` in Terminal"; Gossamr never runs it. Items are the project's issues, pull requests and draft issues. Their status is the project's Status field, or another single-select field the person picks, and its options are the board's columns. Moves go from any option to any other (`TransitionModel::Any`). Other fields, such as an iteration or a priority, show on the item. Writes go through drafts you approve, as for Jira: a status move, a comment on an item's issue or pull request, a new draft issue or issue in the project, and turning a draft issue into an issue. A workstream can start from a project item. The sync uses the GraphQL API with paging and the cache's `updated_since`, and stays inside its rate limit.
+- **Regression test:** on a fake GraphQL server with recorded Projects v2 answers: items of each content kind sync into the cache; an approved status move sends exactly one `updateProjectV2ItemFieldValue` with the right project, item, field and option ids; nothing is written without an approved draft; a token without the scope gives the message above and disables only that connection; an item taken out of the project leaves the cache; a project with no Status field asks the person to pick a field.
+- **Acceptance (real, `cargo test -p gossamr -- --ignored github_project_real`):** on a scratch Project the owner makes for it (asked first), holding one draft issue: Gossamr reads it, an approved status move moves it, and an approved comment on a scratch issue posts once. Nothing is written to any other project or repo.
+
 ### H15. Live output
 
 - **Touches:** `crates/harness` (the text-delta event, starting from the branch `claude/harness-live-text`), `wire.rs`, `src/backend/events.ts`, the run sheet and agents view.
@@ -275,6 +283,7 @@ H0 showed the person's own setup only partly for Codex and Gemini, because the p
 | 2 | H4a, H4b, H5a, H5b | One after the other |
 | 3 | H6, H7a, H7b, H8 | One after the other; H9 beside them |
 | 4 | H10, H11, H12, H13, H14 | One after the other |
+| 4b | T1 | After H13, since both change connections and Settings. Dogfooding takes its work items from a GitHub Project once T1 lands |
 | 5 | H15, H16 | Parallel: page, Pip |
 | 6 | H17 | H19 beside it |
 | 7 | H18 | |
