@@ -21,6 +21,8 @@
 //! a prompt only once such a turn has ended, so the session never has two turns open. agy, if still in its message,
 //! finishes it and then answers (H0, `r8-prompt-during-unprompted`): what it says after the prompt goes in the prompted
 //! turn, which ends with that prompt's `end_turn`.
+//!
+//! agy's message chunks stream as `text_delta` pieces of the block the driver stores, in agy's own turns too.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::process::ExitStatusExt;
@@ -640,7 +642,19 @@ impl Acp {
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
                 self.unprompted_turn();
-                self.text.push_str(update["content"]["text"].as_str().unwrap_or_default());
+                let piece = update["content"]["text"].as_str().unwrap_or_default();
+                let shown = !self.text.trim().is_empty();
+                self.text.push_str(piece);
+                // A block of white space alone is never stored, so none of it goes out live until the block holds more:
+                // the pieces joined are always the block `flush` stores.
+                let live = match shown {
+                    true => piece.to_owned(),
+                    false if !self.text.trim().is_empty() => self.text.clone(),
+                    false => String::new(),
+                };
+                if !live.is_empty() {
+                    self.emit(Body::TextDelta { text: live });
+                }
             }
             Some("tool_call") => {
                 self.flush();
