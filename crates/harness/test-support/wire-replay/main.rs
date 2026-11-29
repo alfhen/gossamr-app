@@ -40,8 +40,8 @@
 //! `spawn_child` with `detail.ms` starts a `sleep` of that long as the replay's own child, in a group of its own, and
 //! writes its pid to `child.pid`, as agy's command would be its child; with `detail.detached` a shell sends it to the
 //! background and exits, so it leaves the replay's tree; with `detail.detached` `grandchild` the job that left starts
-//! the sleep only after that, in a session of its own (`wire-replay setsid-sleep <seconds> <pid file>`), and exits a
-//! second later, so only the job led to it.
+//! the sleep only after that, in a session of its own (`wire-replay setsid-sleep <seconds> <pid file>`), and exits two
+//! seconds later, so only the job led to it.
 //!
 //! When a line may come: a prompt follows the `result` before it, and an interrupt the last agent line before it that is
 //! not a `stream_event`. Before the replay writes such a line it waits until stdin has been quiet for
@@ -722,9 +722,11 @@ impl Replay {
         let (seconds, pid_file) = (format!("{}", ms as f64 / 1000.0), self.out.join("child.pid"));
         // In a group of its own, so only the driver's noted tree leads to it, not the agent's group. A detached one is
         // sent to the background by a shell that exits 300 ms later, so it leaves the replay's tree as a job does.
-        // A `grandchild` job leaves the tree first, then starts the sleep 500 ms later and waits a second more.
+        // A `grandchild` job leaves the tree when its shell exits a second later, starts the sleep 200 ms after that
+        // and waits two seconds more: long enough, under load too, for a driver that notes its tree every 50 ms to
+        // have noted the job while the shell led to it, and the sleep while the job did.
         let script = match detached {
-            Some("grandchild") => Some(r#"( /bin/sleep 0.5; "$3" setsid-sleep "$1" "$2" & /bin/sleep 1 ) & /bin/sleep 0.3"#),
+            Some("grandchild") => Some(r#"( /bin/sleep 1.2; "$3" setsid-sleep "$1" "$2" & /bin/sleep 2 ) & /bin/sleep 1"#),
             Some(_) => Some(r#"/bin/sleep "$1" & echo $! > "$2.part" && mv "$2.part" "$2"; /bin/sleep 0.3"#),
             None => None,
         };

@@ -21,6 +21,8 @@
 //! a prompt only once such a turn has ended, so the session never has two turns open. agy, if still in its message,
 //! finishes it and then answers (H0, `r8-prompt-during-unprompted`): what it says after the prompt goes in the prompted
 //! turn, which ends with that prompt's `end_turn`.
+//!
+//! agy's message chunks stream as `text_delta` pieces of the block the driver stores, in agy's own turns too.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::process::ExitStatusExt;
@@ -585,6 +587,8 @@ impl Acp {
 
     fn answer(&mut self, id: &str, decision: Decision) {
         let Some((options, call)) = self.permissions.remove(id) else { return };
+        // agy waited on the person, not the other way round: its quiet period starts again from the answer.
+        self.heard = Instant::now();
         // agy's cut of an MCP call runs once it may run, not while it waited for the person.
         if let Some(began) = self.turn.as_mut().and_then(|turn| turn.open_calls.get_mut(&call)).filter(|_| decision == Decision::Allow) {
             *began = Instant::now();
@@ -640,7 +644,19 @@ impl Acp {
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
                 self.unprompted_turn();
-                self.text.push_str(update["content"]["text"].as_str().unwrap_or_default());
+                let piece = update["content"]["text"].as_str().unwrap_or_default();
+                let shown = !self.text.trim().is_empty();
+                self.text.push_str(piece);
+                // A block of white space alone is never stored, so none of it goes out live until the block holds more:
+                // the pieces joined are always the block `flush` stores.
+                let live = match shown {
+                    true => piece.to_owned(),
+                    false if !self.text.trim().is_empty() => self.text.clone(),
+                    false => String::new(),
+                };
+                if !live.is_empty() {
+                    self.emit(Body::TextDelta { text: live });
+                }
             }
             Some("tool_call") => {
                 self.flush();
@@ -853,6 +869,19 @@ mod tests {
         acp.updated(&call("c2"));
         acp.calls_ended();
         assert_eq!(acp.executing, HashSet::from(["c2".to_owned()]), "the ended turn's call went, the released prompt's stayed");
+    }
+
+    #[test]
+    fn an_answer_given_after_the_quiet_period_does_not_end_agys_own_turn_before_agy_goes_on() {
+        let (mut acp, _said) = broken_with_a_turn_of_agys();
+        (acp.broken, acp.timing.quiet) = (false, Duration::from_secs(5));
+        let call = json!({"toolCallId": "c1", "name": "run_command", "kind": "execute", "status": "pending"});
+        acp.asks("session/request_permission", json!(7), &json!({"toolCall": call, "options": []}));
+        // The person answers long after agy last said anything.
+        acp.heard = Instant::now() - Duration::from_secs(60);
+        acp.answer("7", Decision::Allow);
+        acp.tick(false);
+        assert!(acp.turn.is_some(), "agy's own turn waits for what agy does with the answer");
     }
 
     #[test]
