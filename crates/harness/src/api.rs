@@ -158,7 +158,8 @@ pub enum Op {
     /// Opens a locked session for this connection alone, as Pip's turns are: the provider's locked profile, in `cwd`,
     /// with the client's `tools` and none of the harness's own (no `result`, no `ask`), ended when this connection
     /// ends and never resumed. Only this connection may send it a prompt, cancel it, answer it, post a tool result,
-    /// watch it or hand it over; another connection is refused. Answers `{"session": id, "endpoint": name}`, where `name` is the per-session name its
+    /// watch it, hand it over or close it, while it runs and after; another connection is refused. So it is for a
+    /// session `open` makes locked and ending with its client. Answers `{"session": id, "endpoint": name}`, where `name` is the per-session name its
     /// tools are served under, so the client can check the `tools` event against its own. `system` is added to the
     /// agent's system prompt, `images` go with the first prompt, and `continues` names a provider session of an
     /// earlier locked session to go on from. Refused, as `open` is, and also: a provider with no locked profile, an

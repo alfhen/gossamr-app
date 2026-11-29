@@ -1581,12 +1581,22 @@ async fn open_locked_takes_calls_only_from_the_connection_that_opened_it() {
         Op::Cancel { session: session.clone() },
         Op::Watch { session: session.clone(), after: 0 },
         Op::HandOver { session: session.clone() },
+        Op::Close { session: session.clone() },
     ];
     for op in refusals {
         let refused = other.call(op.clone()).await.expect_err("another connection is refused");
         assert!(refused.to_string().contains("only from the connection that opened it"), "{op:?}: {refused}");
     }
     owner.call(Op::ToolResult { session: session.clone(), call, output: json!({"title": "T"}), error: false }).await.unwrap();
+    // While it stops and once it has gone, the rule still holds: it is read from the session's row.
+    owner.call(Op::Close { session: session.clone() }).await.unwrap();
+    for op in [Op::Watch { session: session.clone(), after: 0 }, Op::Close { session: session.clone() }] {
+        let refused = other.call(op.clone()).await.expect_err("another connection is refused while it stops");
+        assert!(refused.to_string().contains("only from the connection that opened it"), "{op:?}: {refused}");
+    }
+    drop(owner);
+    let refused = other.call(Op::Watch { session: session.clone(), after: 0 }).await.expect_err("and after its connection has gone");
+    assert!(refused.to_string().contains("only from the connection that opened it"), "{refused}");
     let mut normal = connect(&served).await;
     let open = open(&mut normal).await;
     other.call(Op::Watch { session: open, after: 0 }).await.expect("a session opened the usual way is any client's");

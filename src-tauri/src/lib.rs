@@ -945,8 +945,10 @@ fn spawn_sync_loop(app: AppHandle, core: CoreState) {
                         core.set_error(&connection_id, None);
                         if synced.changed {
                             cache_changed(&app, &synced.connection_id);
-                            if let Some(supervisor) = app.try_state::<SupervisorState>() {
-                                supervisor.items_synced(&synced.connection_id).await;
+                            // On its own task, so a wake that holds the waker never holds up the next sync.
+                            if let Some(supervisor) = app.try_state::<SupervisorState>().map(|state| state.inner().clone()) {
+                                let connection_id = synced.connection_id.clone();
+                                tauri::async_runtime::spawn(async move { supervisor.items_synced(&connection_id).await });
                             }
                         }
                         if synced.proposals_changed {

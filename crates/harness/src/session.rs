@@ -83,8 +83,6 @@ pub struct Harness {
 struct Inner {
     /// None once the harness has shut down, which frees the data folder.
     store: Mutex<Option<Store>>,
-    /// Sessions that take calls only from the connection that opened them (`open_locked`), while it lasts.
-    held: Mutex<HashSet<String>>,
     /// Why the agents a harness before this one left running are not known to be stopped: until they are, no session
     /// is resumed, as one of them may still run.
     leftovers: Mutex<Option<Leftovers>>,
@@ -286,7 +284,6 @@ impl Harness {
         Harness {
             inner: Arc::new(Inner {
                 store: Mutex::new(Some(store)),
-                held: Mutex::new(HashSet::new()),
                 leftovers: Mutex::new(leftovers),
                 drivers: drivers.into_iter().collect(),
                 turns: Arc::new(Turns { limit: settings.turn_limit, state: Mutex::new(TurnsState::default()) }),
@@ -625,18 +622,11 @@ impl Harness {
     }
 
     /// As `close`, for a session that ends with its client, which has left.
-    /// Marks session `id` as taking calls only from the connection that opened it, until `let_go`.
-    pub fn hold_for_its_client(&self, id: &str) {
-        self.inner.held.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned());
-    }
-
-    /// Whether session `id` takes calls only from the connection that opened it.
-    pub fn held_for_its_client(&self, id: &str) -> bool {
-        self.inner.held.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
-    }
-
-    pub fn let_go(&self, id: &str) {
-        self.inner.held.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+    /// Whether session `id` takes calls only from the connection that opened it: a locked session that ends with its
+    /// client, as Pip's turns are. Read from its row, so it holds from the moment the session is made, while it stops,
+    /// after it closed and after a restart.
+    pub fn bound_to_its_client(&self, id: &str) -> bool {
+        self.inner.with_store(|store| store.session(id)).is_ok_and(|row| row.locked && row.ends_with_client)
     }
 
     pub fn client_left(&self, id: &str) -> Result<()> {

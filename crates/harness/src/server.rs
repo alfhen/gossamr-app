@@ -2,7 +2,7 @@
 //! proves a client token first (see `auth`), then sends calls and gets the events of the sessions it opened or
 //! watches.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -309,7 +309,7 @@ async fn connection(harness: Harness, stream: UnixStream, limits: Limits, provin
             eprintln!("harness: {why}");
         }
     });
-    let mut client = Client { harness: harness.clone(), key, out, watches: JoinSet::new(), watching: HashMap::new(), ends_with_it: vec![], holds: HashSet::new(), asks, answering: None, capturing: Some(capturing) };
+    let mut client = Client { harness: harness.clone(), key, out, watches: JoinSet::new(), watching: HashMap::new(), ends_with_it: vec![], asks, answering: None, capturing: Some(capturing) };
     loop {
         // A revoke is heard before anything else, and during every write: nothing reaches this client after its
         // token's revoke has answered, even one that stopped reading.
@@ -397,8 +397,6 @@ struct Client {
     watching: HashMap<String, AbortHandle>,
     /// Sessions this client opened as ending with it: closed when it is dropped, however the connection ends.
     ends_with_it: Vec<String>,
-    /// Sessions this client opened with `open_locked`: no other connection may act on them.
-    holds: HashSet<String>,
     asks: Asks,
     /// Held while the answer to this client's `shutdown` is on its way.
     answering: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
@@ -410,9 +408,6 @@ impl Drop for Client {
     fn drop(&mut self) {
         for id in &self.ends_with_it {
             let _ = self.harness.client_left(id);
-        }
-        for id in &self.holds {
-            self.harness.let_go(id);
         }
     }
 }
@@ -441,13 +436,19 @@ impl Client {
 
     async fn dispatch(&mut self, op: Op) -> Result<Value> {
         let harness = self.harness.clone();
-        // A session opened for one connection alone, as Pip's turns are, takes its prompts, answers and watches from
-        // that connection and no other: another client of the harness could otherwise answer its tool calls.
+        // A locked session that ends with its client, as Pip's turns are, takes its prompts, answers, watches and stop
+        // from that client and no other: another client of the harness could otherwise answer its tool calls.
         let acts_on = match &op {
-            Op::Send { session, .. } | Op::Cancel { session } | Op::Answer { session, .. } | Op::ToolResult { session, .. } | Op::Watch { session, .. } | Op::HandOver { session } => Some(session),
+            Op::Send { session, .. }
+            | Op::Cancel { session }
+            | Op::Answer { session, .. }
+            | Op::ToolResult { session, .. }
+            | Op::Watch { session, .. }
+            | Op::HandOver { session }
+            | Op::Close { session } => Some(session),
             _ => None,
         };
-        if let Some(session) = acts_on.filter(|session| harness.held_for_its_client(session) && !self.holds.contains(*session)) {
+        if let Some(session) = acts_on.filter(|session| !self.ends_with_it.contains(*session) && harness.bound_to_its_client(session)) {
             return Err(Error::Refused(format!("session {session} takes calls only from the connection that opened it")));
         }
         let done = |result: Result<()>| result.map(|()| Value::Null);
@@ -502,8 +503,6 @@ impl Client {
                     return Err(Error::Refused("this connection's token was revoked".into()));
                 }
                 let (id, _, events) = harness.open_watched(spec)?;
-                harness.hold_for_its_client(&id);
-                self.holds.insert(id.clone());
                 self.ends_with_it.push(id.clone());
                 self.watch(id.clone(), (vec![], false, 0), Some(events), 0);
                 Ok(json!({ "session": id, "endpoint": harness.endpoint_of(&id)? }))
