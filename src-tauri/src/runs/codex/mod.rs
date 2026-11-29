@@ -94,6 +94,13 @@ pub(super) fn read_file(path: &Path, max: u64, keep_end: bool) -> Option<String>
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// The process the newest turn of run `run_id` recorded in its folder, as the backend's own stop reads it first. It
+/// needs no login, so the move can stop a run whose instance was removed.
+pub fn newest_recorded(data_dir: &Path, run_id: &str) -> Option<crate::domain::RunProcess> {
+    let folder = run_folder(&runs_root(data_dir), run_id)?;
+    observe::recorded_process(&folder, observe::newest_turn(&folder)?)
+}
+
 /// The runs that have a folder under `root`.
 pub fn run_folders(root: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };

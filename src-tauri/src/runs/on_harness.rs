@@ -487,11 +487,13 @@ impl RunService {
                     None
                 }
             };
-            let of = tc.as_ref().map_or(if run.process.is_some() { Driver::Codex } else { Driver::Claude }, |tc| tc.driver);
+            // As the backend's own stop reads it: the newest turn's record in the run's folder, else the run's row.
+            let recorded = super::codex::newest_recorded(&self.core.data_dir(), &run.id).or_else(|| run.process.clone());
+            let of = tc.as_ref().map_or(if recorded.is_some() { Driver::Codex } else { Driver::Claude }, |tc| tc.driver);
             if of != driver {
                 continue;
             }
-            let stopped = match (&tc, &run.process) {
+            let stopped = match (&tc, &recorded) {
                 (Some(tc), _) => match tc.backend.stop(&session).await {
                     // `claude stop` of a job it no longer has: the agent is gone already.
                     Err(e) if e.to_string().contains("No job matching") => Ok(()),
@@ -804,6 +806,11 @@ impl RunService {
             Err(_) if taken_elsewhere(link, session).await => match link.adopt(session).await {
                 Ok(()) => self.load(&run.id).await,
                 Err(why) => Err(Error::Proposal(format!("The harness has taken the session back, but Gossamr couldn't follow it: {why}"))),
+            },
+            // A Codex that fails the check as Resume here starts it can't go on here: the run fails, as at a message's resume.
+            Err(why) if not_supported_reason(&why).is_some() => match self.failed_check(run, &why).await.expect("checked above") {
+                Ok(said) => Err(Error::Proposal(said)),
+                Err(e) => Err(e),
             },
             Err(why) => {
                 if refused_for_its_agent(&why) {

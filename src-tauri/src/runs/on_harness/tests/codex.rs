@@ -440,6 +440,17 @@ async fn the_move_stops_a_live_codex_run_whose_instance_was_removed_by_its_store
     let codex = rig.set(&old_path(&rig, 1, RunState::Working).await, |r| r.process = Some(process.clone())).await;
     let stale = rig.set(&old_path(&rig, 2, RunState::Working).await, |r| r.process = Some(crate::domain::RunProcess { started: theirs.started - 1, ..theirs.clone() })).await;
     let claude = old_path(&rig, 3, RunState::Working).await;
+    // A later turn recorded its process in the run's folder and not in its row, as the backend's own stop reads it.
+    let (later, later_process) = old_codex();
+    let later_reaped = std::thread::spawn(move || {
+        let mut later = later;
+        later.wait()
+    });
+    let in_folder = old_path(&rig, 4, RunState::Working).await;
+    let folder = crate::runs::codex::runs_root(&rig.fx.core.data_dir()).join(&in_folder.id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("events-2.jsonl"), "").unwrap();
+    std::fs::write(folder.join("process-2.json"), serde_json::json!({ "pid": later_process.pid, "started": later_process.started }).to_string()).unwrap();
     // Claude's pass is done already, so only Codex's runs: one with no process is Claude's, and left alone.
     rig.fx.core.mark_harness_moved("claude").await.unwrap();
     rig.svc.move_to_harness().await;
@@ -448,8 +459,12 @@ async fn the_move_stops_a_live_codex_run_whose_instance_was_removed_by_its_store
         assert!(std::time::Instant::now() < deadline, "the run's codex exec was stopped");
         std::thread::sleep(Duration::from_millis(20));
     }
+    while !later_reaped.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "the later turn's codex exec, from its folder, was stopped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(reused.try_wait().unwrap().is_none(), "a pid that is no longer the run's is never signalled");
-    for run in [&codex, &stale] {
+    for run in [&codex, &stale, &in_folder] {
         assert_eq!((rig.get(run).await.state, rig.get(run).await.failure), (RunState::Failed, Some(RunFailure::Interrupted)));
     }
     assert_eq!(rig.get(&claude).await.state, RunState::Working, "Claude's run is its own pass's");
@@ -538,4 +553,16 @@ async fn an_app_sqlite_with_a_claude_run_of_the_old_path_in_every_state_reads_ea
     assert!(rig.fx.core.harness_moved("claude").await.unwrap());
     let stopped = rig.cli.0.lock().unwrap().stops.len();
     assert_eq!(stopped, 6, "the six that could still be going were stopped through the old path");
+}
+
+#[tokio::test]
+async fn a_codex_that_fails_the_protocol_check_as_resume_here_takes_it_back_fails_the_run_and_says_why() {
+    let (_repo, _served, _git, rig) = unsupported(Fails::AtResume).await;
+    let run = rig.launched(1).await;
+    until_state(&rig, &run, RunState::Done).await;
+    rig.svc.attach(&run.id).await.unwrap();
+    until_detail(&rig, &run, crate::runs::consumer::HANDED_OVER).await;
+    let refused = rig.svc.take_back(&run.id).await.unwrap_err().to_string();
+    assert!(refused.contains("This Codex version is not supported") && refused.contains("Gossamr last saw Codex 0.180.0 installed"), "{refused}");
+    says_not_supported(&rig.get(&run).await, NO_TURN_START);
 }
