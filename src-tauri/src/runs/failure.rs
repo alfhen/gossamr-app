@@ -35,6 +35,19 @@ pub enum Failure {
     Harness(String),
     Unparseable(String),
     Interrupted,
+    /// The installed Codex failed the harness's protocol check; `reason` is the harness's, `version` what `codex
+    /// --version` said last.
+    VersionNotSupported { version: Option<String>, reason: String },
+}
+
+/// The run's reason when its Codex failed the harness's protocol check: the harness's words, the version Gossamr last
+/// saw installed, which an update since may have changed, and the way on.
+pub fn not_supported(version: Option<&str>, reason: &str) -> String {
+    let said = reason.trim().trim_end_matches('.');
+    let mut chars = said.chars();
+    let said: String = chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    let installed = version.map_or_else(String::new, |version| format!(" (Gossamr last saw Codex {version} installed)"));
+    format!("{said}{installed}. Take over in Terminal to go on with it there.")
 }
 
 impl fmt::Display for Failure {
@@ -68,6 +81,7 @@ impl fmt::Display for Failure {
                 "Claude may have started a session, but its answer wasn't recognised. Retry looks for that session before starting another. It printed: {stdout}"
             ),
             Failure::Interrupted => write!(f, "Launch was interrupted"),
+            Failure::VersionNotSupported { version, reason } => write!(f, "{}", not_supported(version.as_deref(), reason)),
         }
     }
 }
@@ -95,6 +109,7 @@ impl From<&Failure> for RunFailure {
             Failure::CapReached(_) => RunFailure::CapReached,
             Failure::ModeRefused { mode, .. } => RunFailure::ModeRefused { mode: *mode },
             Failure::NeedsTrust { folder, .. } => RunFailure::UntrustedFolder { path: folder.clone() },
+            Failure::VersionNotSupported { version, .. } => RunFailure::VersionNotSupported { version: version.clone() },
             Failure::TooOld | Failure::NoEnvironment(_) | Failure::Invalid(_) | Failure::CommandFailed(_) | Failure::Harness(_) | Failure::Unparseable(_) | Failure::Interrupted => RunFailure::Other,
         }
     }

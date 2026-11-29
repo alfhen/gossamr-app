@@ -547,7 +547,11 @@ CREATE TABLE run_sessions (
 /// A row means it is done.
 const HARNESS_MOVE: &str = "CREATE TABLE harness_move (done_at TEXT NOT NULL);";
 
-const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE];
+/// Which provider's old-path agents each move stopped: the move of Claude's runs came first, so a row from before is
+/// Claude's.
+const HARNESS_MOVE_PROVIDER: &str = "ALTER TABLE harness_move ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude';";
+
+const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER];
 
 const APP_TABLES: &[&str] = &["proposals", "runs", "run_events", "run_messages", "run_reports", "run_report_tokens", "pip_turns", "workstreams", "workstream_events"];
 
@@ -722,6 +726,22 @@ mod tests {
             assert_eq!(columns(&app, table), expected, "{table}");
         }
         assert_eq!(app.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), APP_STEPS.len() as i64);
+    }
+
+    #[test]
+    fn the_move_a_release_before_the_provider_column_made_is_claudes_and_leaves_codexs_to_make() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.sqlite");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            // The steps H10 shipped, named and in their order, not read from `APP_STEPS`.
+            apply(&mut conn, &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE]).unwrap();
+            conn.execute("INSERT INTO harness_move (done_at) VALUES ('t')", []).unwrap();
+        }
+        let db = crate::db::Db::open_app(&path).unwrap();
+        assert_eq!((db.harness_moved("claude").unwrap(), db.harness_moved("codex").unwrap()), (true, false));
+        db.mark_harness_moved("codex").unwrap();
+        assert!(db.harness_moved("codex").unwrap());
     }
 
     #[test]

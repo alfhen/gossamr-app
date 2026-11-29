@@ -543,7 +543,9 @@ export const useRuns = create<RunsState>((set, get) => ({
       const run = get().runs.find((r) => r.id === id);
       const failure = run?.failure;
       const instanceId = run?.runsOn?.instanceId ?? DEFAULT_INSTANCE;
-      if (failure?.type === "modeRefused") await backend.runsAcceptMode(id, failure.mode);
+      // Take over may mark the run handed over with no event of its own: the store reads it again either way.
+      if (failure?.type === "versionNotSupported") await backend.runsTakeOver(id).finally(() => void get().reload());
+      else if (failure?.type === "modeRefused") await backend.runsAcceptMode(id, failure.mode);
       else if (failure?.type === "notSignedIn")
         // Claude signs in with /login in the run's own folder; another CLI signs in with its own command.
         await (instanceOf(useWorkspace.getState().connections, instanceId).driver === "claude" ? backend.runsSignIn(id) : backend.connectionOpenTerminal(instanceId));

@@ -152,6 +152,7 @@ function StatusField({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
       <p data-probe={s.state} role={loud ? "status" : undefined} className={`m-0 ${loud ? "text-ws-blocked" : "text-ws-ink"}`}>
         {s.detail ?? s.message}
       </p>
+      {s.warning && <p className="m-0 text-sm text-ws-warn">{s.warning}</p>}
       {s.fix && (
         <div className="flex flex-wrap items-center gap-2">
           <code className="selectable rounded bg-ws-sel px-1.5 py-0.5 font-mono text-xs">{s.fix}</code>

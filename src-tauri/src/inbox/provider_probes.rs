@@ -69,6 +69,11 @@ impl Core {
         self.probe_provider(instance, state, setup.shell, Probe::Refresh).await;
     }
 
+    /// What `--version` last said for `instance_id`.
+    pub(crate) fn provider_version(&self, instance_id: &str) -> Option<String> {
+        self.provider_snapshot(instance_id).and_then(|snapshot| snapshot.version)
+    }
+
     /// The last answer for `instance_id`.
     pub(super) fn provider_snapshot(&self, instance_id: &str) -> Option<Snapshot> {
         self.provider_probes.answers.lock().expect("provider probe lock poisoned").get(instance_id).map(|a| a.snapshot.clone())
@@ -147,7 +152,9 @@ impl Core {
         let path = typed.map(|t| provider_folder::expand(t, self.home.as_deref().unwrap_or(Path::new(""))));
         let folder = typed.zip(path.as_deref()).map(|(typed, path)| Folder { typed, path });
         let ignored = shell.map(|shell| login.ignored(shell)).unwrap_or_default();
-        Snapshot { ignored, ..provider_probe::probe(instance.driver.into(), binary.as_deref(), folder, &env, Timeouts::default()).await.into() }
+        let seen: Snapshot = provider_probe::probe(instance.driver.into(), binary.as_deref(), folder, &env, Timeouts::default()).await.into();
+        let warning = untested(instance.driver, seen.version.as_deref());
+        Snapshot { ignored, warning, ..seen }
     }
 
     #[cfg(test)]
@@ -164,8 +171,24 @@ impl Core {
     }
 }
 
+/// What Settings says of a Codex the harness's driver was not tested on: it still runs, as long as it passes the
+/// protocol check each session makes at its start.
+pub(crate) fn untested(driver: crate::connections::Driver, version: Option<&str>) -> Option<String> {
+    let version = version.filter(|_| driver == crate::connections::Driver::Codex)?;
+    (!harness::codex::driver::TESTED.contains(&version)).then(|| format!("Codex {version} has not been tested with Gossamr. Agents still run on it while it passes the harness's protocol check."))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_warn_of_a_codex_version_the_harness_was_not_tested_on_and_of_nothing_else() {
+        use crate::connections::Driver;
+        let tested = harness::codex::driver::TESTED[0];
+        assert_eq!(super::untested(Driver::Codex, Some(tested)), None);
+        assert_eq!(super::untested(Driver::Codex, Some("0.180.0")).as_deref(), Some("Codex 0.180.0 has not been tested with Gossamr. Agents still run on it while it passes the harness's protocol check."));
+        assert_eq!((super::untested(Driver::Codex, None), super::untested(Driver::Claude, Some("0.180.0"))), (None, None));
+    }
+
     use super::*;
     use crate::config::AppConfig;
     use crate::connections::{self, Driver, ProviderConfig};

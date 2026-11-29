@@ -53,6 +53,9 @@ pub struct Snapshot {
     /// Names of login variables the shell sets that this instance's folder overrides. Never their values.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// A word of warning beside the state, as for a provider version Gossamr was not tested on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub checked_at: String,
 }
 
@@ -72,7 +75,7 @@ impl From<harness::provider_probe::Snapshot> for Snapshot {
 
 impl Snapshot {
     pub(crate) fn new(state: State, message: impl Into<String>) -> Self {
-        Self { installed: true, version: None, state, account: None, active_login: None, message: message.into(), detail: None, fix: None, ignored: Vec::new(), checked_at: crate::inbox::now_iso() }
+        Self { installed: true, version: None, state, account: None, active_login: None, message: message.into(), detail: None, fix: None, ignored: Vec::new(), warning: None, checked_at: crate::inbox::now_iso() }
     }
 
     pub(crate) fn fix(mut self, command: impl Into<String>) -> Self {

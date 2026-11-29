@@ -31,13 +31,13 @@ pub(super) fn rebind(conn: &rusqlite::Connection) -> Result<()> {
 }
 
 impl Db {
-    /// Whether the one-time stop of the old path's agents is done.
-    pub fn harness_moved(&self) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT count(*) FROM harness_move", [], |r| r.get::<_, i64>(0))? > 0)
+    /// Whether the one-time stop of the old path's agents of `provider` (`claude`, `codex`) is done.
+    pub fn harness_moved(&self, provider: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT count(*) FROM harness_move WHERE provider = ?1", [provider], |r| r.get::<_, i64>(0))? > 0)
     }
 
-    pub fn mark_harness_moved(&self) -> Result<()> {
-        self.conn.execute("INSERT INTO harness_move (done_at) VALUES (?1)", [chrono::Utc::now().to_rfc3339()])?;
+    pub fn mark_harness_moved(&self, provider: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO harness_move (done_at, provider) VALUES (?1, ?2)", [chrono::Utc::now().to_rfc3339(), provider.to_owned()])?;
         Ok(())
     }
 

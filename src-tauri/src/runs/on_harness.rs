@@ -14,12 +14,62 @@ use super::message::Delivery;
 use super::service::RunService;
 use crate::domain::{render_prompt_from, Run, RunEvent, RunState, Start};
 use crate::error::{Error, Result};
+use crate::connections::Driver;
 use crate::model_choice::AgentPermissions;
 
 /// The link to the harness, and the provider runs open on: `claude`, or the mock a debug build was started with.
 pub struct OnHarness {
     pub link: Arc<Link>,
     pub provider: String,
+}
+
+/// The harness driver a run on a `driver` instance opens on, where runs open on `provider`: the driver's own, or the
+/// mock, which stands in for each.
+pub fn provider_for(provider: &str, driver: Driver) -> String {
+    if provider == MOCK {
+        MOCK.into()
+    } else {
+        harness::provider::Provider::from(driver).name().into()
+    }
+}
+
+/// Whether runs on a `driver` instance open harness sessions.
+pub fn runs_on_harness(driver: Driver) -> bool {
+    matches!(driver, Driver::Claude | Driver::Codex)
+}
+
+/// The provider's own words to resume `id` in Terminal.
+fn resume_words(driver: Driver, id: &str) -> Vec<String> {
+    match driver {
+        Driver::Claude => vec!["--resume".to_owned(), id.to_owned()],
+        Driver::Codex => vec!["resume".to_owned(), id.to_owned()],
+    }
+}
+
+/// How long an old-path agent with no backend to stop it has after SIGINT before its group gets SIGKILL, as the old
+/// Codex path gave it.
+const OLD_AGENT_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Stops an old-path agent by the pid and start time its run stored: SIGINT to its group, then SIGKILL once it went or
+/// `within` passed. A pid that is no longer the run's process is sent nothing.
+async fn stop_recorded(process: &crate::domain::RunProcess, within: std::time::Duration) -> std::io::Result<()> {
+    use harness::process::{alive, kill_led_group, signal_group};
+    match signal_group(process, libc::SIGINT) {
+        Ok(false) => return Ok(()),
+        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => return Err(e),
+        _ => {}
+    }
+    let deadline = std::time::Instant::now() + within;
+    while alive(process) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    kill_led_group(process);
+    Ok(())
+}
+
+/// The harness's reason when the provider failed its protocol check, from the refusal of an open or a resume.
+pub(super) fn not_supported_reason(why: &str) -> Option<&str> {
+    why.split_once("(VersionNotSupported): ").map(|(_, reason)| reason)
 }
 
 /// Connects through the app's harness manager, which keeps the client token.
@@ -123,7 +173,7 @@ fn holder_of(run: &Run, resumed_by: &str) -> Option<u32> {
 }
 
 fn already_in_terminal(pid: u32) -> String {
-    format!("Claude already runs it in Terminal (pid {pid}). Use that window, or quit it there first.")
+    format!("Its agent already runs in Terminal (pid {pid}). Use that window, or quit it there first.")
 }
 
 /// Whether pid `pid` runs and is yours to signal: another user's process answers that it may not be.
@@ -179,7 +229,8 @@ pub const CARRY_ON: &str = "The harness restarted while you were working, so you
 
 const NO_BRIEF: &str = "Gossamr stopped before it sent the agent its brief, so the session was closed. Ask Pip to start it again.";
 
-/// What Claude runs open on: the harness's `claude` driver, or the mock a debug build was started with.
+/// What runs open on: the harness's own driver for each provider (`claude` stands for that), or the mock a debug build
+/// was started with.
 pub fn provider(mock: bool) -> &'static str {
     if mock {
         MOCK
@@ -252,24 +303,39 @@ impl RunService {
 
     /// Opens `run`'s session and sends it the brief. The run is read again after, since the link stores what the
     /// session's first events said as they come.
-    pub(super) async fn open_on_harness(&self, run: &mut Run, model: Option<String>) -> Result<std::result::Result<(), Failure>> {
+    pub(super) async fn open_on_harness(&self, run: &mut Run, model: Option<String>, driver: Driver) -> Result<std::result::Result<(), Failure>> {
         let Some(on) = &self.harness else { return Ok(Err(Failure::Harness("Gossamr has no harness to run agents on.".into()))) };
-        if on.provider == MOCK {
+        let provider = provider_for(&on.provider, driver);
+        if provider == MOCK {
             let row = RunEvent { run_id: run.id.clone(), seq: 0, at: chrono::Utc::now(), kind: "update".into(), text: ON_THE_MOCK.into(), detail: None };
             self.core.append_run_events(&run.id, &[row]).await?;
         }
         let config = crate::config::AppConfig::load(&self.core.data_dir());
         let login = config.providers.iter().find(|p| p.id == run.instance_id()).and_then(|p| p.config.config_dir.clone());
-        let opened = on.link.open(&run.id, open_op(run, &on.provider, model, login, on.link.permissions())).await;
+        let opened = on.link.open(&run.id, open_op(run, &provider, model, login, on.link.permissions())).await;
         // The link may have bound the session, and applied its first events, before a later step failed.
         *run = self.load(&run.id).await?;
         let session = match opened {
             Ok(session) => session,
-            Err(why) => return Ok(Err(Failure::Harness(no_session(&why, &on.provider)))),
+            Err(why) => return Ok(Err(self.not_opened(run, &why, &provider))),
         };
         if let Err(why) = on.link.call(Op::Send { permissions: None, session: session.clone(), text: first_prompt(run) }).await {
+            let mut applied = on.link.applied();
             let _ = on.link.stop(&session).await;
+            // A session that failed before it took the brief says why in its own events, up to its close: a Codex that
+            // failed the protocol check keeps that as the run's reason.
+            let closed = async {
+                while !matches!(self.core.session_run(&session).await, Ok(Some((_, follow))) if follow.closed) {
+                    if applied.changed().await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(CLOSE_TAKES_UP_TO, closed).await;
             *run = self.load(&run.id).await?;
+            if matches!(run.failure, Some(crate::domain::RunFailure::VersionNotSupported { .. })) {
+                return Ok(Ok(()));
+            }
             return Ok(Err(Failure::Harness(format!("it didn't take the brief: {why}"))));
         }
         // Kept so the start-up pass never takes a run whose brief waits for a slot for one that never got it.
@@ -305,6 +371,27 @@ impl RunService {
         Ok(Ok(()))
     }
 
+    /// Why a run's session did not open: its provider failed the protocol check, naming the version Gossamr last saw,
+    /// or the harness's words.
+    fn not_opened(&self, run: &Run, why: &str, provider: &str) -> Failure {
+        match not_supported_reason(why) {
+            Some(reason) => Failure::VersionNotSupported { version: self.core.provider_version(run.instance_id()), reason: reason.to_owned() },
+            None => Failure::Harness(no_session(why, provider)),
+        }
+    }
+
+    /// Fails `run` when the harness refused to resume it because its provider failed the protocol check, so it reads
+    /// as not supported, as at a start; the refusal is said as the run's reason. `None` for any other refusal.
+    pub(super) async fn failed_check(&self, run: &Run, why: &str) -> Option<Result<String>> {
+        let reason = not_supported_reason(why)?;
+        let failure = Failure::VersionNotSupported { version: self.core.provider_version(run.instance_id()), reason: reason.to_owned() };
+        Some(async {
+            let mut run = self.load(&run.id).await?;
+            self.fail(&mut run, &failure).await?;
+            Ok(failure.to_string())
+        }.await)
+    }
+
     /// After the harness restarted: resumes each run whose turn an end nobody asked for cut, with "carry on", unless its
     /// session waits on the person (a question), the app stopped it, or it was carried on `CARRY_ONS` times in a row
     /// with no turn ending by itself between. What the harness refuses, and why, goes on the run's timeline.
@@ -329,6 +416,10 @@ impl RunService {
             }
             let said = match on.link.carry_on(&session, CARRY_ON).await {
                 Ok(()) => "Carried on after the harness restarted".to_owned(),
+                Err(why) if not_supported_reason(&why).is_some() => match self.failed_check(&run, &why).await {
+                    Some(Ok(_)) => continue,
+                    _ => format!("Not carried on after the harness restarted: {}", plain_refusal(&why, &session)),
+                },
                 // Only the harness's rule for a carry on keeps it, and a message is no carry on: say so. A session the
                 // harness keeps takes no message either, so its reason stands alone.
                 Err(why) if why.contains("may not carry on") => format!("Not carried on after the harness restarted: {}. {CARRY_ON_BY_MESSAGE}", plain_refusal(&why, &session).trim_end_matches('.')),
@@ -361,7 +452,16 @@ impl RunService {
     /// interrupted. Its worktree stays; Clean up removes it with git. A run that is over, or queued, is left alone: a
     /// queued one starts on the harness. A stop that fails leaves the move to be tried again at the next start.
     pub async fn move_to_harness(&self) {
-        if self.harness.is_none() || !matches!(self.core.harness_moved().await, Ok(false)) {
+        for driver in [Driver::Claude, Driver::Codex] {
+            self.move_runs_of(driver).await;
+        }
+    }
+
+    /// The move of the runs on `driver` instances, once for each driver: Codex's runs moved a release after Claude's.
+    /// A Codex agent of the old path is its `codex exec` process, stopped by the pid and start time its run stored.
+    async fn move_runs_of(&self, driver: Driver) {
+        let name = harness::provider::Provider::from(driver).name();
+        if self.harness.is_none() || !matches!(self.core.harness_moved(name).await, Ok(false)) {
             return;
         }
         let going = vec![RunState::Launching, RunState::Working, RunState::NeedsAnswer, RunState::NeedsPermission, RunState::SystemBlocked, RunState::Unknown];
@@ -377,29 +477,35 @@ impl RunService {
                 all_stopped = false;
                 continue;
             };
-            // A login that can't be read, as when its instance was removed, can't stop the agent either: the run is
-            // marked interrupted all the same, so the move can finish, and its clean-up goes by git alone.
+            // A login that can't be read, as when its instance was removed, gives no backend: the run is still marked
+            // interrupted, so the move can finish, and its clean-up goes by git alone. Its driver is then what the run
+            // recorded: only the old Codex path stored its agent's process.
             let tc = match self.observing_toolchain(run).await {
                 Ok(tc) => Some(tc),
                 Err(e) => {
-                    eprintln!("the move to the harness marks run {} interrupted without stopping its agent: its login can't be read: {e}", run.id);
+                    eprintln!("the move to the harness can't read the login of run {}: {e}", run.id);
                     None
                 }
             };
-            if let Some(tc) = &tc {
-                if tc.driver != crate::connections::Driver::Claude {
-                    continue;
-                }
-                match tc.backend.stop(&session).await {
-                    Ok(()) => {}
+            // As the backend's own stop reads it: the newest turn's record in the run's folder, else the run's row.
+            let recorded = super::codex::newest_recorded(&self.core.data_dir(), &run.id).or_else(|| run.process.clone());
+            let of = tc.as_ref().map_or(if recorded.is_some() { Driver::Codex } else { Driver::Claude }, |tc| tc.driver);
+            if of != driver {
+                continue;
+            }
+            let stopped = match (&tc, &recorded) {
+                (Some(tc), _) => match tc.backend.stop(&session).await {
                     // `claude stop` of a job it no longer has: the agent is gone already.
-                    Err(e) if e.to_string().contains("No job matching") => {}
-                    Err(e) => {
-                        left(run, &format!("its agent couldn't be stopped: {e}"));
-                        all_stopped = false;
-                        continue;
-                    }
-                }
+                    Err(e) if e.to_string().contains("No job matching") => Ok(()),
+                    other => other.map_err(|e| e.to_string()),
+                },
+                (None, Some(process)) => stop_recorded(process, OLD_AGENT_STOPS_WITHIN).await.map_err(|e| e.to_string()),
+                (None, None) => Ok(()),
+            };
+            if let Err(e) = stopped {
+                left(run, &format!("its agent couldn't be stopped: {e}"));
+                all_stopped = false;
+                continue;
             }
             let mut run = match self.load(&run.id).await {
                 Ok(run) => run,
@@ -442,7 +548,7 @@ impl RunService {
             }
         }
         if all_stopped {
-            if let Err(e) = self.core.mark_harness_moved().await {
+            if let Err(e) = self.core.mark_harness_moved(name).await {
                 eprintln!("couldn't note that the old path's agents were stopped; it runs again at the next start: {e}");
             }
         }
@@ -524,6 +630,10 @@ impl RunService {
     async fn resume_on_harness(&self, link: &Link, session: &str, run: &Run, text: &str) -> Result<(Run, Delivery)> {
         match link.resume_with(session, text).await {
             Ok(()) => self.load(&run.id).await.map(|run| (run, Delivery::Resumed)),
+            Err(super::link::NotResumed::Refused(why)) if not_supported_reason(&why).is_some() => {
+                let said = self.failed_check(run, &why).await.expect("checked above")?;
+                Err(Error::Proposal(said))
+            }
             Err(super::link::NotResumed::Refused(why)) => Err(Error::Proposal(format!("The harness didn't resume it: {}", plain_refusal(&why, session)))),
             Err(super::link::NotResumed::NotSent(why)) => Err(Error::Proposal(format!("{RESUMED_NOT_SENT} {}", plain_refusal(&why, session)))),
         }
@@ -697,6 +807,11 @@ impl RunService {
                 Ok(()) => self.load(&run.id).await,
                 Err(why) => Err(Error::Proposal(format!("The harness has taken the session back, but Gossamr couldn't follow it: {why}"))),
             },
+            // A Codex that fails the check as Resume here starts it can't go on here: the run fails, as at a message's resume.
+            Err(why) if not_supported_reason(&why).is_some() => match self.failed_check(run, &why).await.expect("checked above") {
+                Ok(said) => Err(Error::Proposal(said)),
+                Err(e) => Err(e),
+            },
             Err(why) => {
                 if refused_for_its_agent(&why) {
                     for marker in &removed {
@@ -764,8 +879,13 @@ impl RunService {
             }
             let run = &run;
             let follow = self.core.session_run(session).await?.map(|(_, follow)| follow).unwrap_or_default();
+            let unsupported = matches!(run.failure, Some(crate::domain::RunFailure::VersionNotSupported { .. }));
+            // A Codex that failed the check before its thread started has nothing of its own to open.
+            if unsupported && follow.provider_session.is_none() {
+                return Err(Error::Proposal(super::control::NEVER_STARTED.into()));
+            }
             let resumed_by = follow.provider_session.clone().ok_or_else(|| Error::Proposal("Its session hasn't started yet, so there is nothing to open.".into()))?;
-            if take_over && !self.core.shown(run.clone()).permissions.iter().any(|request| request.deny_only) {
+            if take_over && !unsupported && !self.core.shown(run.clone()).permissions.iter().any(|request| request.deny_only) {
                 return Err(Error::Proposal(TAKE_OVER_ONLY_DENY.into()));
             }
             // A hand-over cuts a running turn and drops the messages queued for it: Terminal takes a session at rest,
@@ -850,7 +970,7 @@ impl RunService {
             let tc = self.observing_toolchain(run).await?;
             let program = tc.backend.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
             let dir = self.core.data_dir().join(super::control::ATTACH_DIR);
-            let words = vec!["--resume".to_owned(), resumed_by.clone()];
+            let words = resume_words(tc.driver, &resumed_by);
             // Only while it is still handed over: the run's lock keeps a take back out, and this checks it held.
             if !self.load(&run.id).await?.handed_over {
                 return Err(Error::Proposal(TAKEN_BACK_FIRST.into()));
@@ -902,7 +1022,7 @@ impl RunService {
         }
         let tc = self.observing_toolchain(&run).await?;
         let program = tc.backend.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
-        super::control::resume_line(tc.login.as_ref(), &program, &session_folder(&run), &["--resume".to_owned(), resumed_by])
+        super::control::resume_line(tc.login.as_ref(), &program, &session_folder(&run), &resume_words(tc.driver, &resumed_by))
     }
 
     /// Resume here: on your word that you took a run handed over to Terminal back, the harness takes its session back

@@ -628,7 +628,7 @@ test("a request the harness cut offers only Deny and says why", async ({ page })
 
 test("a request for more permissions carries a plain warning", async ({ page }) => {
   await expect(requestsOn(page, "DEVOPS-472")).toContainText("wants to change its own permissions");
-  await expect(requestsOn(page, "DEVOPS-472")).toContainText("Allowing this gives the agent more access than it started with.");
+  await expect(requestsOn(page, "DEVOPS-472")).toContainText("Allowing this gives the agent more access than it started with, for the rest of this turn.");
 });
 
 test("a request the agent withdrew leaves its card", async ({ page }) => {
