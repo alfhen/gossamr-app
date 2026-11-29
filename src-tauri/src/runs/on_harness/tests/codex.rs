@@ -458,6 +458,9 @@ async fn the_move_stops_a_live_codex_run_whose_instance_was_removed_by_its_store
     let _ = reused.wait();
 }
 
+/// A run as the app reads it after the move: its state, its failure and its reason.
+type Read = (RunState, Option<RunFailure>, Option<String>);
+
 /// Every state a run of the old path can be stored in.
 const EVERY_STATE: [RunState; 10] = [
     RunState::Queued, RunState::Launching, RunState::Working, RunState::NeedsPermission, RunState::NeedsAnswer, RunState::SystemBlocked, RunState::Unknown, RunState::Stopped,
@@ -479,7 +482,7 @@ fn after_the_move(state: RunState) -> (RunState, Option<RunFailure>, Option<&'st
 
 /// Runs the old path stored in every state, with `process` for each that got a session; then the move, then each run as
 /// the app reads it.
-async fn every_state_after_the_move(rig: &Rig, process: Option<crate::domain::RunProcess>) -> Vec<(RunState, (RunState, Option<RunFailure>, Option<String>))> {
+async fn every_state_after_the_move(rig: &Rig, process: Option<crate::domain::RunProcess>) -> Vec<(RunState, Read)> {
     let mut runs = Vec::new();
     for (n, state) in EVERY_STATE.into_iter().enumerate() {
         let queued = rig.fx.core.queue_test_run(rig.spec(n as u32 + 1), None).await.unwrap();
@@ -508,7 +511,7 @@ async fn every_state_after_the_move(rig: &Rig, process: Option<crate::domain::Ru
     read
 }
 
-fn expected() -> Vec<(RunState, (RunState, Option<RunFailure>, Option<String>))> {
+fn expected() -> Vec<(RunState, Read)> {
     EVERY_STATE.into_iter().map(|state| (state, after_the_move(state))).map(|(state, (to, failure, error))| (state, (to, failure, error.map(str::to_owned)))).collect()
 }
 
