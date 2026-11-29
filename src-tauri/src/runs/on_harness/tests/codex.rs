@@ -457,3 +457,82 @@ async fn the_move_stops_a_live_codex_run_whose_instance_was_removed_by_its_store
     let _ = reused.kill();
     let _ = reused.wait();
 }
+
+/// Every state a run of the old path can be stored in.
+const EVERY_STATE: [RunState; 10] = [
+    RunState::Queued, RunState::Launching, RunState::Working, RunState::NeedsPermission, RunState::NeedsAnswer, RunState::SystemBlocked, RunState::Unknown, RunState::Stopped,
+    RunState::Failed, RunState::Done,
+];
+
+/// What a run stored in `state` by the old path reads as once the move ran: one that could still be going is
+/// interrupted, saying so (before your answer, if it waited on you), a queued one waits to start on the harness, and
+/// one that is over stays as it was.
+fn after_the_move(state: RunState) -> (RunState, Option<RunFailure>, Option<&'static str>) {
+    match state {
+        RunState::Queued => (RunState::Queued, None, None),
+        RunState::NeedsAnswer => (RunState::Failed, Some(RunFailure::Interrupted), Some(INTERRUPTED_BEFORE_ANSWER)),
+        RunState::Launching | RunState::Working | RunState::NeedsPermission | RunState::SystemBlocked | RunState::Unknown => (RunState::Failed, Some(RunFailure::Interrupted), Some(INTERRUPTED)),
+        RunState::Failed => (RunState::Failed, Some(RunFailure::Other), Some("it failed before the move")),
+        RunState::Stopped | RunState::Done => (state, None, None),
+    }
+}
+
+/// Runs the old path stored in every state, with `process` for each that got a session; then the move, then each run as
+/// the app reads it.
+async fn every_state_after_the_move(rig: &Rig, process: Option<crate::domain::RunProcess>) -> Vec<(RunState, (RunState, Option<RunFailure>, Option<String>))> {
+    let mut runs = Vec::new();
+    for (n, state) in EVERY_STATE.into_iter().enumerate() {
+        let queued = rig.fx.core.queue_test_run(rig.spec(n as u32 + 1), None).await.unwrap();
+        let run = rig.set(&queued, |r| {
+            r.state = state;
+            if state != RunState::Queued {
+                r.short_id = Some(crate::runs::cli::ShortId::parse(&format!("{:08x}", n + 1)).unwrap());
+                r.process = process.clone();
+            }
+            if state == RunState::NeedsAnswer {
+                r.needs = Some("Which colour?".into());
+            }
+            if state == RunState::Failed {
+                (r.failure, r.error) = (Some(RunFailure::Other), Some("it failed before the move".into()));
+            }
+        })
+        .await;
+        runs.push((state, run));
+    }
+    rig.svc.move_to_harness().await;
+    let mut read = Vec::new();
+    for (state, run) in runs {
+        let now = rig.get(&run).await;
+        read.push((state, (now.state, now.failure, now.error)));
+    }
+    read
+}
+
+fn expected() -> Vec<(RunState, (RunState, Option<RunFailure>, Option<String>))> {
+    EVERY_STATE.into_iter().map(|state| (state, after_the_move(state))).map(|(state, (to, failure, error))| (state, (to, failure, error.map(str::to_owned)))).collect()
+}
+
+#[tokio::test]
+async fn an_app_sqlite_with_a_codex_run_of_the_old_path_in_every_state_reads_each_sensibly_after_the_move() {
+    let served = Served::new(WORKS_LONG, 4);
+    let dir = tempfile::tempdir().unwrap();
+    let env = || Arc::new(crate::runs::env::RunEnv::from_pairs([("PATH", "/usr/bin:/bin")]));
+    let codex = crate::runs::codex::CodexBackend::new("/nonexistent/codex".into(), env(), env(), dir.path().join("runs"), "Codex".into(), false).with_stop_wait(Duration::from_millis(200));
+    let backend: Arc<dyn crate::runs::backend::RunBackend> = Arc::new(codex);
+    let tune = move |svc| crate::runs::rig::backed_by(backend)(crate::runs::rig::driven(Driver::Codex)(svc));
+    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, tune).await;
+    // A process the old path recorded that has gone since: its pid's start time is not this one.
+    let gone = crate::domain::RunProcess { pid: std::process::id(), started: 1 };
+    assert_eq!(every_state_after_the_move(&rig, Some(gone)).await, expected());
+    assert!(rig.fx.core.harness_moved("codex").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_app_sqlite_with_a_claude_run_of_the_old_path_in_every_state_reads_each_sensibly_after_the_move() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    assert_eq!(every_state_after_the_move(&rig, None).await, expected());
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
+    let stopped = rig.cli.0.lock().unwrap().stops.len();
+    assert_eq!(stopped, 6, "the six that could still be going were stopped through the old path");
+}

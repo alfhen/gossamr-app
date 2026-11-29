@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { MockBackend } from "../backend/mock";
 import { GRANT_ROOT_WHY } from "../backend/mockRuns";
 import { failureHelp } from "./failureHelp";
+import { HandedOverBox, resumePress } from "./HandedOver";
 import { PermissionItemView } from "./PermissionRequests";
 import { PERMISSIONS_WARNING, canAllow, denyOnlyWhy } from "./permissionLogic";
 
@@ -12,6 +13,7 @@ const ENTITIES: Record<string, string> = { "&quot;": '"', "&#x27;": "'", "&lt;":
 const shown = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&quot;|&#x27;|&lt;|&gt;|&amp;/g, (e) => ENTITIES[e]);
 const markup = (request: Parameters<typeof PermissionItemView>[0]["request"]) => renderToStaticMarkup(<PermissionItemView name="The agent" request={request} answering={null} onAnswer={() => {}} onTakeOver={() => {}} />);
 const item = (request: Parameters<typeof PermissionItemView>[0]["request"]) => shown(markup(request));
+const buttonsOf = (html: string) => [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((m) => shown(m[1]).trim());
 /** The labels of its buttons. */
 const buttons = (request: Parameters<typeof PermissionItemView>[0]["request"]) => [...markup(request).matchAll(/<button[^>]*>(.*?)<\/button>/g)].map((m) => shown(m[1]));
 
@@ -78,6 +80,23 @@ describe("a Codex version the harness can't drive", () => {
     await b.runsTakeOver(runOf(b, "DEVOPS-473").id);
     await expect(b.runsTakeOver(runOf(b, "WEB-101").id)).rejects.toThrow("Its session never started");
     expect(b.runs.attachCommands).toEqual(["codex resume"]);
+    expect(runOf(b, "DEVOPS-473").handedOver).toBe(true);
+  });
+});
+
+describe("Resume here on a Codex run handed over to Terminal", () => {
+  it("asks whether you took it back first, and takes it back only on yes", async () => {
+    const b = backend();
+    const run = runOf(b, "DEVOPS-473");
+    await b.runsTakeOver(run.id);
+    const handed = runOf(b, "DEVOPS-473");
+    expect(handed.handedOver).toBe(true);
+    expect(buttonsOf(renderToStaticMarkup(<HandedOverBox run={handed} onAttach={() => {}} />))).toEqual(["Resume here", "Open in Terminal"]);
+    expect(resumePress(false, "resumeHere")).toEqual({ asking: true, takeBack: false });
+    expect(resumePress(true, "notYet")).toEqual({ asking: false, takeBack: false });
+    expect(resumePress(false, "yes")).toEqual({ asking: false, takeBack: false });
+    expect(resumePress(true, "yes")).toEqual({ asking: false, takeBack: true });
+    // Nothing took it back on the way.
     expect(runOf(b, "DEVOPS-473").handedOver).toBe(true);
   });
 });
