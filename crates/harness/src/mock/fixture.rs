@@ -146,6 +146,8 @@ struct Converter {
     requests: HashMap<String, String>,
     /// When agy's unprompted turn ends, once the client lines recorded before then are read.
     ends_at: Option<u64>,
+    /// What each Codex file change item changes, by its id: its approval request names only the item.
+    changes: HashMap<String, Value>,
 }
 
 impl Converter {
@@ -355,6 +357,9 @@ impl Converter {
                     Some("mcpToolCall") => (format!("{}/{}", str_of(&item["server"]), str_of(&item["tool"])), item["arguments"].clone()),
                     _ => return,
                 };
+                if item["type"] == "fileChange" {
+                    self.changes.insert(str_of(&item["id"]), item["changes"].clone());
+                }
                 self.push(Step::Tool { id: item["id"].as_str().map(str::to_owned), name, input });
             }
             Some("item/completed") => match item["type"].as_str() {
@@ -386,8 +391,19 @@ impl Converter {
                 });
                 let mut input = params.clone();
                 if let Some(fields) = input.as_object_mut() {
-                    for id in ["threadId", "turnId", "itemId", "startedAtMs", "environmentId"] {
+                    for id in ["threadId", "turnId", "startedAtMs", "environmentId"] {
                         fields.remove(id);
+                    }
+                    // A file change's request names its item, whose changes are what it asks to write.
+                    match kind {
+                        PermissionKind::FileChange => {
+                            if let Some(changes) = self.changes.get(&str_of(&params["itemId"])) {
+                                fields.insert("changes".into(), changes.clone());
+                            }
+                        }
+                        _ => {
+                            fields.remove("itemId");
+                        }
                     }
                 }
                 self.push(Step::Permission { kind, tool, input, answer });

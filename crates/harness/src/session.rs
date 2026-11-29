@@ -162,6 +162,11 @@ struct OpenRequest {
     answered: bool,
     /// What it asks was cut to fit an event, so the person has not seen all of it: it can only be denied.
     cut: bool,
+    /// The folder an Allow may let the agent write under for the rest of the session (`Body::lasting_root`): it can
+    /// only be denied until the provider is known to hold such an Allow to the one change.
+    lasting_root: Option<String>,
+    /// It names changes it does not show (`Body::hides_its_changes`): it can only be denied.
+    hidden: bool,
 }
 
 /// Why a take back waits: a process still holds the session, as Terminal's `claude --resume` does.
@@ -513,6 +518,12 @@ impl Harness {
                 Some(entry) if !entry.answered => {
                     if entry.cut && decision == Decision::Allow {
                         return Err(Error::Refused(format!("{request} was cut to fit, so not all it asks is shown: it can only be denied")));
+                    }
+                    if entry.hidden && decision == Decision::Allow {
+                        return Err(Error::Refused(format!("{request} names changes the agent never showed, so not all it asks is shown: it can only be denied")));
+                    }
+                    if let Some(root) = entry.lasting_root.as_deref().filter(|_| decision == Decision::Allow) {
+                        return Err(Error::Refused(format!("{request} asks to write under {root} for the rest of the session: it can only be denied")));
                     }
                     entry.answered = true;
                 }
@@ -1694,7 +1705,8 @@ impl Task {
                                 }
                             }
                             (body, cut) => {
-                                self.open_requests().insert(id, OpenRequest { driver_id, answered: false, cut: cut.is_some() });
+                                let (lasting_root, hidden) = (body.lasting_root(), body.hides_its_changes());
+                                self.open_requests().insert(id, OpenRequest { driver_id, answered: false, cut: cut.is_some(), lasting_root, hidden });
                                 self.keep(body, cut);
                             }
                         }

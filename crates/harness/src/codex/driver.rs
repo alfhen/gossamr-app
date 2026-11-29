@@ -8,8 +8,11 @@
 //! the thread's `config.mcp_servers` under its per-session name, with its token in `http_headers` only, so it travels
 //! on stdin and is in no argv, no environment and no file, and only that one server key is approved without asking.
 //!
-//! Approvals are answered from H7b on. Until then each is declined in its own shape, so no turn waits on one, and the
-//! session says so.
+//! Each approval Codex asks for (a command, a file change, more permissions, another MCP server's tool) is a permission
+//! request, answered in its own shape and never wider than once: no `acceptForSession`, no execpolicy amendment, no
+//! `scope: session`. A file change that asks for a root (`grantRoot`) is never allowed, since Codex has no Allow that
+//! leaves the root out. A file change shows its item's changes. A `serverRequest/resolved` before the answer closes the
+//! request.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::process::ExitStatusExt;
@@ -27,7 +30,7 @@ use crate::binary::CliPlaces;
 use crate::claude::driver::{LINE_MAX, Lines, write};
 use crate::driver::{AgentEnd, Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, guard};
 use crate::env::RunEnv;
-use crate::event::{Body, FailKind, TurnEnd};
+use crate::event::{Body, Decision, FailKind, PermissionKind, TurnEnd};
 use crate::process::{self, Process};
 use crate::provider::Provider;
 
@@ -59,6 +62,9 @@ const TREE_EVERY: Duration = Duration::from_secs(1);
 
 /// How long the schema the shape check reads may take to write.
 const SCHEMA_WITHIN: Duration = Duration::from_secs(20);
+
+/// How long the shape check waits for a `codex` that is still open for writing before it gives up for this start.
+const BUSY_FOR_UP_TO: Duration = Duration::from_secs(2);
 
 const STDERR_KEPT: usize = 500;
 
@@ -141,23 +147,43 @@ fn missing_names(binary: &Path, launch: &Launch) -> Result<Vec<String>, OpenErro
     let wrote = schema(binary, launch, &out);
     let lists: Result<Vec<HashSet<String>>, String> = NEEDED.iter().map(|(file, _)| methods(&out.join(file))).collect();
     let _ = std::fs::remove_dir_all(&out);
-    let lists = wrote.and(lists).map_err(unreadable)?;
+    let wrote = wrote.map_err(|unread| match unread {
+        Unread::Busy => OpenError { kind: FailKind::Provider, message: "codex is still being written, by an install or an update, so it could not start: try again".into() },
+        Unread::Failed(why) => unreadable(why),
+    });
+    let lists = wrote.and(lists.map_err(unreadable))?;
     Ok(NEEDED.iter().zip(&lists).flat_map(|((_, names), have)| names.iter().filter(|name| !have.contains(**name)).map(|name| (*name).to_owned())).collect())
 }
 
-fn schema(binary: &Path, launch: &Launch, out: &Path) -> Result<(), String> {
+/// Why the schema could not be read: the binary is still open for writing, or anything else.
+enum Unread {
+    Busy,
+    Failed(String),
+}
+
+fn schema(binary: &Path, launch: &Launch, out: &Path) -> Result<(), Unread> {
     let mut command = std::process::Command::new(binary);
     command.args(["app-server", "generate-json-schema", "--out"]).arg(out).env_clear().envs(launch.env.iter().map(|(k, v)| (k, v)));
-    let mut child = command.current_dir(&launch.cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    command.current_dir(&launch.cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // On Linux a file open for writing cannot run (ETXTBSY), as when an install is still writing it. That passes.
+    let busy_until = std::time::Instant::now() + BUSY_FOR_UP_TO;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && std::time::Instant::now() < busy_until => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => return Err(Unread::Busy),
+            Err(e) => return Err(Unread::Failed(e.to_string())),
+        }
+    };
     let until = std::time::Instant::now() + SCHEMA_WITHIN;
     loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
+        match child.try_wait().map_err(|e| Unread::Failed(e.to_string()))? {
             Some(status) if status.success() => return Ok(()),
-            Some(status) => return Err(format!("it exited with {status}")),
+            Some(status) => return Err(Unread::Failed(format!("it exited with {status}"))),
             None if std::time::Instant::now() >= until => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("it took over {} s", SCHEMA_WITHIN.as_secs()));
+                return Err(Unread::Failed(format!("it took over {} s", SCHEMA_WITHIN.as_secs())));
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -338,8 +364,8 @@ impl Agent {
                 }
                 command = commands.recv(), if listening => match command {
                     Some(Command::Prompt(text)) => self.rpc.prompt(text),
-                    // Approvals are answered from H7b on.
-                    Some(Command::Answer { .. }) => {}
+                    // Codex's answers hold no reason, so a deny's message stays with the session.
+                    Some(Command::Answer { id, decision, .. }) => self.rpc.answer(&id, decision),
                     Some(Command::Cancel) => self.rpc.cancel(),
                     // Codex's own sandbox setting decides what it may do; Gossamr's choice is Claude's alone.
                     Some(Command::SetPermissions(_)) => {}
@@ -471,6 +497,24 @@ enum Asked {
     Interrupt,
 }
 
+/// A request of app-server's that waits for the person: its id as Codex sent it, and how it is answered.
+struct Pending {
+    id: Value,
+    shape: Shape,
+    /// It asks for writes under a root for the rest of the session, or its changes were never shown, so an Allow is
+    /// never sent for it.
+    deny_only: bool,
+}
+
+enum Shape {
+    /// A command or a file change: `decision`, `accept` or `decline`.
+    Decision,
+    /// More permissions: the profile asked for, granted for this turn alone, or none.
+    Grant(Value),
+    /// Another MCP server's tool, by elicitation: `action`.
+    Action,
+}
+
 /// The JSON-RPC conversation with app-server, apart from the process.
 struct Rpc {
     /// None once stdin is closed.
@@ -493,6 +537,10 @@ struct Rpc {
     broken: bool,
     /// An item started since the agent last looked, so its process tree may have grown.
     item_started: bool,
+    /// Requests that wait for the person, by the driver's id of each: the JSON text of Codex's id.
+    pending: HashMap<String, Pending>,
+    /// What each running file change item changes, by its id: its approval request names only the item.
+    changes: HashMap<String, Value>,
 }
 
 impl Rpc {
@@ -514,6 +562,8 @@ impl Rpc {
             total: None,
             broken: false,
             item_started: false,
+            pending: HashMap::new(),
+            changes: HashMap::new(),
         };
         // No `capabilities`, so `experimentalApi` is never set.
         let client = json!({"name": "gossamr", "title": "Gossamr", "version": env!("CARGO_PKG_VERSION")});
@@ -540,6 +590,8 @@ impl Rpc {
     fn fail(&mut self, kind: FailKind, reason: String) {
         self.turn = None;
         self.held.clear();
+        self.pending.clear();
+        self.changes.clear();
         self.emit(Body::Failed { kind, reason });
     }
 
@@ -580,7 +632,7 @@ impl Rpc {
     fn read(&mut self, line: &str) {
         let Ok(line) = serde_json::from_str::<Value>(line) else { return };
         match (line["method"].as_str(), line.get("id")) {
-            (Some(method), Some(id)) => self.asks(method, id.clone()),
+            (Some(method), Some(id)) => self.asks(method, id.clone(), &line["params"]),
             (Some(method), None) => self.notified(method, &line["params"]),
             (None, Some(id)) => {
                 let (id, asked) = (id.as_u64(), id.as_u64().and_then(|id| self.asked.remove(&id)));
@@ -590,18 +642,72 @@ impl Rpc {
         }
     }
 
-    /// A request of app-server's, answered at once so no turn waits on it: an approval is declined in its own shape until
-    /// H7b answers approvals, anything else is refused.
-    fn asks(&mut self, method: &str, id: Value) {
-        let (declined, what) = match method {
-            "item/commandExecution/requestApproval" => (json!({"decision": "decline"}), "to run a command"),
-            "item/fileChange/requestApproval" => (json!({"decision": "decline"}), "to change files"),
-            "item/permissions/requestApproval" => (json!({"permissions": {}, "scope": "turn"}), "for more permissions"),
-            "mcpServer/elicitation/request" => (json!({"action": "decline", "content": null}), "to run another MCP server's tool"),
+    /// A request of app-server's: an approval becomes a permission request, with all Codex gave but its ids, so a
+    /// command comes whole. Anything else is refused at once, so no turn waits on it.
+    fn asks(&mut self, method: &str, id: Value, params: &Value) {
+        let (kind, tool, shape) = match method {
+            "item/commandExecution/requestApproval" => (PermissionKind::Command, "command".to_owned(), Shape::Decision),
+            "item/fileChange/requestApproval" => (PermissionKind::FileChange, crate::event::CODEX_FILE_CHANGE.to_owned(), Shape::Decision),
+            "item/permissions/requestApproval" => (PermissionKind::Permissions, "permissions".to_owned(), Shape::Grant(params["permissions"].clone())),
+            "mcpServer/elicitation/request" => (PermissionKind::Tool, params["serverName"].as_str().unwrap_or_default().to_owned(), Shape::Action),
             _ => return self.send(json!({"id": id, "error": {"code": -32601, "message": "not supported by this client"}})),
         };
-        self.send(json!({"id": id, "result": declined}));
-        self.emit(Body::Notice { text: format!("Codex asked {what}. Gossamr can't answer Codex's approvals yet, so it declined this.") });
+        let request = id.to_string();
+        if self.pending.contains_key(&request) {
+            // A second request under an open one's id: an answer to either could reach the other, so it is declined.
+            self.send(json!({"id": id, "result": refusal(&shape)}));
+            return self.emit(Body::Notice { text: "Codex asked again under the id of a request still open, so the second was declined.".into() });
+        }
+        if kind == PermissionKind::Tool && !asks_only_yes_or_no(params) {
+            // A form with fields or a page to open: an Allow could not fill it in.
+            self.send(json!({"id": id, "result": refusal(&shape)}));
+            let server = params["serverName"].as_str().unwrap_or("an MCP server");
+            return self.emit(Body::Notice { text: format!("{server} asked for input Gossamr can't give, so it was declined.") });
+        }
+        let mut input = params.clone();
+        if let Some(fields) = input.as_object_mut() {
+            for gone in ["threadId", "turnId", "startedAtMs", "environmentId"] {
+                fields.remove(gone);
+            }
+            // A file change's request names its item, whose changes are what it asks to write.
+            match kind {
+                PermissionKind::FileChange => {
+                    if let Some(changes) = params["itemId"].as_str().and_then(|item| self.changes.get(item)) {
+                        fields.insert("changes".into(), changes.clone());
+                    }
+                }
+                _ => {
+                    fields.remove("itemId");
+                }
+            }
+        }
+        let asked = Body::Permission { id: request.clone(), kind, tool, input };
+        let deny_only = asked.lasting_root().is_some() || asked.hides_its_changes();
+        self.pending.insert(request, Pending { id, shape, deny_only });
+        self.emit(asked);
+    }
+
+    /// The person's answer, in the request's own shape and for it alone. A request Codex has resolved is not answered,
+    /// and a deny-only one is never allowed: the session refuses that Allow before it gets here.
+    fn answer(&mut self, request: &str, decision: Decision) {
+        let Some(Pending { id, shape, deny_only }) = self.pending.remove(request) else {
+            return self.emit(Body::Notice { text: "Codex withdrew a request before your answer reached it, so the answer was not sent.".into() });
+        };
+        let result = match (shape, decision == Decision::Allow && !deny_only) {
+            (Shape::Decision, true) => json!({"decision": "accept"}),
+            (Shape::Grant(asked), true) => json!({"permissions": asked, "scope": "turn"}),
+            (Shape::Action, true) => json!({"action": "accept", "content": {}}),
+            (shape, false) => refusal(&shape),
+        };
+        self.send(json!({"id": id, "result": result}));
+    }
+
+    /// Codex no longer waits on a request it asked, answered or not: one still open is closed.
+    fn resolved(&mut self, params: &Value) {
+        let request = params["requestId"].to_string();
+        if self.pending.remove(&request).is_some() {
+            self.emit(Body::PermissionClosed { id: request });
+        }
     }
 
     fn answered(&mut self, request: Option<u64>, asked: Option<Asked>, line: &Value) {
@@ -631,6 +737,7 @@ impl Rpc {
             (Some(Asked::Initialize | Asked::Thread), Some(error)) => self.setup_failed(error),
             (Some(Asked::Turn), Some(error)) if self.turn.as_ref().is_some_and(|turn| Some(turn.request) == request) => {
                 self.turn = None;
+                self.changes.clear();
                 self.emit(Body::Failed { kind: FailKind::Provider, reason: error });
                 self.next_prompt();
             }
@@ -670,17 +777,24 @@ impl Rpc {
                     Some("mcpToolCall") => (format!("{}/{}", item["server"].as_str().unwrap_or_default(), item["tool"].as_str().unwrap_or_default()), item["arguments"].clone()),
                     _ => return,
                 };
+                if let (Some("fileChange"), Some(id)) = (item["type"].as_str(), item["id"].as_str()) {
+                    self.changes.insert(id.to_owned(), item["changes"].clone());
+                }
                 self.emit(Body::ToolCall { id: item["id"].as_str().unwrap_or_default().to_owned(), name, input });
             }
             "item/completed" => match item["type"].as_str() {
                 Some("agentMessage") => self.emit(Body::Text { text: item["text"].as_str().unwrap_or_default().to_owned() }),
                 Some("commandExecution" | "fileChange" | "mcpToolCall") => {
+                    if let Some(id) = item["id"].as_str() {
+                        self.changes.remove(id);
+                    }
                     let output = [&item["aggregatedOutput"], &item["result"], &item["error"]].into_iter().find(|output| !output.is_null()).cloned().unwrap_or_else(|| item["status"].clone());
                     self.emit(Body::ToolResult { id: item["id"].as_str().unwrap_or_default().to_owned(), output, error: item["status"] != "completed" });
                 }
                 _ => {}
             },
             "thread/tokenUsage/updated" => self.total = Some(params["tokenUsage"]["total"].clone()),
+            "serverRequest/resolved" => self.resolved(params),
             "turn/completed" => self.completed(&params["turn"]),
             "configWarning" | "deprecationNotice" => {
                 let summary = params["summary"].as_str().unwrap_or("Codex warned about its setup");
@@ -696,6 +810,16 @@ impl Rpc {
 
     fn completed(&mut self, turn: &Value) {
         let Some(running) = self.turn.take() else { return };
+        // An item a failed or interrupted turn cut short never completes.
+        self.changes.clear();
+        // Codex resolves what it asked before its turn ends; one it did not is closed here, so the run says it ended
+        // blocked on it.
+        let mut left: Vec<String> = self.pending.drain().map(|(request, _)| request).collect();
+        left.sort();
+        for request in left {
+            self.emit(Body::Notice { text: "Codex's turn ended while it waited for your answer to a request.".into() });
+            self.emit(Body::PermissionClosed { id: request });
+        }
         if let Some(used) = usage(running.from.as_ref(), self.total.as_ref()) {
             self.emit(used);
         }
@@ -713,6 +837,22 @@ impl Rpc {
             self.prompt(text);
         }
     }
+}
+
+/// A request's deny, in its own shape.
+fn refusal(shape: &Shape) -> Value {
+    match shape {
+        Shape::Decision => json!({"decision": "decline"}),
+        Shape::Grant(_) => json!({"permissions": {}, "scope": "turn"}),
+        Shape::Action => json!({"action": "decline", "content": null}),
+    }
+}
+
+/// An elicitation an Allow or a Deny answers: a form that asks for no field, as Codex's approval of another server's
+/// tool is (H0, R1). A page to open, or a field to fill, is not one.
+fn asks_only_yes_or_no(params: &Value) -> bool {
+    let fields = &params["requestedSchema"]["properties"];
+    params["mode"] != "url" && params.get("url").is_none() && (fields.is_null() || fields.as_object().is_some_and(serde_json::Map::is_empty))
 }
 
 /// The version in an `initialize` answer's `userAgent`: `<client>/<version> (<platform>) ...`.
@@ -795,6 +935,29 @@ mod tests {
         rpc.cancel();
         let interrupt: Value = serde_json::from_str(&drained(&mut written).pop().expect("an interrupt")).unwrap();
         assert_eq!((&interrupt["method"], &interrupt["params"]["turnId"]), (&json!("turn/interrupt"), &json!("turn-2")), "the running turn is the one interrupted");
+    }
+
+    #[test]
+    fn a_file_change_item_a_turn_cut_short_is_forgotten() {
+        let started = json!({"item": {"type": "fileChange", "id": "fc-1", "changes": [{"path": "/scratch/wt/a.txt", "kind": {"type": "add"}, "diff": "a\n"}]}});
+        let (mut rpc, _written, _said) = rpc();
+        rpc.thread = Some("thr".into());
+        rpc.prompt("go".into());
+        rpc.notified("item/started", &started);
+        rpc.notified("turn/completed", &json!({"turn": {"id": "turn-1", "status": "interrupted"}}));
+        assert!(rpc.changes.is_empty(), "an interrupted turn's item is gone");
+        rpc.prompt("again".into());
+        rpc.notified("item/started", &started);
+        rpc.notified("turn/completed", &json!({"turn": {"id": "turn-2", "status": "failed", "error": {"message": "x"}}}));
+        assert!(rpc.changes.is_empty(), "a failed turn's item is gone");
+        rpc.prompt("once more".into());
+        rpc.notified("item/started", &started);
+        let turn = rpc.next;
+        rpc.answered(Some(turn), Some(Asked::Turn), &json!({"error": {"message": "refused"}}));
+        assert!(rpc.changes.is_empty(), "a refused turn's item is gone");
+        rpc.notified("item/started", &started);
+        rpc.fail(FailKind::Provider, "gone".into());
+        assert!(rpc.changes.is_empty(), "and a failed session's");
     }
 
     #[test]

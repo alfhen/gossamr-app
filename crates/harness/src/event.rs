@@ -190,6 +190,40 @@ impl Body {
         matches!(self, Body::TurnEnded { .. } | Body::Failed { .. })
     }
 
+    /// Whether the per-repo auto-allow (proposal section 3.2) may answer this request at all, before it checks the
+    /// path: only a file change, and never one with Codex's `grantRoot`, which asks for writes under a root for the
+    /// rest of the session. A command, more permissions and a tool call, another server's elicitation among them,
+    /// always go to the person.
+    pub fn may_be_auto_allowed(&self) -> bool {
+        match self {
+            Body::Permission { kind: PermissionKind::FileChange, .. } => self.lasting_root().is_none(),
+            _ => false,
+        }
+    }
+
+    /// The folder an Allow of this request may let the agent write under for the rest of the session: Codex's
+    /// `grantRoot` on a file change. Codex has no narrower answer (0.171.0 offers `accept`, `acceptForSession`,
+    /// `decline` and `cancel`) and its schema says it is unclear whether `accept` honours the root, so the session
+    /// takes only a deny for it until that is checked.
+    pub fn lasting_root(&self) -> Option<String> {
+        match self {
+            Body::Permission { kind: PermissionKind::FileChange, input, .. } => match &input["grantRoot"] {
+                Value::Null => None,
+                Value::String(root) if !root.is_empty() => Some(root.clone()),
+                _ => Some(UNNAMED_ROOT.to_owned()),
+            },
+            _ => None,
+        }
+    }
+
+    /// A Codex file change (tool `file_change`) that holds no `changes`, whatever its `itemId` says: its request names
+    /// only an item, and the driver never saw that one start. The person would be asked to allow writes they cannot
+    /// see, so it can only be denied. Other providers' file changes show their writes in their own fields (Claude's
+    /// `file_path` and `content`), so they are not this.
+    pub fn hides_its_changes(&self) -> bool {
+        matches!(self, Body::Permission { kind: PermissionKind::FileChange, tool, input, .. } if tool == CODEX_FILE_CHANGE && input.get("changes").is_none())
+    }
+
     /// The event without its private fields.
     pub fn withheld(&self) -> Body {
         if let Body::Withheld { .. } = self {
@@ -203,6 +237,12 @@ impl Body {
         Body::Withheld { of, kept }
     }
 }
+
+/// The tool name the Codex driver gives a file change.
+pub const CODEX_FILE_CHANGE: &str = "file_change";
+
+/// How a lasting root reads when the request names none that can be shown: empty, or not text.
+pub const UNNAMED_ROOT: &str = "a folder Codex didn't name";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -285,6 +325,26 @@ pub enum FailKind {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_root_that_is_empty_or_not_text_reads_as_one_codex_didnt_name_and_still_blocks_the_auto_allow() {
+        let change = |root: Value| Body::Permission { id: "p".into(), kind: PermissionKind::FileChange, tool: "file_change".into(), input: json!({"grantRoot": root, "changes": []}) };
+        for root in [json!(""), json!(7), json!({"path": "/scratch"})] {
+            assert_eq!(change(root.clone()).lasting_root().as_deref(), Some(UNNAMED_ROOT), "{root}");
+            assert!(!change(root).may_be_auto_allowed());
+        }
+        assert_eq!(change(json!("/scratch")).lasting_root().as_deref(), Some("/scratch"));
+        assert_eq!(change(Value::Null).lasting_root(), None);
+    }
+
+    #[test]
+    fn only_a_codex_file_change_without_its_changes_hides_them() {
+        let asked = |tool: &str, input: Value| Body::Permission { id: "p".into(), kind: PermissionKind::FileChange, tool: tool.into(), input };
+        assert!(asked(CODEX_FILE_CHANGE, json!({"grantRoot": null, "reason": null})).hides_its_changes(), "no itemId and no changes");
+        assert!(asked(CODEX_FILE_CHANGE, json!({"itemId": "x"})).hides_its_changes());
+        assert!(!asked(CODEX_FILE_CHANGE, json!({"itemId": "x", "changes": []})).hides_its_changes());
+        assert!(!asked("Write", json!({"file_path": "a.txt", "content": "a"})).hides_its_changes(), "Claude's edit shows its write");
+    }
 
     /// Where each variant's sample sits. The match is exhaustive, so a new variant needs an arm here, and the test
     /// then fails until `samples` has one at that place.
