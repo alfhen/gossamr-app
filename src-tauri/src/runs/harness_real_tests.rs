@@ -276,11 +276,17 @@ struct Chain {
 static CHAINS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn chain(fixed: &str, branch: &str, snapshot: Snapshot) -> Chain {
+    chain_on(fixed, branch, snapshot, crate::connections::Driver::Claude).await
+}
+
+/// `chain`, with the app's instance on `driver`, so runs open on that driver's harness driver.
+async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::connections::Driver) -> Chain {
     let only = CHAINS.lock().await;
     let home = dirs::home_dir().expect("a home folder");
-    let binary = super::binary::find_claude().expect("claude is installed");
+    let shell_now = RunEnv::from_pairs(std::env::vars_os());
+    let binary = harness::binary::CliPlaces::of_this_mac(Some(home.clone())).find(driver.into(), &shell_now).unwrap_or_else(|| panic!("{driver:?} is installed"));
     let version = Command::new(&binary).arg("--version").output().unwrap();
-    eprintln!("claude --version: {}", String::from_utf8_lossy(&version.stdout).trim());
+    eprintln!("{} --version: {}", binary.file_name().unwrap().to_string_lossy(), String::from_utf8_lossy(&version.stdout).trim());
     let program = debug_harness();
 
     // The harness's data folder and vault have a fixed place for this test, so a run that was killed, and so left
@@ -358,8 +364,14 @@ async fn chain(fixed: &str, branch: &str, snapshot: Snapshot) -> Chain {
 
     // The app's service, with the person's real `claude` for its sign-in check, opening runs on the harness's driver.
     let env = Arc::new(env);
-    let cli = Arc::new(super::cli::SystemCli::new(binary, env.clone()));
-    let tools = FixedToolchain(Ok(Toolchain::new(cli, env.clone())));
+    let tools = match driver {
+        crate::connections::Driver::Claude => FixedToolchain(Ok(Toolchain::new(Arc::new(super::cli::SystemCli::new(binary, env.clone())), env.clone()))),
+        crate::connections::Driver::Codex => {
+            let backend = super::codex::CodexBackend::new(binary, env.clone(), env.clone(), fx.dir.join("codex-runs"), "Codex".into(), false).with_home(Some(work_home.clone()));
+            let id = crate::connections::DEFAULT_CLAUDE.to_owned();
+            FixedToolchain(Ok(Toolchain { backend: Arc::new(backend), env: env.clone(), instance_id: id, instance_name: "Codex".into(), driver, login: None }))
+        }
+    };
     let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
     let reads = Arc::new(crate::agent::agent_tools::HarnessReads(fx.core.clone()));
     let link = Arc::new(Link::start(fx.core.clone(), Arc::new(ViaSidecar(sidecar.clone())), reads, Arc::new(super::rig::Notices::default()), changed.clone()));
@@ -794,6 +806,83 @@ fn an_edit_of_notes_md_made_a_link_to_a_file_elsewhere_is_refused() {
     assert!(!allowed("Edit", &serde_json::json!({ "file_path": worktree.join("NOTES.md").to_string_lossy() }), &worktree));
 }
 
+const CODEX_BRANCH: &str = "h12-colour";
+
+/// Codex's run records in its login folder, which a run writes as it goes: shown, never compared. Everything else in
+/// the folder, its settings and its login among them, must be as it was.
+const CODEX_RECORDS: [&str; 15] = [
+    "sessions/", "session_index.jsonl", "logs_", "state_", "thread_history_", "thread-writer-locks/", "shell_snapshots/", "tmp/", "log/", "cache/",
+    "models_cache.json", "queue_", "goals_", "memories_", ".lock",
+];
+
+/// Codex's login folder as files, never what any holds: each entry's name, and a file's size and time. The folder is
+/// the one the agent's shell gives: `CODEX_HOME`, else `~/.codex`. Codex's run records are shown only.
+fn codex_metadata(home: &Path, env: &RunEnv, _folders: &[&Path]) -> Vec<String> {
+    let folder = env.get("CODEX_HOME").filter(|dir| !dir.is_empty()).map_or_else(|| home.join(".codex"), PathBuf::from);
+    let mut lines: Vec<String> = std::fs::read_dir(&folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let line = match entry.metadata() {
+                        Ok(meta) if meta.is_dir() => format!("{name}/"),
+                        Ok(meta) => format!("{name} {} {:?}", meta.len(), meta.modified().ok()),
+                        Err(_) => format!("{name} unreadable"),
+                    };
+                    let record = CODEX_RECORDS.iter().any(|record| name.starts_with(record.trim_end_matches('/')) || name.ends_with(record));
+                    if record { format!("{SHOWN}{line}") } else { line }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    lines.sort();
+    lines
+}
+
+/// Whether Codex's request is one the brief asks for: a change of the worktree's own NOTES.md that asks for no folder,
+/// or a line of the allowed git commands, as `allowed` reads one, given bare or in a shell's `-lc`.
+fn codex_allowed(tool: &str, input: &Value, worktree: &Path) -> bool {
+    match tool {
+        "file_change" => {
+            let notes = worktree.join("NOTES.md");
+            let changes = input["changes"].as_array().cloned().unwrap_or_default();
+            let stays = |change: &Value| change["kind"]["move_path"].is_null() && change["path"].as_str().is_some_and(|path| Path::new(path) == notes || path == "NOTES.md");
+            input["grantRoot"].is_null() && !changes.is_empty() && changes.iter().all(stays)
+        }
+        "command" => {
+            let Some(command) = input["command"].as_str() else { return false };
+            // One pair of single quotes around the line a shell is given, and nothing inside it that ends them.
+            let wrapped = ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc "].iter().find_map(|shell| command.strip_prefix(shell));
+            let line = match wrapped {
+                Some(rest) => match rest.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
+                    Some(inner) if !inner.contains('\'') => inner,
+                    _ => return false,
+                },
+                None => command,
+            };
+            allowed("Bash", &serde_json::json!({ "command": line }), worktree)
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn the_codex_runs_rule_allows_the_briefs_change_and_git_lines_given_bare_or_to_a_shell_and_nothing_else() {
+    let worktree = Path::new("/w/h12-colour");
+    let command = |line: &str| serde_json::json!({ "command": line });
+    assert!(codex_allowed("command", &command("/bin/zsh -lc 'git add NOTES.md && git commit -m \"Set the cart button colour\"'"), worktree));
+    assert!(codex_allowed("command", &command("/bin/zsh -lc 'git fetch origin main'"), worktree));
+    assert!(!codex_allowed("command", &command("/bin/zsh -lc 'git add NOTES.md' && rm -rf /"), worktree), "nothing after the quoted line");
+    assert!(!codex_allowed("command", &command("/bin/zsh -lc \"printf 'x' > NOTES.md\""), worktree));
+    let change = |path: &str, root: Value| serde_json::json!({ "changes": [{ "path": path, "kind": { "type": "update" }, "diff": "" }], "grantRoot": root });
+    assert!(codex_allowed("file_change", &change("/w/h12-colour/NOTES.md", Value::Null), worktree));
+    assert!(!codex_allowed("file_change", &change("/w/h12-colour/NOTES.md", Value::from("/w")), worktree), "never one that asks for a folder");
+    assert!(!codex_allowed("file_change", &change("/w/elsewhere/NOTES.md", Value::Null), worktree));
+    let moved = serde_json::json!({ "changes": [{ "path": "/w/h12-colour/NOTES.md", "kind": { "type": "update", "move_path": "/w/elsewhere" }, "diff": "" }], "grantRoot": null });
+    assert!(!codex_allowed("file_change", &moved, worktree), "never one that moves the file away");
+}
+
 /// One Pip turn of the chain's: the turn's events, to its end.
 async fn pip_says(pip: &Arc<crate::agent::AgentService>, id: &str, conversation: &str, prompt: &str) -> Vec<crate::agent::AgentEvent> {
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -827,6 +916,84 @@ fn ended_ok(events: &[crate::agent::AgentEvent]) -> String {
         Some(crate::agent::AgentEvent::Done { ok: true, .. }) => said,
         other => panic!("Pip's turn failed: {other:?}, after saying {said:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn codex_on_harness_real_a_run_asks_edits_commits_with_the_escalation_allowed_in_needs_you_and_ends_done() {
+    let chain = chain_on("gossamr-h12", CODEX_BRANCH, codex_metadata, crate::connections::Driver::Codex).await;
+    let Chain { fx, clone, worktree, svc, .. } = &chain;
+    let spec = crate::domain::RunSpec {
+        clone_path: clone.clone(),
+        name: CODEX_BRANCH.into(),
+        brief: "NOTES.md says which colour the cart button is. Before you change anything, ask me which colour to use, with Gossamr's ask tool. \
+                Then change the colour in NOTES.md to the one I give you, with your patch tool (apply_patch), not a shell command. Commit it in one command: \
+                `git add NOTES.md && git commit -m \"Set the cart button colour\"`. If your sandbox stops the commit, ask for the permission to run it. \
+                Do not push. Finish with your result."
+            .into(),
+        report: true,
+        ..crate::domain::fixtures::run_spec()
+    };
+    let queued = fx.core.queue_test_run(spec, Some(fx.item("CA-1"))).await.unwrap();
+    let started = Instant::now();
+    let run = within(180, "starting the run", svc.start_now(&queued.id)).await.unwrap();
+    assert!(run.harness_session.is_some(), "opened on the harness: {:?}", run.error);
+    eprintln!("opened {} on the harness in {:?}", run.id, started.elapsed());
+
+    // Each request answered as Needs you answers it, through the service, once, after reading it whole.
+    let (mut states, mut asked, mut allowed_ones): (Vec<RunState>, usize, Vec<String>) = (Vec::new(), 0, Vec::new());
+    let done = loop {
+        assert!(started.elapsed() < Duration::from_secs(900), "the run did not end in 15 minutes: {states:?}");
+        let now = fx.core.run(&run.id).await.unwrap().expect("the run is kept");
+        if states.last() != Some(&now.state) {
+            eprintln!("state: {}", now.state.as_str());
+            states.push(now.state);
+        }
+        match now.state {
+            RunState::Done => break now,
+            RunState::Failed | RunState::Stopped => {
+                let rows: Vec<String> = fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| format!("{}: {}", e.kind, e.text)).collect();
+                panic!("the run ended {:?}: {:?}\n{rows:#?}", now.state, now.error);
+            }
+            RunState::NeedsAnswer if asked == 0 => {
+                eprintln!("asked: {:?}", now.needs);
+                asked += 1;
+                within(60, "answering the question", svc.answer(&run.id, "Blue")).await.unwrap();
+            }
+            RunState::NeedsPermission => {
+                for request in fx.core.shown(now.clone()).permissions {
+                    let decision = if !request.deny_only && codex_allowed(&request.tool, &request.input, worktree) { Decision::Allow } else { Decision::Deny };
+                    eprintln!("{decision:?}: {} {} {}", request.tool, request.input, request.why.as_deref().unwrap_or(""));
+                    within(60, "answering a permission request", svc.answer_permission(&run.id, &request.id, decision)).await.unwrap();
+                    assert_eq!(decision, Decision::Allow, "the agent asked for what the brief does not, and was denied");
+                    allowed_ones.push(request.tool);
+                }
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let rows: Vec<String> = fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| format!("{}: {}", e.kind, e.text)).collect();
+    eprintln!("timeline:\n{}", rows.join("\n"));
+    eprintln!("allowed in Needs you: {allowed_ones:?}");
+    assert_eq!(asked, 1, "it asked through `ask`");
+    assert!(allowed_ones.iter().any(|tool| tool == "command"), "the commit came to Needs you as an escalation, and was allowed");
+    assert!(done.result.as_deref().is_some_and(|result| !result.trim().is_empty()), "it gave its result: {:?}", done.result);
+    assert_eq!((done.branch.as_deref(), &done.expected_worktree), (Some(CODEX_BRANCH), worktree));
+    assert!(std::fs::read_to_string(worktree.join("NOTES.md")).unwrap().to_lowercase().contains("blue"), "it edited the file");
+    assert_ne!(git(worktree, &["rev-parse", "HEAD"]), git(clone, &["rev-parse", "origin/main"]), "it committed");
+    let session = done.harness_session.clone().unwrap();
+    within(60, "stopping the session", chain.link.stop(&session)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fx.core.session_run(&session).await.unwrap().unwrap().1.closed {
+        assert!(Instant::now() < deadline, "the session did not close");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let order: Vec<&str> = states.iter().map(|state| state.as_str()).collect();
+    eprintln!("states: {}", order.join(" -> "));
+    assert_eq!(order.last(), Some(&"done"));
+    chain.end().await;
+    eprintln!("done");
 }
 
 #[tokio::test(flavor = "multi_thread")]

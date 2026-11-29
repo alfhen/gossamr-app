@@ -13,19 +13,21 @@ const WANTS: Record<PermissionRequest["kind"], string> = {
 export const permissionWants = (request: Pick<PermissionRequest, "kind">) => WANTS[request.kind] ?? WANTS.other;
 
 /** The line a request for more permissions carries: the others ask for one action, this one for more reach. */
-export const PERMISSIONS_WARNING = "Allowing this gives the agent more access than it started with.";
+export const PERMISSIONS_WARNING = "Allowing this gives the agent more access than it started with, for the rest of this turn.";
 
 /**
  * Whether Allow may be offered: only where every field of the input is on screen exactly as an Allow passes it, so never
  * for a request that is masked, cut (its input is text), rebuilt with no input, shown only in part (`inexactIn`), or that
  * the app marks deny-only.
  */
-export const canAllow = (request: Pick<PermissionRequest, "denyOnly" | "masked" | "input">) =>
-  !request.denyOnly && !request.masked && request.input != null && typeof request.input === "object" && !Array.isArray(request.input) && !inexactIn(request.input);
+export const canAllow = (request: Pick<PermissionRequest, "denyOnly" | "masked" | "input" | "why">) =>
+  !request.denyOnly && !request.why && !request.masked && request.input != null && typeof request.input === "object" && !Array.isArray(request.input) && !inexactIn(request.input);
 
 /** Why a request has no Allow, or null when it has one: the app's own refusal of an Allow, in runs/on_harness.rs. */
-export function denyOnlyWhy(request: Pick<PermissionRequest, "denyOnly" | "masked" | "input">): string | null {
+export function denyOnlyWhy(request: Pick<PermissionRequest, "denyOnly" | "masked" | "input" | "why">): string | null {
   if (canAllow(request)) return null;
+  // The harness's own reason, as it refuses an Allow: a Codex change that asks for a folder, or hides what it writes.
+  if (request.why) return `It ${request.why.replace(/\.$/, "")}.`;
   if (request.masked) return "Part of this is hidden; run it yourself in Terminal if you trust it.";
   if (typeof request.input === "string") return "This request was too large to show whole, so it can only be denied.";
   // The app refuses both too: an integer past 2^53 (`ONLY_DENY_INEXACT`) and a stack of combining marks (`ONLY_DENY_MARKS`).

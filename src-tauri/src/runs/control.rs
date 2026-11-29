@@ -26,6 +26,9 @@ use crate::error::{Error, Result};
 const DISK_LIMIT: Duration = Duration::from_secs(3);
 const ATTACH_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const ATTACH_DIR: &str = "attach";
+/// Why Take over refuses a run whose Codex failed the protocol check before its session started.
+pub const NEVER_STARTED: &str = "Its session never started, so there is nothing to take over. Update Codex to a version Gossamr supports, then ask Pip to start it again.";
+
 /// Why a run stopped while it waited for a slot.
 pub const NOT_STARTED: &str = "Stopped before it started";
 
@@ -481,6 +484,11 @@ impl RunService {
             return handed;
         }
         if take_over {
+            // No session started, and the clone is shared by every run of the repository: there is nothing of its own
+            // to open.
+            if matches!(run.failure, Some(RunFailure::VersionNotSupported { .. })) {
+                return Err(refuse(NEVER_STARTED));
+            }
             return Err(refuse("Only a run on the harness can be taken over in Terminal."));
         }
         let session = Session::of(&run).ok_or_else(|| refuse("This run has no session to open yet."))?;

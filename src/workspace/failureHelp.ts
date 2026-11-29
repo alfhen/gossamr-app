@@ -11,7 +11,7 @@ export const installUrl = (instance: Pick<RunInstance, "driver"> | null) => (ins
 export type FailureAct = "terminal" | "install" | "trust" | "pip" | "cleanup";
 
 export interface FailureHelp {
-  kind: "untrustedFolder" | "notSignedIn" | "modeRefused" | "claudeMissing" | "noClone" | "outsideWorkFolder" | "cloneOccupied" | "capReached" | "signingNeedsYou" | "interrupted";
+  kind: "untrustedFolder" | "notSignedIn" | "modeRefused" | "claudeMissing" | "noClone" | "outsideWorkFolder" | "cloneOccupied" | "capReached" | "signingNeedsYou" | "interrupted" | "versionNotSupported";
   /** One line for a card or row. */
   summary: string;
   /** The sheet's explanation. */
@@ -101,6 +101,20 @@ function endedHelp(run: Run): FailureHelp | null {
         detail: "Git signs each commit with your key, and your signing app said no or didn't answer. Unlock it or check its settings, then ask Pip to start the agent again. The worktree keeps what it did so far.",
         primary: START_AGAIN,
       };
+    case "versionNotSupported": {
+      const seen = run.failure.version ? ` Gossamr last saw Codex ${run.failure.version} installed.` : "";
+      const why = `Gossamr's harness can't drive this Codex: it failed the harness's protocol check.${seen}`;
+      // Only a session that started has something of its own to open: its thread, in its worktree.
+      if (!run.harnessSession)
+        return { ...ended, kind: "versionNotSupported", summary: "This Codex version isn't supported, so the agent didn't start.", detail: `${why} Update Codex to a version Gossamr supports, then ask Pip to start it again.`, primary: START_AGAIN };
+      return {
+        ...ended,
+        kind: "versionNotSupported",
+        summary: "This Codex version isn't supported, so the agent stopped.",
+        detail: `${why} Take over in Terminal resumes the agent's session in its worktree, to go on with it there. Updating Codex to a version Gossamr supports lets Pip start agents on it again.`,
+        primary: { label: "Take over in Terminal", act: "terminal" },
+      };
+    }
     case "interrupted":
       return run.worktreeRemovedAt
         ? { ...ended, kind: "interrupted", summary: "Gossamr stopped this agent when it updated how agents run.", detail: "Its worktree was removed. Ask Pip to start it again if the work still needs doing.", primary: START_AGAIN }

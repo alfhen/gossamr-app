@@ -6,7 +6,7 @@ use super::cli::AgentEntry;
 
 /// Why Resume here waits, in the harness's words (`harness::session::STILL_IN_TERMINAL`).
 pub fn still_open(pid: u32) -> String {
-    format!("Claude {} (pid {pid}). Quit it there, then Resume here.", harness::session::STILL_IN_TERMINAL)
+    format!("Its agent {} (pid {pid}). Quit it there, then Resume here.", harness::session::STILL_IN_TERMINAL)
 }
 
 /// The pid of an interactive `claude` that Claude lists for `session`, and that still runs.

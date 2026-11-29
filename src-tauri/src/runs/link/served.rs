@@ -87,6 +87,27 @@ impl Served {
         self.task = Some(tokio::spawn(server.run()));
     }
 
+    /// Serves the data folder, again after a shutdown, with `drivers` and what `setup` says the harness knows of the
+    /// machine, made again for each try.
+    pub async fn serve_drivers(&mut self, drivers: Vec<(String, Arc<dyn Driver>)>, turn_limit: usize, setup: impl Fn() -> harness::work::Setup) {
+        let bound = tokio::time::timeout(WAIT, async {
+            loop {
+                let first = self.token.clone();
+                match Server::bind_with(&self.dir, move || Some(first), drivers.clone(), Settings { turn_limit, ..Settings::default() }, setup()) {
+                    Err(harness::error::Error::InUse(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    bound => return bound.unwrap(),
+                }
+            }
+        });
+        let server = bound.await.expect("the old harness let go of its folder");
+        self.task = Some(tokio::spawn(server.run()));
+    }
+
+    /// The mock this harness has served, to serve it again under another name.
+    pub fn mock(&self) -> Mock {
+        self.mock.clone().expect("served before")
+    }
+
     /// Not serving yet, for `serve_on`.
     pub fn idle() -> Served {
         let tmp = tempfile::tempdir().unwrap();

@@ -7,6 +7,18 @@ import { useRuns } from "./runsStore";
 export const HANDED_OVER_TEXT = "It is yours in Terminal now. Gossamr sends it no message until you resume it here.";
 export const RESUME_ASK = "Did you quit it in Terminal? Gossamr starts it again here, and it can't work in both at once.";
 
+/** A press in Resume here: the button itself, then "Yes, resume here" or "Not yet". */
+export type ResumePress = "resumeHere" | "yes" | "notYet";
+
+/**
+ * What a press does: Resume here only asks whether you took the run back in Terminal, and only a yes to that question
+ * takes it back. A yes with no question open does nothing.
+ */
+export function resumePress(asking: boolean, press: ResumePress): { asking: boolean; takeBack: boolean } {
+  if (press === "resumeHere") return { asking: true, takeBack: false };
+  return { asking: false, takeBack: press === "yes" && asking };
+}
+
 /**
  * A run handed over to Terminal: the provider's own resume command, to copy, Open in Terminal again, and Resume here,
  * which asks first whether you took it back.
@@ -50,6 +62,11 @@ export function HandedOverBox({ run, onAttach }: { run: Run; onAttach(): void })
     setBusy(false);
     setAsking(false);
   };
+  const press = (pressed: ResumePress) => {
+    const next = resumePress(asking, pressed);
+    if (next.takeBack) return void resume();
+    setAsking(next.asking);
+  };
   return (
     <Box label="Handed over to Terminal">
       <BoxTitle icon="term" tone="plain">
@@ -68,17 +85,17 @@ export function HandedOverBox({ run, onAttach }: { run: Run; onAttach(): void })
         <div role="group" aria-label="Resume here" className="grid gap-2">
           <p className="m-0 text-sm text-ws-ink">{RESUME_ASK}</p>
           <div className="flex flex-wrap gap-2">
-            <Btn tone="primary" icon="play" disabled={busy} onClick={() => void resume()}>
+            <Btn tone="primary" icon="play" disabled={busy} onClick={() => press("yes")}>
               {busy ? "Resuming…" : "Yes, resume here"}
             </Btn>
-            <Btn disabled={busy} onClick={() => setAsking(false)}>
+            <Btn disabled={busy} onClick={() => press("notYet")}>
               Not yet
             </Btn>
           </div>
         </div>
       ) : (
         <div className="flex flex-wrap gap-2">
-          <Btn tone="primary" icon="play" onClick={() => setAsking(true)}>
+          <Btn tone="primary" icon="play" onClick={() => press("resumeHere")}>
             Resume here
           </Btn>
           <Btn icon="term" onClick={onAttach}>

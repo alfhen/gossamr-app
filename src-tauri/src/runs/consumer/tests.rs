@@ -464,7 +464,7 @@ fn permission_the_run_lists_each_open_request_whole_in_the_order_asked_and_drops
     p.seq += 1;
     let cut = Event { seq: p.seq, ms: 1_700_000_000_000, body: Body::Permission { id: "p4".into(), kind: PermissionKind::Command, tool: "Bash".into(), input: json!("echo aaa") }, cut: Some(9) };
     fold(&mut p.run, &mut p.follow, &cut, Utc::now());
-    let request = |id: &str, kind, tool: &str, subject: &str, input: &Value, deny_only| PermissionRequest { id: id.into(), kind, tool: tool.into(), subject: subject.into(), input: input.clone(), masked: false, deny_only };
+    let request = |id: &str, kind, tool: &str, subject: &str, input: &Value, deny_only| PermissionRequest { why: None, id: id.into(), kind, tool: tool.into(), subject: subject.into(), input: input.clone(), masked: false, deny_only };
     assert_eq!(p.run.permissions, [
         request("p1", PermissionKind::Command, "Bash", &long, &inputs[0], false),
         request("p2", PermissionKind::FileChange, "Edit", "src/cart.ts", &inputs[1], false),
@@ -661,7 +661,7 @@ fn permission_a_run_saved_before_it_kept_its_requests_gets_them_whole_from_the_h
     let asked = [Event { seq: 4, ms: 0, body: commit, cut: None }];
     recover_permissions(&mut p.run, &p.follow, &asked);
     assert_eq!(p.run.permissions[0], whole[0], "read again whole");
-    assert_eq!(p.run.permissions[1], PermissionRequest { id: "p2".into(), kind: PermissionKind::Other, tool: String::new(), subject: "Wants to use Edit: src/cart.ts".into(), input: Value::Null, masked: false, deny_only: true });
+    assert_eq!(p.run.permissions[1], PermissionRequest { why: None, id: "p2".into(), kind: PermissionKind::Other, tool: String::new(), subject: "Wants to use Edit: src/cart.ts".into(), input: Value::Null, masked: false, deny_only: true });
     let rebuilt = p.run.permissions.clone();
     recover_permissions(&mut p.run, &p.follow, &[]);
     assert_eq!(p.run.permissions, rebuilt, "what the run has is kept, in the follow's order");
@@ -952,4 +952,40 @@ fn a_resume_whose_first_prompt_is_dropped_reads_as_it_did_before_it() {
     assert_eq!((played.run.state, played.run.ended_at), (before, ended), "not working with an idle agent, and ended when it did");
     assert_eq!(played.run.last_detail.as_deref(), Some(said.as_str()));
     assert!(played.follow.waits_for_terminal, "a message may try again");
+}
+
+#[test]
+fn a_codex_that_fails_the_protocol_check_as_resume_here_starts_it_fails_the_run_though_no_turn_began() {
+    let mut p = Played::new();
+    p.play(started());
+    p.play([Body::TurnEnded { how: TurnEnd::Done }, Body::HandedOver, Body::Closed { by: ClosedBy::HandOver }]);
+    p.follow.taken_back = true;
+    let reason = "this Codex version is not supported: its initialize answer names no version";
+    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into() }]);
+    assert_eq!((p.run.state, p.run.failure.clone()), (RunState::Failed, Some(RunFailure::VersionNotSupported { version: None })));
+    assert_eq!(p.run.error.as_deref(), Some(reason));
+    // Any other failure between turns still leaves a finished run as it was.
+    let mut q = Played::new();
+    q.play(started());
+    q.play([Body::TurnEnded { how: TurnEnd::Done }, Body::Failed { kind: FailKind::Provider, reason: "gone".into() }]);
+    assert_eq!(q.run.state, RunState::Done);
+}
+
+#[test]
+fn a_cut_kept_from_an_earlier_start_never_replaces_a_failed_protocol_check_when_the_session_closes() {
+    let reason = "this Codex version is not supported: its initialize answer names no version";
+    for by in [ClosedBy::Agent, ClosedBy::Harness, ClosedBy::Shutdown] {
+        let mut p = Played::new();
+        p.play(started());
+        p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }]);
+        assert!(p.follow.cut.is_some(), "the cut is kept for a carry on");
+        p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into() }, Body::Closed { by }]);
+        assert_eq!((p.run.state, p.run.failure.clone(), p.run.error.as_deref()), (RunState::Failed, Some(RunFailure::VersionNotSupported { version: None }), Some(reason)), "{by:?}");
+    }
+    // Any other failure keeps what a kept cut does at the close.
+    let mut p = Played::new();
+    p.play(started());
+    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }]);
+    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::Provider, reason: "overloaded".into() }, Body::Closed { by: ClosedBy::Agent }]);
+    assert_eq!((p.run.failure.clone(), p.run.error.as_deref()), (Some(RunFailure::Other), Some("the agent stopped in the middle of a turn")));
 }
