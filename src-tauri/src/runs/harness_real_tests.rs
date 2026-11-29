@@ -212,10 +212,8 @@ fn allowed_command(segment: &str) -> bool {
         _ if !quoted_at.is_empty() => false,
         ["git", "fetch", "origin", "main"] | ["git", "rebase", "origin/main"] | ["git", "add", "NOTES.md"] | ["git", "branch", "--show-current"] => true,
         ["git", "status"] | ["git", "status", "-sb" | "--short"] | ["git", "rev-parse", "HEAD"] | ["git", "rev-parse", "HEAD", "origin/main"] => true,
-        ["git", "diff"] | ["git", "diff", "--stat" | "--cached" | "--staged"] | ["git", "show"] | ["git", "show", "--stat"] | ["git", "show", "HEAD"] | ["git", "show", "--stat", "HEAD"] => true,
-        ["git", "rev-list", "--left-right", "--count", "HEAD...origin/main"] => true,
+        ["git", "diff"] | ["git", "diff", "--stat" | "--cached" | "--staged"] | ["git", "show"] | ["git", "show", "--stat"] => true,
         ["git", "log", "--oneline", count] | ["git", "log", "--oneline", count, "HEAD" | "origin/main"] => count.strip_prefix('-').is_some_and(|n| (1..=2).contains(&n.len()) && n.chars().all(|c| c.is_ascii_digit())),
-        ["git", "log", "--oneline", "-n", count, refs @ ..] => (1..=2).contains(&count.len()) && count.chars().all(|c| c.is_ascii_digit()) && refs.len() <= 2 && refs.iter().all(|r| matches!(*r, "HEAD" | "origin/main")),
         ["git", "push", "origin", branch] | ["git", "push", "-u" | "--set-upstream", "origin", branch] => *branch == BRANCH,
         _ => false,
     }
@@ -1121,32 +1119,82 @@ fn gemini_paths(input: &Value) -> Vec<String> {
     fields.iter().filter(|(key, _)| key.contains("Path") || key.contains("File")).filter_map(|(_, value)| value.as_str().map(str::to_owned)).collect()
 }
 
-/// Whether agy's request is one the brief asks for: a read or a change of the worktree's own NOTES.md, or a line of
-/// the allowed git commands, as `allowed` reads one.
+/// A path inside the worktree, given in full, with no `..` to climb out.
+fn in_worktree(path: &str, worktree: &Path) -> bool {
+    let path = Path::new(path);
+    path.starts_with(worktree) && !path.components().any(|part| part == std::path::Component::ParentDir)
+}
+
+/// One git command that works on the worktree's own repository and nothing else: no other repository, work tree or
+/// config (`-C`, `-c`, `--git-dir`, `--work-tree`), nothing written or read outside it (`--output`, `--no-index`,
+/// `--exec`, an absolute path, `..`, `~`, a `rev:path`), no push, a fetch of `origin main` only, and a commit as the
+/// strict rule allows one: `-m <message>`, nothing that skips a hook or signing.
+fn worktree_git(segment: &str) -> bool {
+    const BARRED: [&str; 9] = ["-C", "-c", "--git-dir", "--work-tree", "--output", "--no-index", "--exec", "--upload-pack", "--receive-pack"];
+    const REFS: [&str; 4] = ["HEAD...origin/main", "origin/main...HEAD", "HEAD..origin/main", "origin/main..HEAD"];
+    let Some(words) = words(segment) else { return false };
+    if words.iter().any(|(_, quoted)| *quoted) {
+        return allowed_command(segment) && segment.starts_with("git commit ");
+    }
+    let plain: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+    let arg_ok = |word: &&str| REFS.contains(word) || !(BARRED.iter().any(|barred| word.starts_with(barred)) || word.starts_with('/') || word.starts_with('~') || word.contains("..") || word.contains(':'));
+    match plain.as_slice() {
+        ["git", "fetch", "origin", "main"] => true,
+        ["git", "commit", ..] => allowed_command(segment),
+        ["git", "branch"] | ["git", "branch", "--show-current" | "--list" | "-a" | "-vv"] => true,
+        ["git", "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "add", args @ ..] => args.iter().all(arg_ok),
+        _ => false,
+    }
+}
+
+/// Whether agy's request is one the scenario needs, by kind: a read or a change of a file inside the worktree, or a
+/// line of git commands on the worktree's own repository joined by ` && `, with nothing the shell gives meaning to.
+/// Anything else, a push among it, is denied.
 fn gemini_allowed(kind: &str, input: &Value, worktree: &Path) -> bool {
-    let notes = worktree.join("NOTES.md");
     match kind {
-        "command" => input["CommandLine"].as_str().is_some_and(|line| allowed("Bash", &serde_json::json!({ "command": line }), worktree)),
+        "command" => input["CommandLine"].as_str().is_some_and(|line| plain_text(&line.replace(" && ", " ")) && line.split(" && ").all(worktree_git)),
         "file_change" | "tool" => {
             let paths = gemini_paths(input);
-            !paths.is_empty() && paths.iter().all(|path| Path::new(path) == notes)
+            !paths.is_empty() && paths.iter().all(|path| in_worktree(path, worktree))
         }
         _ => false,
     }
 }
 
 #[test]
-fn the_gemini_runs_rule_allows_the_briefs_edit_and_git_lines_and_nothing_else() {
+fn the_gemini_runs_rule_allows_worktree_edits_and_git_on_the_worktree_and_denies_the_rest() {
     let worktree = Path::new("/w/h13-colour");
-    assert!(gemini_allowed("command", &serde_json::json!({ "CommandLine": "git add NOTES.md && git commit -m \"Set the cart button colour\"" }), worktree));
-    assert!(!gemini_allowed("command", &serde_json::json!({ "CommandLine": "git add NOTES.md; rm -rf /" }), worktree));
-    assert!(gemini_allowed("command", &serde_json::json!({ "CommandLine": "git fetch origin main && git status && git log --oneline -n 3 HEAD origin/main" }), worktree));
-    assert!(!gemini_allowed("command", &serde_json::json!({ "CommandLine": "git log --oneline -n 3 --all" }), worktree), "no other ref");
-    assert!(gemini_allowed("command", &serde_json::json!({ "CommandLine": "git status && git show HEAD" }), worktree));
-    assert!(gemini_allowed("command", &serde_json::json!({ "CommandLine": "git fetch origin main && git status && git rev-list --left-right --count HEAD...origin/main" }), worktree));
-    assert!(!gemini_allowed("command", &serde_json::json!({ "CommandLine": "git show HEAD:../secret" }), worktree));
-    assert!(gemini_allowed("file_change", &serde_json::json!({ "TargetFile": "/w/h13-colour/NOTES.md", "ReplacementContent": "Blue" }), worktree));
-    assert!(!gemini_allowed("file_change", &serde_json::json!({ "TargetFile": "/w/elsewhere/NOTES.md" }), worktree));
+    let command = |line: &str| gemini_allowed("command", &serde_json::json!({ "CommandLine": line }), worktree);
+    for line in [
+        "git add NOTES.md && git commit -m \"Set the cart button colour\"",
+        "git fetch origin main && git status && git log --oneline -n 3 HEAD origin/main",
+        "git fetch origin main && git status && git rev-list --left-right --count HEAD...origin/main",
+        "git status && git show HEAD",
+        "git diff --stat",
+    ] {
+        assert!(command(line), "{line}");
+    }
+    for line in [
+        "git add NOTES.md; rm -rf /",
+        "git push -u origin h13-colour",
+        "git push /tmp/elsewhere.git",
+        "git fetch https://example.invalid/x.git",
+        "git -C /elsewhere status",
+        "git -c core.hooksPath=/dev/null commit -m x",
+        "git diff --no-index /etc/hosts NOTES.md",
+        "git diff ../elsewhere/secret",
+        "git show HEAD:../secret",
+        "git log --output=/tmp/x",
+        "git commit -m \"x\" --no-verify",
+        "rm NOTES.md",
+        "git status | sh",
+        "git branch -D main",
+    ] {
+        assert!(!command(line), "{line}");
+    }
+    let edit = |path: &str| gemini_allowed("file_change", &serde_json::json!({ "Path": path, "Replacement": "Blue" }), worktree);
+    assert!(edit("/w/h13-colour/NOTES.md") && edit("/w/h13-colour/src/cart.ts"));
+    assert!(!edit("/w/elsewhere/NOTES.md") && !edit("/w/h13-colour/../elsewhere") && !edit("NOTES.md"));
     assert!(!gemini_allowed("file_change", &serde_json::json!({ "Content": "no path" }), worktree), "a change that names no path");
     assert!(!gemini_allowed("tool", &serde_json::json!({ "Url": "https://example.invalid" }), worktree));
 }
@@ -1159,8 +1207,7 @@ async fn gemini_on_harness_real_a_run_asks_takes_the_answer_as_its_next_prompt_e
     let spec = crate::domain::RunSpec {
         clone_path: clone.clone(),
         name: GEMINI_BRANCH.into(),
-        brief: "NOTES.md says which colour the cart button is. To check the branch, run exactly `git fetch origin main && git status`, and no other \
-                git command but the commit below. Before you change anything, ask me which colour to use, with Gossamr's ask tool, \
+        brief: "NOTES.md says which colour the cart button is. Before you change anything, ask me which colour to use, with Gossamr's ask tool, \
                 then end your turn: my answer comes as my next message. Then change the colour in NOTES.md to the one I give you, with your file \
                 editing tool, not a shell command. Commit it in one command: `git add NOTES.md && git commit -m \"Set the cart button colour\"`. \
                 Do not push. Finish with your result."

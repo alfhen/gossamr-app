@@ -752,7 +752,7 @@ mod tests {
     #[test]
     fn an_unknown_provider_in_config_json_disables_that_entry_and_nothing_else() {
         let dir = scratch("providers-foreign");
-        let llama = serde_json::json!({ "id": "llama", "driver": "llama", "displayName": "Llama", "enabled": true, "config": { "configDir": "~/.llama" }, "newKey": [1] });
+        let llama = serde_json::json!({ "id": "codex", "driver": "llama", "displayName": "Llama", "enabled": true, "config": { "configDir": "~/.llama" }, "newKey": [1] });
         let providers = serde_json::json!([
             { "id": "claude", "driver": "claude", "displayName": "Claude", "enabled": true, "config": {} },
             llama,
@@ -762,14 +762,14 @@ mod tests {
         let loaded = AppConfig::load(&dir);
         assert_eq!((loaded.providers_error.clone(), loaded.connections_error.clone(), loaded.connections.len()), (None, None, 1));
         assert_eq!(loaded.providers.iter().map(|p| (p.id.as_str(), p.driver, p.enabled)).collect::<Vec<_>>(), [("claude", connections::Driver::Claude, true), ("gemini", connections::Driver::Gemini, true)]);
-        assert_eq!(loaded.foreign_providers.iter().map(|p| (p.at, p.id.as_str(), p.driver.as_str(), p.display_name.as_str())).collect::<Vec<_>>(), [(1, "llama", "llama", "Llama")]);
+        assert_eq!(loaded.foreign_providers.iter().map(|p| (p.at, p.id.as_str(), p.driver.as_str(), p.display_name.as_str())).collect::<Vec<_>>(), [(1, "codex", "llama", "Llama")]);
         AppConfig::update(&dir, |c| c.providers[1].display_name = "Gemini work".into()).unwrap();
         let saved = saved_value(&dir)["providers"].clone();
         assert_eq!((saved[1].clone(), saved[2]["displayName"].clone(), saved.as_array().map(Vec::len)), (llama, "Gemini work".into(), Some(3)), "kept as it was, in its place");
         let mut config = AppConfig::load(&dir);
-        assert_eq!(connections::add_provider(&mut config, connections::Driver::Claude, "Again".into(), None), "claude_2");
-        assert!(connections::remove_provider(&mut config, "llama"));
-        assert_eq!((config.foreign_providers.len(), config.retired_ids.last().map(String::as_str)), (0, Some("llama")));
+        assert_eq!(connections::add_provider(&mut config, connections::Driver::Codex, "Codex".into(), None), "codex_2", "its id is taken");
+        assert!(connections::remove_provider(&mut config, "codex"));
+        assert_eq!((config.foreign_providers.len(), config.retired_ids.last().map(String::as_str)), (0, Some("codex")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

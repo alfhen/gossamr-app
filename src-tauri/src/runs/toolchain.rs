@@ -429,4 +429,15 @@ mod tests {
         assert_eq!((tc.driver, tc.instance_id.as_str(), tc.instance_name.as_str()), (Driver::Codex, "codex", "codex name"));
         assert!(tc.login.is_some());
     }
+
+    #[tokio::test]
+    async fn for_instance_gives_a_gemini_instance_a_backend_that_only_names_agy() {
+        let (fx, tools) = rig("gemini").await;
+        add(&fx, "gemini", Driver::Gemini, None, true);
+        let tools = tools.with_finder(|driver, _| Some(std::path::PathBuf::from(format!("/opt/fake/bin/{}", driver.binary()))));
+        let tc = tools.for_instance("gemini").await.unwrap();
+        assert_eq!((tc.driver, tc.backend.binary()), (Driver::Gemini, Some(std::path::PathBuf::from("/opt/fake/bin/agy"))));
+        assert!(tc.backend.preflight_on_harness(std::path::Path::new("/w")).await.is_ok(), "the harness's driver checks agy");
+        assert!(tc.backend.preflight(std::path::Path::new("/w")).await.is_err(), "and there is no old path");
+    }
 }
