@@ -29,7 +29,7 @@ pub fn provider_for(provider: &str, driver: Driver) -> String {
     if provider == MOCK {
         MOCK.into()
     } else {
-        harness::provider::Provider::from(driver).name().into()
+        driver.name().into()
     }
 }
 
@@ -461,7 +461,7 @@ impl RunService {
     /// The move of the runs on `driver` instances, once for each driver: Codex's runs moved a release after Claude's.
     /// A Codex agent of the old path is its `codex exec` process, stopped by the pid and start time its run stored.
     async fn move_runs_of(&self, driver: Driver) {
-        let name = harness::provider::Provider::from(driver).name();
+        let name = driver.name();
         if self.harness.is_none() || !matches!(self.core.harness_moved(name).await, Ok(false)) {
             return;
         }

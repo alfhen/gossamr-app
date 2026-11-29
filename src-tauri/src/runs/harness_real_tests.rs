@@ -288,7 +288,7 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
     let only = CHAINS.lock().await;
     let home = dirs::home_dir().expect("a home folder");
     let shell_now = RunEnv::from_pairs(std::env::vars_os());
-    let binary = harness::binary::CliPlaces::of_this_mac(Some(home.clone())).find(driver.into(), &shell_now).unwrap_or_else(|| panic!("{driver:?} is installed"));
+    let binary = harness::binary::CliPlaces::of_this_mac(Some(home.clone())).find(driver, &shell_now).unwrap_or_else(|| panic!("{driver:?} is installed"));
     let version = Command::new(&binary).arg("--version").output().unwrap();
     eprintln!("{} --version: {}", binary.file_name().unwrap().to_string_lossy(), String::from_utf8_lossy(&version.stdout).trim());
     let program = debug_harness();

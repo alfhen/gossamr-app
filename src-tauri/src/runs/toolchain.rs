@@ -31,7 +31,7 @@ pub fn cli_places(home: Option<PathBuf>) -> CliPlaces {
 
 /// The CLI of `driver` in this build's places: see `CliPlaces::find`.
 pub fn find_binary(driver: Driver, shell: &RunEnv) -> Option<PathBuf> {
-    cli_places(dirs::home_dir()).find(driver.into(), shell)
+    cli_places(dirs::home_dir()).find(driver, shell)
 }
 
 /// Git in `env`. A test build waits longer for each read, because the suite runs hundreds of tests at once.
