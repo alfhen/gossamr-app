@@ -320,8 +320,22 @@ impl RunService {
             Err(why) => return Ok(Err(self.not_opened(run, &why, &provider))),
         };
         if let Err(why) = on.link.call(Op::Send { permissions: None, session: session.clone(), text: first_prompt(run) }).await {
+            let mut applied = on.link.applied();
             let _ = on.link.stop(&session).await;
+            // A session that failed before it took the brief says why in its own events, up to its close: a Codex that
+            // failed the protocol check keeps that as the run's reason.
+            let closed = async {
+                while !matches!(self.core.session_run(&session).await, Ok(Some((_, follow))) if follow.closed) {
+                    if applied.changed().await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(CLOSE_TAKES_UP_TO, closed).await;
             *run = self.load(&run.id).await?;
+            if matches!(run.failure, Some(crate::domain::RunFailure::VersionNotSupported { .. })) {
+                return Ok(Ok(()));
+            }
             return Ok(Err(Failure::Harness(format!("it didn't take the brief: {why}"))));
         }
         // Kept so the start-up pass never takes a run whose brief waits for a slot for one that never got it.
@@ -858,8 +872,12 @@ impl RunService {
             }
             let run = &run;
             let follow = self.core.session_run(session).await?.map(|(_, follow)| follow).unwrap_or_default();
-            let resumed_by = follow.provider_session.clone().ok_or_else(|| Error::Proposal("Its session hasn't started yet, so there is nothing to open.".into()))?;
             let unsupported = matches!(run.failure, Some(crate::domain::RunFailure::VersionNotSupported { .. }));
+            // A Codex that failed the check before its thread started has nothing of its own to open.
+            if unsupported && follow.provider_session.is_none() {
+                return Err(Error::Proposal(super::control::NEVER_STARTED.into()));
+            }
+            let resumed_by = follow.provider_session.clone().ok_or_else(|| Error::Proposal("Its session hasn't started yet, so there is nothing to open.".into()))?;
             if take_over && !unsupported && !self.core.shown(run.clone()).permissions.iter().any(|request| request.deny_only) {
                 return Err(Error::Proposal(TAKE_OVER_ONLY_DENY.into()));
             }

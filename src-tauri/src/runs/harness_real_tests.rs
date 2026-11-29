@@ -839,7 +839,8 @@ fn codex_allowed(tool: &str, input: &Value, worktree: &Path) -> bool {
         "file_change" => {
             let notes = worktree.join("NOTES.md");
             let changes = input["changes"].as_array().cloned().unwrap_or_default();
-            input["grantRoot"].is_null() && !changes.is_empty() && changes.iter().all(|change| change["path"].as_str().is_some_and(|path| Path::new(path) == notes || path == "NOTES.md"))
+            let stays = |change: &Value| change["kind"]["move_path"].is_null() && change["path"].as_str().is_some_and(|path| Path::new(path) == notes || path == "NOTES.md");
+            input["grantRoot"].is_null() && !changes.is_empty() && changes.iter().all(stays)
         }
         "command" => {
             let Some(command) = input["command"].as_str() else { return false };
@@ -870,6 +871,8 @@ fn the_codex_runs_rule_allows_the_briefs_change_and_git_lines_given_bare_or_to_a
     assert!(codex_allowed("file_change", &change("/w/h12-colour/NOTES.md", Value::Null), worktree));
     assert!(!codex_allowed("file_change", &change("/w/h12-colour/NOTES.md", Value::from("/w")), worktree), "never one that asks for a folder");
     assert!(!codex_allowed("file_change", &change("/w/elsewhere/NOTES.md", Value::Null), worktree));
+    let moved = serde_json::json!({ "changes": [{ "path": "/w/h12-colour/NOTES.md", "kind": { "type": "update", "move_path": "/w/elsewhere" }, "diff": "" }], "grantRoot": null });
+    assert!(!codex_allowed("file_change", &moved, worktree), "never one that moves the file away");
 }
 
 #[tokio::test(flavor = "multi_thread")]

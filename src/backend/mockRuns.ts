@@ -1343,7 +1343,7 @@ export class MockRuns {
       if (run.state === "needsAnswer" || (run.state === "needsPermission" && !takeOver)) throw new Error("It is waiting on you; answer or stop it first.");
     }
     this.attached.push(run.id);
-    this.attachCommands.push(unsupported ? "codex resume" : "claude --resume");
+    this.attachCommands.push(this.providers.driverOf(run.runsOn?.instanceId ?? "claude") === "codex" ? "codex resume" : "claude --resume");
     if (run.handedOver) return;
     const cut = run.state === "needsPermission";
     // As the harness's agent takes a moment to go, so the box says "Stopping its agent…" first.

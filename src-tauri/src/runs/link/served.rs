@@ -87,13 +87,13 @@ impl Served {
         self.task = Some(tokio::spawn(server.run()));
     }
 
-    /// Serves the data folder, again after a shutdown, with `drivers` and what the harness knows of the machine.
-    pub async fn serve_drivers(&mut self, drivers: Vec<(String, Arc<dyn Driver>)>, turn_limit: usize, setup: harness::work::Setup) {
-        let mut setup = Some(setup);
+    /// Serves the data folder, again after a shutdown, with `drivers` and what `setup` says the harness knows of the
+    /// machine, made again for each try.
+    pub async fn serve_drivers(&mut self, drivers: Vec<(String, Arc<dyn Driver>)>, turn_limit: usize, setup: impl Fn() -> harness::work::Setup) {
         let bound = tokio::time::timeout(WAIT, async {
             loop {
                 let first = self.token.clone();
-                match Server::bind_with(&self.dir, move || Some(first), drivers.clone(), Settings { turn_limit, ..Settings::default() }, setup.take().unwrap_or_default()) {
+                match Server::bind_with(&self.dir, move || Some(first), drivers.clone(), Settings { turn_limit, ..Settings::default() }, setup()) {
                     Err(harness::error::Error::InUse(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
                     bound => return bound.unwrap(),
                 }

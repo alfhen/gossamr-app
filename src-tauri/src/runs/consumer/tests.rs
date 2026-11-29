@@ -953,3 +953,20 @@ fn a_resume_whose_first_prompt_is_dropped_reads_as_it_did_before_it() {
     assert_eq!(played.run.last_detail.as_deref(), Some(said.as_str()));
     assert!(played.follow.waits_for_terminal, "a message may try again");
 }
+
+#[test]
+fn a_codex_that_fails_the_protocol_check_as_resume_here_starts_it_fails_the_run_though_no_turn_began() {
+    let mut p = Played::new();
+    p.play(started());
+    p.play([Body::TurnEnded { how: TurnEnd::Done }, Body::HandedOver, Body::Closed { by: ClosedBy::HandOver }]);
+    p.follow.taken_back = true;
+    let reason = "this Codex version is not supported: its initialize answer names no version";
+    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into() }]);
+    assert_eq!((p.run.state, p.run.failure.clone()), (RunState::Failed, Some(RunFailure::VersionNotSupported { version: None })));
+    assert_eq!(p.run.error.as_deref(), Some(reason));
+    // Any other failure between turns still leaves a finished run as it was.
+    let mut q = Played::new();
+    q.play(started());
+    q.play([Body::TurnEnded { how: TurnEnd::Done }, Body::Failed { kind: FailKind::Provider, reason: "gone".into() }]);
+    assert_eq!(q.run.state, RunState::Done);
+}

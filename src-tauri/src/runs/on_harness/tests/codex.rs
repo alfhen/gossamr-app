@@ -93,7 +93,7 @@ async fn a_codex_run_a_harness_restart_cut_carries_on_where_it_was() {
     until_detail(&rig, &run, "Starting a long build.").await;
     served.shut_down().await;
     let mock: Arc<dyn harness::driver::Driver> = Arc::new(served.mock());
-    served.serve_drivers(vec![("codex".into(), mock)], 4, setup_of(&git)).await;
+    served.serve_drivers(vec![("codex".into(), mock)], 4, || setup_of(&git)).await;
     let cut = until_detail(&rig, &run, crate::runs::consumer::CUT).await;
     assert_eq!(cut.state, RunState::Stopped);
     rig.svc.carry_on_after_restart().await;
@@ -200,6 +200,8 @@ async fn refused_allow(rig: &Rig, run: &Run, request: &str) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Fails {
     AtStart,
+    /// Once its process runs, before its thread starts, as when the `initialize` answer names no version.
+    BeforeThread,
     InTurn,
     AtResume,
 }
@@ -222,6 +224,10 @@ impl harness::driver::Driver for Unsupported {
         }
         let (commands, mut asked) = mpsc::unbounded_channel();
         let (output, said) = mpsc::unbounded_channel();
+        if self.0 == Fails::BeforeThread {
+            let _ = output.send(Body::Failed { kind: FailKind::VersionNotSupported, reason: NO_VERSION.into() });
+            return Ok(AgentLink { commands, output: said, process: None, tree: None });
+        }
         let _ = output.send(Body::Started { provider_session: THREAD.into(), resumed: launch.resume.is_some() });
         let fails = self.0 == Fails::InTurn;
         tokio::spawn(async move {
@@ -248,9 +254,9 @@ impl harness::driver::Driver for Unsupported {
 /// The app on a harness whose `codex` fails the protocol check `when` it says, with Codex 0.180.0 installed as the
 /// instance's last probe says.
 async fn unsupported(when: Fails) -> (tempfile::TempDir, Served, Git, Rig) {
-    let (repo, setup, git) = bare_repo();
+    let (repo, _, git) = bare_repo();
     let mut served = Served::idle();
-    served.serve_drivers(vec![("codex".into(), Arc::new(Unsupported(when)))], 4, setup).await;
+    served.serve_drivers(vec![("codex".into(), Arc::new(Unsupported(when)))], 4, || setup_of(&git)).await;
     let rig = on_codex_of(&served, 6).await;
     let probe = crate::probe::Snapshot { version: Some("0.180.0".into()), ..crate::probe::Snapshot::new(crate::probe::State::Ready, "Authenticated") };
     rig.fx.core.note_provider_answer(crate::connections::DEFAULT_CLAUDE, probe);
@@ -273,6 +279,18 @@ async fn a_codex_that_fails_the_protocol_check_at_the_start_fails_its_run_naming
     let refused = rig.svc.take_over(&run.id).await.unwrap_err().to_string();
     assert_eq!(refused, crate::runs::control::NEVER_STARTED);
     assert!(rig.opened.0.lock().unwrap().is_empty(), "no Terminal, in the clone or anywhere");
+}
+
+#[tokio::test]
+async fn a_codex_that_fails_the_protocol_check_before_its_thread_started_fails_its_run_and_take_over_opens_nothing() {
+    let (_repo, _served, _git, rig) = unsupported(Fails::BeforeThread).await;
+    let run = rig.launched(1).await;
+    let failed = until_state(&rig, &run, RunState::Failed).await;
+    says_not_supported(&failed, NO_VERSION);
+    assert!(failed.harness_session.is_some(), "the harness opened a session");
+    let refused = rig.svc.take_over(&run.id).await.unwrap_err().to_string();
+    assert_eq!(refused, crate::runs::control::NEVER_STARTED);
+    assert!(rig.opened.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -306,7 +324,7 @@ async fn a_codex_that_fails_the_protocol_check_at_a_resume_fails_its_run_and_the
     let run = rig.launched(1).await;
     until_state(&rig, &run, RunState::Done).await;
     served.shut_down().await;
-    served.serve_drivers(vec![("codex".into(), Arc::new(Unsupported(Fails::AtResume)))], 4, setup_of(&git)).await;
+    served.serve_drivers(vec![("codex".into(), Arc::new(Unsupported(Fails::AtResume)))], 4, || setup_of(&git)).await;
     let session = rig.get(&run).await.harness_session.unwrap();
     let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
     tokio::time::timeout(WAIT, async {

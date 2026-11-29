@@ -47,6 +47,12 @@ describe("Codex's approvals in Needs you", () => {
     expect(item(request)).toContain(PERMISSIONS_WARNING);
   });
 
+  it("hands a Codex run over with Codex's own resume, from a request it can only deny", async () => {
+    const b = backend();
+    await b.runsTakeOver(runOf(b, "WEB-100").id);
+    expect(b.runs.attachCommands).toEqual(["codex resume"]);
+  });
+
   it("refuses an Allow of a request the harness takes only a deny of", async () => {
     const b = backend();
     const run = runOf(b, "WEB-100");

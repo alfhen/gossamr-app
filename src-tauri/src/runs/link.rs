@@ -890,7 +890,7 @@ impl Inner {
                 let report = fresh.then(|| consumer::report_of(&event.body)).flatten();
                 let rows = consumer::fold(run, follow, &event, now);
                 // The version is the app's to know, from the instance's last probe: the harness's check can't read it.
-                if let (Some(crate::domain::RunFailure::VersionNotSupported { version: None }), Body::Failed { reason, .. }) = (&run.failure, &event.body) {
+                if let (true, Some(crate::domain::RunFailure::VersionNotSupported { version: None }), Body::Failed { reason, .. }) = (fresh, &run.failure, &event.body) {
                     let version = self.core.provider_version(run.instance_id());
                     run.error = Some(super::redact::redact(&super::failure::not_supported(version.as_deref(), reason)));
                     run.failure = Some(crate::domain::RunFailure::VersionNotSupported { version });
