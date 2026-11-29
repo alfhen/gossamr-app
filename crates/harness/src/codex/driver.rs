@@ -900,6 +900,7 @@ mod tests {
             tools: crate::tools::ToolsEndpoint::unattached(),
             result_schema: None,
             env: vec![],
+            brief: Default::default(),
         };
         (Rpc::new(lines, output, &launch), written, said)
     }

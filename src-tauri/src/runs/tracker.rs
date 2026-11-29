@@ -48,6 +48,9 @@ pub trait RunNotifier: Send + Sync {
     /// notifications are chosen apart (`announce`).
     fn notify(&self, run: &Run, why: Attention);
 
+    /// A run stopped, by whoever stopped it. Only Pip's waker hears it: a stop is no news for a system notification.
+    fn stopped(&self, _run: &Run) {}
+
     /// A system notification the person should get (`notices::Board`). Whether it was delivered: a notice that wasn't
     /// is offered again at the next poll. A notifier with nothing to show has delivered it.
     fn announce(&self, _notice: &Outgoing) -> bool {
@@ -517,6 +520,7 @@ impl RunService {
                 RunState::NeedsAnswer | RunState::NeedsPermission | RunState::SystemBlocked => self.notify_run(&run, Attention::Needs),
                 RunState::Done if before.continued_at.is_none() => self.notify_run(&run, Attention::Done),
                 RunState::Failed => self.notify_run(&run, Attention::Failed),
+                RunState::Stopped => self.notifier.stopped(&run),
                 _ => {}
             }
         }

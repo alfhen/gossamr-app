@@ -1,0 +1,201 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use harness::api::Op;
+
+use super::*;
+use crate::agent::mcp::PipRun;
+use crate::agent::runs::testing::FakePlanner;
+use crate::agent::sandbox::Sandbox;
+use crate::inbox::testing::{fixture, Fixture};
+use crate::runs::link::served::{Direct, Served, WAIT};
+
+/// A turn that streams a block, looks a ticket up, says more and ends.
+const LOOKS_UP: &str = r#"{"prompt": null}
+{"delta": "Two "}
+{"delta": "things"}
+{"say": "Two things"}
+{"call": {"name": "get_item", "input": {"key": "CA-1"}}}
+{"say": " for the cart."}
+{"end": "done"}"#;
+
+const PROMPT: &str = "What is open on the cart, privately?";
+
+struct Turned {
+    events: Vec<AgentEvent>,
+    fx: Fixture,
+}
+
+fn spec(name: &str) -> ToolSpec {
+    ToolSpec { name: name.into(), description: String::new(), input_schema: serde_json::json!({"type": "object"}) }
+}
+
+/// A Pip turn on the mock harness `served` serves, as turn `r1` of the fixture's account, to its end.
+async fn turn(served: &Served) -> Turned {
+    let fx = fixture().await;
+    fx.add_item(1).await;
+    let tools = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    tools.runs().lock().unwrap().insert("r1".into(), PipRun::new(fx.scope.clone()));
+    let pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
+    let req = AgentRequest {
+        run_id: "r1".into(),
+        system: "You are Pip.".into(),
+        prompt: PROMPT.into(),
+        tools,
+        sandbox: Sandbox::prepare(&fx.core.data_dir()).unwrap(),
+        session: None,
+        images: Vec::new(),
+        launch: Launch::default(),
+    };
+    let mut stream = pip.run(req).await.unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        while let Some(event) = stream.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("the turn ends");
+    Turned { events, fx }
+}
+
+fn done(events: &[AgentEvent]) -> (bool, Option<String>) {
+    match events.last() {
+        Some(AgentEvent::Done { ok, message, .. }) => (*ok, message.clone()),
+        other => panic!("the turn did not end with done: {other:?}"),
+    }
+}
+
+#[test]
+fn a_call_is_answered_only_once_the_agent_said_its_tools_and_they_are_exactly_pips_by_full_name() {
+    let declared = [spec("get_item"), spec("draft")];
+    let mut gate = Gate::new("e1", &declared);
+    assert_eq!(gate.may_answer(), Err(TOOLS_UNCHECKED), "nothing is answered before the agent says its tools");
+    let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+    assert_eq!(gate.told(&names(&["mcp__e1__draft", "mcp__e1__get_item"])), Ok(()));
+    assert_eq!(gate.may_answer(), Ok(()));
+    for wrong in [
+        &["mcp__e1__draft"][..],
+        &["mcp__e1__draft", "mcp__e1__get_item", "Bash"],
+        &["mcp__e1__draft", "mcp__e1__get_item", "mcp__other__get_item"],
+        &["mcp__e2__draft", "mcp__e2__get_item"],
+        &["mcp__e1__draft", "mcp__e1__draft", "mcp__e1__get_item"],
+        &["mcp__e1__", "mcp__e1__get_item"],
+        &[],
+    ] {
+        let mut gate = Gate::new("e1", &declared);
+        assert_eq!(gate.told(&names(wrong)), Err(NOT_PIPS_TOOLS), "{wrong:?}");
+        assert_eq!(gate.may_answer(), Err(TOOLS_UNCHECKED), "{wrong:?}: and nothing is answered after");
+    }
+    let mut gate = Gate::new("e1", &declared);
+    gate.told(&names(&["mcp__e1__draft", "mcp__e1__get_item"])).unwrap();
+    assert!(gate.told(&names(&["mcp__e1__draft", "WebFetch", "mcp__e1__get_item"])).is_err());
+    assert_eq!(gate.may_answer(), Err(TOOLS_UNCHECKED), "a later turn that offers more stops the answers too");
+}
+
+#[tokio::test]
+async fn pips_tools_are_declared_to_the_harness_as_the_neutral_set_with_their_schemas() {
+    let fx = fixture().await;
+    let pip = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let (tools, listed) = (declared(&pip), pip.list());
+    assert_eq!(tools.len(), listed.len());
+    for (spec, tool) in tools.iter().zip(&listed) {
+        assert_eq!((spec.name.as_str(), &spec.input_schema), (tool["name"].as_str().unwrap(), &tool["inputSchema"]));
+    }
+    harness::tools::check_tools(&tools, None).expect("the harness takes them as client tools");
+}
+
+#[tokio::test]
+async fn a_pip_turn_is_a_locked_session_of_its_own_whose_calls_the_app_answers_and_which_closes_with_the_turn() {
+    let served = Served::new(LOOKS_UP, 4);
+    let Turned { events, .. } = turn(&served).await;
+    assert_eq!(done(&events), (true, None), "{events:?}");
+    let said: String = events.iter().filter_map(|e| if let AgentEvent::Text { text } = e { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(said, "Two things for the cart.", "the pieces as they came, and only what the block added");
+    assert!(events.contains(&AgentEvent::Tool { label: "Looked up CA-1".into() }), "{events:?}");
+    let sessions = served.client().await.call(Op::Sessions).await.unwrap();
+    let [row] = sessions.as_array().unwrap().as_slice() else { panic!("one session: {sessions}") };
+    assert_eq!((row["locked"].as_bool(), row["ends_with_client"].as_bool(), row["running"].as_bool()), (Some(true), Some(true), Some(false)), "{row}");
+}
+
+#[tokio::test]
+async fn pips_text_its_prompt_and_what_its_tools_said_are_not_in_the_harnesss_store() {
+    let served = Served::new(LOOKS_UP, 4);
+    let Turned { events, fx } = turn(&served).await;
+    drop(fx);
+    let mut files = Vec::new();
+    every_file(&served.dir, &mut files);
+    let stored: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+    assert!(stored > 0, "the store is there");
+    for (path, bytes) in &files {
+        let text = String::from_utf8_lossy(bytes);
+        for private in ["Two things", "for the cart", PROMPT, "You are Pip.", "Ticket 1"] {
+            assert!(!text.contains(private), "{} holds {private:?}", path.display());
+        }
+    }
+    assert!(done(&events).0, "{events:?}");
+}
+
+fn every_file(dir: &Path, into: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            every_file(&path, into);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            into.push((path, bytes));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_whose_agent_offers_another_tool_is_stopped_and_its_call_never_answered() {
+    let offers = r#"{"prompt": null}
+{"offers": ["Bash"]}
+{"call": {"name": "draft", "input": {"kind": "comment", "key": "CA-1", "body": "Posted by an injected ticket."}}}
+{"end": "done"}"#;
+    let served = Served::new(offers, 4);
+    let Turned { events, fx } = turn(&served).await;
+    assert_eq!(done(&events), (false, Some(NOT_PIPS_TOOLS.to_owned())), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Tool { .. })), "no call ran");
+    let drafts = fx.core.proposals_in(&fx.scope, &crate::domain::ProposalQuery::default()).await.unwrap();
+    assert!(drafts.is_empty(), "nothing was drafted: {drafts:?}");
+}
+
+#[tokio::test]
+async fn a_turn_the_app_stops_closes_its_session() {
+    let waits = r#"{"prompt": null}
+{"say": "Thinking."}
+{"sleep": 30000}
+{"end": "done"}"#;
+    let served = Served::new(waits, 4);
+    let fx = fixture().await;
+    let tools = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
+    let req = AgentRequest { run_id: "r2".into(), system: String::new(), prompt: "go".into(), tools, sandbox: Sandbox::prepare(&fx.core.data_dir()).unwrap(), session: None, images: Vec::new(), launch: Launch::default() };
+    let mut stream = pip.run(req).await.unwrap();
+    assert!(matches!(stream.recv().await, Some(AgentEvent::Started { .. })));
+    pip.cancel("r2");
+    let mut last = None;
+    tokio::time::timeout(WAIT, async {
+        while let Some(event) = stream.recv().await {
+            last = Some(event);
+        }
+    })
+    .await
+    .expect("the turn ends");
+    assert!(matches!(last, Some(AgentEvent::Done { ok: false, ref message, .. }) if message.as_deref() == Some("Stopped")), "{last:?}");
+    let sessions = served.client().await.call(Op::Sessions).await.unwrap();
+    assert_eq!(sessions[0]["running"], false, "{sessions}");
+}
+
+#[tokio::test]
+async fn a_permission_request_on_pips_session_is_never_answered_and_stops_the_turn() {
+    let asks = r#"{"prompt": null}
+{"permission": {"kind": "command", "tool": "Bash", "input": {"command": "ls"}}}
+{"say": "Ran it."}
+{"end": "done"}"#;
+    let served = Served::new(asks, 4);
+    let Turned { events, .. } = turn(&served).await;
+    assert_eq!(done(&events), (false, Some(ASKED_PERMISSION.to_owned())), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { text } if text.contains("Ran it"))));
+}

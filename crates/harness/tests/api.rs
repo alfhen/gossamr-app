@@ -1508,3 +1508,52 @@ async fn permissions_a_send_with_a_choice_switches_the_agent_before_its_prompt_a
     assert_eq!(listed_permissions(&mut client, &id).await, "ask", "a send with none keeps what it has");
     assert!(served.mock.received(&started).contains(&harness::driver::Command::SetPermissions(harness::driver::Permissions::Ask)));
 }
+
+fn open_locked(images: Vec<harness::driver::Image>, continues: Option<&str>) -> Op {
+    Op::OpenLocked { provider: "mock".into(), cwd: "/nowhere".into(), model: None, login: None, effort: None, tools: tools(), system: Some("Be brief.".into()), images, continues: continues.map(str::to_owned) }
+}
+
+#[tokio::test]
+async fn open_locked_answers_the_endpoint_name_serves_the_clients_tools_alone_and_ends_with_the_client() {
+    let served = serve("{\"prompt\": null}\n{\"say\": \"hi\"}\n{\"end\": \"done\"}\n{\"prompt\": null}");
+    let mut client = connect(&served).await;
+    let opened = client.call(open_locked(vec![], None)).await.unwrap();
+    let (session, endpoint) = (opened["session"].as_str().unwrap().to_owned(), opened["endpoint"].as_str().unwrap().to_owned());
+    assert!(endpoint.len() == harness::tools::NAME_LEN && endpoint.bytes().all(|b| b.is_ascii_alphanumeric()), "{endpoint}");
+    client.call(Op::Send { session: session.clone(), text: "go".into(), permissions: None }).await.unwrap();
+    let mut said = vec![];
+    while !said.iter().any(|event: &Event| matches!(event.body, Body::Tools { .. })) {
+        match tokio::time::timeout(WAIT, client.push()).await.expect("a push within the wait").unwrap() {
+            Some(Push::Event { event, .. }) => said.push(event),
+            other => panic!("{other:?} after {said:?}"),
+        }
+    }
+    let names: Vec<String> = tools().iter().map(|tool| format!("mcp__{endpoint}__{}", tool.name)).collect();
+    assert_eq!(said.last().unwrap().body, Body::Tools { names }, "exactly the client's tools, with no `result` and no `ask`");
+    let sessions = client.call(Op::Sessions).await.unwrap();
+    let row = sessions.as_array().unwrap().iter().find(|row| row["id"] == session.as_str()).unwrap().clone();
+    assert_eq!((&row["locked"], &row["ends_with_client"]), (&json!(true), &json!(true)));
+    drop(client);
+    let mut other = connect(&served).await;
+    let given = std::time::Instant::now() + WAIT;
+    while other.call(Op::Sessions).await.unwrap().as_array().unwrap().iter().any(|row| row["id"] == session.as_str() && row["running"] == true) {
+        assert!(std::time::Instant::now() < given, "the session ended with its client");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(served.harness.resume(&session).await, Err(Error::EndedWithClient(_))), "never resumed");
+}
+
+#[tokio::test]
+async fn open_locked_refuses_an_image_that_is_not_one_and_a_session_to_go_on_from_that_could_read_as_a_flag() {
+    let served = serve("{\"prompt\": null}");
+    let mut client = connect(&served).await;
+    let image = |media_type: &str, data: &str| harness::driver::Image { media_type: media_type.into(), data: data.into() };
+    for (images, continues) in [(vec![image("text/html", "PGI+")], None), (vec![image("image/png", "not base64!")], None), (vec![], Some("--dangerously-skip-permissions")), (vec![], Some(""))] {
+        let refused = client.call(open_locked(images.clone(), continues)).await;
+        assert!(refused.is_err(), "{images:?} {continues:?}");
+    }
+    assert!(client.call(Op::Sessions).await.unwrap().as_array().unwrap().is_empty(), "nothing was opened");
+    assert!(client.call(open_locked(vec![image("image/png", "iVBORw0KGgo=")], Some("mock-1"))).await.is_err(), "the mock has no session mock-1 to go on from");
+    let fine = client.call(open_locked(vec![image("image/png", "iVBORw0KGgo=")], None)).await;
+    assert!(fine.is_ok(), "{fine:?}");
+}

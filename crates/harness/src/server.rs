@@ -453,7 +453,7 @@ impl Client {
                     }
                     _ => return Err(Error::Refused("give cwd or repo, and not both".into())),
                 };
-                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: work.clone(), notices, tools, result_schema };
+                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: work.clone(), notices, tools, result_schema, ..Open::default() };
                 // A clone can take minutes, and the token may have been revoked meanwhile. The clone stays, as the
                 // harness's own, for the next session; the worktree goes, and no session is made.
                 let opened = match harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key)) {
@@ -475,6 +475,22 @@ impl Client {
                 }
                 self.watch(id.clone(), (vec![], false, 0), Some(events), 0);
                 Ok(json!({ "session": id }))
+            }
+            Op::OpenLocked { provider, cwd, model, login, effort, tools, system, images, continues } => {
+                self.captured().await;
+                harness.check_open(&provider, login.as_deref(), effort.as_deref())?;
+                crate::tools::check_tools(&tools, None)?;
+                let brief = crate::driver::Brief { system, images };
+                crate::session::check_brief(&brief, continues.as_deref())?;
+                let spec = Open { provider, cwd, locked: true, model, ends_with_client: true, login, effort, tools, brief, continues, client_tools_only: true, ..Open::default() };
+                let proven = harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key))?;
+                if !proven {
+                    return Err(Error::Refused("this connection's token was revoked".into()));
+                }
+                let (id, _, events) = harness.open_watched(spec)?;
+                self.ends_with_it.push(id.clone());
+                self.watch(id.clone(), (vec![], false, 0), Some(events), 0);
+                Ok(json!({ "session": id, "endpoint": harness.endpoint_of(&id)? }))
             }
             Op::Send { session, text, permissions } => {
                 harness.set_permissions(&session, permissions)?;

@@ -48,6 +48,9 @@ pub enum Step {
     Cancel,
     End(TurnEnd),
     Fail(String),
+    /// The tools the agent says it has, by their full names, as a `tools` event. A locked session's mock says its own at
+    /// each turn's start by itself; this says more, or others.
+    Offers(Vec<String>),
     /// The agent's process exits by itself with this code, and the mock says so as a driver does.
     Exit(i32),
     /// A signal from outside the harness ends the agent's process, as at a logout.
@@ -120,14 +123,22 @@ impl Script {
         if lines.first().is_some_and(|(_, first)| first.get("seq").is_some() && first.get("dir").is_some()) {
             return fixture::convert(&lines);
         }
-        let mut script = Script::default();
+        // The mock offers a locked session exactly its endpoint's tools, so it runs the locked profile unless the
+        // script says it does not.
+        let mut script = Script { capabilities: Capabilities { runs_locked_profile: true, ..Capabilities::default() }, ..Script::default() };
         for (n, line) in lines {
             if let Some(ms) = line.get("stops_after_ms") {
                 script.stops_after_ms = ms.as_u64().ok_or_else(|| format!("{n}: stops_after_ms is a number of milliseconds"))?;
                 continue;
             }
             match (line.get("capabilities"), line.get("tools")) {
-                (Some(caps), _) => script.capabilities = serde_json::from_value(caps.clone()).map_err(|e| bad(n, e))?,
+                (Some(caps), _) => {
+                    let mut caps = caps.clone();
+                    if let Some(named) = caps.as_object_mut() {
+                        named.entry("runs_locked_profile").or_insert(Value::Bool(true));
+                    }
+                    script.capabilities = serde_json::from_value(caps).map_err(|e| bad(n, e))?;
+                }
                 (None, Some(tools)) => script.tools = serde_json::from_value(tools.clone()).map_err(|e| bad(n, e))?,
                 (None, None) => script.steps.push(serde_json::from_value(line).map_err(|e| bad(n, e))?),
             }
@@ -293,6 +304,7 @@ impl Mock {
             run,
             token,
             tools: launch.tools,
+            locked: launch.locked,
             commands: commands_rx,
             output: output_tx,
             ids: 0,
@@ -326,6 +338,7 @@ struct Player {
     run: u64,
     token: String,
     tools: ToolsEndpoint,
+    locked: bool,
     commands: UnboundedReceiver<Command>,
     output: UnboundedSender<Body>,
     ids: u64,
@@ -388,6 +401,7 @@ impl Player {
                 }
                 Step::Turn => self.send(Body::TurnStarted),
                 Step::Say(text) => self.send(Body::Text { text }),
+                Step::Offers(names) => self.send(Body::Tools { names }),
                 Step::Delta(text) => self.send(Body::TextDelta { text }),
                 Step::Exit(code) => return self.end(AgentEnd::Exited(code)),
                 Step::Killed(signal) => return self.end(AgentEnd::Signalled { signal, sent: false }),
@@ -483,11 +497,17 @@ impl Player {
             Body::TurnEnded { .. } | Body::Failed { .. } => self.in_turn = false,
             _ => {}
         }
+        let starts = matches!(body, Body::TurnStarted);
         self.mapper.body(&mut body);
-        match self.output.send(body) {
-            Ok(()) => Got::Go,
-            Err(_) => Got::Stopped,
+        if self.output.send(body).is_err() {
+            return Got::Stopped;
         }
+        if starts && self.locked {
+            // As Claude's `init` says at each turn's start: exactly the endpoint's tools, by their full names.
+            let names = self.tools.tools.iter().map(|tool| format!("mcp__{}__{tool}", self.tools.name)).collect();
+            return self.send(Body::Tools { names });
+        }
+        Got::Go
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -657,7 +677,7 @@ mod tests {
 
     fn launch(resume: Option<String>) -> Launch {
         let tools = ToolsEndpoint::unattached();
-        Launch { cwd: "/".into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume, tools_token: Secret::random(), tools, result_schema: None, env: vec![] }
+        Launch { cwd: "/".into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume, tools_token: Secret::random(), tools, result_schema: None, env: vec![], brief: Default::default() }
     }
 
     #[test]

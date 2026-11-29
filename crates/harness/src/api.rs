@@ -155,6 +155,31 @@ pub enum Op {
         #[serde(default)]
         result_schema: Option<Value>,
     },
+    /// Opens a locked session for this connection alone, as Pip's turns are: the provider's locked profile, in `cwd`,
+    /// with the client's `tools` and none of the harness's own (no `result`, no `ask`), ended when this connection
+    /// ends and never resumed. Answers `{"session": id, "endpoint": name}`, where `name` is the per-session name its
+    /// tools are served under, so the client can check the `tools` event against its own. `system` is added to the
+    /// agent's system prompt, `images` go with the first prompt, and `continues` names a provider session of an
+    /// earlier locked session to go on from. Refused, as `open` is, and also: a provider with no locked profile, an
+    /// image that is not PNG, JPEG, GIF or WebP in base64, and a `continues` that is not a provider session id.
+    OpenLocked {
+        provider: String,
+        cwd: PathBuf,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        login: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        tools: Vec<crate::tools::ToolSpec>,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        images: Vec<crate::driver::Image>,
+        #[serde(default)]
+        continues: Option<String>,
+    },
     Send {
         session: String,
         text: String,

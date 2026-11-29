@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, broadcast, oneshot};
 
-use crate::driver::{AgentEnd, Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, Permissions, Secret, random_hex};
+use crate::driver::{AgentEnd, Brief, Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, Permissions, Secret, random_hex};
 use crate::error::{Error, Result};
 use crate::event::{Body, ClosedBy, Decision, Event, FailKind, QuestionEnd, TurnEnd};
 use crate::redact;
@@ -263,6 +263,13 @@ pub struct Open {
     pub result_schema: Option<Value>,
     /// Said to the session's clients as its first events, before the agent's own.
     pub notices: Vec<String>,
+    /// A locked session's system words and first images, for this start only.
+    pub brief: Brief,
+    /// A locked session's provider session to go on from, as Pip goes on from its conversation's last turn.
+    pub continues: Option<String>,
+    /// Its endpoint serves the client's tools alone, without the harness's `result` and `ask`, so the agent's tools
+    /// are exactly the client's. Not kept: only a session that ends with its client, never resumed, is opened so.
+    pub client_tools_only: bool,
 }
 
 impl Harness {
@@ -314,6 +321,12 @@ impl Harness {
             false => (None, None),
         };
         let driver = self.check_open(&spec.provider, spec.login.as_deref(), spec.effort.as_deref())?;
+        if spec.locked && !driver.capabilities().runs_locked_profile {
+            return Err(Error::Refused(format!("{} has no locked profile, so it cannot run a locked session", spec.provider)));
+        }
+        if !spec.locked && (spec.continues.is_some() || spec.brief != Brief::default() || spec.client_tools_only) {
+            return Err(Error::Refused("a system prompt, images and a session to go on from are for a locked session only".into()));
+        }
         check_tools(&spec.tools, spec.result_schema.as_ref())?;
         let id = random_hex(8);
         let endpoint = endpoint_name();
@@ -337,8 +350,8 @@ impl Harness {
             if spec.ends_with_client {
                 store.set_ends_with_client(&id)?;
             }
-            let Open { provider, cwd, locked, model, login, effort, permissions, notices, tools, result_schema, .. } = spec;
-            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume: None, notices, endpoint, tools, result_schema })
+            let Open { provider, cwd, locked, model, login, effort, permissions, notices, tools, result_schema, brief, continues, client_tools_only, .. } = spec;
+            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume: None, notices, endpoint, tools, result_schema, brief, continues, client_tools_only })
         })?;
         Ok((id, events, feed.unwrap_or(Feed::Stored(second))))
     }
@@ -462,7 +475,7 @@ impl Harness {
                 crate::schema::check(schema).map_err(|why| Error::Refused(format!("this session's result schema cannot be checked, so it is not resumed: {why}")))?;
             }
             let (tools, result_schema, resume) = (row.tools, row.result_schema, Some(provider_session));
-            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices: Vec::new(), endpoint, tools, result_schema })
+            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices: Vec::new(), endpoint, tools, result_schema, brief: Brief::default(), continues: None, client_tools_only: false })
         })?;
         Ok((events, second, after))
     }
@@ -743,6 +756,11 @@ impl Harness {
         (task, swept)
     }
 
+    /// The per-session name the session's tools endpoint serves it under.
+    pub fn endpoint_of(&self, id: &str) -> Result<Option<String>> {
+        self.inner.with_store(|store| Ok(store.session(id)?.endpoint))
+    }
+
     pub fn sessions(&self) -> Result<Vec<Listed>> {
         let live = self.inner.live();
         let mut listed = self.inner.with_store(Store::sessions)?;
@@ -937,7 +955,7 @@ impl Harness {
         let endpoints = self.inner.endpoints()?;
         #[cfg(test)]
         self.inner.hooks.before_reserve();
-        let Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices, endpoint, tools, result_schema } = {
+        let Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices, endpoint, tools, result_schema, brief, continues, client_tools_only } = {
             let mut live = self.inner.live();
             if self.inner.closing.load(Ordering::Relaxed) {
                 return Err(Error::ShutDown);
@@ -967,11 +985,13 @@ impl Harness {
         };
         // Freed again if the driver fails to open, or panics.
         let reserved = Reserved { inner: &self.inner, id, start, kept: false };
-        let tools = endpoints.register(&endpoint, (id, start), &token, (tools, result_schema.clone()), calls, &provider);
+        let tools = endpoints.register(&endpoint, (id, start), &token, (tools, result_schema.clone()), calls, (&provider, !client_tools_only));
         let env = agent_env(self.inner.setup.agent_env(&provider, login.as_deref())?.into_pairs(), id);
         let schema = result_schema.clone();
         let resumed = resume.is_some();
-        let launch = Launch { cwd, locked, model, login, effort, permissions, resume, tools_token: token, tools, result_schema, env };
+        // Going on from a provider session is a first start of this one, not a resume of it.
+        let resume = resume.or(continues);
+        let launch = Launch { cwd, locked, model, login, effort, permissions, resume, tools_token: token, tools, result_schema, env, brief };
         let caps = driver.capabilities();
         // A first start that fails keeps its row's work: the caller discards the worktree, and if that fails, the
         // failed session's own clean-up removes it, as the owner while no session that ran names it.
@@ -1316,6 +1336,27 @@ fn given_up(store: &Store, id: &str, what: &str) -> String {
     }
 }
 
+/// The media types a locked session's images may have.
+const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Whether a locked session's brief, and the provider session it goes on from, can be handed to its agent: the system
+/// words go in an argument, so they hold no NUL; an image is one of `IMAGE_TYPES` in plain base64; the session id is
+/// one argument and must not read as a flag.
+pub fn check_brief(brief: &Brief, continues: Option<&str>) -> Result<()> {
+    if brief.system.as_deref().is_some_and(|system| system.contains('\0')) {
+        return Err(Error::Refused("a system prompt holds no NUL character".into()));
+    }
+    let base64 = |data: &str| !data.is_empty() && data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    if brief.images.iter().any(|image| !IMAGE_TYPES.contains(&image.media_type.as_str()) || !base64(&image.data)) {
+        return Err(Error::Refused("an image is PNG, JPEG, GIF or WebP, in base64".into()));
+    }
+    let session_id = |id: &str| !id.is_empty() && id.len() <= 128 && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if continues.is_some_and(|id| !session_id(id)) {
+        return Err(Error::Refused("a session to go on from is named by its provider's id".into()));
+    }
+    Ok(())
+}
+
 /// The environment session `id`'s agent gets: the harness's own, without a client token, and with the session's mark.
 pub fn agent_env(vars: impl Iterator<Item = (OsString, OsString)>, id: &str) -> Vec<(OsString, OsString)> {
     let theirs = |name: &OsString| name == crate::cli::TOKEN_VARIABLE || name == crate::process::SESSION_VARIABLE;
@@ -1337,6 +1378,9 @@ struct Plan {
     tools: Vec<ToolSpec>,
     result_schema: Option<Value>,
     notices: Vec<String>,
+    brief: Brief,
+    continues: Option<String>,
+    client_tools_only: bool,
 }
 
 /// A session's place in `cleaning`, given up however its clean-up ends.

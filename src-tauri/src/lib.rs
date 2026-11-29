@@ -48,6 +48,7 @@ const EVENT_LIMIT: usize = 100;
 
 type CoreState = Arc<Core>;
 type AgentState = Arc<AgentService>;
+type SupervisorState = Arc<agent::supervisor::Supervisor>;
 type LauncherState = Arc<dyn runs::launcher::RunLauncher>;
 type RunsState = Arc<runs::service::RunService>;
 /// None when there is no folder for the harness's data.
@@ -696,14 +697,17 @@ enum WorkstreamState {
 }
 
 #[tauri::command]
-async fn workstreams_set_state(app: AppHandle, core: State<'_, CoreState>, agent: State<'_, AgentState>, id: String, state: WorkstreamState) -> Result<Workstream> {
+async fn workstreams_set_state(app: AppHandle, core: State<'_, CoreState>, agent: State<'_, AgentState>, supervisor: State<'_, SupervisorState>, id: String, state: WorkstreamState) -> Result<Workstream> {
     let scope = core.workstream_scope(&id).await?;
     let ws = match state {
         WorkstreamState::Close => core.close_workstream(&scope, &id).await?,
         WorkstreamState::Reopen => core.reopen_workstream(&scope, &id).await?,
         WorkstreamState::Pause => core.pause_workstream(&scope, &id, domain::workstream::PauseReason::Person, domain::Actor::Person).await?,
-        WorkstreamState::Resume => core.resume_workstream(&scope, &id).await?,
+        WorkstreamState::Resume => agent::supervisor::resume(&core, &supervisor, &scope, &id).await?,
     };
+    if matches!(state, WorkstreamState::Reopen) {
+        supervisor.resumed(&scope, &id);
+    }
     if matches!(state, WorkstreamState::Close | WorkstreamState::Pause) {
         agent.cancel_workstream_turns(&id).await;
     }
@@ -1113,17 +1117,19 @@ pub fn run() {
                 let provider = runs::on_harness::provider(sidecar::mock_script().is_some());
                 service = service.with_harness(runs::on_harness::OnHarness { link: Arc::new(link), provider: provider.into() });
             }
+            // Pip's turns are locked sessions on the same harness, each on a connection of its own.
+            let pip = claude::ClaudeCodeProvider::new(Arc::new(runs::on_harness::ViaSidecar(sidecar.clone())), runs::on_harness::provider(sidecar::mock_script().is_some()));
             let service = Arc::new(service);
             let handle = app.handle().clone();
             let (view_handle, ws_handle) = (handle.clone(), handle.clone());
-            let mcp = agent::mcp::McpServer::start_on(
-                bound,
+            agent::mcp::McpServer::start_on(bound, core.clone())?;
+            let pip_tools = agent::mcp::PipTools::new(
                 core.clone(),
                 service.clone(),
                 Arc::new(move |connection_id| proposals_changed(&handle, connection_id)),
                 Arc::new(move |connection_id| workstreams_changed(&ws_handle, connection_id)),
                 Arc::new(move |request_id, filter, note| pip_view(&view_handle, request_id, filter, note)),
-            )?;
+            );
             app.manage::<LauncherState>(service.clone());
             app.manage::<RunsState>(service.clone());
             spawn_run_tracker(app.handle().clone(), service.clone());
@@ -1133,10 +1139,13 @@ pub fn run() {
                 service.warm().await;
                 service.recover().await;
             });
-            let agent = Arc::new(AgentService::new(core.clone(), mcp));
+            let agent = Arc::new(AgentService::new(core.clone(), pip_tools, pip));
             supervisor.bind(&agent);
-            tauri::async_runtime::spawn(supervisor.clone().run_sweeps());
+            // Once at start, for what happened while Gossamr was closed; after that runs' events wake Pip.
+            let sweeping_once = supervisor.clone();
+            tauri::async_runtime::spawn(async move { sweeping_once.sweep_at(chrono::Utc::now()).await });
             app.manage::<AgentState>(agent);
+            app.manage::<SupervisorState>(supervisor.clone());
 
             app.manage(sidecar.clone());
             let (harness_handle, sweeping) = (app.handle().clone(), app.state::<RunsState>().inner().clone());

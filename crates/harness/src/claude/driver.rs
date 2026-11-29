@@ -230,6 +230,9 @@ pub fn args(launch: &Launch) -> Vec<String> {
     if !launch.locked {
         // On every start, a resume's included.
         args.extend(["--append-system-prompt".to_owned(), guard(&launch.tools.tools)]);
+    } else if let Some(system) = &launch.brief.system {
+        // One argument, so words that start with `-` are never read as a flag.
+        args.push(format!("--append-system-prompt={system}"));
     }
     args
 }
@@ -309,6 +312,7 @@ impl ClaudeDriver {
         });
         let mut stream = Stream::new(lines, output, launch.resume.as_deref());
         stream.locked = launch.locked.then(|| launch.tools.allowed.clone());
+        stream.images = launch.brief.images.clone();
         stream.permissions = (!launch.locked).then_some(launch.permissions);
         (stream.unchecked, stream.confirmed) = (stream.permissions, stream.permissions);
         let agent = Agent {
@@ -379,6 +383,8 @@ pub struct Stream {
     locked: Option<Vec<String>>,
     /// Claude offered a locked session another tool, so the agent must go and nothing more it says is passed on.
     refused: bool,
+    /// Images that go with the next prompt, the first: a locked session's brief.
+    images: Vec<crate::driver::Image>,
     /// What a normal session asked for, now; None for a locked one, whose profile decides.
     permissions: Option<Permissions>,
     /// What the next `init` is checked against: set at the start and at each switch, cleared once checked.
@@ -523,7 +529,8 @@ impl Stream {
         let cost_so_far = 0.0;
         let (permissions, unchecked, switches, confirmed, confirmed_mode, taken) = (None, None, VecDeque::new(), None, None, 0);
         let (streaming, aside) = (Default::default(), Default::default());
-        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside }
+        let images = Vec::new();
+        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside }
     }
 
     /// Closes stdin, which is how Claude is told to go.
@@ -704,7 +711,9 @@ impl Stream {
             return;
         }
         self.begin();
-        self.send(json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}, "parent_tool_use_id": null, "session_id": ""}));
+        let images = std::mem::take(&mut self.images).into_iter().map(|image| json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}));
+        let content: Vec<Value> = std::iter::once(json!({"type": "text", "text": text})).chain(images).collect();
+        self.send(json!({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": null, "session_id": ""}));
     }
 
     pub fn answer(&mut self, id: &str, decision: Decision, message: Option<String>) {
@@ -736,6 +745,11 @@ impl Stream {
                     self.fail(refusal);
                     self.refused = true;
                     return;
+                }
+                if self.locked.is_some() {
+                    // What Claude said it offers, for the client to check against its own tools before it answers a call.
+                    let names = line["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                    self.emit(Body::Tools { names });
                 }
                 if !self.started
                     && let Some(session) = line["session_id"].as_str()
@@ -890,7 +904,7 @@ fn is_session_id(id: &str) -> bool {
 
 /// Why a locked session cannot run with what `init` says Claude offers it, if it cannot: `--tools ""` and
 /// `--strict-mcp-config` leave it only its own endpoint's tools, all of them allowed, so anything else, or a list that
-/// cannot be read, means the lockdown did not hold.
+/// cannot be read, means the lockdown did not hold. Whether they are all there is for the client to check, from `tools`.
 fn offered_beyond(allowed: &[String], tools: &Value) -> Option<String> {
     let Some(tools) = tools.as_array() else { return Some("Claude did not say which tools this locked session has, so it was stopped".into()) };
     let mut beyond = Vec::new();
@@ -1138,7 +1152,82 @@ mod tests {
             tools: crate::tools::ToolsEndpoint::unattached(),
             result_schema: None,
             env: vec![],
+            brief: Default::default(),
         }
+    }
+
+    /// A locked launch as Pip's turn makes one: its own tools on an endpoint named `e1`, a model and an effort, its
+    /// system words, and the session it goes on from.
+    fn pips(system: &str) -> Launch {
+        let mut launch = launch(true, Some("sonnet"), Some("s-1"));
+        launch.effort = Some("medium".into());
+        launch.tools.name = "e1".into();
+        launch.tools.tools = vec!["search_items".into(), "draft".into()];
+        launch.tools.allowed = vec!["mcp__e1__search_items".into(), "mcp__e1__draft".into()];
+        launch.brief.system = Some(system.into());
+        launch
+    }
+
+    #[test]
+    fn pips_locked_argv_is_exactly_the_lockdown_its_own_tools_by_full_name_its_choice_and_its_system_words() {
+        let want: Vec<String> = STREAM
+            .iter()
+            .chain(LOCKED)
+            .copied()
+            .chain(["--allowedTools", "mcp__e1__search_items,mcp__e1__draft", "--model", "sonnet", "--effort", "medium", "--resume=s-1", "--append-system-prompt=-be Pip"])
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(args(&pips("-be Pip")), want, "words that start with `-` stay in the flag's own argument");
+        let mut plain = pips("x");
+        plain.brief.system = None;
+        assert!(!args(&plain).iter().any(|arg| arg.starts_with("--append-system-prompt")), "no guard and no system words of its own");
+    }
+
+    #[test]
+    fn the_locked_profile_turns_off_every_built_in_tool_setting_and_server_and_loosens_nothing() {
+        let a = args(&pips("sys"));
+        let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+        assert_eq!(after("--permission-mode"), "dontAsk");
+        assert_eq!(after("--tools"), "", "every built-in tool is off");
+        assert_eq!(after("--setting-sources"), "", "no user, project or local settings, hooks, plugins or memory files");
+        assert!(a.contains(&"--disable-slash-commands".to_owned()) && a.contains(&"--strict-mcp-config".to_owned()), "no skills, and none of the person's MCP servers");
+        assert_eq!(a.iter().filter(|x| *x == "--permission-mode").count(), 1);
+        for loosened in ["--add-dir", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--disallowedTools", "--plugin-dir", "--settings", "--agents", "--mcp-config", "--bg", "--worktree"] {
+            assert!(!a.iter().any(|x| x == loosened || x.starts_with(&format!("{loosened}="))), "{loosened}");
+        }
+        let allowed = after("--allowedTools");
+        assert!(allowed.split(',').all(|tool| tool.starts_with("mcp__e1__") && tool.len() > "mcp__e1__".len()), "exact names, never a prefix: {allowed}");
+        for tool in ["Read", "Grep", "Glob", "Bash", "Edit", "MultiEdit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "Skill", "SlashCommand", "KillShell", "BashOutput", "ExitPlanMode"] {
+            assert!(!allowed.split(',').any(|named| named == tool) && after("--tools").is_empty(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_locked_sessions_images_go_with_its_first_prompt_alone() {
+        let mut w = wire();
+        w.stream.images = vec![crate::driver::Image { media_type: "image/png".into(), data: "iVBORw0=".into() }];
+        w.stream.prompt("What is this?".into());
+        let first = w.sent().pop().unwrap();
+        assert_eq!(first["message"]["content"], json!([{"type": "text", "text": "What is this?"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0="}}]));
+        w.agent(init());
+        w.agent(result());
+        w.stream.prompt("And now?".into());
+        assert_eq!(w.sent().pop().unwrap()["message"]["content"], json!([{"type": "text", "text": "And now?"}]));
+    }
+
+    #[test]
+    fn a_locked_session_says_the_tools_each_init_names_and_a_normal_one_says_none() {
+        let tools = json!({"type": "system", "subtype": "init", "session_id": "s-1", "tools": ["mcp__e1__draft"]});
+        let mut locked = wire();
+        locked.stream.locked = Some(vec!["mcp__e1__draft".into(), "mcp__e1__search_items".into()]);
+        locked.stream.prompt("go".into());
+        locked.agent(tools.clone());
+        let said: Vec<Body> = locked.said().into_iter().filter(|body| matches!(body, Body::Tools { .. })).collect();
+        assert_eq!(said, [Body::Tools { names: vec!["mcp__e1__draft".into()] }], "what init named, one missing included: the client checks");
+        let mut normal = wire();
+        normal.stream.prompt("go".into());
+        normal.agent(tools);
+        assert!(!normal.said().iter().any(|body| matches!(body, Body::Tools { .. })));
     }
 
     #[test]

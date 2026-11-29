@@ -474,6 +474,7 @@ fn gemini_the_token_goes_only_in_the_session_requests_authorization_header() {
         tools: tools.clone(),
         result_schema: None,
         env: vec![],
+        brief: Default::default(),
     };
     let (method, params) = harness::gemini::driver::session_request(&launch);
     assert_eq!(method, "session/new");
@@ -1027,6 +1028,7 @@ async fn gemini_a_cancel_of_agys_own_turn_does_not_send_a_prompt_held_behind_it(
         tools,
         result_schema: None,
         env: env.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        brief: Default::default(),
     };
     let mut link = GeminiDriver::new(REPLAY.into()).with_timing(timing()).open(launch).unwrap();
     let next = async |link: &mut Link| tokio::time::timeout(Duration::from_secs(10), link.output.recv()).await.expect("the driver says more").expect("it runs");
@@ -1150,6 +1152,7 @@ async fn gemini_an_agy_that_stops_reading_its_input_fails_the_session_and_goes()
         tools: ToolsEndpoint::unattached(),
         result_schema: None,
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        brief: Default::default(),
     };
     let mut link = GeminiDriver::new(agy).with_timing(timing()).open(launch).unwrap();
     let agent = link.process.clone().expect("the agent's process");
