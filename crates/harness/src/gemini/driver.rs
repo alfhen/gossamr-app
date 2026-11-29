@@ -833,6 +833,7 @@ mod tests {
             tools: crate::tools::ToolsEndpoint::unattached(),
             result_schema: None,
             env: vec![],
+            brief: Default::default(),
         };
         let mut acp = Acp::new(lines, output, &launch, Timing::default());
         (acp.session, acp.ready, acp.turn) = (Some("s".into()), true, Some(Turn::default()));

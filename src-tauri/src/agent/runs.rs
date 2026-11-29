@@ -697,7 +697,6 @@ mod tests {
         runs.lock().unwrap().insert("run-1".into(), PipRun::new(fx.scope.clone()));
         let st = McpState {
             core: fx.core.clone(),
-            tokens: Default::default(),
             sink: Arc::new(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             }),

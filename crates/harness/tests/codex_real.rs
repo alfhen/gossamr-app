@@ -52,7 +52,7 @@ async fn codex_real_the_drivers_thread_start_in_an_empty_signed_out_codex_home_l
     env.push(("CODEX_HOME".into(), login.clone().into()));
     let mut tools = harness::tools::ToolsEndpoint::unattached();
     tools.allowed = vec![tools.name.clone()];
-    let launch = Launch { cwd: work.clone(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: Secret::random(), tools, result_schema: None, env };
+    let launch = Launch { cwd: work.clone(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: Secret::random(), tools, result_schema: None, env, brief: Default::default() };
     let mut link = harness::codex::driver::CodexDriver::new(binary).open(launch).unwrap();
     let started = tokio::time::timeout(Duration::from_secs(60), async {
         while let Some(body) = link.output.recv().await {
@@ -110,7 +110,7 @@ async fn codex_real_a_job_a_command_sends_to_the_background_is_gone_by_the_turns
     let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = setup.agent_env("codex", None).expect("the agent's environment").into_pairs().collect();
     let mut tools = harness::tools::ToolsEndpoint::unattached();
     tools.allowed = vec![tools.name.clone()];
-    let launch = Launch { cwd: work.clone(), locked: false, model: None, login: None, effort: Some("low".into()), permissions: Default::default(), resume: None, tools_token: Secret::random(), tools, result_schema: None, env };
+    let launch = Launch { cwd: work.clone(), locked: false, model: None, login: None, effort: Some("low".into()), permissions: Default::default(), resume: None, tools_token: Secret::random(), tools, result_schema: None, env, brief: Default::default() };
     let mut link = harness::codex::driver::CodexDriver::new(binary).open(launch).unwrap();
     link.commands.send(Command::Prompt(BACKGROUND.into())).unwrap();
     let mut said = vec![];

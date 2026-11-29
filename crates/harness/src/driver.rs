@@ -118,6 +118,21 @@ impl Permissions {
     }
 }
 
+/// An image sent with a prompt, inline: its media type and its bytes in standard base64 with padding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    pub media_type: String,
+    pub data: String,
+}
+
+/// What a locked session's client gives its agent beside the profile: words added to the agent's system prompt, and
+/// images that go with its first prompt. Never stored; a normal session has neither.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Brief {
+    pub system: Option<String>,
+    pub images: Vec<Image>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Launch {
     pub cwd: PathBuf,
@@ -139,6 +154,8 @@ pub struct Launch {
     pub result_schema: Option<serde_json::Value>,
     /// The agent's whole environment. A driver starts its process with this and nothing else.
     pub env: Vec<(OsString, OsString)>,
+    /// A locked session's system words and first images; empty otherwise.
+    pub brief: Brief,
 }
 
 /// What the client asks of a running agent. Calls to the session's tools do not come this way: the agent makes them

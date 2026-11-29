@@ -82,6 +82,9 @@ pub enum Body {
     /// A command the agent started runs on with no prompted turn running (`running`), or the last such one ended. While
     /// one runs the session is busy after its turn ended, so its work is not finished.
     Background { running: bool },
+    /// The tools a locked session's agent says it has, by their full names, from each start of its turns (Claude's
+    /// `init`). A client that declared the session's tools checks these are exactly its own before it answers a call.
+    Tools { names: Vec<String> },
     /// What the store gives back for an event whose private fields it does not keep: a locked session's, one dropped
     /// at clean-up or by age, one too large to keep even when cut, or one of a type this build does not know (so a later step can add an event without a
     /// migration). `of` is the event's type, and `kept` its fields that are not private (ids, kinds, decisions, how
@@ -131,7 +134,7 @@ pub enum ClosedBy {
 /// driver puts those in `input`.
 pub const KEPT_FIELDS: &[&str] = &[
     "provider_session", "resumed", "id", "name", "kind", "tool", "decision", "how", "error", "input_tokens", "output_tokens", "cache_read_tokens",
-    "cache_creation_tokens", "cost_usd", "by", "running",
+    "cache_creation_tokens", "cost_usd", "by", "running", "names",
 ];
 
 /// Fields that can hold what the agent or the person wrote. Every field of every event is on one of the two lists.
@@ -373,7 +376,8 @@ mod tests {
             Body::Closed { .. } => 20,
             Body::TextDelta { .. } => 21,
             Body::Background { .. } => 22,
-            Body::Withheld { .. } => 23,
+            Body::Tools { .. } => 23,
+            Body::Withheld { .. } => 24,
         }
     }
 
@@ -404,6 +408,7 @@ mod tests {
             Body::Closed { by: ClosedBy::Stop },
             Body::TextDelta { text: "t".into() },
             Body::Background { running: true },
+            Body::Tools { names: vec!["mcp__a__b".into()] },
         ]
     }
 

@@ -436,6 +436,21 @@ impl Client {
 
     async fn dispatch(&mut self, op: Op) -> Result<Value> {
         let harness = self.harness.clone();
+        // A locked session that ends with its client, as Pip's turns are, takes its prompts, answers, watches and stop
+        // from that client and no other: another client of the harness could otherwise answer its tool calls.
+        let acts_on = match &op {
+            Op::Send { session, .. }
+            | Op::Cancel { session }
+            | Op::Answer { session, .. }
+            | Op::ToolResult { session, .. }
+            | Op::Watch { session, .. }
+            | Op::HandOver { session }
+            | Op::Close { session } => Some(session),
+            _ => None,
+        };
+        if let Some(session) = acts_on.filter(|session| !self.ends_with_it.contains(*session) && harness.bound_to_its_client(session)) {
+            return Err(Error::Refused(format!("session {session} takes calls only from the connection that opened it")));
+        }
         let done = |result: Result<()>| result.map(|()| Value::Null);
         match op {
             Op::Open { provider, cwd, repo, base, branch, locked, model, login, effort, permissions, ends_with_client, tools, result_schema } => {
@@ -453,7 +468,7 @@ impl Client {
                     }
                     _ => return Err(Error::Refused("give cwd or repo, and not both".into())),
                 };
-                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: work.clone(), notices, tools, result_schema };
+                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: work.clone(), notices, tools, result_schema, ..Open::default() };
                 // A clone can take minutes, and the token may have been revoked meanwhile. The clone stays, as the
                 // harness's own, for the next session; the worktree goes, and no session is made.
                 let opened = match harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key)) {
@@ -475,6 +490,22 @@ impl Client {
                 }
                 self.watch(id.clone(), (vec![], false, 0), Some(events), 0);
                 Ok(json!({ "session": id }))
+            }
+            Op::OpenLocked { provider, cwd, model, login, effort, tools, system, images, continues } => {
+                self.captured().await;
+                harness.check_open(&provider, login.as_deref(), effort.as_deref())?;
+                crate::tools::check_tools(&tools, None)?;
+                let brief = crate::driver::Brief { system, images };
+                crate::session::check_brief(&brief, continues.as_deref())?;
+                let spec = Open { provider, cwd, locked: true, model, ends_with_client: true, login, effort, tools, brief, continues, client_tools_only: true, ..Open::default() };
+                let proven = harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key))?;
+                if !proven {
+                    return Err(Error::Refused("this connection's token was revoked".into()));
+                }
+                let (id, _, events) = harness.open_watched(spec)?;
+                self.ends_with_it.push(id.clone());
+                self.watch(id.clone(), (vec![], false, 0), Some(events), 0);
+                Ok(json!({ "session": id, "endpoint": harness.endpoint_of(&id)? }))
             }
             Op::Send { session, text, permissions } => {
                 harness.set_permissions(&session, permissions)?;

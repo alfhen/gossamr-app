@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::agent::mcp::{bind, McpServer, PipRun};
+use crate::agent::mcp::{bind, McpServer, PipRun, PipTools};
 use crate::domain::{Actor, Link, LinkKind, RunSpec, RunState};
 use crate::runs::ask::ASK_WAIT;
 use crate::runs::report::new_token;
@@ -17,7 +17,7 @@ const CLOSE: &str = "AGENT_OUTPUT>>>";
 
 struct Live {
     rig: Rig,
-    server: McpServer,
+    _server: McpServer,
     port: u16,
     dir: PathBuf,
     http: reqwest::Client,
@@ -36,8 +36,8 @@ async fn live(tag: &str) -> Live {
     let channel = bound.channel();
     let port = channel.port();
     let rig = ready_with(move |svc| on_channel(channel)(svc).with_cap(6)).await;
-    let server = McpServer::start_on(bound, rig.fx.core.clone(), rig.svc.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {})).unwrap();
-    Live { rig, server, port, dir, http: reqwest::Client::new() }
+    let server = McpServer::start_on(bound, rig.fx.core.clone()).unwrap();
+    Live { rig, _server: server, port, dir, http: reqwest::Client::new() }
 }
 
 /// Two Jira accounts, the first the primary. The second has `BETA-1` cached and a workstream on it with notes.
@@ -51,11 +51,11 @@ async fn live_on_two_accounts(tag: &str) -> (Live, crate::auth::Scope, String) {
     fx.core.adopt_instances().await;
     fx.add_item_in(&second, "BETA-1").await;
     let rig = ready_on(fx, move |svc| on_channel(channel)(svc).with_cap(6)).await;
-    let server = McpServer::start_on(bound, rig.fx.core.clone(), rig.svc.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {})).unwrap();
+    let server = McpServer::start_on(bound, rig.fx.core.clone()).unwrap();
     let item = crate::domain::ItemRef { connection_id: second.connection_id.clone(), external_id: "BETA-1".into(), key: "BETA-1".into() };
     let ws = rig.fx.core.open_workstream(&second, Some(item), None).await.unwrap().id;
     rig.fx.core.set_workstream_notes(&second, &ws, "Beta prefers the small fix.", Actor::Pip).await.unwrap();
-    (Live { rig, server, port, dir, http: reqwest::Client::new() }, second, ws)
+    (Live { rig, _server: server, port, dir, http: reqwest::Client::new() }, second, ws)
 }
 
 impl Live {
@@ -137,7 +137,7 @@ fn text_of(reply: &Value) -> (&str, bool) {
 }
 
 #[tokio::test]
-async fn an_agent_token_lists_the_four_tools_and_never_pips_and_pips_token_never_lists_theirs() {
+async fn an_agent_token_lists_the_four_tools_and_never_pips_and_pips_tools_never_include_theirs() {
     let t = live("kinds").await;
     let run = t.rig.launched(1).await;
     let (url, token) = (t.url(&run), t.token(&run));
@@ -147,17 +147,17 @@ async fn an_agent_token_lists_the_four_tools_and_never_pips_and_pips_token_never
     assert_eq!(t.rpc_at(&url, &token, "ping", json!({})).await["result"], json!({}));
     assert_eq!(t.tool_names(&url, &token).await, ["report", "ask", "read_workstream", "read_ticket"]);
 
-    let pip = t.server.endpoint("req-1").unwrap();
-    t.server.runs.lock().unwrap().insert("req-1".into(), PipRun::new(t.rig.fx.scope.clone()));
-    let pips = t.tool_names(&pip.url, &pip.token).await;
+    let tools = PipTools::new(t.rig.fx.core.clone(), t.rig.svc.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    tools.runs().lock().unwrap().insert("req-1".into(), PipRun::new(t.rig.fx.scope.clone()));
+    let pips: Vec<String> = tools.list().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
     assert!(pips.contains(&"get_item".to_string()) && pips.contains(&"propose_comment".to_string()));
     for drives in ["start_agent", "message_agent", "stop_agent", "ask_person", "open_workstream", "close_workstream"] {
         assert!(pips.contains(&drives.to_string()), "{drives}");
     }
     assert!(pips.iter().all(|n| !["report", "ask", "read_workstream", "read_ticket", "propose_run", "propose_follow_up", "propose_answer"].contains(&n.as_str())), "{pips:?}");
 
-    let agent_tool_on_pips_route = t.rpc_at(&pip.url, &pip.token, "tools/call", json!({ "name": "report", "arguments": { "status": "done", "note": "n" } })).await;
-    assert!(text_of(&agent_tool_on_pips_route).1);
+    let (_, refused) = tools.call("req-1", "report", &json!({ "status": "done", "note": "n" })).await;
+    assert!(refused, "an agent's tool is no tool of Pip's");
     let pip_tool_on_agents_route = t.rpc(&run, "tools/call", json!({ "name": "get_item", "arguments": { "key": "CA-1" } })).await;
     assert_eq!(text_of(&pip_tool_on_agents_route), ("Unknown tool.", true));
     for drives in ["start_agent", "message_agent", "stop_agent", "ask_person", "open_workstream", "close_workstream"] {
@@ -186,23 +186,15 @@ async fn a_message_pip_queued_is_the_result_of_the_agents_next_ask_and_the_agent
 }
 
 #[tokio::test]
-async fn neither_kind_of_token_opens_the_other_kinds_route() {
+async fn the_server_serves_the_agents_route_alone_and_no_route_of_pips() {
     let t = live("routes").await;
     let run = t.rig.launched(1).await;
-    let (url, token) = (t.url(&run), t.token(&run));
-    let pip = t.server.endpoint("req-1").unwrap();
     let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-    let status = |url: String, token: String| {
-        let req = t.post(&url, Some(&token)).json(&ping);
-        async move { req.send().await.unwrap().status() }
-    };
-    assert_eq!(status(url.clone(), token.clone()).await, 200);
-    assert_eq!(status(pip.url.clone(), pip.token.clone()).await, 200);
-    assert_eq!(status(url, pip.token.clone()).await, 401, "a token of Pip's is not shaped like an agent's");
-    assert_eq!(status(pip.url.clone(), token.clone()).await, 401, "an agent's token is not the one issued for the request");
-    assert_eq!(status(format!("http://127.0.0.1:{}/mcp/other", t.port), pip.token).await, 401, "Pip's token is for its own request");
-    t.server.revoke("req-1");
-    assert_eq!(status(pip.url, token).await, 401);
+    assert_eq!(t.post(&t.url(&run), Some(&t.token(&run))).json(&ping).send().await.unwrap().status(), 200);
+    for path in ["mcp/req-1", "mcp/other", "pip/req-1"] {
+        let status = t.post(&format!("http://127.0.0.1:{}/{path}", t.port), Some(&t.token(&run))).json(&ping).send().await.unwrap().status();
+        assert_eq!(status, 404, "{path}: Pip's tools are its harness session's, never served by the app");
+    }
 }
 
 #[tokio::test]
@@ -256,12 +248,11 @@ async fn a_missing_or_malformed_bearer_is_the_only_thing_answered_with_401() {
 }
 
 #[tokio::test]
-async fn a_request_from_a_web_page_or_another_host_is_refused_on_both_routes() {
+async fn a_request_from_a_web_page_or_another_host_is_refused() {
     let t = live("host").await;
     let run = t.rig.launched(1).await;
-    let pip = t.server.endpoint("req-1").unwrap();
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-    for (url, token) in [(t.url(&run), t.token(&run)), (pip.url, pip.token)] {
+    for (url, token) in [(t.url(&run), t.token(&run))] {
         let send = |extra: Option<(&str, &str)>| {
             let mut req = t.post(&url, Some(&token)).json(&body);
             if let Some((k, v)) = extra {
@@ -346,8 +337,10 @@ async fn a_server_that_restarts_on_the_same_port_is_invisible_because_each_reque
     let t = live("restart").await;
     let run = t.rig.launched(1).await;
     let token = t.token(&run);
-    let second = McpServer::start_on(bind(t.dir.join("again")).await.unwrap(), t.rig.fx.core.clone(), t.rig.svc.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {})).unwrap();
-    let elsewhere = format!("http://127.0.0.1:{}/agent/{}", second.port, run.id);
+    let bound = bind(t.dir.join("again")).await.unwrap();
+    let port = bound.channel().port();
+    let _second = McpServer::start_on(bound, t.rig.fx.core.clone()).unwrap();
+    let elsewhere = format!("http://127.0.0.1:{port}/agent/{}", run.id);
     let reply = t.rpc_at(&elsewhere, &token, "tools/call", json!({ "name": "report", "arguments": { "status": "done", "note": "After the restart." } })).await;
     assert!(text_of(&reply).0.starts_with("Recorded"), "a new server answers a session that never said initialize to it: {reply}");
     let _ = std::fs::remove_dir_all(&dir);

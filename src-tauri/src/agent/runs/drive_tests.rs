@@ -43,7 +43,6 @@ async fn drive_with(cap: usize) -> Drive {
     let counter = changes.clone();
     let st = McpState {
         core: rig.fx.core.clone(),
-        tokens: Default::default(),
         sink: Arc::new(|_| {}),
         workstreams: Arc::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);

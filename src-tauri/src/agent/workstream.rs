@@ -435,7 +435,7 @@ mod tests {
         let runs: PipRuns = Arc::default();
         runs.lock().unwrap().insert("in-ws".into(), PipRun::in_workstream(fx.scope.clone(), &ws.id));
         runs.lock().unwrap().insert("general".into(), PipRun::new(fx.scope.clone()));
-        let st = McpState { core: fx.core.clone(), tokens: Default::default(), sink: Arc::new(|_| {}), workstreams: Arc::new(|_| {}), view: Arc::new(|_, _, _| {}), runs, driver: FakePlanner::unused() };
+        let st = McpState { core: fx.core.clone(), sink: Arc::new(|_| {}), workstreams: Arc::new(|_| {}), view: Arc::new(|_, _, _| {}), runs, driver: FakePlanner::unused() };
         Rig { fx, st, ws }
     }
 

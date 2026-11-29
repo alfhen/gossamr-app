@@ -284,6 +284,8 @@ struct Entry {
     result_schema: Option<Arc<Value>>,
     in_flight: Arc<Semaphore>,
     made: Arc<AtomicU64>,
+    /// It serves the harness's own `result` and `ask`.
+    own: bool,
 }
 
 struct State {
@@ -327,7 +329,7 @@ impl Endpoints {
 
     /// Serves `name` for this start of `session` with `token`, in place of any start before it, and gives what a driver
     /// hands the agent, with the names allowed on `provider`: none for one not in the table. It serves the client's
-    /// `tools` and `result`, with `result_schema`.
+    /// `tools`, and with `own` the harness's `result`, with `result_schema`, and `ask`.
     pub fn register(
         &self,
         name: &str,
@@ -335,9 +337,10 @@ impl Endpoints {
         token: &Secret,
         (tools, result_schema): (Vec<ToolSpec>, Option<Value>),
         calls: UnboundedSender<ToolCall>,
-        provider: &str,
+        (provider, own): (&str, bool),
     ) -> ToolsEndpoint {
-        let names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).chain([RESULT.to_owned(), ASK.to_owned()]).collect();
+        let reserved = RESERVED.iter().filter(|_| own).map(|name| (*name).to_owned());
+        let names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).chain(reserved).collect();
         let made = self.state.made.lock().unwrap_or_else(|p| p.into_inner()).entry(session.to_owned()).or_default().clone();
         let entry = Entry {
             start,
@@ -347,6 +350,7 @@ impl Endpoints {
             result_schema: result_schema.map(Arc::new),
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),
             made,
+            own,
         };
         self.state.entries().insert(name.to_owned(), entry);
         let allowed = crate::provider::Provider::named(provider).map(|p| p.own_tool_names(name, &names)).unwrap_or_default();
@@ -445,8 +449,8 @@ async fn answer_to(state: &Arc<State>, unproven: &Unproven, head: &http::request
         Err(status) => return answer(status, None),
     };
     let params = msg["params"].clone();
-    let (tools, schema) = (entry.tools.clone(), entry.result_schema.clone());
-    let listed = move || tools.iter().map(ToolSpec::listed).chain([result_tool(schema.as_deref()), ask_tool()]).collect();
+    let (tools, schema, own) = (entry.tools.clone(), entry.result_schema.clone(), entry.own);
+    let listed = move || tools.iter().map(ToolSpec::listed).chain(own.then(|| [result_tool(schema.as_deref()), ask_tool()]).into_iter().flatten()).collect();
     match rpc(msg, SERVER, listed, call(state, &entry, &params, arrived)).await {
         Answer::Accepted => answer(StatusCode::ACCEPTED, None),
         Answer::Reply(reply) => answer(StatusCode::OK, Some(reply)),
@@ -480,6 +484,7 @@ struct Opened {
     result_schema: Option<Arc<Value>>,
     in_flight: Arc<Semaphore>,
     made: Arc<AtomicU64>,
+    own: bool,
 }
 
 fn opened(state: &State, name: &str, headers: &HeaderMap) -> Option<Opened> {
@@ -489,12 +494,12 @@ fn opened(state: &State, name: &str, headers: &HeaderMap) -> Option<Opened> {
     if !bool::from(entry.hash.ct_eq(&given)) {
         return None;
     }
-    Some(Opened { calls: entry.calls.clone(), tools: entry.tools.clone(), result_schema: entry.result_schema.clone(), in_flight: entry.in_flight.clone(), made: entry.made.clone() })
+    Some(Opened { calls: entry.calls.clone(), tools: entry.tools.clone(), result_schema: entry.result_schema.clone(), in_flight: entry.in_flight.clone(), made: entry.made.clone(), own: entry.own })
 }
 
 async fn call(state: &State, entry: &Opened, params: &Value, arrived: tokio::time::Instant) -> std::result::Result<Value, Value> {
     let name = params["name"].as_str().unwrap_or_default();
-    if !RESERVED.contains(&name) && !entry.tools.iter().any(|tool| tool.name == name) {
+    if !(entry.own && RESERVED.contains(&name)) && !entry.tools.iter().any(|tool| tool.name == name) {
         return Err(json!({ "code": -32602, "message": "Unknown tool" }));
     }
     let input = match &params["arguments"] {

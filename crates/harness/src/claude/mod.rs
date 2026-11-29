@@ -1,6 +1,5 @@
-//! Claude Code. `driver` runs it for the harness; `pip` is Pip's locked launch, which the app runs; `stream` reads
-//! what `claude -p` prints for Pip.
+//! Claude Code, which `driver` runs for the harness: a normal session, or a locked one for Pip. `stream` reads what a
+//! turn's `result` says it used.
 
 pub mod driver;
-pub mod pip;
 pub mod stream;

@@ -805,7 +805,7 @@ async fn a_busy_look_between_two_idle_looks_starts_the_count_again() {
 }
 
 #[tokio::test]
-async fn a_finished_run_whose_session_carries_on_goes_back_to_working_and_finishes_again_without_a_second_notice_or_draft() {
+async fn a_finished_run_whose_session_carries_on_goes_back_to_working_and_finishes_again_telling_pips_waker_each_finish_and_drafting_nothing() {
     let (rig, run) = attached_and_answered().await;
     assert_eq!(rig.get(&run).await.state, RunState::Done);
 
@@ -828,7 +828,7 @@ async fn a_finished_run_whose_session_carries_on_goes_back_to_working_and_finish
     assert_eq!((second.state, second.result.as_deref()), (RunState::Done, Some(SECOND_ANSWER)));
     assert!(second.ended_at.is_some() && second.continued_at.is_some());
     assert!(rig.svc.index.live().is_empty());
-    assert_eq!(rig.noticed(), [(Attention::Done, RunState::Done)], "no second notice");
+    assert_eq!(rig.noticed(), [(Attention::Done, RunState::Done), (Attention::Done, RunState::Done)], "the second finish is news to Pip's waker too");
     assert!(comment_drafts(&rig).await.is_empty(), "no automatic draft");
 }
 

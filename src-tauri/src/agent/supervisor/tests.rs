@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, Notify};
 
 use super::*;
 use crate::agent::context::{keys_in, ScreenContext};
-use crate::agent::mcp::McpServer;
+use crate::agent::mcp::PipTools;
 use crate::agent::runs::testing::FakePlanner;
 use crate::agent::{AgentRequest, AskRequest, EventStream, REMOVED};
 use crate::claude::{ClaudeCodeProvider, StandIn};
@@ -100,7 +100,7 @@ struct T {
 }
 
 async fn service(fx: &Fixture, fake: &Fake) -> Arc<AgentService> {
-    let server = McpServer::start(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_, _, _| {})).await.unwrap();
+    let server = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
     Arc::new(AgentService::with_provider(fx.core.clone(), server, ClaudeCodeProvider::standing_in(Arc::new(fake.clone()))))
 }
 
@@ -357,6 +357,23 @@ async fn a_run_finishing_wakes_pip_once_whatever_repeats_it() {
     let emitted = t.emitted.lock().unwrap();
     assert!(emitted.iter().all(|(c, u)| *c == t.conversation() && u.request_id == woken[0].request_id));
     assert!(matches!(emitted.last(), Some((_, Update { event: AgentEvent::Done { ok: true, .. }, .. }))));
+}
+
+#[tokio::test]
+async fn a_run_that_finishes_again_after_a_message_wakes_pip_once_for_that_finish_from_its_notice() {
+    let t = setup().await;
+    let first = t.run("r1", "investigate", RunState::Done, |_| {}).await;
+    t.noticed(&first, Attention::Done).await;
+    let mut again = first.clone();
+    again.continued_at = Some(Utc::now() - chrono::Duration::minutes(5));
+    t.fx.core.save_run(&again).await.unwrap();
+    t.noticed(&again, Attention::Done).await;
+    t.noticed(&again, Attention::Done).await;
+    let woken = t.wake_turns().await;
+    assert_eq!(woken.len(), 2, "the first finish and the one after the message, each once: {:?}", woken.iter().map(|w| &w.prompt).collect::<Vec<_>>());
+    let keys: Vec<String> = t.wakes().await.into_iter().map(|(_, key)| key).collect();
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0] == "done" && keys[1].starts_with("done@"), "{keys:?}");
 }
 
 #[tokio::test]
@@ -940,6 +957,21 @@ async fn the_ticket_changing_is_noted_once_and_pauses_nothing() {
 }
 
 #[tokio::test]
+async fn a_ticket_edited_with_no_run_event_is_noted_once_its_connections_cache_syncs() {
+    let t = setup().await;
+    t.sweep().await;
+    t.fx.edit_item("CA-1", |i| i.body = Doc::paragraph("Someone rewrote the ticket")).await;
+    t.sup.items_synced(&t.fx.scope.connection_id).await;
+    let noted: Vec<Option<String>> = t.actions().await.into_iter().filter(|(a, action, _)| *a == Actor::Supervisor && action == "basis_drifted").map(|(_, _, d)| d).collect();
+    assert_eq!(noted, [Some("description".to_string())], "noted at the sync, with no sweep and no run");
+    assert!(t.wake_turns().await.is_empty(), "a note, not a wake");
+    t.pause().await;
+    t.fx.edit_item("CA-1", |i| i.title = "Retitled while paused".into()).await;
+    t.sup.items_synced(&t.fx.scope.connection_id).await;
+    assert_eq!(t.actions().await.iter().filter(|(_, action, _)| action == "basis_drifted").count(), 1, "a paused workstream is checked once it is resumed, as before");
+}
+
+#[tokio::test]
 async fn a_move_to_done_is_noted_and_a_move_to_in_progress_is_not() {
     let t = setup().await;
     t.sweep().await;
@@ -1171,7 +1203,7 @@ impl StandIn for NotInstalled {
 async fn a_wake_that_couldn_t_start_gives_its_facts_back_for_the_next_sweep() {
     let t = setup().await;
     // An agent service whose claude is missing: the wake is queued, then fails to start.
-    let server = McpServer::start(t.fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_, _, _| {})).await.unwrap();
+    let server = PipTools::new(t.fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
     let svc = Arc::new(AgentService::with_provider(t.fx.core.clone(), server, ClaudeCodeProvider::standing_in(Arc::new(NotInstalled))));
     let sup = supervisor(&t.fx, &svc, &t.emitted);
     let r1 = t.run("r1", "investigate", RunState::Done, |_| {}).await;
@@ -1244,6 +1276,75 @@ async fn a_question_asked_while_paused_wakes_pip_once_the_workstream_is_resumed(
     let woken = t.wake_turns().await;
     assert_eq!(woken.len(), 1);
     assert_eq!(woken[0].prompt, "[Event] run r1 (investigate) Needs an answer");
+}
+
+#[tokio::test]
+async fn a_run_that_finished_while_its_workstream_was_paused_wakes_pip_on_resume_with_no_sweep() {
+    let t = setup().await;
+    t.pause().await;
+    let run = t.run("r1", "investigate", RunState::Done, |_| {}).await;
+    t.noticed(&run, Attention::Done).await;
+    assert!(t.wake_turns().await.is_empty(), "a paused workstream is not woken");
+    super::resume(&t.fx.core, &t.sup, &t.fx.scope, &t.ws).await.unwrap();
+    assert_eq!(t.workstream().await.paused_reason, None);
+    t.until("woken once it was resumed", |turns| turns.iter().any(|turn| turn.kind == "wake" && turn.status == "done")).await;
+    let woken = t.wake_turns().await;
+    assert_eq!(woken.iter().map(|turn| turn.prompt.as_str()).collect::<Vec<_>>(), ["[Event] run r1 (investigate) Done"]);
+}
+
+#[tokio::test]
+async fn a_wake_refused_for_quota_is_retried_when_its_backoff_ends_with_no_sweep() {
+    let t = setup().await;
+    tokio::time::pause();
+    let run = quota_missed(&t).await;
+    assert_eq!(t.wake_turns().await.len(), 1);
+    tokio::time::advance(BACKOFF_FIRST + Duration::from_secs(1)).await;
+    t.until("woken again once the backoff was over", |turns| turns.iter().filter(|turn| turn.kind == "wake").count() == 2 && turns.iter().all(|turn| turn.status != "running" && turn.status != "queued")).await;
+    let turns = t.wake_turns().await;
+    assert_eq!((turns[1].prompt.as_str(), turns[1].status.as_str()), (format!("[Event] run {} (investigate) Done", run.id).as_str(), "done"));
+    assert_eq!(t.sup.quota_state(&t.ws), None, "the turn went through, so the backoff is forgotten");
+}
+
+#[tokio::test]
+async fn a_stop_held_while_its_run_settles_after_a_resume_wakes_pip_once_the_window_is_over_with_no_sweep() {
+    let fx = fixture().await;
+    let ws = fx.core.open_workstream(&fx.scope, Some(fx.item("CA-1")), None).await.unwrap();
+    let fake = Fake::default();
+    let svc = service(&fx, &fake).await;
+    let emitted: Emitted = Arc::default();
+    let into = emitted.clone();
+    let sup = Supervisor::with_waits(fx.core.clone(), Arc::new(move |c, u| into.lock().unwrap().push((c.to_string(), u))), Arc::new(|_| {}), BACKOFF_FIRST, Duration::from_millis(200));
+    sup.bind(&svc);
+    let t = T { fx, svc, sup, fake, ws: ws.id, emitted };
+    let run = t.run("r1", "investigate", RunState::Stopped, |r| r.continued_at = Some(Utc::now())).await;
+    RunNotifier::stopped(&*t.sup, &run);
+    t.idle().await;
+    assert!(t.wake_turns().await.is_empty(), "a stop just after a resume may be the resume settling");
+    t.until("woken once it had settled", |turns| turns.iter().any(|turn| turn.kind == "wake" && turn.status == "done")).await;
+}
+
+#[tokio::test]
+async fn a_stop_after_a_resume_that_reads_as_later_than_now_is_settled_and_wakes_pip_at_once() {
+    let t = setup().await;
+    let run = t.run("r1", "investigate", RunState::Stopped, |r| r.continued_at = Some(Utc::now() + chrono::Duration::hours(1))).await;
+    RunNotifier::stopped(&*t.sup, &run);
+    t.until("woken for the stop, with the clock set back", |turns| turns.iter().any(|turn| turn.kind == "wake" && turn.status == "done")).await;
+}
+
+#[tokio::test]
+async fn a_stop_from_outside_wakes_pip_from_its_runs_event_and_one_the_person_made_does_not() {
+    let t = setup().await;
+    let outside = t.run("r1", "investigate", RunState::Stopped, |_| {}).await;
+    RunNotifier::stopped(&*t.sup, &outside);
+    t.until("woken for the stop", |turns| turns.iter().any(|turn| turn.kind == "wake" && turn.status == "done")).await;
+    assert_eq!(t.wake_turns().await[0].prompt, "[Event] run r1 (investigate) Stopped");
+    let asked = t.run("r2", "triage", RunState::Stopped, |_| {}).await;
+    let stop = crate::domain::WorkstreamEvent::new(&t.ws, Actor::Person, "run_stopped", Utc::now()).run("r2");
+    t.fx.core.record_workstream_event(&t.fx.scope, stop).await.unwrap();
+    RunNotifier::stopped(&*t.sup, &asked);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    t.idle().await;
+    assert_eq!(t.wake_turns().await.len(), 1, "the person's own stop wakes nobody");
 }
 
 // Launching what waits, beside the run service's own lock.
