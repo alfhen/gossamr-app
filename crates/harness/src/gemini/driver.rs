@@ -587,6 +587,8 @@ impl Acp {
 
     fn answer(&mut self, id: &str, decision: Decision) {
         let Some((options, call)) = self.permissions.remove(id) else { return };
+        // agy waited on the person, not the other way round: its quiet period starts again from the answer.
+        self.heard = Instant::now();
         // agy's cut of an MCP call runs once it may run, not while it waited for the person.
         if let Some(began) = self.turn.as_mut().and_then(|turn| turn.open_calls.get_mut(&call)).filter(|_| decision == Decision::Allow) {
             *began = Instant::now();
@@ -867,6 +869,19 @@ mod tests {
         acp.updated(&call("c2"));
         acp.calls_ended();
         assert_eq!(acp.executing, HashSet::from(["c2".to_owned()]), "the ended turn's call went, the released prompt's stayed");
+    }
+
+    #[test]
+    fn an_answer_given_after_the_quiet_period_does_not_end_agys_own_turn_before_agy_goes_on() {
+        let (mut acp, _said) = broken_with_a_turn_of_agys();
+        (acp.broken, acp.timing.quiet) = (false, Duration::from_secs(5));
+        let call = json!({"toolCallId": "c1", "name": "run_command", "kind": "execute", "status": "pending"});
+        acp.asks("session/request_permission", json!(7), &json!({"toolCall": call, "options": []}));
+        // The person answers long after agy last said anything.
+        acp.heard = Instant::now() - Duration::from_secs(60);
+        acp.answer("7", Decision::Allow);
+        acp.tick(false);
+        assert!(acp.turn.is_some(), "agy's own turn waits for what agy does with the answer");
     }
 
     #[test]
