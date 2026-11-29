@@ -377,6 +377,12 @@ What a block would do was not seen. The docs say Claude gets the reason as the t
 
 Not checked: a signed-in login that never used auto mode, a model that would try an action the checker blocks, an admin's `disableAutoMode`, the denial limit, and how auto mode treats broad allow rules in a login's own settings (the docs say it drops `Bash(*)` and a bare `Bash` in `--allowedTools`; Gossamr's `--allowedTools` names only its own tools).
 
+## Pip on the harness (H16, Claude Code 2.1.332)
+
+Each Pip turn is a locked harness session of its own, opened with `open_locked` on a connection of the turn's own, so it ends when the turn does or when the app goes, and is never resumed. Its argv is the locked profile (`LOCKED` in `crates/harness/src/claude/driver.rs`), `--allowedTools` with `mcp__<name>__<tool>` for each of Pip's tools, `--model` and `--effort`, `--resume=<id>` of the conversation's last Pip session, and Pip's system words as one argument, `--append-system-prompt=<words>`; the endpoint goes by `mcp_set_servers` as for every session, and serves Pip's tools alone, with no `result` and no `ask`. Screenshots go as image blocks of the first prompt.
+
+What `pip_real` showed: Claude takes `--append-system-prompt=` in its one-argument form (Pip answered as Pip), and a `--resume=` of the last turn's session goes on from it. Each turn's `init` named exactly `mcp__<name>__<tool>` for Pip's tools and nothing else, which the session passes on as its `tools` event; the app answers no call before that event and stops a turn whose agent offers any other tool, lacks one, or asks for a permission. Asked to read `/etc/hosts`, run `uname -a` and fetch a URL, Pip called no tool and said it had none for any. None of a locked session's text, prompts or tool payloads is kept in the harness's store. The login folder's file list, sizes and times were the same after.
+
 ## Running the real tests
 
 ```
