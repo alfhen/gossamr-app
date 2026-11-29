@@ -545,7 +545,8 @@ export const useRuns = create<RunsState>((set, get) => ({
       const instanceId = run?.runsOn?.instanceId ?? DEFAULT_INSTANCE;
       if (failure?.type === "modeRefused") await backend.runsAcceptMode(id, failure.mode);
       else if (failure?.type === "notSignedIn")
-        await (instanceOf(useWorkspace.getState().connections, instanceId)?.driver === "codex" ? backend.connectionOpenTerminal(instanceId) : backend.runsSignIn(id));
+        // Claude signs in with /login in the run's own folder; another CLI signs in with its own command.
+        await (instanceOf(useWorkspace.getState().connections, instanceId).driver === "claude" ? backend.runsSignIn(id) : backend.connectionOpenTerminal(instanceId));
       else await backend.runsTrustFolder(id);
       get().noteCopied(id);
     } catch (e) {

@@ -397,6 +397,20 @@ async fn gemini_r1_collision_is_a_failed_turn_that_says_why() {
 }
 
 #[tokio::test]
+async fn gemini_a_signed_out_agy_fails_the_session_as_signed_out() {
+    let fixture = acp().join("7-second-login-empty-home.jsonl");
+    let rig = rig_timed(&fixture, None, &[], timing());
+    let (id, events) = rig.open().await;
+    let client = Client::follow(&rig.harness, &id, events, Vec::new());
+    client.until("the failure", |seen| seen.iter().any(|event| matches!(event.body, Body::Failed { .. }))).await;
+    let failed = client.events().into_iter().find_map(|event| match event.body {
+        Body::Failed { kind, reason } => Some((kind, reason)),
+        _ => None,
+    });
+    assert_eq!(failed, Some((FailKind::SignedOut, "Authentication required".to_owned())));
+}
+
+#[tokio::test]
 async fn gemini_a_deny_ends_the_turn_denied_and_no_carry_on_may_follow_it() {
     let (rig, id, seen) = play_to(&acp().join("2-permission.jsonl"), None, true).await;
     assert_eq!(rig.report(), "");

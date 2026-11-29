@@ -170,7 +170,7 @@ describe("the + Add entries", () => {
   it("offers Claude and Codex when provider rows are shown", () => {
     expect(ids(false)).not.toContain("claude");
     expect(ids(false)).not.toContain("codex");
-    expect(ids(true)).toEqual(["github", "jira", "claude", "codex"]);
+    expect(ids(true)).toEqual(["github", "jira", "claude", "codex", "gemini"]);
   });
 
   it("offers Codex with a Beta label without any page switch", () => {
@@ -179,7 +179,7 @@ describe("the + Add entries", () => {
   });
 
   it("puts each entry under its group", () => {
-    expect(addEntries(true).map((e) => [e.id, e.group])).toEqual([["github", "Code"], ["jira", "Tickets"], ["claude", "Models"], ["codex", "Models"]]);
+    expect(addEntries(true).map((e) => [e.id, e.group])).toEqual([["github", "Code"], ["jira", "Tickets"], ["claude", "Models"], ["codex", "Models"], ["gemini", "Models"]]);
   });
 });
 

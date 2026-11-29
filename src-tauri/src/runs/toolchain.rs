@@ -169,6 +169,7 @@ impl SystemToolchain {
                 let backend = Arc::new(CodexBackend::new(binary, run_env, env.clone(), runs_root(&self.core.data_dir()), name.into(), own_folder).with_home(dirs::home_dir()));
                 Ok(Toolchain { backend, env, instance_id: id.into(), instance_name: name.into(), driver, login })
             }
+            Driver::Gemini => Err(ToolchainError::Unusable { reason: Reason::CantRun(driver), name: name.into() }),
         }
     }
 }
@@ -205,9 +206,6 @@ impl SystemToolchain {
             Lookup::Unreadable(why) => return Err(ToolchainError::ConfigUnreadable(why)),
         };
         let name = instance.display_name.clone();
-        if !instance.driver.runs_agents() {
-            return Err(ToolchainError::Unusable { reason: Reason::CantRun(instance.driver), name });
-        }
         match state {
             ProviderState::Off => Err(ToolchainError::Unusable { reason: Reason::Off, name }),
             ProviderState::Error(problem) => Err(ToolchainError::BadFolder { name, problem }),

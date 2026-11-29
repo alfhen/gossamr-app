@@ -7,7 +7,7 @@ use chrono::{Duration, SecondsFormat, Utc};
 use tokio::sync::Notify;
 
 use crate::config::AppConfig;
-use crate::connections::{self, Binding, Driver, RowKind};
+use crate::connections::{self, Binding, RowKind};
 use crate::auth::{Account, Auth, AuthStatus, Scope, Site, SignedIn, TokenSignIn};
 use crate::db::{stamp, Db};
 use crate::error::{Error, Result};
@@ -32,6 +32,7 @@ mod models;
 mod probes;
 mod provider_probes;
 mod providers;
+pub use providers::{provider_kinds, ProviderKind};
 mod run_outcome;
 mod pip_model;
 mod pip_scope;
@@ -153,9 +154,10 @@ pub struct ConnectionInfo {
     pub display_name: String,
     pub enabled: bool,
     pub kind: RowKind,
-    /// Which CLI a provider row runs.
+    /// Which CLI a provider row runs, by its name in the harness's provider table. An entry of `config.json` may name
+    /// one this build doesn't know; its row is off and says so.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub driver: Option<Driver>,
+    pub driver: Option<String>,
     /// A provider's config folder as typed; none for its CLI's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
@@ -1136,8 +1138,8 @@ mod tests {
         assert_eq!(shell.get("PATH"), Some(std::ffi::OsStr::new("/usr/bin:/bin")), "not the person's login shell");
         core.shell().forget().await;
         assert_eq!(core.shell().get().await.unwrap().get("PATH"), Some(std::ffi::OsStr::new("/usr/bin:/bin")), "a missing CLI forgets the capture, which keeps the test's");
-        for driver in [Driver::Claude, Driver::Codex] {
-            assert_eq!(core.places.find(driver.into(), &shell), None, "{driver:?}");
+        for driver in crate::connections::Driver::ALL {
+            assert_eq!(core.places.find(driver, &shell), None, "{driver:?}");
         }
         assert!(core.code.auth.gh_dirs().is_empty(), "{:?}", core.code.auth.gh_dirs());
         let _ = std::fs::remove_dir_all(dir);

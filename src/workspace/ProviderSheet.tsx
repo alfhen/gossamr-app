@@ -4,12 +4,13 @@ import { Beta } from "../components/Beta";
 import { Button } from "../components/Button";
 import { Segmented } from "../components/Segmented";
 import { nameProblem, NAME_LIMIT } from "../lib/connectionName";
-import { DRIVERS, type Driver } from "../lib/models";
+import type { Driver } from "../lib/models";
+import { driverLabel, providerKind } from "../lib/providerKinds";
 import type { ConnectionInfo } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { ConnectFrame } from "./ConnectGithub";
 import { useConnectionsUi } from "./connectionsUi";
-import { accountOf, DRIVER_NAME, suggestedFolder, usualSetupOffered } from "./providerLogic";
+import { accountOf, suggestedFolder, usualSetupOffered } from "./providerLogic";
 import { useProviderUi } from "./providerUi";
 import { messageOf, useToasts } from "./toasts";
 
@@ -35,10 +36,13 @@ export interface ProviderFormProps {
 }
 
 export function ProviderFormView({ driver, values, usualOffered, busy, error, onChange, onSubmit, onCancel }: ProviderFormProps) {
-  const label = DRIVER_NAME[driver];
-  const folderLabel = driver === "claude" ? "Config folder" : "Codex home";
+  const kind = providerKind(driver);
+  const label = driverLabel(driver);
+  const folderName = kind?.folder?.name ?? null;
+  const folderLabel = folderName ? folderName[0].toUpperCase() + folderName.slice(1) : "";
   const problem = values.name.trim() ? nameProblem(values.name) : null;
-  const ready = values.name.trim() !== "" && problem === null && (values.choice === "usual" || values.folder.trim() !== "");
+  const usual = values.choice === "usual" || !folderName;
+  const ready = values.name.trim() !== "" && problem === null && (usual ? usualOffered : values.folder.trim() !== "");
   return (
     <form
       aria-label={`Add ${label}`}
@@ -51,9 +55,9 @@ export function ProviderFormView({ driver, values, usualOffered, busy, error, on
       <div>
         <h2 className="font-display m-0 flex items-center gap-2 text-lg font-semibold">
           Add {label}
-          {DRIVERS[driver].beta && <Beta />}
+          {kind?.beta && <Beta />}
         </h2>
-        <p className="mt-1 mb-0 text-ws-ink2">Each {label} has its own {driver === "claude" ? "config folder" : "home folder"}, so its login, settings and history stay apart.</p>
+        <p className="mt-1 mb-0 text-ws-ink2">{folderName ? `Each ${label} has its own ${folderName}, so its login, settings and history stay apart.` : `${label} has one login, your usual setup, so you add it once.`}</p>
       </div>
       <label className="grid gap-1 text-sm font-semibold">
         Name
@@ -65,7 +69,7 @@ export function ProviderFormView({ driver, values, usualOffered, busy, error, on
         )}
       </label>
       <div className="grid gap-2">
-        {usualOffered && (
+        {usualOffered && folderName && (
           <Segmented
             kind="radio"
             label={folderLabel}
@@ -77,14 +81,18 @@ export function ProviderFormView({ driver, values, usualOffered, busy, error, on
             ]}
           />
         )}
-        {values.choice === "own" ? (
+        {!usual ? (
           <label className="grid gap-1 text-sm font-semibold">
             {folderLabel}
             <input value={values.folder} disabled={busy} autoComplete="off" spellCheck={false} placeholder={suggestedFolder(driver, `${label} work`)} onChange={(ev) => onChange({ folder: ev.target.value })} className={`${FIELD} font-mono text-sm`} />
             <span className="font-normal text-ws-ink3">Gossamr creates it if it doesn't exist.</span>
           </label>
-        ) : (
+        ) : usualOffered ? (
           <p className="m-0 text-sm text-ws-ink3">Uses the login {label} already has on this Mac.</p>
+        ) : (
+          <p role="status" className="m-0 text-sm text-ws-ink2">
+            You already have {label}. It has one login, your usual setup.
+          </p>
         )}
       </div>
       <p className="m-0 text-sm text-ws-ink3">Gossamr runs each agent on the login you pick. It never switches between logins by itself.</p>
@@ -116,7 +124,7 @@ export interface SignInStepProps {
 }
 
 export function SignInStepView({ row, checking, copied, onCopy, onOpenTerminal, onCheck, onDone }: SignInStepProps) {
-  const label = DRIVER_NAME[row?.driver ?? "claude"];
+  const label = driverLabel(row?.driver ?? "claude");
   const status = row?.status ?? null;
   const account = row ? accountOf(row) : null;
   const group = useRef<HTMLDivElement>(null);
@@ -163,7 +171,7 @@ function AddProvider({ driver, onClose }: { driver: Driver; onClose(): void }) {
   const backend = useBackend();
   const connections = useWorkspace((s) => s.connections);
   const usualOffered = usualSetupOffered(connections, driver);
-  const [values, setValues] = useState<ProviderFormValues>({ name: "", choice: "own", folder: "" });
+  const [values, setValues] = useState<ProviderFormValues>({ name: "", choice: providerKind(driver)?.folder ? "own" : "usual", folder: "" });
   const [folderTyped, setFolderTyped] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -213,7 +221,7 @@ function AddProvider({ driver, onClose }: { driver: Driver; onClose(): void }) {
   const openTerminal = () => added && backend?.connectionOpenTerminal(added).catch((e) => useToasts.getState().push(`Couldn't open Terminal: ${messageOf(e)}`));
 
   return (
-    <ConnectFrame label={`Add ${DRIVER_NAME[driver]}`} takesEscape onClose={() => !busy && onClose()}>
+    <ConnectFrame label={`Add ${driverLabel(driver)}`} takesEscape onClose={() => !busy && onClose()}>
       {added === null ? (
         <ProviderFormView driver={driver} values={values} usualOffered={usualOffered} busy={busy} error={error} onChange={change} onSubmit={() => void submit()} onCancel={onClose} />
       ) : (

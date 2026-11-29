@@ -91,19 +91,19 @@ impl Core {
     pub async fn provider_models(&self, instance_id: &str) -> Result<Vec<ModelOption>> {
         let config = AppConfig::load(&self.data_dir);
         let provider = config.providers.iter().find(|p| p.id == instance_id).ok_or_else(not_a_provider)?;
-        if provider.driver == Driver::Codex && !self.codex_models.fresh(instance_id) {
-            let listed = self.ask_codex_models(instance_id).await;
+        if provider.driver.lists_models() && !self.codex_models.fresh(instance_id) {
+            let listed = self.ask_codex_models(instance_id, provider.driver).await;
             self.codex_models.keep(instance_id, listed);
         }
         Ok(model_choice::model_list(provider, &self.codex_models.found()))
     }
 
     /// Runs nothing for an instance that is off, in error or unavailable (6.5), and nothing without a `codex` to run.
-    async fn ask_codex_models(&self, instance_id: &str) -> Option<Vec<ModelOption>> {
+    async fn ask_codex_models(&self, instance_id: &str, driver: Driver) -> Option<Vec<ModelOption>> {
         let ProviderState::Ready(login) = self.provider_states().await.into_iter().find(|(id, _)| id == instance_id)?.1 else { return None };
         let shell = self.shell.get().await.ok()?;
         let (on, places) = (shell.clone(), self.places.clone());
-        let binary = tokio::task::spawn_blocking(move || places.find(Driver::Codex.into(), &on)).await.ok().flatten()?;
+        let binary = tokio::task::spawn_blocking(move || places.find(driver, &on)).await.ok().flatten()?;
         codex_models::discover(&binary, &login.over(&shell)).await
     }
 

@@ -11,7 +11,7 @@ export function runsOnText(run: Pick<Run, "state" | "shortId" | "runsOn">, insta
   const on: ModelChoice | null | undefined = run.runsOn;
   if (!on) return null;
   const launched = run.state !== "queued" && !(run.state === "failed" && !run.shortId);
-  return `${launched ? "Ran on" : "Runs on"} ${instanceModelLabel(instance?.name ?? on.instanceId, on.model, staticModels)}`;
+  return `${launched ? "Ran on" : "Runs on"} ${instanceModelLabel(instance?.name ?? on.instanceId, on.model, staticModels())}`;
 }
 
 export function useRunInstance(run: Pick<Run, "runsOn">): RunInstance {

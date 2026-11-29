@@ -89,6 +89,9 @@ pub struct AppConfig {
     /// Why the provider list could not be used. While it is set, the list is neither changed nor replaced.
     #[serde(skip)]
     pub providers_error: Option<String>,
+    /// The entries of `providers` whose driver this build doesn't know: off, and saved back in their places.
+    #[serde(skip)]
+    pub foreign_providers: Vec<connections::ForeignProvider>,
     #[serde(skip)]
     unreadable_connections: Option<Map<String, Value>>,
     /// The raw `models` entries (or the whole value, when it isn't an object) this build couldn't read. They are saved back as they were until a default is set again.
@@ -164,11 +167,20 @@ impl AppConfig {
             }
             return;
         };
-        match serde_json::from_value::<Vec<ProviderInstance>>(stored.clone()) {
-            Ok(list) if has_duplicate_ids(&list) => self.lock_providers(dir, bytes, stored, "two of them share an id".into()),
-            Ok(list) if self.names_a_connection(&list) => self.lock_providers(dir, bytes, stored, "one of them shares an id with a connection".into()),
+        let (mut known, mut foreign) = (Vec::new(), Vec::new());
+        for (at, entry) in stored.as_array().into_iter().flatten().enumerate() {
+            match connections::ForeignProvider::of(at, entry) {
+                Some(entry) => foreign.push(entry),
+                None => known.push(entry.clone()),
+            }
+        }
+        let read = if stored.is_array() { serde_json::from_value::<Vec<ProviderInstance>>(Value::Array(known)) } else { serde_json::from_value(stored.clone()) };
+        match read {
+            Ok(list) if has_duplicate_ids(list.iter().map(|p| &p.id).chain(foreign.iter().map(|p| &p.id))) => self.lock_providers(dir, bytes, stored, "two of them share an id".into()),
+            Ok(list) if list.iter().map(|p| &p.id).chain(foreign.iter().map(|p| &p.id)).any(|id| self.names_a_connection(id)) => self.lock_providers(dir, bytes, stored, "one of them shares an id with a connection".into()),
             Ok(list) => {
                 self.providers = list;
+                self.foreign_providers = foreign;
                 if self.connections_error.is_some() {
                     self.unreadable_providers = Some(stored.clone());
                 }
@@ -177,8 +189,8 @@ impl AppConfig {
         }
     }
 
-    fn names_a_connection(&self, list: &[ProviderInstance]) -> bool {
-        list.iter().any(|p| self.connections.iter().any(|i| i.id == p.id || i.bound_to.as_deref() == Some(p.id.as_str())) || self.retired_ids.contains(&p.id))
+    fn names_a_connection(&self, id: &String) -> bool {
+        self.connections.iter().any(|i| &i.id == id || i.bound_to.as_ref() == Some(id)) || self.retired_ids.contains(id)
     }
 
     fn lock_providers(&mut self, dir: &Path, bytes: &[u8], stored: &Value, why: String) {
@@ -257,7 +269,13 @@ impl AppConfig {
                 None if self.providers_withheld => {
                     map.remove(PROVIDERS_KEY);
                 }
-                None => {}
+                None => {
+                    if let Some(Value::Array(list)) = map.get_mut(PROVIDERS_KEY) {
+                        for foreign in &self.foreign_providers {
+                            list.insert(foreign.at.min(list.len()), foreign.raw.clone());
+                        }
+                    }
+                }
             }
         }
         std::fs::write(&temp, serde_json::to_string_pretty(&value)?)?;
@@ -268,8 +286,10 @@ impl AppConfig {
     }
 }
 
-fn has_duplicate_ids(list: &[ProviderInstance]) -> bool {
-    list.iter().enumerate().any(|(at, p)| list[..at].iter().any(|q| q.id == p.id))
+fn has_duplicate_ids<'a>(ids: impl Iterator<Item = &'a String>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = ids;
+    !ids.all(|id| seen.insert(id))
 }
 
 fn back_up(dir: &Path, bytes: &[u8]) {
@@ -706,7 +726,8 @@ mod tests {
     #[test]
     fn a_providers_list_that_cant_be_read_is_kept_copied_and_reported_while_the_connections_still_load() {
         for (name, providers) in [
-            ("driver", r#"[{"id":"x","driver":"gemini","displayName":"X","enabled":true,"config":{}}]"#),
+            ("driver", r#"[{"driver":"llama","displayName":"X","enabled":true,"config":{}}]"#),
+            ("unknown twice", r#"[{"id":"claude","driver":"claude","displayName":"A","enabled":true,"config":{}},{"id":"claude","driver":"llama","displayName":"B"}]"#),
             ("shape", r#"{"claude":true}"#),
             ("field", r#"[{"id":"claude","driver":"claude","enabled":true,"config":{}}]"#),
             ("connection", r#"[{"id":"github","driver":"claude","displayName":"A","enabled":true,"config":{}}]"#),
@@ -726,6 +747,30 @@ mod tests {
             assert_eq!((saved["agents"]["maxRuns"].clone(), saved["connections"].as_array().map(Vec::len)), (5.into(), Some(1)), "{name}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn an_unknown_provider_in_config_json_disables_that_entry_and_nothing_else() {
+        let dir = scratch("providers-foreign");
+        let llama = serde_json::json!({ "id": "llama", "driver": "llama", "displayName": "Llama", "enabled": true, "config": { "configDir": "~/.llama" }, "newKey": [1] });
+        let providers = serde_json::json!([
+            { "id": "claude", "driver": "claude", "displayName": "Claude", "enabled": true, "config": {} },
+            llama,
+            { "id": "gemini", "driver": "gemini", "displayName": "Gemini", "enabled": true, "config": {} },
+        ]);
+        std::fs::write(dir.join(FILE), format!(r#"{{{INSTANCES},"providers":{providers}}}"#)).unwrap();
+        let loaded = AppConfig::load(&dir);
+        assert_eq!((loaded.providers_error.clone(), loaded.connections_error.clone(), loaded.connections.len()), (None, None, 1));
+        assert_eq!(loaded.providers.iter().map(|p| (p.id.as_str(), p.driver, p.enabled)).collect::<Vec<_>>(), [("claude", connections::Driver::Claude, true), ("gemini", connections::Driver::Gemini, true)]);
+        assert_eq!(loaded.foreign_providers.iter().map(|p| (p.at, p.id.as_str(), p.driver.as_str(), p.display_name.as_str())).collect::<Vec<_>>(), [(1, "llama", "llama", "Llama")]);
+        AppConfig::update(&dir, |c| c.providers[1].display_name = "Gemini work".into()).unwrap();
+        let saved = saved_value(&dir)["providers"].clone();
+        assert_eq!((saved[1].clone(), saved[2]["displayName"].clone(), saved.as_array().map(Vec::len)), (llama, "Gemini work".into(), Some(3)), "kept as it was, in its place");
+        let mut config = AppConfig::load(&dir);
+        assert_eq!(connections::add_provider(&mut config, connections::Driver::Claude, "Again".into(), None), "claude_2");
+        assert!(connections::remove_provider(&mut config, "llama"));
+        assert_eq!((config.foreign_providers.len(), config.retired_ids.last().map(String::as_str)), (0, Some("llama")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

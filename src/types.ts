@@ -926,6 +926,25 @@ export interface ModelOption {
   label: string;
 }
 
+/** A row of the harness's provider table, as `provider_kinds` sends it. Mirrors `ProviderKind` in inbox/providers.rs. */
+export interface ProviderKind {
+  id: string;
+  label: string;
+  binary: string;
+  beta: boolean;
+  runsPip: boolean;
+  signIn: string;
+  signOut: string | null;
+  installUrl: string;
+  installHint: string;
+  /** Null where the CLI has one login and no folder of its own. */
+  folder: { variable: string; name: string } | null;
+  /** The built-in list, "Default" first. */
+  models: ModelOption[];
+  /** The end of "Agents run on <instance> …". */
+  agents: string;
+}
+
 /** What Pip and new agents use when nothing narrower says. A default is `null` after its instance was removed. */
 export interface ModelDefaults {
   pip: ModelChoice | null;
@@ -1013,8 +1032,8 @@ export interface ConnectionInfo {
   displayName: string;
   enabled: boolean;
   kind: "jira" | "github" | "mock" | "provider";
-  /** Which CLI a provider row runs. Absent on the others. */
-  driver?: "claude" | "codex";
+  /** Which CLI a provider row runs, by its id in the provider table. Absent on the others. An id the table doesn't have is an entry of config.json this build can't run; its row is off and its `error` says so. */
+  driver?: string;
   /** The folder a provider's login is kept in, as typed. Absent when it uses its CLI's own default. */
   configDir?: string;
   /** The site or organisation; for GitHub, the account's login. */

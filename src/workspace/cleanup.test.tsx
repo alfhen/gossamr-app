@@ -186,7 +186,7 @@ describe("the mock settings", () => {
 });
 
 describe("what removes a run's worktree", () => {
-  const login = (instanceId: string, driver: "claude" | "codex", displayName: string) => ({ kind: "provider", id: instanceId, instanceId, driver, displayName }) as ConnectionInfo;
+  const login = (instanceId: string, driver: string, displayName: string) => ({ kind: "provider", id: instanceId, instanceId, driver, displayName }) as ConnectionInfo;
   const on = (instanceId: string) => ({ runsOn: { instanceId, model: "m" } });
 
   it("is the login's own tool while that login is listed", () => {

@@ -259,16 +259,13 @@ pub fn write_claude_file(dir: &Path, login: Option<&ProviderEnv>, purpose: Purpo
 }
 
 /// Writes `<dir>/provider-signin-<digest>.command`: the instance's login lines, then its CLI's sign-in command. The
-/// subcommand comes from a fixed table per driver, and `login` can only come from `provider_env::states`, which has
+/// subcommand comes from the harness's provider table, and `login` can only come from `provider_env::states`, which has
 /// already applied the folder rules, so nothing from the page or from a probe reaches the script. Without a folder the
 /// script is the `exec` line alone and Terminal's own environment picks the login.
 pub fn write_provider_signin(dir: &Path, driver: Driver, binary: &Path, login: Option<&ProviderEnv>) -> Result<PathBuf> {
-    let subcommand = match driver {
-        Driver::Claude => "auth login",
-        Driver::Codex => "login",
-    };
+    let subcommand = driver.sign_in().strip_prefix(driver.binary()).unwrap_or_default();
     let (binary, login) = (quotable(binary)?, login_lines(login)?);
-    write_script(dir, "provider-signin", &format!("#!/bin/zsh\n{login}exec '{binary}' {subcommand}\n"))
+    write_script(dir, "provider-signin", &format!("#!/bin/zsh\n{login}exec '{binary}'{subcommand}\n"))
 }
 
 /// Writes `<dir>/fix-<digest>.command` running `command`. The command comes from a probe's fixed

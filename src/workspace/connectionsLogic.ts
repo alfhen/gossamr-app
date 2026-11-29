@@ -1,5 +1,6 @@
 import type { ConnectionInfo, ModelChoice, ModelDefaults, Run } from "../types";
-import { DRIVERS } from "../lib/models";
+import type { Driver } from "../lib/models";
+import { providerKinds } from "../lib/providerKinds";
 import { stepKey } from "./peekLogic";
 import { DEFAULT_INSTANCE, instanceOf } from "./providerLogic";
 import { agoText } from "./watchLogic";
@@ -27,7 +28,8 @@ export function groupedConnections<T extends Pick<ConnectionInfo, "kind">>(conne
   return ADD_GROUPS.map((group) => ({ group, rows: connections.filter((c) => groupOf(c.kind) === group) })).filter((g) => g.rows.length > 0);
 }
 
-export type AddEntryId = "github" | "jira" | "claude" | "codex";
+/** A provider entry's id is its driver's id in the provider table. */
+export type AddEntryId = "github" | "jira" | Driver;
 
 export interface AddEntry {
   id: AddEntryId;
@@ -37,15 +39,16 @@ export interface AddEntry {
   beta?: boolean;
 }
 
-/** What + Add and the palette offer. Codex is offered with a Beta label; it runs agents and never Pip. */
+/** What + Add and the palette offer: each row of the provider table, a Beta one with its label. */
 export function addEntries(providers = providersShown): AddEntry[] {
   const entries: AddEntry[] = [
     { id: "github", group: "Code", label: "GitHub account", line: "Pull requests, branches and checks." },
     { id: "jira", group: "Tickets", label: "Jira account", line: "Tickets from one Jira site." },
   ];
   if (providers) {
-    entries.push({ id: "claude", group: "Models", label: DRIVERS.claude.label, line: "A login that Pip and agents can run on.", beta: DRIVERS.claude.beta });
-    entries.push({ id: "codex", group: "Models", label: DRIVERS.codex.label, line: "A login that agents can run on. Pip stays on Claude.", beta: DRIVERS.codex.beta });
+    for (const kind of providerKinds()) {
+      entries.push({ id: kind.id, group: "Models", label: kind.label, line: kind.runsPip ? "A login that Pip and agents can run on." : "A login that agents can run on. Pip stays on Claude.", beta: kind.beta });
+    }
   }
   return entries;
 }

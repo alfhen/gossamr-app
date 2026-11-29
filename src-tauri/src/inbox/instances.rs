@@ -68,10 +68,15 @@ pub(super) fn not_a_provider() -> Error {
 const UNREADABLE_PROVIDERS_ID: &str = "providers";
 
 fn unreadable_providers_row(problem: String) -> ConnectionInfo {
+    ConnectionInfo { error: Some(problem), ..provider_row(UNREADABLE_PROVIDERS_ID.into(), "Models".into()) }
+}
+
+/// A provider row that is off, with no driver, folder or answer yet.
+fn provider_row(id: String, display_name: String) -> ConnectionInfo {
     ConnectionInfo {
-        id: UNREADABLE_PROVIDERS_ID.into(),
-        instance_id: UNREADABLE_PROVIDERS_ID.into(),
-        display_name: "Models".into(),
+        instance_id: id.clone(),
+        id,
+        display_name,
         enabled: false,
         kind: RowKind::Provider,
         driver: None,
@@ -81,7 +86,7 @@ fn unreadable_providers_row(problem: String) -> ConnectionInfo {
         account: String::new(),
         last_sync_at: None,
         syncing: false,
-        error: Some(problem),
+        error: None,
         transient: false,
         reauth: false,
         status: None,
@@ -449,7 +454,8 @@ impl Core {
     }
 
     pub fn is_provider(&self, instance_id: &str) -> bool {
-        AppConfig::load(&self.data_dir).providers.iter().any(|p| p.id == instance_id)
+        let config = AppConfig::load(&self.data_dir);
+        config.providers.iter().map(|p| &p.id).chain(config.foreign_providers.iter().map(|p| &p.id)).any(|id| id == instance_id)
     }
 
     /// Refuses an id that isn't a Jira instance, so a provider's or GitHub's row can't be signed in as Jira.
@@ -469,6 +475,9 @@ impl Core {
     }
 
     pub fn provider_set_enabled(&self, instance_id: &str, enabled: bool) -> Result<String> {
+        if let Some(foreign) = AppConfig::load(&self.data_dir).foreign_providers.iter().find(|p| p.id == instance_id) {
+            return Err(Error::Input(foreign.problem()));
+        }
         let id = self.change_provider(instance_id, |provider| provider.enabled = enabled)?;
         if enabled {
             self.provider_answer_forget(instance_id);
@@ -513,32 +522,19 @@ impl Core {
             eprintln!("{problem}");
             return Vec::new();
         }
-        config
+        let mut rows: Vec<ConnectionInfo> = config
             .providers
             .into_iter()
             .map(|p| {
                 let status = self.provider_snapshot(&p.id);
-                ConnectionInfo {
-                    instance_id: p.id.clone(),
-                    id: p.id,
-                    display_name: p.display_name,
-                    enabled: p.enabled,
-                    kind: RowKind::Provider,
-                    driver: Some(p.driver),
-                    config_dir: p.config.config_dir,
-                    workspace: String::new(),
-                    url: String::new(),
-                    account: String::new(),
-                    last_sync_at: None,
-                    syncing: false,
-                    error: None,
-                    transient: false,
-                    reauth: false,
-                    status,
-                    rechecking: false,
-                }
+                ConnectionInfo { status, driver: Some(p.driver.name().into()), config_dir: p.config.config_dir, enabled: p.enabled, ..provider_row(p.id, p.display_name) }
             })
-            .collect()
+            .collect();
+        for foreign in config.foreign_providers {
+            let row = ConnectionInfo { driver: Some(foreign.driver.clone()), error: Some(foreign.problem()), ..provider_row(foreign.id, foreign.display_name) };
+            rows.insert(foreign.at.min(rows.len()), row);
+        }
+        rows
     }
 
     fn try_change_instances_checked(&self, change: impl FnOnce(&mut AppConfig) -> std::result::Result<(), connections::AlreadyBound>) -> Result<()> {
@@ -1043,7 +1039,7 @@ mod tests {
         let shown: Vec<_> = rows.iter().map(|c| (c.instance_id.as_str(), c.kind)).collect();
         assert_eq!(shown, [("jira", RowKind::Jira), ("claude", RowKind::Provider), ("claude_2", RowKind::Provider)]);
         let second = rows.last().unwrap();
-        assert_eq!((second.driver, second.config_dir.as_deref(), second.status.is_none(), second.display_name.as_str()), (Some(connections::Driver::Claude), Some("/tmp/claude-two"), true, "Claude personal"));
+        assert_eq!((second.driver.as_deref(), second.config_dir.as_deref(), second.status.is_none(), second.display_name.as_str()), (Some("claude"), Some("/tmp/claude-two"), true, "Claude personal"));
         let json = serde_json::to_value(&rows[0]).unwrap();
         assert!(json.get("driver").is_none() && json.get("configDir").is_none());
         assert_eq!(serde_json::to_value(second).unwrap()["driver"], "claude");

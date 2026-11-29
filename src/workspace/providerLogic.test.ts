@@ -28,7 +28,7 @@ describe("the folder a name suggests", () => {
 });
 
 describe("the usual setup", () => {
-  const row = (driver: "claude" | "codex", configDir?: string) => ({ kind: "provider" as const, driver, configDir });
+  const row = (driver: string, configDir?: string) => ({ kind: "provider" as const, driver, configDir });
 
   it("is offered until an instance of that driver uses it", () => {
     expect(usualSetupOffered([], "claude")).toBe(true);

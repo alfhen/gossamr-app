@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { Run } from "../types";
-import { CODEX_INSTALL_URL, INSTALL_URL, STILL_UNTRUSTED, installUrl, failureHelp, retryEnabled, shellQuote } from "./failureHelp";
+import { INSTALL_URL, STILL_UNTRUSTED, installUrl, failureHelp, retryEnabled, shellQuote } from "./failureHelp";
 
 const runs = () => new MockBackend({ runs: { seed: "failures" } }).runs.list();
 const of = (type: string) => runs().find((r) => r.failure?.type === type)!;
@@ -56,11 +56,20 @@ describe("failure help", () => {
     expect(failureHelp(of("notSignedIn"), null, { ...codex, signIn: null })!.command?.text).toBe("codex login");
     const missing = failureHelp(of("claudeMissing"), null, { ...codex, name: "Codex work" })!;
     expect(missing.summary).toBe("Codex isn't installed, or Gossamr can't find it for Codex work.");
-    expect(missing.detail).toBe("Agents on Codex work are Codex sessions, so Gossamr needs the codex command. Install it, or the ChatGPT app, then retry.");
+    expect(missing.detail).toBe("Agents on Codex work are Codex sessions. Install Codex, or the ChatGPT app, which gives the codex command. Then retry.");
     expect(missing.command).toBeNull();
     expect(missing.primary?.act).toBe("install");
-    expect(installUrl(codex)).toBe(CODEX_INSTALL_URL);
+    expect(installUrl(codex)).toBe("https://developers.openai.com/codex/cli");
     expect(installUrl({ driver: "claude" })).toBe(INSTALL_URL);
+  });
+
+  it("gives a Gemini run agy's sign-in and install page from the provider table", () => {
+    const gemini = { name: "Gemini", driver: "gemini", signIn: null };
+    const out = failureHelp(of("notSignedIn"), null, gemini)!;
+    expect([out.summary, out.command, out.primary?.act]).toEqual(["Gemini isn't signed in.", { text: "agy", note: null }, "terminal"]);
+    const missing = failureHelp(of("claudeMissing"), null, gemini)!;
+    expect([missing.summary, missing.detail]).toEqual(["Gemini isn't installed, or Gossamr can't find it for Gemini.", "Agents on Gemini are Gemini sessions. Install the Antigravity CLI, which gives the agy command. Then retry."]);
+    expect(installUrl(gemini)).toBe("https://antigravity.google/docs/cli/install");
   });
 
   it("sends every failed run set up outside the work folder to Pip, whatever it failed on", () => {

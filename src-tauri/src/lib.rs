@@ -587,6 +587,12 @@ fn runs_reveal_work_folder(runs: State<'_, RunsState>) -> Result<()> {
     tauri_plugin_opener::reveal_item_in_dir(folder).map_err(|e| error::Error::Claude(format!("Finder didn't open it: {e}")))
 }
 
+/// The harness's provider table, as Settings, the pickers and a run's help read it.
+#[tauri::command]
+fn provider_kinds() -> Vec<inbox::ProviderKind> {
+    inbox::provider_kinds()
+}
+
 /// The models a provider instance offers: the driver's own (for Codex, what `codex debug models` lists), then the ones added to it.
 #[tauri::command]
 async fn provider_models(core: State<'_, CoreState>, instance_id: String) -> Result<Vec<model_choice::ModelOption>> {
@@ -1216,6 +1222,7 @@ pub fn run() {
             proposals_approve,
             proposals_post_review,
             agent_settings,
+            provider_kinds,
             provider_models,
             provider_add_model,
             model_defaults,

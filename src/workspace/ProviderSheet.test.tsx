@@ -63,7 +63,18 @@ describe("the Add Claude form", () => {
     expect(out).toContain("Add Codex");
     expect(out).toContain("Codex home");
     expect(out).toContain('placeholder="~/.codex-work"');
-    expect(out).toContain("Each Codex has its own home folder");
+    expect(out).toContain("Each Codex has its own Codex home");
+  });
+
+  it("offers Gemini only on your usual setup, with no folder, and once", () => {
+    const out = form({ driver: "gemini", values: { name: "Gemini", choice: "usual", folder: "" }, usualOffered: true });
+    expect(out).toContain("Gemini has one login, your usual setup, so you add it once.");
+    expect(out).not.toContain("folder</label>");
+    expect(out).not.toContain('role="radiogroup"');
+    expect(out).toMatch(/<button type="submit" class/);
+    const again = form({ driver: "gemini", values: { name: "Gemini", choice: "usual", folder: "" }, usualOffered: false });
+    expect(again).toContain("You already have Gemini. It has one login, your usual setup.");
+    expect(again).toMatch(/<button type="submit" disabled=""/);
   });
 
   it("shows what Rust refused", () => {

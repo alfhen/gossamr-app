@@ -23,6 +23,7 @@ export default defineConfig(() => ({
   test: {
     environment: "node",
     passWithNoTests: true,
+    setupFiles: ["src/test/setup.ts"],
     // Playwright runs e2e/ (pnpm e2e); its specs aren't vitest tests.
     exclude: [...configDefaults.exclude, "e2e/**"],
   },

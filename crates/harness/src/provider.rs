@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A coding CLI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A coding CLI, named in `config.json` and on the wire by `name`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     Claude,
     Codex,
@@ -131,6 +132,57 @@ impl Provider {
         }
     }
 
+    /// Whether its CLI can say if a login is signed in. agy has no such command, so a run is what finds it signed out.
+    pub fn checks_sign_in(self) -> bool {
+        self != Self::Gemini
+    }
+
+    /// What a person runs to sign out of a login, where the CLI has a command for it.
+    pub fn sign_out(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("claude auth logout"),
+            Self::Codex => Some("codex logout"),
+            Self::Gemini => None,
+        }
+    }
+
+    /// Where its CLI is installed from, and what to tell a person who doesn't have it.
+    pub fn install(self) -> Install {
+        match self {
+            Self::Claude => Install { url: "https://code.claude.com/docs/en/setup", hint: "Install Claude Code, which gives the claude command." },
+            Self::Codex => Install { url: "https://developers.openai.com/codex/cli", hint: "Install Codex, or the ChatGPT app, which gives the codex command." },
+            Self::Gemini => Install { url: "https://antigravity.google/docs/cli/install", hint: "Install the Antigravity CLI, which gives the agy command." },
+        }
+    }
+
+    /// Whether Pip may run on it: only where the locked profile is shown to hold (rule 3, H0 check 11).
+    pub fn runs_pip(self) -> bool {
+        self == Self::Claude
+    }
+
+    /// Shown as Beta: its path was shown on fewer setups than Claude's (H0, "partly shown").
+    pub fn beta(self) -> bool {
+        self != Self::Claude
+    }
+
+    /// What a person calls the login folder, where the CLI has one.
+    pub fn folder_name(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("config folder"),
+            Self::Codex => Some("Codex home"),
+            Self::Gemini => None,
+        }
+    }
+
+    /// The words after its program that resume `session` in Terminal; None where the CLI has no such command.
+    pub fn resume_in_terminal(self, session: &str) -> Option<Vec<String>> {
+        match self {
+            Self::Claude => Some(vec!["--resume".into(), session.into()]),
+            Self::Codex => Some(vec!["resume".into(), session.into()]),
+            Self::Gemini => None,
+        }
+    }
+
     /// How the harness drives it, as H0 decided.
     pub fn driver(self) -> &'static str {
         match self {
@@ -176,6 +228,13 @@ impl Provider {
         }
         list
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Install {
+    pub url: &'static str,
+    /// One sentence.
+    pub hint: &'static str,
 }
 
 /// What makes a provider hold a tool call while a question waits.
@@ -250,6 +309,25 @@ mod tests {
         assert!(Provider::Codex.tool_wait().setting.is_some_and(|s| s.contains("tool_timeout_sec")));
         let cuts: Vec<Option<u64>> = Provider::ALL.iter().map(|p| p.tool_wait().cut_without_ms).collect();
         assert_eq!(cuts, [Some(60_000), Some(300_000), Some(180_000)], "where H0 saw each cut a call without the setting");
+    }
+
+    #[test]
+    fn a_provider_is_written_by_its_name_and_an_unknown_name_is_refused() {
+        for provider in Provider::ALL {
+            assert_eq!(serde_json::to_value(provider).unwrap(), provider.name());
+            assert_eq!(serde_json::from_value::<Provider>(provider.name().into()).unwrap(), provider);
+        }
+        assert!(serde_json::from_value::<Provider>("llama".into()).is_err());
+    }
+
+    #[test]
+    fn only_claude_runs_pip_and_every_row_says_how_to_install_it() {
+        assert_eq!(Provider::ALL.map(Provider::runs_pip), [true, false, false]);
+        for provider in Provider::ALL {
+            let install = provider.install();
+            assert!(install.url.starts_with("https://") && install.hint.contains(provider.binary()), "{provider:?}");
+            assert_eq!(provider.folder_name().is_some(), provider.folder_variable().is_some(), "{provider:?}");
+        }
     }
 
     #[test]
