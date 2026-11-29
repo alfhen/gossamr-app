@@ -5,6 +5,7 @@ import { Icon } from "./AgentIcons";
 import { answerKey, dropKeptAnswer, forgetKeptAnswers, keptAnswer, setKeptAnswer } from "./keptAnswers";
 import { ANSWER_REMINDER, answerDraft, canSendAnswer, suggestedAnswer } from "./runSheetLogic";
 import { useRuns } from "./runsStore";
+import { useOpensInTerminal } from "./runInstance";
 
 export interface AnswerActions {
   /** Sends the answer; resolves `true` once it got through, so the kept text is dropped only then. `tookBack`: you said you took a run handed over to Terminal back. */
@@ -35,6 +36,7 @@ export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean
   const suggestion = suggestedAnswer(run);
   const again = run.state === "stopped";
   const handedOver = useRuns((s) => s.handedOverAsked.has(run.id)) || !!run.handedOver;
+  const opens = useOpensInTerminal(run);
   const ready = canSendAnswer(text) && !answering;
   const send = (tookBack = false) => {
     if (!ready || (handedOver && !tookBack)) return;
@@ -87,7 +89,7 @@ export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean
         <Btn tone="primary" icon="play" disabled={!ready} title={canSendAnswer(text) ? undefined : "Write an answer first"} onClick={() => send(handedOver)}>
           {answering ? "Sending…" : handedOver ? "I took it back" : again ? "Start it again with your answer" : "Send answer"}
         </Btn>
-        {!again && (
+        {!again && opens && (
           <Btn icon="term" disabled={answering} onClick={on.attach}>
             Open in Terminal
           </Btn>

@@ -760,7 +760,7 @@ fn the_sign_in_script_of_an_instance_with_a_folder_removes_the_other_logins_sets
 fn the_sign_in_script_of_an_instance_without_a_folder_is_only_the_exec_line() {
     use crate::connections::Driver;
     let dir = tmp("signin-plain");
-    for (driver, binary, line) in [(Driver::Claude, "/opt/fake/bin/claude", "exec '/opt/fake/bin/claude' auth login"), (Driver::Codex, "/opt/fake/bin/codex", "exec '/opt/fake/bin/codex' login")] {
+    for (driver, binary, line) in [(Driver::Claude, "/opt/fake/bin/claude", "exec '/opt/fake/bin/claude' auth login"), (Driver::Codex, "/opt/fake/bin/codex", "exec '/opt/fake/bin/codex' login"), (Driver::Gemini, "/opt/fake/bin/agy", "exec '/opt/fake/bin/agy'")] {
         let file = write_provider_signin(&dir, driver, Path::new(binary), None).unwrap();
         assert_eq!(std::fs::read_to_string(file).unwrap(), format!("#!/bin/zsh\n{line}\n"));
     }

@@ -249,7 +249,7 @@ describe("a provider in the list", () => {
 
   it("says Codex is in beta and runs agents, and shows no Reveal in Finder for a usual setup", () => {
     const out = view({ connections: [jira, gh, { ...claude, id: "codex", instanceId: "codex", displayName: "Codex", driver: "codex", status: claudeSnapshot("ready", CHECKED) }], selectedId: "codex" });
-    expect(out).toContain("Codex is in beta. Agents run on Codex with its own Codex settings: only danger-full-access lets them commit and push. Pip runs on Claude.");
+    expect(out).toContain("Codex is in beta. Agents run on Codex with its own Codex settings. Only danger-full-access lets them commit and push. Pip runs on Claude.");
     expect(out).toContain(">Beta<");
     expect(out).toContain("Your usual setup");
     expect(out).not.toContain("Reveal in Finder");

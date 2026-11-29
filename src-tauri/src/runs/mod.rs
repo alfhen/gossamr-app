@@ -12,6 +12,7 @@ pub mod consumer;
 mod continuation;
 pub mod control;
 pub mod failure;
+pub mod gemini;
 pub mod message;
 mod final_answer;
 mod finder;

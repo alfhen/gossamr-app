@@ -1,4 +1,5 @@
 import type { ModelChoice, ModelDefaults, ModelOption } from "../types";
+import { providerKind, providerKinds } from "./providerKinds";
 
 export const DEFAULT_MODEL = "default";
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -12,34 +13,12 @@ export function validModelId(id: string): boolean {
   return id.length <= MODEL_ID_LIMIT && MODEL_ID.test(id);
 }
 
-export const CLAUDE_MODELS: ModelOption[] = [
-  { id: DEFAULT_MODEL, label: "Default" },
-  { id: "claude-fable-5-1", label: "Fable" },
-  { id: "opus", label: "Opus" },
-  { id: "sonnet", label: "Sonnet" },
-  { id: "haiku", label: "Haiku" },
-];
+/** A driver: a row's id in the harness's provider table (`providerKinds.ts`). */
+export type Driver = string;
 
-/** What the desktop app lists for Codex when `codex debug models` can't be read. */
-export const CODEX_MODELS: ModelOption[] = [
-  { id: DEFAULT_MODEL, label: "Default" },
-  { id: "gpt-6.1-sol", label: "GPT-6.1-Sol" },
-  { id: "gpt-6-sol", label: "GPT-6-Sol" },
-  { id: "gpt-6-luna", label: "GPT-6-Luna" },
-  { id: "gpt-5.5", label: "GPT-5.5" },
-];
-
-export type Driver = "claude" | "codex";
-
-/** What each driver can run. Mirrors `Driver::runs_pip` and `Driver::runs_agents` in connections.rs; a test keeps them equal. */
-export const DRIVERS: Record<Driver, { label: string; runsPip: boolean; runsAgents: boolean; beta: boolean }> = {
-  claude: { label: "Claude", runsPip: true, runsAgents: true, beta: false },
-  codex: { label: "Codex", runsPip: false, runsAgents: true, beta: true },
-};
-
-/** The driver's built-in list, then the ids added to the instance, leaving out any that is already listed in some case. */
+/** The driver's built-in list from the provider table, then the ids added to the instance, leaving out any that is already listed in some case. */
 export function modelList(custom: string[], driver: Driver = "claude"): ModelOption[] {
-  const list = [...(driver === "codex" ? CODEX_MODELS : CLAUDE_MODELS)];
+  const list = [...(providerKind(driver)?.models ?? [{ id: DEFAULT_MODEL, label: "Default" }])];
   for (const id of custom) {
     if (validModelId(id) && !list.some((m) => m.id.toLowerCase() === id.toLowerCase())) list.push({ id, label: id });
   }
@@ -53,5 +32,5 @@ export function defaultModelDefaults(): ModelDefaults {
   };
 }
 
-/** The label the built-in lists give a model id, for a place that has no instance's list at hand. */
-export const staticModels: readonly ModelOption[] = [...CLAUDE_MODELS, ...CODEX_MODELS];
+/** Every built-in list of the provider table, for a place that has no instance's list at hand to label a model id. */
+export const staticModels = (): ModelOption[] => providerKinds().flatMap((k) => k.models);

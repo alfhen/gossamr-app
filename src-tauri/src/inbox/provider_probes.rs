@@ -147,12 +147,12 @@ impl Core {
         // environment could have supplied.
         let base = shell.cloned().unwrap_or_else(|| RunEnv::from_pairs(std::env::vars_os()));
         let env = login.over(&base);
-        let binary = self.places.find(instance.driver.into(), &env);
+        let binary = self.places.find(instance.driver, &env);
         let typed = instance.config.config_dir.as_deref();
         let path = typed.map(|t| provider_folder::expand(t, self.home.as_deref().unwrap_or(Path::new(""))));
         let folder = typed.zip(path.as_deref()).map(|(typed, path)| Folder { typed, path });
         let ignored = shell.map(|shell| login.ignored(shell)).unwrap_or_default();
-        let seen: Snapshot = provider_probe::probe(instance.driver.into(), binary.as_deref(), folder, &env, Timeouts::default()).await.into();
+        let seen: Snapshot = provider_probe::probe(instance.driver, binary.as_deref(), folder, &env, Timeouts::default()).await.into();
         let warning = untested(instance.driver, seen.version.as_deref());
         Snapshot { ignored, warning, ..seen }
     }

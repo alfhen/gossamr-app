@@ -270,8 +270,9 @@ impl Link {
     /// before any of its events is applied, and the app listens for its tool calls before it is sent a prompt.
     /// Its error is in the app's words, for the run to show.
     pub async fn open(&self, run_id: &str, op: Op) -> Result<String, String> {
-        // Codex's own sandbox setting decides what it may do; the choice in Settings is Claude's alone.
-        let own_sandbox = matches!(&op, Op::Open { provider, .. } if provider == "codex");
+        // The provider table says whose choice of permissions holds: Codex's sandbox and agy's settings decide for
+        // themselves, and the choice in Settings is Claude's alone.
+        let own_sandbox = matches!(&op, Op::Open { provider, .. } if harness::provider::Provider::named(provider).is_some_and(|p| !p.takes_permissions()));
         let asked = match &op {
             Op::Open { permissions, .. } if !own_sandbox => Some(*permissions),
             _ => None,

@@ -354,7 +354,7 @@ export function Palette() {
       unreadActivity: unread,
       github,
       addJira: addable.some((e) => e.id === "jira"),
-      providers: addable.flatMap((e) => (e.id === "claude" || e.id === "codex" ? [e.id] : [])),
+      providers: addable.flatMap((e) => (e.group === "Models" ? [e.id] : [])),
       needsYou: needingMe,
       ticket: ticket ? { key: ticket.item.key, workstream: !!useWorkstreams.getState().forItem(ticket.item.key, ticket.item.connectionId) } : null,
       onAgents: useTabs.getState().route === "agents",

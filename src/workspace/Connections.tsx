@@ -1,6 +1,6 @@
 import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Beta } from "../components/Beta";
-import { DRIVERS } from "../lib/models";
+import { driverLabel, providerKind } from "../lib/providerKinds";
 import { Button } from "../components/Button";
 import { Switch } from "../components/Switch";
 import { nameProblem, NAME_LIMIT } from "../lib/connectionName";
@@ -45,8 +45,11 @@ export function StatusLine({ line }: { line: { text: string; tone: LineTone } })
   );
 }
 
+/** Where a label's first two letters would read badly. */
+const BADGES = new Map<string, string>([["codex", "CX"]]);
+
 export function badgeText(c: ConnectionInfo) {
-  if (c.kind === "provider") return c.driver === "codex" ? "CX" : "CL";
+  if (c.kind === "provider") return BADGES.get(c.driver ?? "") ?? driverLabel(c.driver ?? "?").slice(0, 2).toUpperCase();
   return c.kind === "mock" ? "SD" : keyInitials(c.workspace.replace(/^https?:\/\//, ""));
 }
 
@@ -113,7 +116,7 @@ function Row({ c, selected, checking, pending, onSelect, onToggle }: RowProps) {
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
             <span className="truncate font-semibold">{c.displayName}</span>
-            {c.driver && DRIVERS[c.driver].beta && <Beta />}
+            {providerKind(c.driver)?.beta && <Beta />}
           </span>
           <StatusLine line={line} />
         </span>
@@ -302,7 +305,7 @@ function Detail({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
     <section aria-label={`${c.displayName} details`} className="pt-3">
       <h3 className="font-display m-0 mb-1 flex items-center gap-2 text-base font-semibold">
         {c.displayName}
-        {c.driver && DRIVERS[c.driver].beta && <Beta />}
+        {providerKind(c.driver)?.beta && <Beta />}
       </h3>
       <Field label="Status">
         <StatusField c={c} p={p} />

@@ -14,6 +14,7 @@ import { useTabs } from "./workspace/tabsStore";
 import { messageOf, useToasts } from "./workspace/toasts";
 import { offerUndo } from "./workspace/undo";
 import { keptEditsOfDraft } from "./workspace/keptEdits";
+import { providerKinds, setProviderKinds } from "./lib/providerKinds";
 import type {
   ConnectionInfo,
   ContainerRef,
@@ -347,6 +348,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     const backend = get().backend;
     if (!backend) return;
     try {
+      // A table that can't be read is asked for again at the next refresh, and holds no connection back.
+      if (providerKinds().length === 0) await backend.providerKinds().then(setProviderKinds, (e) => console.error("couldn't read the provider table", e));
       const connections = shownConnections(await backend.connectionsList(refresh));
       if (backend !== get().backend) return;
       set({ connections, connectionsLoaded: true });

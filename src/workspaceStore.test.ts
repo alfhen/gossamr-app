@@ -3,6 +3,7 @@ import { MockBackend } from "./backend/mock";
 import { itemRef, statusId } from "./backend/mockConnector";
 import { parseQuery, describeFilter } from "./lib/filter";
 import { useToasts } from "./workspace/toasts";
+import { providerKinds, setProviderKinds } from "./lib/providerKinds";
 import {
   allContainers,
   childrenOf,
@@ -52,6 +53,26 @@ describe("connection probes", () => {
     expect((await backend.connectionsList()).map((c) => c.kind)).toContain("provider");
     await s().refreshConnections();
     expect(s().connections.map((c) => c.kind)).toContain("provider");
+  });
+
+  it("reads the connections though the provider table can't be read, and asks for the table again next time", async () => {
+    const kept = providerKinds();
+    setProviderKinds([]);
+    const flaky = new MockBackend();
+    const table = flaky.providerKinds.bind(flaky);
+    flaky.providerKinds = vi.fn().mockRejectedValueOnce(new Error("provider_kinds failed")).mockImplementation(table);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await s().init(flaky);
+      await flush();
+      expect(flaky.providerKinds).toHaveBeenCalledTimes(1);
+      expect(s().connections.map((c) => c.kind)).toContain("provider");
+      expect(providerKinds()).toEqual([]);
+      await s().refreshConnections();
+      expect(providerKinds().map((k) => k.id)).toContain("gemini");
+    } finally {
+      setProviderKinds(kept);
+    }
   });
 
   it("marks the connections loaded only once they have been read, and not when reading them fails", async () => {

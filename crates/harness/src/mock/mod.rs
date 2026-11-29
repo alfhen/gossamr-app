@@ -48,6 +48,8 @@ pub enum Step {
     Cancel,
     End(TurnEnd),
     Fail(String),
+    /// Fails as a provider whose login is signed out does.
+    SignedOut(String),
     /// The tools the agent says it has, by their full names, as a `tools` event. A locked session's mock says its own at
     /// each turn's start by itself; this says more, or others.
     Offers(Vec<String>),
@@ -420,6 +422,7 @@ impl Player {
                 }
                 Step::End(how) => self.send(Body::TurnEnded { how }),
                 Step::Fail(reason) => self.send(Body::Failed { kind: FailKind::Provider, reason }),
+                Step::SignedOut(reason) => self.send(Body::Failed { kind: FailKind::SignedOut, reason }),
                 Step::Sleep(ms) => match tokio::time::timeout(Duration::from_millis(ms), self.wait(|_| false, true)).await {
                     Ok(got) => got,
                     Err(_) => Got::Go,

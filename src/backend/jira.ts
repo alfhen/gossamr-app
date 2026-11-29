@@ -27,6 +27,7 @@ import type {
   ModelChoice,
   ModelDefaults,
   ModelOption,
+  ProviderKind,
   CleanupResult,
   CodeRef,
   ConnectionInfo,
@@ -57,6 +58,7 @@ import type {
   WorkstreamsChanged,
 } from "../types";
 import { auth, type TokenSignIn } from "./auth";
+import type { Driver } from "../lib/models";
 import { EVENTS, onChanged } from "./events";
 import type { Backend, ReadScope } from "./types";
 
@@ -123,7 +125,11 @@ export class JiraBackend implements Backend {
     return invoke<void>("provider_reveal_folder", { instanceId });
   }
 
-  providerAdd(driver: "claude" | "codex", displayName: string, configDir?: string) {
+  providerKinds() {
+    return invoke<ProviderKind[]>("provider_kinds");
+  }
+
+  providerAdd(driver: Driver, displayName: string, configDir?: string) {
     return invoke<ConnectionInfo>("provider_add", { driver, displayName, configDir });
   }
 

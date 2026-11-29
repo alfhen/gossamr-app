@@ -1,11 +1,12 @@
 import type { Run } from "../types";
 import type { RunInstance } from "./runInstance";
+import { providerKind } from "../lib/providerKinds";
 
 export const INSTALL_COMMAND = "curl -fsSL https://claude.ai/install.sh | bash";
 export const INSTALL_URL = "https://code.claude.com/docs/en/setup";
-export const CODEX_INSTALL_URL = "https://developers.openai.com/codex/cli";
 
-export const installUrl = (instance: Pick<RunInstance, "driver"> | null) => (instance?.driver === "codex" ? CODEX_INSTALL_URL : INSTALL_URL);
+/** The provider table's install page for the run's CLI, Claude Code's when the table doesn't have it. */
+export const installUrl = (instance: Pick<RunInstance, "driver"> | null) => providerKind(instance?.driver ?? "claude")?.installUrl ?? INSTALL_URL;
 
 /** `pip` asks Pip to start the agent again; `cleanup` removes the run's worktree once you confirm. */
 export type FailureAct = "terminal" | "install" | "trust" | "pip" | "cleanup";
@@ -156,13 +157,14 @@ function launchHelp(run: Run, refusal: string | null, instance: RunInstance | nu
     case "untrustedFolder":
       return untrusted(run, failure.path, refusal, name);
     case "notSignedIn": {
-      if (instance?.driver === "codex") {
+      const kind = providerKind(instance?.driver ?? "claude");
+      if (instance && kind && !kind.signInInSession) {
         return {
           kind: "notSignedIn",
           summary: `${name} isn't signed in.`,
           detail: `Terminal opens with ${name}'s sign-in. Finish signing in, then close it and retry.`,
           primary: { label: "Open Terminal to sign in", act: "terminal" },
-          command: { text: instance.signIn ?? "codex login", note: null },
+          command: { text: instance.signIn ?? kind.signIn, note: null },
           retryNeedsTerminal: true,
           retry: true,
         };
@@ -170,9 +172,9 @@ function launchHelp(run: Run, refusal: string | null, instance: RunInstance | nu
       return {
         kind: "notSignedIn",
         summary: `${name} isn't signed in.`,
-        detail: `Terminal opens with ${name} in this run's folder. Type /login, finish signing in, then close it and retry.`,
+        detail: `Terminal opens with ${name} in this run's folder. Type ${kind?.signInInSession ?? "/login"}, finish signing in, then close it and retry.`,
         primary: { label: "Open Terminal to sign in", act: "terminal" },
-        command: instance?.signIn ? { text: instance.signIn, note: null } : { text: "claude", note: "Then type /login." },
+        command: instance?.signIn ? { text: instance.signIn, note: null } : { text: kind?.binary ?? "claude", note: `Then type ${kind?.signInInSession ?? "/login"}.` },
         retryNeedsTerminal: true,
         retry: true,
       };
@@ -189,12 +191,13 @@ function launchHelp(run: Run, refusal: string | null, instance: RunInstance | nu
         retry: true,
       };
     }
-    case "claudeMissing":
-      if (instance?.driver === "codex") {
+    case "claudeMissing": {
+      const kind = providerKind(instance?.driver);
+      if (instance && kind && instance.driver !== "claude") {
         return {
           kind: "claudeMissing",
-          summary: `Codex isn't installed, or Gossamr can't find it for ${name}.`,
-          detail: `Agents on ${name} are Codex sessions, so Gossamr needs the codex command. Install it, or the ChatGPT app, then retry.`,
+          summary: `${kind.label} isn't installed, or Gossamr can't find it for ${name}.`,
+          detail: `Agents on ${name} are ${kind.label} sessions. ${kind.installHint} Then retry.`,
           primary: { label: "Open the install page", act: "install" },
           command: null,
           retryNeedsTerminal: false,
@@ -210,6 +213,7 @@ function launchHelp(run: Run, refusal: string | null, instance: RunInstance | nu
         retryNeedsTerminal: false,
         retry: true,
       };
+    }
     case "noClone":
       return {
         kind: "noClone",

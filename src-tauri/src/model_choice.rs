@@ -59,11 +59,9 @@ pub enum Use {
 }
 
 impl Use {
+    /// Every provider of the table runs agents; Pip runs only where the table says.
     fn allowed_on(self, driver: Driver) -> bool {
-        match self {
-            Self::Pip => driver.runs_pip(),
-            Self::Agents => driver.runs_agents(),
-        }
+        self == Self::Agents || driver.runs_pip()
     }
 }
 
@@ -87,7 +85,7 @@ impl Found {
 
 /// "Default" passes no `-m` to Codex, so the `config.toml` in the login folder picks the model.
 fn built_in(provider: &ProviderInstance, found: &Found) -> Vec<ModelOption> {
-    harness::provider::Provider::from(provider.driver).models(found.0.get(&provider.id).map(Vec::as_slice))
+    provider.driver.models(found.0.get(&provider.id).map(Vec::as_slice))
 }
 
 /// The instance's list: the driver's own (for Codex, what its CLI lists when that was read), then the ids added to it.
@@ -245,7 +243,7 @@ pub enum Resolution {
 /// Whether a saved choice may name `model`. Nothing is read from a Codex CLI after a restart until a picker asks, so
 /// until then any well-formed id passes and the CLI says if it does not know the model.
 fn accepts(provider: &ProviderInstance, model: &str, found: &Found) -> bool {
-    let unread_codex = provider.driver == Driver::Codex && !found.has_read(&provider.id);
+    let unread_codex = provider.driver.lists_models() && !found.has_read(&provider.id);
     model_list(provider, found).iter().any(|m| m.id == model) || (unread_codex && valid_model_id(model))
 }
 
@@ -377,9 +375,11 @@ mod tests {
     }
 
     #[test]
-    fn codex_runs_agents_and_never_pip() {
-        assert_eq!((Driver::Codex.runs_pip(), Driver::Codex.runs_agents()), (false, true));
-        assert_eq!((Driver::Claude.runs_pip(), Driver::Claude.runs_agents()), (true, true));
+    fn every_provider_runs_agents_and_only_claude_runs_pip() {
+        for driver in Driver::ALL {
+            assert!(Use::Agents.allowed_on(driver), "{driver:?}");
+            assert_eq!(Use::Pip.allowed_on(driver), driver == Driver::Claude, "{driver:?}");
+        }
     }
 
     #[test]

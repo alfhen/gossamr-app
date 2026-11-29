@@ -45,6 +45,9 @@ impl Snapshot {
     }
 }
 
+/// agy has no status command, so an installed one counts as ready and a run says when it needs a sign-in.
+pub const GEMINI_UNCHECKED: &str = "agy can't say who is signed in. A run tells you if it needs you to sign in.";
+
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 pub const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -93,7 +96,7 @@ pub async fn probe(driver: Provider, binary: Option<&Path>, folder: Option<Folde
     let answer = match driver {
         Provider::Claude => claude_account(binary, folder, env, timeouts.account).await,
         Provider::Codex => codex_account(binary, folder, env, timeouts.account).await,
-        Provider::Gemini => error("agy has no command that says whether it is signed in."),
+        Provider::Gemini => Snapshot::new(State::Ready, GEMINI_UNCHECKED),
     };
     Snapshot { version, ..answer }
 }
@@ -344,12 +347,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_installed_agy_gives_its_version_but_cannot_say_who_is_signed_in() {
+    async fn an_installed_agy_is_ready_with_its_version_and_names_no_account() {
         let dir = scratch("agy");
         let asked = dir.join("asked");
         let agy = cli(&dir, "agy", &format!("[ \"$1\" = \"--version\" ] && {{ echo '1.5.14'; exit 0; }}\ntouch '{}'", asked.display()));
         let seen = probe(Provider::Gemini, Some(&agy), None, &env(), Timeouts::default()).await;
-        assert_eq!((seen.state, seen.version.as_deref(), seen.installed), (State::Error, Some("1.5.14"), true));
+        assert_eq!((seen.state, seen.version.as_deref(), seen.installed, seen.account, seen.message.as_str()), (State::Ready, Some("1.5.14"), true, None, GEMINI_UNCHECKED));
         assert!(!asked.exists(), "nothing but --version runs");
     }
 

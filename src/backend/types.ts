@@ -1,4 +1,5 @@
 import type { AuthStatus, TokenSignIn } from "./auth";
+import type { Driver } from "../lib/models";
 import type { ClearFilter, ClearPreview, DeleteResult, WorktreeInfo } from "../types";
 import type {
   Adoptable,
@@ -25,6 +26,7 @@ import type {
   ModelChoice,
   ModelDefaults,
   ModelOption,
+  ProviderKind,
   CleanupResult,
   PullDiff,
   CodeRef,
@@ -94,7 +96,7 @@ export interface Backend {
   /** Shows a provider instance's config folder in Finder. Refused for one on its usual setup. */
   providerRevealFolder(instanceId: string): Promise<void>;
   /** Adds a provider instance after Rust checks the folder, makes the folder when it is missing, and asks the new instance how it stands in the background. Returns its row. */
-  providerAdd(driver: "claude" | "codex", displayName: string, configDir?: string): Promise<ConnectionInfo>;
+  providerAdd(driver: Driver, displayName: string, configDir?: string): Promise<ConnectionInfo>;
   /** Saves the name Settings shows for instance `instanceId`. */
   connectionRename(instanceId: string, displayName: string): Promise<void>;
   /** Turns instance `instanceId` on or off, then probes it. Its cache, token and drafts stay. Turning off refuses while one of its drafts is being posted. */
@@ -204,6 +206,8 @@ export interface Backend {
   runsSettings(): Promise<AgentSettings>;
   /** Who git commits as in `~/Gossamr/agents`; null when git can't be asked. Apart from the settings because it runs git. */
   runsWorkFolderGit(): Promise<WorkFolderGit | null>;
+  /** The harness's provider table: each CLI's name, sign-in, install page, built-in models and whether Pip runs on it. */
+  providerKinds(): Promise<ProviderKind[]>;
   /** The models provider instance `instanceId` offers: the driver's own, then the ones added to it. */
   providerModels(instanceId: string): Promise<ModelOption[]>;
   /** Adds a model id to the instance's list and returns the list. An id that breaks the id rule is refused. */

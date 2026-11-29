@@ -31,7 +31,7 @@ pub fn cli_places(home: Option<PathBuf>) -> CliPlaces {
 
 /// The CLI of `driver` in this build's places: see `CliPlaces::find`.
 pub fn find_binary(driver: Driver, shell: &RunEnv) -> Option<PathBuf> {
-    cli_places(dirs::home_dir()).find(driver.into(), shell)
+    cli_places(dirs::home_dir()).find(driver, shell)
 }
 
 /// Git in `env`. A test build waits longer for each read, because the suite runs hundreds of tests at once.
@@ -169,6 +169,7 @@ impl SystemToolchain {
                 let backend = Arc::new(CodexBackend::new(binary, run_env, env.clone(), runs_root(&self.core.data_dir()), name.into(), own_folder).with_home(dirs::home_dir()));
                 Ok(Toolchain { backend, env, instance_id: id.into(), instance_name: name.into(), driver, login })
             }
+            Driver::Gemini => Ok(Toolchain { backend: Arc::new(super::gemini::GeminiBackend::new(binary)), env, instance_id: id.into(), instance_name: name.into(), driver, login }),
         }
     }
 }
@@ -205,9 +206,6 @@ impl SystemToolchain {
             Lookup::Unreadable(why) => return Err(ToolchainError::ConfigUnreadable(why)),
         };
         let name = instance.display_name.clone();
-        if !instance.driver.runs_agents() {
-            return Err(ToolchainError::Unusable { reason: Reason::CantRun(instance.driver), name });
-        }
         match state {
             ProviderState::Off => Err(ToolchainError::Unusable { reason: Reason::Off, name }),
             ProviderState::Error(problem) => Err(ToolchainError::BadFolder { name, problem }),
@@ -430,5 +428,16 @@ mod tests {
         assert!(tc.backend.as_any().and_then(|any| any.downcast_ref::<CodexBackend>()).is_some());
         assert_eq!((tc.driver, tc.instance_id.as_str(), tc.instance_name.as_str()), (Driver::Codex, "codex", "codex name"));
         assert!(tc.login.is_some());
+    }
+
+    #[tokio::test]
+    async fn for_instance_gives_a_gemini_instance_a_backend_that_only_names_agy() {
+        let (fx, tools) = rig("gemini").await;
+        add(&fx, "gemini", Driver::Gemini, None, true);
+        let tools = tools.with_finder(|driver, _| Some(std::path::PathBuf::from(format!("/opt/fake/bin/{}", driver.binary()))));
+        let tc = tools.for_instance("gemini").await.unwrap();
+        assert_eq!((tc.driver, tc.backend.binary()), (Driver::Gemini, Some(std::path::PathBuf::from("/opt/fake/bin/agy"))));
+        assert!(tc.backend.preflight_on_harness(std::path::Path::new("/w")).await.is_ok(), "the harness's driver checks agy");
+        assert!(tc.backend.preflight(std::path::Path::new("/w")).await.is_err(), "and there is no old path");
     }
 }

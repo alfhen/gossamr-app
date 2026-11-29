@@ -68,7 +68,7 @@ fn expected() -> Vec<(String, Option<String>, String)> {
     vec![
         ("claude".into(), None, "ready".into()),
         ("codex".into(), None, "ready".into()),
-        ("gemini".into(), None, "error".into()),
+        ("gemini".into(), None, "ready".into()),
         ("codex".into(), Some("~/.codex-scratch".into()), "not_signed_in".into()),
     ]
 }

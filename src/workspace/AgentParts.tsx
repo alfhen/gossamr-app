@@ -18,7 +18,8 @@ import { useStateView } from "./useStateView";
 import { permissionRequest, progressText, quietMinutes, quietText, resultHeadline, slotQueue, stoppedText, streamedLine, type Tone } from "./agentsLogic";
 import { Button } from "../components/Button";
 import { CommitsAs } from "./CommitsAs";
-import { runsOnText, useRunInstance, type RunInstance } from "./runInstance";
+import { runsOnText, useOpensInTerminal, useRunInstance, type RunInstance } from "./runInstance";
+import { unclearHint } from "./providerLogic";
 import { useModelOptions } from "./useModelOptions";
 
 export const TONE: Record<Tone, { text: string; soft: string; color: string }> = {
@@ -52,19 +53,26 @@ export function Dot({ tone, live }: { tone: Tone; live: boolean }) {
   return <span aria-hidden className={`size-2 shrink-0 rounded-full bg-current ${TONE[tone].text} ${live ? "ws-live" : ""}`} />;
 }
 
+/** Its children, only where the run's provider can open its session in Terminal. */
+export function TerminalGate({ run, children }: { run: Run; children: ReactNode }) {
+  return useOpensInTerminal(run) ? <>{children}</> : null;
+}
+
 /** The one way to answer anything from here: Terminal, where the person's own Claude asks. */
 export function OpenInTerminal({ run, onOpen, filled = true }: { run: Run; onOpen(): void; filled?: boolean }) {
   return (
-    <Button
-      variant={filled ? "primary" : "plain"}
-      size="sm"
-      disabled={!run.shortId && !run.harnessSession}
-      title={run.shortId || run.harnessSession ? undefined : "There is no session to open yet"}
-      onClick={(ev) => (ev.stopPropagation(), onOpen())}
-    >
-      <Icon name="term" />
-      Open in Terminal
-    </Button>
+    <TerminalGate run={run}>
+      <Button
+        variant={filled ? "primary" : "plain"}
+        size="sm"
+        disabled={!run.shortId && !run.harnessSession}
+        title={run.shortId || run.harnessSession ? undefined : "There is no session to open yet"}
+        onClick={(ev) => (ev.stopPropagation(), onOpen())}
+      >
+        <Icon name="term" />
+        Open in Terminal
+      </Button>
+    </TerminalGate>
   );
 }
 
@@ -75,7 +83,8 @@ const BODY_HAS_TERMINAL: readonly Run["state"][] = ["needsAnswer", "needsPermiss
 export function RowActions({ run, now, onAttach, onStop }: { run: Run; now: number; onAttach(): void; onStop(): void }) {
   const [asking, setAsking] = useState(false);
   const stop = stopControl(run);
-  const terminal = !BODY_HAS_TERMINAL.includes(run.state) && quietMinutes(run, now) === null;
+  const opens = useOpensInTerminal(run);
+  const terminal = opens && !BODY_HAS_TERMINAL.includes(run.state) && quietMinutes(run, now) === null;
   if (!terminal && !stop.shown) return null;
   return (
     <>
@@ -227,7 +236,7 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
     case "unknown":
       return (
         <div className="grid gap-2">
-          <p className="m-0 text-ws-ink2">{run.needs?.trim() || run.lastDetail?.trim() || "Open in Terminal to look"}</p>
+          <p className="m-0 text-ws-ink2">{run.needs?.trim() || run.lastDetail?.trim() || unclearHint(instance)}</p>
           <div className="flex flex-wrap items-center gap-2">
             <OpenInTerminal run={run} onOpen={onAttach} filled={false} />
           </div>
@@ -306,7 +315,7 @@ export function rowText(run: Run, now: number, runs?: readonly Run[], instance: 
     case "systemBlocked":
       return "Claude needs you to sign in";
     case "unknown":
-      return "Open in Terminal to look";
+      return unclearHint(instance ?? { driver: "claude" });
     case "failed":
       return failureHelp(run, null, instance)?.summary ?? (run.error?.trim() || "It didn't start");
     case "done":

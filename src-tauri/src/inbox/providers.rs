@@ -1,6 +1,8 @@
 //! Core's side of the provider instances: what each one may run as.
 
 use std::os::unix::fs::DirBuilderExt;
+
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,10 +11,81 @@ use super::Core;
 use crate::config::AppConfig;
 use crate::connections::{self, Driver, ProviderInstance};
 use crate::error::{Error, Result};
+use crate::model_choice::ModelOption;
 use crate::probe::State;
 use crate::runs::env::RunEnv;
 use crate::runs::provider_env::{observing_states, states,ProviderEnv, ProviderState};
 use crate::runs::provider_folder::{self, Places};
+
+/// A row of the harness's provider table as the page shows it: its name, how to sign in and install it, its built-in
+/// models and whether Pip may run on it. The page keeps no table of its own.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderKind {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub binary: &'static str,
+    pub beta: bool,
+    pub runs_pip: bool,
+    /// A deny ends the agent's turn, so Needs you says so on Deny.
+    pub deny_ends_turn: bool,
+    /// Its CLI can resume a session in Terminal, so a run on it can be handed over.
+    pub resumes_in_terminal: bool,
+    pub sign_in: &'static str,
+    pub sign_out: Option<&'static str>,
+    /// Claude's `/login`: signed in from inside a session, in the run's own folder.
+    pub sign_in_in_session: Option<&'static str>,
+    /// Its CLI can say whether a login is signed in. agy can't, so a run is what finds it signed out.
+    pub checks_sign_in: bool,
+    pub install_url: &'static str,
+    pub install_hint: &'static str,
+    /// None where the CLI has one login and no folder of its own.
+    pub folder: Option<KindFolder>,
+    pub models: Vec<ModelOption>,
+    /// The end of "Agents run on <instance> …": whose settings they follow, which Settings states (rule 1).
+    pub agents: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KindFolder {
+    pub variable: &'static str,
+    pub name: &'static str,
+}
+
+impl ProviderKind {
+    fn of(driver: Driver) -> Self {
+        let install = driver.install();
+        let agents = match driver {
+            Driver::Claude => "with its own Claude Code settings, so they can push branches and use your own tools. Gossamr sets their permission mode from Agent settings, not from your Claude Code settings.",
+            Driver::Codex => "with its own Codex settings. Only danger-full-access lets them commit and push.",
+            Driver::Gemini => "with its own agy settings. agy asks you in Needs you before the edits and commands its settings don't allow.",
+        };
+        Self {
+            id: driver.name(),
+            label: driver.label(),
+            binary: driver.binary(),
+            beta: driver.beta(),
+            runs_pip: driver.runs_pip(),
+            deny_ends_turn: driver.deny_ends_turn(),
+            resumes_in_terminal: driver.resume_in_terminal("").is_some(),
+            sign_in: driver.sign_in(),
+            sign_out: driver.sign_out(),
+            sign_in_in_session: driver.sign_in_in_session(),
+            checks_sign_in: driver.checks_sign_in(),
+            install_url: install.url,
+            install_hint: install.hint,
+            folder: driver.folder_variable().zip(driver.folder_name()).map(|(variable, name)| KindFolder { variable, name }),
+            models: driver.models(None),
+            agents,
+        }
+    }
+}
+
+/// Every row of the provider table, in its order.
+pub fn provider_kinds() -> Vec<ProviderKind> {
+    Driver::ALL.into_iter().map(ProviderKind::of).collect()
+}
 
 const NO_SHELL_SETUP: &str = "Couldn't read your shell setup. Try again in a moment.";
 
@@ -149,8 +222,8 @@ impl Core {
     }
 
     /// What to run to sign `instance_id` in, built from the instance as it is in `config.json` now. Only an instance that
-    /// can run and whose last check found it signed out has one, and never without the captured shell: the folder rules
-    /// and the login both depend on it.
+    /// can run and whose last check found it signed out has one, or one whose CLI can't say (agy, which a run finds
+    /// signed out), and never without the captured shell: the folder rules and the login both depend on it.
     pub async fn provider_signin(&self, instance_id: &str) -> Result<SignIn> {
         let (instance, state, shell) = match self.lookup_provider(instance_id).await {
             Lookup::Found { instance, state, shell } => (instance, state, shell),
@@ -164,10 +237,10 @@ impl Core {
             ProviderState::Error(problem) => return Err(Error::Input(problem)),
             ProviderState::Unavailable(why) => return Err(Error::Input(why.message().into())),
         };
-        if self.provider_snapshot_for(&instance).is_none_or(|s| s.state != State::NotSignedIn) {
+        if instance.driver.checks_sign_in() && self.provider_snapshot_for(&instance).is_none_or(|s| s.state != State::NotSignedIn) {
             return Err(Error::Input("Gossamr opens Terminal to sign in only when the last check found you signed out. Check it again.".into()));
         }
-        let binary = self.places.find(instance.driver.into(), &login.over(&shell)).ok_or_else(|| Error::Input(format!("`{}` isn't installed.", instance.driver.binary())))?;
+        let binary = self.places.find(instance.driver, &login.over(&shell)).ok_or_else(|| Error::Input(format!("`{}` isn't installed.", instance.driver.binary())))?;
         Ok(SignIn { driver: instance.driver, binary, login })
     }
 
@@ -238,6 +311,20 @@ mod tests {
             ProviderState::Ready(env) => env.over(base),
             other => panic!("not ready: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_mock_page_lists_the_provider_table_as_the_app_sends_it() {
+        let mock: serde_json::Value = serde_json::from_str(include_str!("../../../src/backend/providerKinds.json")).unwrap();
+        let sent = serde_json::to_value(provider_kinds()).unwrap();
+        assert!(sent == mock, "src/backend/providerKinds.json should be:\n{}", serde_json::to_string_pretty(&sent).unwrap());
+    }
+
+    #[test]
+    fn gemini_has_no_folder_and_only_claude_runs_pip_in_the_table_the_page_reads() {
+        let kinds = provider_kinds();
+        assert_eq!(kinds.iter().map(|k| (k.id, k.runs_pip, k.folder.is_some())).collect::<Vec<_>>(), [("claude", true, true), ("codex", false, true), ("gemini", false, false)]);
+        assert!(kinds.iter().all(|k| k.models.first().is_some_and(|m| m.id == "default")));
     }
 
     #[tokio::test]
@@ -372,6 +459,30 @@ mod tests {
         }
         assert_eq!(providers(&fx.core), before);
         assert!(!outside.join("inner").exists() && !fx.home.join("it's").exists(), "nothing was made for a refused folder");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn gemini_is_added_once_on_your_usual_setup_and_never_with_a_folder() {
+        let (fx, dir) = adding_fixture(|_| "PATH=/p\\0".into()).await;
+        let refused = fx.core.provider_add(Driver::Gemini, "Gemini work", Some("~/.gemini-work")).await.unwrap_err().to_string();
+        assert_eq!(refused, "This folder can't be used: Gemini has one login, your usual setup, and no folder of its own.");
+        assert!(!fx.home.join(".gemini-work").exists());
+        assert_eq!(fx.core.provider_add(Driver::Gemini, "Gemini", None).await.unwrap(), "gemini");
+        assert_eq!(fx.core.provider_add(Driver::Gemini, "Again", None).await.unwrap_err().to_string(), "Your usual setup is already added as Gemini.");
+        assert_eq!(fx.core.provider_row("gemini").unwrap().driver.as_deref(), Some("gemini"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn gemini_can_be_signed_in_from_terminal_though_agy_cannot_say_it_is_signed_out() {
+        let (fx, dir) = adding_fixture(|home| format!("PATH={}\\0", home.join("bin").display())).await;
+        harness::testing::fake_cli(&fx.home.join("bin/agy"), "exit 0");
+        harness::testing::fake_cli(&fx.home.join("bin/claude"), "exit 0");
+        fx.core.provider_add(Driver::Gemini, "Gemini", None).await.unwrap();
+        let signin = fx.core.provider_signin("gemini").await.unwrap();
+        assert_eq!((signin.driver, signin.binary), (Driver::Gemini, fx.home.join("bin/agy")));
+        assert!(fx.core.provider_signin("claude").await.is_err(), "claude can say, and was not found signed out");
         let _ = std::fs::remove_dir_all(dir);
     }
 

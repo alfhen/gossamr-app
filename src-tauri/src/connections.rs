@@ -39,52 +39,9 @@ pub struct Instance {
     pub recheck_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// The coding CLI a provider instance runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Driver {
-    Claude,
-    Codex,
-}
-
-impl From<Driver> for harness::provider::Provider {
-    fn from(driver: Driver) -> Self {
-        match driver {
-            Driver::Claude => Self::Claude,
-            Driver::Codex => Self::Codex,
-        }
-    }
-}
-
-impl Driver {
-    /// Codex stays off Pip: its built-in tools (a script tool, `collaboration.*`) can't be switched off by any flag, which
-    /// rule 3 needs (docs/agents-cli-findings.md, smoke test C1).
-    pub fn runs_pip(self) -> bool {
-        matches!(self, Self::Claude)
-    }
-
-    pub fn runs_agents(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
-    }
-
-    pub fn label(self) -> &'static str {
-        harness::provider::Provider::from(self).label()
-    }
-
-    pub fn binary(self) -> &'static str {
-        harness::provider::Provider::from(self).binary()
-    }
-
-    /// The variable that points the CLI at its login folder.
-    pub fn folder_variable(self) -> &'static str {
-        harness::provider::Provider::from(self).folder_variable().expect("Claude and Codex keep their login in a folder")
-    }
-
-    /// The variables that pick which account the CLI runs as, the folder variable first.
-    pub fn login_variables(self) -> &'static [&'static str] {
-        harness::provider::Provider::from(self).login_variables()
-    }
-}
+/// The coding CLI a provider instance runs: a row of the harness's provider table, which says its label, sign-in,
+/// install page, models and whether it runs Pip.
+pub use harness::provider::Provider as Driver;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -117,7 +74,48 @@ pub struct ProviderInstance {
 impl ProviderInstance {
     /// The instance as the harness knows a login.
     pub fn login(&self) -> harness::provider::Login {
-        harness::provider::Login { id: self.id.clone(), provider: self.driver.into(), name: self.display_name.clone(), enabled: self.enabled, folder: self.config.config_dir.clone() }
+        harness::provider::Login { id: self.id.clone(), provider: self.driver, name: self.display_name.clone(), enabled: self.enabled, folder: self.config.config_dir.clone() }
+    }
+}
+
+/// A provider entry in `config.json` whose driver this build's harness doesn't know. It can't be turned on; it is
+/// saved back as it was, in its place, and can be removed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignProvider {
+    /// Where it was in the list.
+    pub at: usize,
+    pub id: String,
+    pub display_name: String,
+    pub driver: String,
+    pub raw: serde_json::Value,
+    /// The entry names no id, so `id` is made up for its row and is never retired.
+    pub made_up_id: bool,
+}
+
+/// `unnamed-` and the start of the entry's digest, lengthened until no other entry names it.
+fn made_up_id(entry: &serde_json::Value, taken: &std::collections::HashSet<String>) -> String {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(entry.to_string().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    (8..=digest.len()).step_by(4).map(|len| format!("unnamed-{}", &digest[..len])).find(|id| !taken.contains(id)).unwrap_or_else(|| format!("unnamed-{digest}-{}", taken.len()))
+}
+
+impl ForeignProvider {
+    /// The entry, when it names a driver that isn't in the table. Any other entry is read as an instance. One with no
+    /// id gets one made up from what it holds, not where it is, so a removal asked for it can't reach another entry once
+    /// the list changes; `taken` are the ids the list's other entries name, which it never takes.
+    pub fn of(at: usize, entry: &serde_json::Value, taken: &std::collections::HashSet<String>) -> Option<Self> {
+        let driver = entry.get("driver")?.as_str()?;
+        if Driver::named(driver).is_some() {
+            return None;
+        }
+        let given = entry.get("id").and_then(|id| id.as_str());
+        let id = given.map_or_else(|| made_up_id(entry, taken), str::to_owned);
+        let display_name = entry.get("displayName").and_then(|name| name.as_str()).map_or_else(|| driver.to_owned(), str::to_owned);
+        Some(Self { at, id, display_name, driver: driver.into(), raw: entry.clone(), made_up_id: given.is_none() })
+    }
+
+    pub fn problem(&self) -> String {
+        format!("This Gossamr doesn't know the provider \u{201c}{}\u{201d}, so {} stays off. A newer Gossamr may run it.", self.driver, self.display_name)
     }
 }
 
@@ -197,7 +195,7 @@ fn next_id(config: &AppConfig, kind: ConnectionKind) -> String {
 }
 
 fn next_id_named(config: &AppConfig, name: &str) -> String {
-    let taken = config.connections.iter().map(|i| i.id.as_str()).chain(config.providers.iter().map(|p| p.id.as_str())).chain(config.retired_ids.iter().map(String::as_str));
+    let taken = config.connections.iter().map(|i| i.id.as_str()).chain(config.providers.iter().map(|p| p.id.as_str())).chain(config.foreign_providers.iter().map(|p| p.id.as_str())).chain(config.retired_ids.iter().map(String::as_str));
     let used: std::collections::BTreeSet<u64> = taken
         .filter_map(|id| match id.strip_prefix(name)? {
             "" => Some(1),
@@ -305,16 +303,22 @@ pub fn provider_mut<'a>(config: &'a mut AppConfig, id: &str) -> Option<&'a mut P
 
 /// Adds a provider instance of `driver` and returns its id: `claude`, then `claude_2`. The folder rules are the caller's to check.
 pub fn add_provider(config: &mut AppConfig, driver: Driver, display_name: String, config_dir: Option<String>) -> String {
-    let id = next_id_named(config, driver.binary());
+    let id = next_id_named(config, driver.name());
     config.providers.push(ProviderInstance { id: id.clone(), driver, display_name, enabled: true, config: ProviderConfig { config_dir, ..Default::default() }, extra: Default::default() });
     id
 }
 
 /// Removes the provider instance `id` and retires its id, and clears the Settings defaults that named it. Nothing on disk is touched, including its config folder.
 pub fn remove_provider(config: &mut AppConfig, id: &str) -> bool {
-    let Some(at) = config.providers.iter().position(|p| p.id == id) else { return false };
-    let gone = config.providers.remove(at);
-    config.retired_ids.push(gone.id);
+    if let Some(at) = config.foreign_providers.iter().position(|p| p.id == id) {
+        if config.foreign_providers.remove(at).made_up_id {
+            return true;
+        }
+    } else {
+        let Some(at) = config.providers.iter().position(|p| p.id == id) else { return false };
+        config.providers.remove(at);
+    }
+    config.retired_ids.push(id.to_owned());
     config.models.clear_instance(id);
     config.forget_unreadable_models(id);
     true

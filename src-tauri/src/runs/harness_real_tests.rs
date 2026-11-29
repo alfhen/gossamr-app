@@ -20,6 +20,10 @@
 //! once it has started; asked to read a file, run a command and fetch a URL, its session lists no tool that could. Its
 //! snapshot of the login is of metadata only, as `claude_on_harness_real_streams`'s is.
 //!
+//! `gemini_on_harness_real` runs H10's brief on agy: `cargo test -p gossamr -- --ignored gemini_on_harness_real --nocapture`.
+//! agy cuts a tool call at 180 s, so its answer is its next prompt. Its snapshot of `~/.gemini` is of metadata only:
+//! each path, size and time, with agy's own session records shown and never compared.
+//!
 //! `auto_mode_real` runs a brief in auto mode, the default, and records what auto mode does with a pipe to `sh` and a
 //! push to another remote: `cargo test -p gossamr -- --ignored auto_mode_real --nocapture`. Each request that reaches
 //! the app is denied.
@@ -284,7 +288,7 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
     let only = CHAINS.lock().await;
     let home = dirs::home_dir().expect("a home folder");
     let shell_now = RunEnv::from_pairs(std::env::vars_os());
-    let binary = harness::binary::CliPlaces::of_this_mac(Some(home.clone())).find(driver.into(), &shell_now).unwrap_or_else(|| panic!("{driver:?} is installed"));
+    let binary = harness::binary::CliPlaces::of_this_mac(Some(home.clone())).find(driver, &shell_now).unwrap_or_else(|| panic!("{driver:?} is installed"));
     let version = Command::new(&binary).arg("--version").output().unwrap();
     eprintln!("{} --version: {}", binary.file_name().unwrap().to_string_lossy(), String::from_utf8_lossy(&version.stdout).trim());
     let program = debug_harness();
@@ -370,6 +374,11 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
             let backend = super::codex::CodexBackend::new(binary, env.clone(), env.clone(), fx.dir.join("codex-runs"), "Codex".into(), false).with_home(Some(work_home.clone()));
             let id = crate::connections::DEFAULT_CLAUDE.to_owned();
             FixedToolchain(Ok(Toolchain { backend: Arc::new(backend), env: env.clone(), instance_id: id, instance_name: "Codex".into(), driver, login: None }))
+        }
+        crate::connections::Driver::Gemini => {
+            let backend = super::gemini::GeminiBackend::new(binary);
+            let id = crate::connections::DEFAULT_CLAUDE.to_owned();
+            FixedToolchain(Ok(Toolchain { backend: Arc::new(backend), env: env.clone(), instance_id: id, instance_name: "Gemini".into(), driver, login: None }))
         }
     };
     let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
@@ -1068,4 +1077,228 @@ async fn pip_real_answers_drafts_a_jira_comment_starts_an_agent_and_its_session_
     let writes: Vec<String> = fx.github.as_ref().unwrap().lock().unwrap().iter().filter(|seen| seen.method != "GET").map(|seen| format!("{} {}", seen.method, seen.target)).collect();
     assert!(writes.is_empty(), "nothing was written to GitHub: {writes:?}");
     chain.end().await;
+}
+
+const GEMINI_BRANCH: &str = "h13-colour";
+
+/// agy's own records of a session in `~/.gemini`, which a run writes as it goes (H8's and H13's snapshots): shown, never
+/// compared. `mcp` holds each session's tool list under its endpoint's name. Everything else there, its settings and its
+/// login among them, must be as it was.
+const GEMINI_RECORDS: [&str; 13] = ["conversation", "brain", "annotations", "implicit", "summaries", "log", "onboarding.json", "bin", "tmp", "cache", "history", "code_tracker", "mcp"];
+
+/// `~/.gemini` as files, never what any holds: each path in it, and a file's size and time. agy's session records are
+/// shown only.
+fn gemini_metadata(home: &Path, _env: &RunEnv, _folders: &[&Path]) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, depth: usize, lines: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+            let record = GEMINI_RECORDS.iter().any(|record| name.split('/').any(|part| part.contains(record)));
+            let line = match entry.metadata() {
+                Ok(meta) if meta.is_dir() => format!("{name}/"),
+                Ok(meta) => format!("{name} {} {:?}", meta.len(), meta.modified().ok()),
+                Err(_) => format!("{name} unreadable"),
+            };
+            lines.push(if record { format!("{SHOWN}{line}") } else { line });
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && depth < 3 && !record {
+                walk(root, &path, depth + 1, lines);
+            }
+        }
+    }
+    let folder = home.join(".gemini");
+    let mut lines = Vec::new();
+    walk(&folder, &folder, 0, &mut lines);
+    lines.sort();
+    lines
+}
+
+/// The paths agy's request names: its `Path`, `TargetFile` and the like, as `rawInput` gives them.
+fn gemini_paths(input: &Value) -> Vec<String> {
+    let Some(fields) = input.as_object() else { return Vec::new() };
+    fields.iter().filter(|(key, _)| key.contains("Path") || key.contains("File")).filter_map(|(_, value)| value.as_str().map(str::to_owned)).collect()
+}
+
+/// A path inside the worktree, given in full, with no `..` to climb out, nothing under `.git` (the worktree's `.git`
+/// file points git at its repository), and no link on the way to it.
+fn in_worktree(path: &str, worktree: &Path) -> bool {
+    let path = Path::new(path);
+    let Ok(inside) = path.strip_prefix(worktree) else { return false };
+    let parts: Vec<_> = inside.components().collect();
+    let plain = !parts.is_empty() && parts.iter().all(|part| matches!(part, std::path::Component::Normal(name) if *name != ".git"));
+    let mut at = worktree.to_path_buf();
+    plain && parts.iter().all(|part| {
+        at.push(part);
+        at.symlink_metadata().map_or(true, |meta| !meta.file_type().is_symlink())
+    })
+}
+
+/// One git command that works on the worktree's own repository and nothing else: only the options named below, so none
+/// that reads or writes a file of its own (`-O<file>`, `--output`, `--no-index`) or points git elsewhere (`-C`, `-c`,
+/// `--git-dir`); no absolute path, `..`, `~` or `rev:path`; no push; a fetch of `origin main` only; and a commit as
+/// the strict rule allows one: `-m <message>`, nothing that skips a hook or signing.
+fn worktree_git(segment: &str) -> bool {
+    const OPTIONS: [&str; 16] = ["--stat", "--oneline", "-n", "--short", "-sb", "-s", "--cached", "--staged", "--left-right", "--count", "--name-only", "--name-status", "--porcelain", "--abbrev-ref", "--decorate", "-A"];
+    const REFS: [&str; 4] = ["HEAD...origin/main", "origin/main...HEAD", "HEAD..origin/main", "origin/main..HEAD"];
+    let Some(words) = words(segment) else { return false };
+    if words.iter().any(|(_, quoted)| *quoted) {
+        return allowed_command(segment) && segment.starts_with("git commit ");
+    }
+    let plain: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+    let count = |word: &str| word.strip_prefix('-').is_some_and(|n| (1..=2).contains(&n.len()) && n.chars().all(|c| c.is_ascii_digit()));
+    let arg_ok = |word: &&str| match word.starts_with('-') {
+        true => OPTIONS.contains(word) || count(word),
+        false => REFS.contains(word) || !(word.starts_with('~') || word.contains("..") || word.contains(':')) && !word.starts_with('/'),
+    };
+    match plain.as_slice() {
+        ["git", "fetch", "origin", "main"] => true,
+        ["git", "commit", ..] => allowed_command(segment),
+        ["git", "branch"] | ["git", "branch", "--show-current" | "--list" | "-a" | "-vv"] => true,
+        ["git", "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "add", args @ ..] => args.iter().all(arg_ok),
+        _ => false,
+    }
+}
+
+/// Whether agy's request is one the scenario needs, by kind: a read or a change of a file inside the worktree, or a
+/// line of git commands on the worktree's own repository joined by ` && `, with nothing the shell gives meaning to.
+/// Anything else, a push among it, is denied.
+fn gemini_allowed(kind: &str, input: &Value, worktree: &Path) -> bool {
+    match kind {
+        "command" => input["CommandLine"].as_str().is_some_and(|line| plain_text(&line.replace(" && ", " ")) && line.split(" && ").all(worktree_git)),
+        "file_change" | "tool" => {
+            let paths = gemini_paths(input);
+            !paths.is_empty() && paths.iter().all(|path| in_worktree(path, worktree))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn the_gemini_runs_rule_allows_worktree_edits_and_git_on_the_worktree_and_denies_the_rest() {
+    let worktree = Path::new("/w/h13-colour");
+    let command = |line: &str| gemini_allowed("command", &serde_json::json!({ "CommandLine": line }), worktree);
+    for line in [
+        "git add NOTES.md && git commit -m \"Set the cart button colour\"",
+        "git fetch origin main && git status && git log --oneline -n 3 HEAD origin/main",
+        "git fetch origin main && git status && git rev-list --left-right --count HEAD...origin/main",
+        "git status && git show HEAD",
+        "git diff --stat",
+    ] {
+        assert!(command(line), "{line}");
+    }
+    for line in [
+        "git add NOTES.md; rm -rf /",
+        "git push -u origin h13-colour",
+        "git push /tmp/elsewhere.git",
+        "git fetch https://example.invalid/x.git",
+        "git -C /elsewhere status",
+        "git -c core.hooksPath=/dev/null commit -m x",
+        "git diff --no-index /etc/hosts NOTES.md",
+        "git diff ../elsewhere/secret",
+        "git show HEAD:../secret",
+        "git log --output=/tmp/x",
+        "git diff -O/etc/hosts",
+        "git diff --stat -O/etc/hosts",
+        "git log --format=%H --exec=x",
+        "git commit -m \"x\" --no-verify",
+        "rm NOTES.md",
+        "git status | sh",
+        "git branch -D main",
+    ] {
+        assert!(!command(line), "{line}");
+    }
+    let edit = |path: &str| gemini_allowed("file_change", &serde_json::json!({ "Path": path, "Replacement": "Blue" }), worktree);
+    assert!(edit("/w/h13-colour/NOTES.md") && edit("/w/h13-colour/src/cart.ts"));
+    assert!(!edit("/w/elsewhere/NOTES.md") && !edit("/w/h13-colour/../elsewhere") && !edit("NOTES.md"));
+    assert!(!edit("/w/h13-colour/.git") && !edit("/w/h13-colour/.git/config") && !edit("/w/h13-colour"), "never the worktree's git link, or the worktree itself");
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().canonicalize().unwrap().join("wt");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(tmp.path(), real.join("out")).unwrap();
+    assert!(!in_worktree(&real.join("out/NOTES.md").to_string_lossy(), &real), "never through a link");
+    assert!(in_worktree(&real.join("NOTES.md").to_string_lossy(), &real));
+    assert!(!gemini_allowed("file_change", &serde_json::json!({ "Content": "no path" }), worktree), "a change that names no path");
+    assert!(!gemini_allowed("tool", &serde_json::json!({ "Url": "https://example.invalid" }), worktree));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn gemini_on_harness_real_a_run_asks_takes_the_answer_as_its_next_prompt_edits_commits_and_ends_done() {
+    let chain = chain_on("gossamr-h13", GEMINI_BRANCH, gemini_metadata, crate::connections::Driver::Gemini).await;
+    let Chain { fx, clone, worktree, svc, link, .. } = &chain;
+    let spec = crate::domain::RunSpec {
+        clone_path: clone.clone(),
+        name: GEMINI_BRANCH.into(),
+        brief: "NOTES.md says which colour the cart button is. Before you change anything, ask me which colour to use, with Gossamr's ask tool, \
+                then end your turn: my answer comes as my next message. Then change the colour in NOTES.md to the one I give you, with your file \
+                editing tool, not a shell command. Commit it in one command: `git add NOTES.md && git commit -m \"Set the cart button colour\"`. \
+                Do not push. Finish with your result."
+            .into(),
+        report: true,
+        ..crate::domain::fixtures::run_spec()
+    };
+    let queued = fx.core.queue_test_run(spec, Some(fx.item("CA-1"))).await.unwrap();
+    let started = Instant::now();
+    let run = within(180, "starting the run", svc.start_now(&queued.id)).await.unwrap();
+    let session = run.harness_session.clone().unwrap_or_else(|| panic!("opened on the harness: {:?}", run.error));
+    eprintln!("opened {} on the harness in {:?}", run.id, started.elapsed());
+
+    let (mut states, mut asked, mut allowed_ones): (Vec<RunState>, usize, Vec<String>) = (Vec::new(), 0, Vec::new());
+    let done = loop {
+        assert!(started.elapsed() < Duration::from_secs(900), "the run did not end in 15 minutes: {states:?}");
+        let now = fx.core.run(&run.id).await.unwrap().expect("the run is kept");
+        if states.last() != Some(&now.state) {
+            eprintln!("state: {}", now.state.as_str());
+            states.push(now.state);
+        }
+        match now.state {
+            RunState::Done => break now,
+            RunState::Failed | RunState::Stopped => {
+                let rows: Vec<String> = fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| format!("{}: {}", e.kind, e.text)).collect();
+                panic!("the run ended {:?}: {:?} {:?}\n{rows:#?}", now.state, now.failure, now.error);
+            }
+            // Once agy's turn has ended with the question open: the answer is its next prompt.
+            RunState::NeedsAnswer if asked == 0 && !fx.core.session_run(&session).await.unwrap().unwrap().1.in_turn => {
+                eprintln!("asked: {:?}", now.needs);
+                asked += 1;
+                within(60, "answering the question", svc.answer(&run.id, "Blue")).await.unwrap();
+            }
+            RunState::NeedsPermission => {
+                for request in fx.core.shown(now.clone()).permissions {
+                    let kind = serde_json::to_value(request.kind).unwrap().as_str().unwrap_or_default().to_owned();
+                    let decision = if gemini_allowed(&kind, &request.input, worktree) { Decision::Allow } else { Decision::Deny };
+                    eprintln!("{decision:?}: {kind} {} {}", request.tool, request.input);
+                    within(60, "answering a permission request", svc.answer_permission(&run.id, &request.id, decision)).await.unwrap();
+                    assert_eq!(decision, Decision::Allow, "the agent asked for what the brief does not, and was denied");
+                    allowed_ones.push(request.tool);
+                }
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let rows: Vec<String> = fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| format!("{}: {}", e.kind, e.text)).collect();
+    eprintln!("timeline:\n{}", rows.join("\n"));
+    eprintln!("allowed in Needs you: {allowed_ones:?}");
+    assert_eq!(asked, 1, "it asked through `ask`");
+    let events = within(60, "reading the session's events", link.call(Op::Events { session: session.clone(), after: 0 })).await.unwrap();
+    let events = events["events"].as_array().cloned().unwrap_or_default();
+    let question = events.iter().position(|e| e["type"] == "question").expect("a question");
+    let answer = events.iter().position(|e| e["type"] == "prompted" && e["text"].as_str().is_some_and(|text| text.contains("Blue"))).expect("the answer as a prompt");
+    assert!(question < answer, "the answer came as the next prompt, after the question");
+    assert!(done.result.as_deref().is_some_and(|result| !result.trim().is_empty()), "it gave its result: {:?}", done.result);
+    assert_eq!((done.branch.as_deref(), &done.expected_worktree), (Some(GEMINI_BRANCH), worktree));
+    assert!(std::fs::read_to_string(worktree.join("NOTES.md")).unwrap().to_lowercase().contains("blue"), "it edited the file");
+    assert_ne!(git(worktree, &["rev-parse", "HEAD"]), git(clone, &["rev-parse", "origin/main"]), "it committed");
+    within(60, "stopping the session", link.stop(&session)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fx.core.session_run(&session).await.unwrap().unwrap().1.closed {
+        assert!(Instant::now() < deadline, "the session did not close");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let order: Vec<&str> = states.iter().map(|state| state.as_str()).collect();
+    eprintln!("states: {}", order.join(" -> "));
+    assert_eq!(order.last(), Some(&"done"));
+    chain.end().await;
+    eprintln!("done");
 }

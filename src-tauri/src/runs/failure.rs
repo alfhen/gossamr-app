@@ -54,7 +54,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Failure::ClaudeMissing { instance, driver: Driver::Claude } => write!(f, "Claude Code isn't installed, or Gossamr can't find it for {instance}."),
-            Failure::ClaudeMissing { driver: Driver::Codex, .. } => write!(f, "`codex` isn't installed, or Gossamr can't find it for Codex work."),
+            Failure::ClaudeMissing { instance, driver } => write!(f, "`{}` isn't installed, or Gossamr can't find it for {instance}.", driver.binary()),
             Failure::TooOld => write!(f, "Your Claude Code is too old to run background agents. Update it, then retry."),
             Failure::NotSignedIn { instance, own_folder: false } => write!(f, "{instance} isn't signed in. Run `claude` in Terminal and sign in, then retry."),
             Failure::NotSignedIn { instance, own_folder: true } => write!(f, "{instance} isn't signed in. Sign in with Gossamr's Open Terminal button, not your own terminal, which would use another login. Then retry."),
@@ -173,7 +173,8 @@ mod tests {
         let missing = || BackendError::Spawn { program: "codex", source: std::io::Error::from(std::io::ErrorKind::NotFound) };
         let codex = Failure::from_backend(missing(), "Codex", Driver::Codex);
         assert_eq!(codex, Failure::ClaudeMissing { instance: "Codex".into(), driver: Driver::Codex });
-        assert_eq!(codex.to_string(), "`codex` isn't installed, or Gossamr can't find it for Codex work.");
+        assert_eq!(codex.to_string(), "`codex` isn't installed, or Gossamr can't find it for Codex.");
+        assert_eq!(Failure::from_backend(missing(), "Gemini", Driver::Gemini).to_string(), "`agy` isn't installed, or Gossamr can't find it for Gemini.");
         assert_eq!(RunFailure::from(&codex), RunFailure::ClaudeMissing);
         let claude = Failure::from_backend(missing(), "Claude", Driver::Claude);
         assert_eq!(claude.to_string(), "Claude Code isn't installed, or Gossamr can't find it for Claude.");

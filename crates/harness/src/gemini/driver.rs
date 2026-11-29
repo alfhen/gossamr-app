@@ -57,6 +57,13 @@ pub const CUT_MARGIN: Duration = Duration::from_secs(10);
 pub const QUIET: Duration = Duration::from_secs(15);
 
 /// The text agy sends, with `end_turn`, when two servers' tools flatten to one name (H0, R1).
+/// What agy answers `session/new` or `session/prompt` with when no one is signed in (H0, rows 0 and 7).
+pub const SIGNED_OUT: &str = "Authentication required";
+
+fn failed_as(error: &str) -> FailKind {
+    if error.trim() == SIGNED_OUT { FailKind::SignedOut } else { FailKind::Provider }
+}
+
 pub const CONFLICT: &str = "failed to construct executor: tool name conflict";
 
 /// How long a stopped agent has before its process group gets SIGTERM.
@@ -745,7 +752,7 @@ impl Acp {
                     self.emit(used);
                 }
                 let body = match (error, result["stopReason"].as_str()) {
-                    (Some(error), _) => Body::Failed { kind: FailKind::Provider, reason: error },
+                    (Some(error), _) => Body::Failed { kind: failed_as(&error), reason: error },
                     (None, Some("end_turn")) => turn.outcome(),
                     (None, Some("cancelled")) => Body::TurnEnded { how: TurnEnd::Cancelled },
                     (None, other) => Body::Failed { kind: FailKind::Provider, reason: format!("the turn stopped: {}", other.unwrap_or("with no reason")) },
@@ -753,7 +760,7 @@ impl Acp {
                 self.permissions.clear();
                 self.end(body);
             }
-            (Some(Asked::Initialize | Asked::Session | Asked::Option), Some(error)) => self.setup_failed(FailKind::Provider, error),
+            (Some(Asked::Initialize | Asked::Session | Asked::Option), Some(error)) => self.setup_failed(failed_as(&error), error),
             (Some(Asked::Prompt) | None, _) => {}
         }
     }

@@ -1,4 +1,5 @@
 import { reviewText, SAMPLE_REVIEW_COMMENTS, SAMPLE_REVIEW_SUMMARY } from "./mockReviewDraft";
+import PROVIDER_KINDS from "./providerKinds.json";
 import type { ClearFilter } from "../types";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -429,6 +430,8 @@ export class MockBackend implements Backend {
     this.runs.providers = this.providers;
     // Codex runs need their instance: a ready Codex whose version the harness was not tested on.
     if (options.runs?.seed === "codex") Object.assign(this.providers.add("codex", "Codex"), { probe: "ready", version: "0.180.0" });
+    // Gemini runs need theirs: one login, your usual setup.
+    if (options.runs?.seed === "gemini") Object.assign(this.providers.add("gemini", "Gemini"), { probe: "ready" });
     this.runs.choiceFor = (workstream) => (workstream ? this.workstreams.get(workstream)?.workstream.agentsModel : null) ?? this.models.get().agents;
     // A draft made, approved or skipped in a workstream goes in its audit, by whoever did it.
     this.proposals.hasConnection = (id) => this.connectorFor(id) !== undefined;
@@ -1234,6 +1237,10 @@ export class MockBackend implements Backend {
   /** Set to show the placeholder row the real backend returns when the providers list can't be read. */
   providersProblem: string | null = null;
   private readonly models = new MockModels((instanceId) => this.providers.driverOf(instanceId));
+
+  async providerKinds() {
+    return structuredClone(PROVIDER_KINDS);
+  }
 
   async providerModels(instanceId: string) {
     return this.models.list(instanceId);
