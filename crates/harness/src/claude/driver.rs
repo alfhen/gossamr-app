@@ -1510,6 +1510,19 @@ mod tests {
     }
 
     #[test]
+    fn pips_session_is_given_its_own_endpoint_alone_and_no_other_server_reaches_it() {
+        let mut launch = pips("sys");
+        launch.tools.url = "http://127.0.0.1:9/mcp/e1".into();
+        let given = servers(&launch);
+        let named: Vec<&String> = given.as_object().unwrap().keys().collect();
+        assert_eq!(named, ["e1"], "one server, the session's own");
+        assert_eq!(given["e1"]["url"], "http://127.0.0.1:9/mcp/e1");
+        let a = args(&launch);
+        assert!(a.contains(&"--strict-mcp-config".to_owned()), "none of the person's servers, and none of the app's");
+        assert!(!a.iter().any(|arg| arg.starts_with("--mcp-config") || arg.contains("/agent/") || arg.contains("http")), "no server in argv: {a:?}");
+    }
+
+    #[test]
     fn the_endpoint_goes_once_initialize_is_answered_and_the_prompt_once_the_endpoint_is() {
         let ((lines, mut sent), (output, mut said)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
         let mut stream = Stream::new(lines, output, None);

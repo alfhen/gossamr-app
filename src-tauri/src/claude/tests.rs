@@ -199,3 +199,34 @@ async fn a_permission_request_on_pips_session_is_never_answered_and_stops_the_tu
     assert_eq!(done(&events), (false, Some(ASKED_PERMISSION.to_owned())), "{events:?}");
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { text } if text.contains("Ran it"))));
 }
+
+#[tokio::test]
+async fn pips_session_names_only_its_harness_endpoint_and_no_server_of_the_apps() {
+    let fx = fixture().await;
+    let tools = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let req = AgentRequest {
+        run_id: "r1".into(),
+        system: "You are Pip.".into(),
+        prompt: "hi".into(),
+        tools: tools.clone(),
+        sandbox: Sandbox::prepare(&fx.core.data_dir()).unwrap(),
+        session: Some("s-1".into()),
+        images: Vec::new(),
+        launch: Launch { login: Some("~/.claude-work".into()), model: Some("sonnet".into()), effort: Some("medium".into()) },
+    };
+    let op = serde_json::to_value(open_op("claude", &req, declared(&tools))).unwrap();
+    let mut keys: Vec<&str> = op.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["continues", "cwd", "effort", "images", "login", "model", "op", "provider", "system", "tools"], "no server, URL, port or token of any kind");
+    assert_eq!(op["op"], "open_locked", "a locked session, whose only server is the one the harness gives it");
+    let names: Vec<&str> = op["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    let pips: Vec<String> = tools.list().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names, pips, "Pip's own tools, which the harness serves and the app answers");
+    for agents in ["report", "ask", "read_workstream", "read_ticket"] {
+        assert!(!names.contains(&agents), "{agents}: an agent's tool is not Pip's");
+    }
+    let text = op.to_string();
+    for reach in ["http", "127.0.0.1", "localhost", "/agent/", "/mcp/", "gsr_", "mcp_servers", "mcpServers"] {
+        assert!(!text.contains(reach), "{reach} in {text}");
+    }
+}

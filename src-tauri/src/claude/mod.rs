@@ -117,6 +117,25 @@ fn ended(ok: bool, message: impl Into<String>) -> (bool, Option<String>) {
     (ok, (!ok).then(|| message.into()))
 }
 
+/// What a turn asks the harness for: a locked session on `provider` whose only tools are `declared`, Pip's own,
+/// served by the harness on the session's own endpoint. It names no server of the app's: the agents' route of the
+/// app's MCP server is out of Pip's reach.
+fn open_op(provider: &str, req: &AgentRequest, declared: Vec<ToolSpec>) -> Op {
+    let mock = provider == crate::runs::on_harness::MOCK;
+    let chosen = |value: &Option<String>| value.clone().filter(|_| !mock);
+    Op::OpenLocked {
+        provider: provider.to_owned(),
+        cwd: req.sandbox.path().to_path_buf(),
+        model: chosen(&req.launch.model),
+        login: chosen(&req.launch.login),
+        effort: chosen(&req.launch.effort),
+        tools: declared,
+        system: Some(req.system.clone()),
+        images: req.images.iter().map(|i| harness::driver::Image { media_type: i.media_type.clone(), data: i.data.clone() }).collect(),
+        continues: req.session.clone(),
+    }
+}
+
 impl ClaudeCodeProvider {
     /// Pip on the harness `connect` reaches, opening sessions on `provider`.
     pub fn new(connect: Arc<dyn Connect>, provider: &str) -> Self {
@@ -152,18 +171,7 @@ impl ClaudeCodeProvider {
         let unreachable = |e: String| Error::Claude(format!("Pip couldn't reach the harness: {e}"));
         let mut client = on.connect.connect().await.map_err(unreachable)?;
         let declared = declared(&req.tools);
-        let mock = on.provider == crate::runs::on_harness::MOCK;
-        let open = Op::OpenLocked {
-            provider: on.provider.clone(),
-            cwd: req.sandbox.path().to_path_buf(),
-            model: req.launch.model.filter(|_| !mock),
-            login: req.launch.login.filter(|_| !mock),
-            effort: req.launch.effort.filter(|_| !mock),
-            tools: declared.clone(),
-            system: Some(req.system),
-            images: req.images.into_iter().map(|i| harness::driver::Image { media_type: i.media_type, data: i.data }).collect(),
-            continues: req.session,
-        };
+        let open = open_op(&on.provider, &req, declared.clone());
         let opened = client.call(open).await.map_err(|e| Error::Claude(format!("Pip couldn't start: {e}")))?;
         let (Some(session), Some(endpoint)) = (opened["session"].as_str().map(str::to_owned), opened["endpoint"].as_str()) else {
             return Err(Error::Claude("the harness opened Pip's session but did not name it".into()));
