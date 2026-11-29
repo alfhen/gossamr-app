@@ -24,7 +24,7 @@ struct Recorder {
 
 impl Driver for Recorder {
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities { runs_locked_profile: true, ..Capabilities::default() }
     }
 
     fn open(&self, launch: Launch) -> Result<Link, OpenError> {
@@ -769,4 +769,59 @@ async fn tools_endpoint_declared_a_locked_sessions_client_that_fell_behind_is_aw
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(mock.replies(&ps), [Ok(harness::tools::Reply::failed(harness::session::CLIENT_AWAY))]);
+}
+
+/// The recorder as a provider with no locked profile, as Codex and Gemini are.
+#[derive(Clone, Default)]
+struct Unlocked(Recorder);
+
+impl Driver for Unlocked {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn open(&self, launch: Launch) -> Result<Link, OpenError> {
+        self.0.open(launch)
+    }
+}
+
+#[tokio::test]
+async fn tools_endpoint_a_session_for_its_client_alone_serves_the_clients_tools_and_none_of_the_harnesss() {
+    let (_tmp, dir) = data_dir();
+    let (harness, recorder) = recording(&dir, Settings::default());
+    let (_id, _events) = harness.open(Open { locked: true, client_tools_only: true, ..spec() }).await.unwrap();
+    let (endpoint, token, _) = recorder.last();
+    let declared: Vec<String> = tools().iter().map(|tool| tool.name.clone()).collect();
+    assert_eq!(endpoint.tools, declared, "no `result`, no `ask`");
+    let (port, path) = place(&endpoint);
+    let (_, listed) = post(port, &path, &[("authorization", &format!("Bearer {token}"))], &rpc("tools/list", json!({}))).await.unwrap();
+    let listed: Value = serde_json::from_slice(&listed).unwrap();
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    assert_eq!(names, declared);
+    for own in ["result", "ask"] {
+        let (_, answer) = post(port, &path, &[("authorization", &format!("Bearer {token}"))], &rpc("tools/call", json!({"name": own, "arguments": {"question": "q"}}))).await.unwrap();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["error"]["message"], "Unknown tool", "{own}");
+    }
+    let (_id, _events) = harness.open(Open { locked: true, ..spec() }).await.unwrap();
+    assert!(recorder.last().0.tools.iter().any(|tool| tool == "result"), "a locked session opened for itself keeps them");
+}
+
+#[tokio::test]
+async fn a_locked_session_is_refused_on_a_provider_with_no_locked_profile_and_a_brief_on_a_normal_one() {
+    let (_tmp, dir) = data_dir();
+    let drivers: Vec<(String, Arc<dyn Driver>)> = vec![("claude".into(), Arc::new(Unlocked::default()))];
+    let harness = Harness::with_setup(Store::open(&dir).unwrap(), drivers, Settings::default(), Arc::new(shell(&dir)));
+    let refused = harness.open(Open { locked: true, ..spec() }).await.expect_err("refused");
+    assert!(refused.to_string().contains("no locked profile"), "{refused}");
+    let (harness, _) = recording(&dir.join("normal"), Settings::default());
+    let briefs = [
+        Open { brief: harness::driver::Brief { system: Some("x".into()), images: vec![] }, ..spec() },
+        Open { continues: Some("s-1".into()), ..spec() },
+        Open { client_tools_only: true, ..spec() },
+    ];
+    for open in briefs {
+        assert!(harness.open(open).await.is_err(), "for a locked session only");
+    }
+    assert!(harness.sessions().unwrap().is_empty());
 }

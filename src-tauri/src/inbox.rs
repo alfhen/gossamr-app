@@ -2049,14 +2049,19 @@ pub(crate) mod testing {
 
     /// `fixture_watching` with more GitHub routes scripted: replies come in order and the last repeats.
     pub async fn fixture_watching_with(repos: &[&str], extra: Vec<(&str, Vec<crate::codehost::github::testserver::Reply>)>) -> Fixture {
-        watching_signed_in_to(repos, extra, None, vec![credentials("site", "Acme", "me", "Me")]).await
+        watching_signed_in_to(repos, extra, None, vec![credentials("site", "Acme", "me", "Me")], None).await
+    }
+
+    /// `fixture_watching`, with `shell` as the captured shell environment, for a test on the person's real tools.
+    pub async fn fixture_watching_on(repos: &[&str], shell: ShellCapture) -> Fixture {
+        watching_signed_in_to(repos, Vec::new(), None, vec![credentials("site", "Acme", "me", "Me")], Some(shell)).await
     }
 
     /// `fixture_with_two_jira` that also has a GitHub connection watching `repos`.
     pub async fn fixture_watching_two_jira(repos: &[&str], extra: Vec<(&str, Vec<crate::codehost::github::testserver::Reply>)>) -> (Fixture, Scope) {
         let second = credentials("beta", "Beta", "bo", "Bo");
         let scope = second.scope();
-        let fx = watching_signed_in_to(repos, extra, Some(Arc::new(Echo)), vec![credentials("site", "Acme", "me", "Me"), second]).await;
+        let fx = watching_signed_in_to(repos, extra, Some(Arc::new(Echo)), vec![credentials("site", "Acme", "me", "Me"), second], None).await;
         (fx, scope)
     }
 
@@ -2065,6 +2070,7 @@ pub(crate) mod testing {
         extra: Vec<(&str, Vec<crate::codehost::github::testserver::Reply>)>,
         authenticator: Option<Arc<dyn crate::auth::Authenticator>>,
         sessions: Vec<Credentials>,
+        shell: Option<ShellCapture>,
     ) -> Fixture {
         use crate::auth::GithubAuth;
         use crate::codehost::github::testserver::{serve, Reply};
@@ -2090,7 +2096,7 @@ pub(crate) mod testing {
             auth,
             Box::new(move |s, credentials, db| Arc::new(GithubHost::new(factory_http.clone(), &base, credentials, &Connection::github_id(&s.login), &s.login, db))),
         );
-        let mut fx = fixture_signed_in_to(Some(code), authenticator, sessions, None).await;
+        let mut fx = fixture_signed_in_to(Some(code), authenticator, sessions, shell).await;
         fx.github = Some(server.seen.clone());
         fx.github_routes = Some(server.routes.clone());
         fx.core.github_connect(None).await.unwrap();

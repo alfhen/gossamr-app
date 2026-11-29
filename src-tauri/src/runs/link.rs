@@ -995,6 +995,7 @@ impl Inner {
                 RunState::NeedsAnswer | RunState::NeedsPermission => self.notifier.notify(run, Attention::Needs),
                 RunState::Done => self.notifier.notify(run, Attention::Done),
                 RunState::Failed => self.notifier.notify(run, Attention::Failed),
+                RunState::Stopped => self.notifier.stopped(run),
                 _ => {}
             }
         }

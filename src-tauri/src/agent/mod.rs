@@ -1,5 +1,6 @@
-//! Pip's assistant runs. `ClaudeCodeProvider` drives the user's `claude` against Pip's local MCP tools and reports
-//! events; `AgentService` prepares each run's prompt and screen context and routes events to the page.
+//! Pip's assistant runs. `ClaudeCodeProvider` runs each turn as a locked harness session whose only tools are Pip's
+//! (`mcp::PipTools`), answered here, and reports events; `AgentService` prepares each run's prompt and screen context
+//! and routes events to the page.
 
 pub(crate) mod agent_tools;
 pub mod context;
@@ -8,13 +9,11 @@ mod github;
 pub mod images;
 pub mod mcp;
 pub mod queue;
-mod runs;
+pub(crate) mod runs;
 pub mod sandbox;
 pub mod supervisor;
 pub mod workstream;
 
-#[cfg(test)]
-mod real_tests;
 #[cfg(test)]
 pub(crate) mod world;
 
@@ -35,7 +34,7 @@ use crate::error::{Error, Result};
 use crate::inbox::Core;
 use context::ScreenContext;
 use images::ImageInput;
-use mcp::McpServer;
+use mcp::PipTools;
 use queue::{Enqueued, QueueItem, Removed, TurnQueue};
 use sandbox::Sandbox;
 use supervisor::{event_line, fact_keys, wake_identity, WakeFacts, WAKE_REQUEST};
@@ -82,25 +81,13 @@ pub struct TurnUsage {
     pub cost_usd: Option<f64>,
 }
 
-/// Pip's local MCP server, the only tool surface a run is given. The token is valid for this one run.
-#[derive(Clone)]
-pub struct McpEndpoint {
-    pub url: String,
-    pub token: String,
-}
-
-impl std::fmt::Debug for McpEndpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpEndpoint").field("url", &self.url).finish_non_exhaustive()
-    }
-}
-
 pub struct AgentRequest {
     pub run_id: String,
     pub system: String,
     /// Screen context, open drafts and the person's request, already composed.
     pub prompt: String,
-    pub mcp: McpEndpoint,
+    /// Pip's tools, the only ones the turn is given: its session's client tools, answered for this turn alone.
+    pub tools: PipTools,
     /// The working folder. A `Sandbox` can only be made by `Sandbox::prepare`, so no run is started anywhere else.
     pub sandbox: Sandbox,
     /// Continues an earlier session. Never needed for correctness: the prompt is complete.
@@ -308,7 +295,7 @@ enum WakeEntered {
 
 pub struct AgentService {
     core: Arc<Core>,
-    mcp: McpServer,
+    tools: PipTools,
     provider: ClaudeCodeProvider,
     live: Mutex<HashMap<String, LiveTurn>>,
     queue: Mutex<TurnQueue<QueueItem>>,
@@ -341,14 +328,14 @@ fn recorded(r: Result<()>) {
 }
 
 impl AgentService {
-    pub fn new(core: Arc<Core>, mcp: McpServer) -> Self {
-        Self::with_provider(core, mcp, ClaudeCodeProvider::new())
+    pub fn new(core: Arc<Core>, tools: PipTools, provider: ClaudeCodeProvider) -> Self {
+        Self::with_provider(core, tools, provider)
     }
 
-    fn with_provider(core: Arc<Core>, mcp: McpServer, provider: ClaudeCodeProvider) -> Self {
+    fn with_provider(core: Arc<Core>, tools: PipTools, provider: ClaudeCodeProvider) -> Self {
         Self {
             core,
-            mcp,
+            tools,
             provider,
             live: Mutex::new(HashMap::new()),
             queue: Mutex::new(TurnQueue::default()),
@@ -698,7 +685,7 @@ impl AgentService {
             run_id: run_id.clone(),
             system: self.system_prompt(&scope).await?,
             prompt: context::compose(&context, item.as_deref(), &links, &drafts, &runs, workstream.as_ref(), &req.prompt),
-            mcp: self.mcp.endpoint(&run_id)?,
+            tools: self.tools.clone(),
             sandbox,
             session,
             images: req.images,
@@ -709,7 +696,7 @@ impl AgentService {
         let workstream_id = workstream.map(|w| w.workstream.id);
         let wake = self.wakes.lock().expect("lock poisoned").get(&run_id).map(|w| wake_identity(&w.facts));
         let pip = mcp::PipRun { scope: scope.clone(), handed, read, workstream: workstream_id.clone(), starts: 0, wake };
-        self.mcp.runs.lock().expect("lock poisoned").insert(run_id.clone(), pip);
+        self.tools.runs().lock().expect("lock poisoned").insert(run_id.clone(), pip);
         self.live.lock().expect("lock poisoned").insert(run_id.clone(), LiveTurn::default());
         recorded(self.core.pip_turn_status(&scope, &run_id, "running").await);
         sink(Update { request_id: run_id.clone(), event: AgentEvent::Running });
@@ -791,8 +778,7 @@ impl AgentService {
     fn finish(&self, run_id: &str) {
         self.wakes.lock().expect("lock poisoned").remove(run_id);
         self.live.lock().expect("lock poisoned").remove(run_id);
-        self.mcp.runs.lock().expect("lock poisoned").remove(run_id);
-        self.mcp.revoke(run_id);
+        self.tools.runs().lock().expect("lock poisoned").remove(run_id);
     }
 }
 
@@ -886,7 +872,7 @@ mod tests {
         }
 
         async fn service(fx: &Fixture, fake: Fake) -> Arc<AgentService> {
-            let server = McpServer::start(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_, _, _| {})).await.unwrap();
+            let server = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
             Arc::new(AgentService::with_provider(fx.core.clone(), server, ClaudeCodeProvider::standing_in(Arc::new(fake))))
         }
 
@@ -1135,7 +1121,7 @@ mod tests {
         type Seen = Arc<Mutex<Vec<(String, AgentEvent)>>>;
 
         async fn service(fx: &Fixture, fake: Fake) -> (Arc<AgentService>, Seen, UpdateSink) {
-            let server = McpServer::start(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_, _, _| {})).await.unwrap();
+            let server = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
             let svc = Arc::new(AgentService::with_provider(fx.core.clone(), server, ClaudeCodeProvider::standing_in(Arc::new(fake))));
             let seen: Seen = Arc::default();
             let into = seen.clone();
@@ -1342,8 +1328,8 @@ mod tests {
             let (svc, _, sink) = service(&fx, fake.clone()).await;
             svc.ask(ask("q1", &conversation), sink.clone()).await.unwrap();
             fake.until_started(1).await;
-            assert_eq!(svc.mcp.runs.lock().unwrap().get("q1").and_then(|p| p.workstream.clone()), Some(ws.id.clone()), "Pip's tools know the workstream");
-            assert!(svc.mcp.runs.lock().unwrap().get("q1").is_some_and(|p| p.handed.contains(&p.scope, "CA-1")), "its ticket is handed to Pip");
+            assert_eq!(svc.tools.runs().lock().unwrap().get("q1").and_then(|p| p.workstream.clone()), Some(ws.id.clone()), "Pip's tools know the workstream");
+            assert!(svc.tools.runs().lock().unwrap().get("q1").is_some_and(|p| p.handed.contains(&p.scope, "CA-1")), "its ticket is handed to Pip");
             let prompt = fake.0.prompts.lock().unwrap().get("q1").cloned().unwrap();
             assert!(prompt.contains(&format!("Id: {} · ticket CA-1 · stage Intake", ws.id)) && prompt.contains("[Open drafts in this workstream]"), "{prompt}");
             let system = fake.0.systems.lock().unwrap().get("q1").cloned().unwrap();
@@ -1417,7 +1403,7 @@ mod tests {
             assert_eq!(status(&fx, "ws:theirs", "q2").await, "");
             tokio::time::sleep(Duration::from_millis(30)).await;
             assert!(fake.started().is_empty(), "nothing ran");
-            assert!(svc.mcp.runs.lock().unwrap().is_empty());
+            assert!(svc.tools.runs().lock().unwrap().is_empty());
 
             svc.ask(ask("q3", "workspace"), sink).await.unwrap();
             fake.until_started(1).await;
@@ -1427,7 +1413,7 @@ mod tests {
         }
 
         fn turn_scope(svc: &AgentService, id: &str) -> Scope {
-            svc.mcp.runs.lock().unwrap().get(id).unwrap().scope.clone()
+            svc.tools.runs().lock().unwrap().get(id).unwrap().scope.clone()
         }
 
         fn on(connection_id: &str, key: &str) -> crate::domain::ItemRef {
@@ -1471,7 +1457,7 @@ mod tests {
             assert_eq!(turn_scope(&svc, "q1"), second);
             let prompt = fake.0.prompts.lock().unwrap().get("q1").cloned().unwrap();
             assert!(!prompt.contains("CA-1") && !prompt.contains("CA-2"), "{prompt}");
-            let handed = svc.mcp.runs.lock().unwrap().get("q1").unwrap().handed.clone();
+            let handed = svc.tools.runs().lock().unwrap().get("q1").unwrap().handed.clone();
             assert!(!handed.contains(&fx.scope, "CA-1") && !handed.contains(&second, "CA-1"));
         }
 
@@ -1667,7 +1653,7 @@ mod tests {
             session: Option<String>,
             model: Option<String>,
             effort: Option<String>,
-            login: Vec<(String, Option<String>)>,
+            login: Option<String>,
         }
 
         #[derive(Default)]
@@ -1681,9 +1667,7 @@ mod tests {
         #[async_trait]
         impl StandIn for Recorder {
             async fn run(&self, req: AgentRequest) -> Result<EventStream> {
-                let mut cmd = tokio::process::Command::new("claude");
-                req.launch.env.apply(&mut cmd);
-                let login = cmd.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+                let login = req.launch.login.clone();
                 self.launched.lock().unwrap().push(Launched { session: req.session.clone(), model: req.launch.model.clone(), effort: req.launch.effort.clone(), login });
                 let session = format!("sess-{}", self.sessions.fetch_add(1, Ordering::SeqCst) + 1);
                 let (tx, rx) = mpsc::unbounded_channel();
@@ -1728,7 +1712,7 @@ mod tests {
             })
             .unwrap();
             let recorder = Arc::new(Recorder::default());
-            let server = McpServer::start(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_, _, _| {})).await.unwrap();
+            let server = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
             let svc = Arc::new(AgentService::with_provider(fx.core.clone(), server, ClaudeCodeProvider::standing_in(recorder.clone())));
             (fx, svc, recorder)
         }
@@ -1781,9 +1765,7 @@ mod tests {
 
             let launched = recorder.launched.lock().unwrap();
             assert_eq!((launched[0].model.as_deref(), launched[0].effort.as_deref()), (Some("opus"), Some("high")));
-            let folder = fx.home.join(".claude-work").to_string_lossy().into_owned();
-            assert!(launched[0].login.contains(&("CLAUDE_CONFIG_DIR".into(), Some(folder))), "{:?}", launched[0].login);
-            assert!(launched[0].login.contains(&("ANTHROPIC_API_KEY".into(), None)), "a key the shell holds can't override the folder's login");
+            assert_eq!(launched[0].login.as_deref(), Some("~/.claude-work"), "its login folder as typed, which the harness runs it as");
             assert_eq!(turn.model, Some(choice));
         }
 
@@ -1840,13 +1822,12 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn the_instance_without_a_folder_takes_its_login_variables_from_the_shell() {
+        async fn the_instance_without_a_folder_runs_on_the_usual_login() {
             let (fx, svc, recorder) = rig().await;
             say(&svc, ask("q1", "general", Some(pick("claude", "sonnet", None)))).await.unwrap();
             done(&fx, "general", "q1").await;
             let launched = recorder.launched.lock().unwrap();
-            assert!(launched[0].login.contains(&("ANTHROPIC_API_KEY".into(), Some("sk-shell".into()))), "{:?}", launched[0].login);
-            assert!(launched[0].login.contains(&("CLAUDE_CONFIG_DIR".into(), None)), "a variable the shell lacks is removed, not taken from the app");
+            assert_eq!(launched[0].login, None, "no folder: the harness runs it as the shell's own setup");
         }
 
         #[tokio::test]

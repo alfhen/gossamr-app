@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::mcp::McpServer;
+use super::mcp::PipTools;
 use super::{AgentEvent, AgentRequest, EventStream};
 use crate::claude::{ClaudeCodeProvider, StandIn};
 use crate::domain::{Intent, Origin, Proposal, ProposalQuery, Run, RunQuery, RunSpec, RunState, Workstream, WorkstreamEvent};
@@ -32,20 +32,15 @@ pub struct EveryTool {
 impl StandIn for EveryTool {
     async fn run(&self, req: AgentRequest) -> Result<EventStream> {
         self.turns.fetch_add(1, Ordering::SeqCst);
-        let rpc = |method: &str, params: Value| {
-            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-            let (url, token) = (req.mcp.url.clone(), req.mcp.token.clone());
-            async move { reqwest::Client::new().post(&url).bearer_auth(&token).json(&body).send().await.ok()?.json::<Value>().await.ok() }
-        };
-        let listed = if self.quiet.load(Ordering::SeqCst) { Value::Null } else { rpc("tools/list", json!({})).await.unwrap_or_default() };
-        let names: Vec<String> = listed["result"]["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        let listed = if self.quiet.load(Ordering::SeqCst) { Vec::new() } else { req.tools.list() };
+        let names: Vec<String> = listed.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         *self.offered.lock().unwrap() = names.clone();
         let args = self.args.lock().unwrap().clone();
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = tx.send(AgentEvent::Started { session_id: format!("sess-{}", req.run_id) });
         for name in names {
             let a = args.get(&name).cloned().unwrap_or_else(|| json!({}));
-            let _ = rpc("tools/call", json!({ "name": name, "arguments": a })).await;
+            let _ = req.tools.call(&req.run_id, &name, &a).await;
             let _ = tx.send(AgentEvent::Tool { label: name });
         }
         let _ = tx.send(AgentEvent::Text { text: "Noted.".into() });
@@ -98,7 +93,7 @@ impl World {
         let fx = crate::inbox::testing::fixture_watching_with(&["acme/webshop"], vec![(PULL, pulls), (FILES, files), (REVIEWS_POST, posted)]).await;
         let rig = crate::runs::rig::ready_on(fx, move |s| s.with_cap(10).with_timing(timing)).await;
         let pip = Arc::new(EveryTool::default());
-        let server = McpServer::start(rig.fx.core.clone(), rig.svc.clone(), Arc::new(|_| {}), Arc::new(|_, _, _| {})).await.unwrap();
+        let server = PipTools::new(rig.fx.core.clone(), rig.svc.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
         let agent = Arc::new(super::AgentService::with_provider(rig.fx.core.clone(), server, ClaudeCodeProvider::standing_in(pip.clone())));
         let sup = super::supervisor::Supervisor::new(rig.fx.core.clone(), Arc::new(|_, _| {}), Arc::new(|_| {}));
         sup.bind(&agent);

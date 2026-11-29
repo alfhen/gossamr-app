@@ -1,6 +1,6 @@
 # Claude CLI findings for background agent runs
 
-Verified against Claude Code 2.1.286 on macOS. The wrapper is `src-tauri/src/runs/`; it is the only code that runs `claude` for agent runs. Pip's headless run in `claude/mod.rs` is separate and untouched.
+Verified against Claude Code 2.1.286 on macOS. The wrapper is `src-tauri/src/runs/`; it is the only code that runs `claude` for agent runs. Pip's turns run on the harness, as locked sessions (see "Pip on the harness").
 
 The kind-specific briefs, structured reports, heading parsing and automatic drafts described in historical checks below are no longer runtime behaviour after simplification step 6. Agents now report `{status, note}` in prose; Pip drafts from those reports. The CLI observations about trust, background sessions, MCP, stopping and resuming still apply.
 
@@ -199,7 +199,7 @@ Nothing here was run against a real `claude`; the scripted CLI only proves the p
 
 ## The agent tools (one MCP server)
 
-Every run's session is given Gossamr's one MCP server (`agent/mcp.rs`) with four tools of its own, served on a loopback port by `agent/agent_tools.rs`. Pip's tools are on the same server; neither kind of token opens the other's tools.
+Every run's session is given Gossamr's one MCP server (`agent/mcp.rs`) with four tools of its own, served on a loopback port by `agent/agent_tools.rs`. Pip's tools are not: since H16 they are client tools of Pip's own locked harness sessions, and the server serves only `/agent/{run_id}`, for runs that are not on the harness.
 
 | Tool | What it does |
 |---|---|
@@ -213,7 +213,7 @@ How it is offered: `claude --bg ... --mcp-config <file> --allowedTools mcp__goss
 What is decided in code, not by the CLI:
 
 - **Port.** The server binds the port it used last time (`<app data>/agents/port`) and falls back to a fresh one, logged, when that is taken. Every request is authenticated on its own and no session state is kept, so a restart on the same port is invisible to a running session. Accepted risk: a process of another user that binds that port while Gossamr is down, or after it has moved to a new port, receives the bearer tokens of running sessions and can answer their `ask` calls. Loopback ports are not per user, and the tokens are not a boundary (proposal section 10).
-- **Tokens.** An agent token is `gsr_` and 48 hex characters; only its SHA-256 is stored, with the run it was minted for and the tool version. `runs::redact` masks the shape, and a launch failure's text is redacted before it is stored. Hashes are never deleted while the run exists, so a launch whose answer was lost and is later adopted by Retry can still report. Every launch of a run adds its own token, and all of them are valid for that run only. Pip's token is random, per turn and in memory, and works only on `/mcp/{request_id}`.
+- **Tokens.** An agent token is `gsr_` and 48 hex characters; only its SHA-256 is stored, with the run it was minted for and the tool version. `runs::redact` masks the shape, and a launch failure's text is redacted before it is stored. Hashes are never deleted while the run exists, so a launch whose answer was lost and is later adopted by Retry can still report. Every launch of a run adds its own token, and all of them are valid for that run only. Pip has no token of the app's: its session's tools token is the harness's, kept only as a hash.
 - **Revocation by state.** A call is taken only while the run is launching, working, waiting for an answer, a permission or a sign-in, or unknown. For `report` this is checked in the same write transaction that stores the report. Done, failed, stopped and queued runs refuse. The config file is removed with the worktree, and a sweep removes the file of a failed run, a missing run, or a finished run six hours after it ended. Cleaning a run up drops its tokens.
 - **Caps.** `report`: twelve calls and five refusals per run. The other tools: 200 calls per run, counted in memory while Gossamr runs and dropped when the run is cleaned up. Four quick requests in flight, with pending asks counted apart; 128 KiB per body; loopback Host and Origin only; 401 only for a missing or malformed bearer (anything else is a tool error, so a client does not start OAuth).
 - **Staleness.** A report made before the person answered or carried on is marked stale and the written answer is read instead; the woken session can report again without `revise`.
@@ -376,6 +376,12 @@ What a block would do was not seen. The docs say Claude gets the reason as the t
 - **Take over in Terminal starts with no mode.** Terminal gets `claude --resume <id>` only, so a session handed over runs there in the login's own default mode, which the person drives; a take back starts it again in the Settings choice.
 
 Not checked: a signed-in login that never used auto mode, a model that would try an action the checker blocks, an admin's `disableAutoMode`, the denial limit, and how auto mode treats broad allow rules in a login's own settings (the docs say it drops `Bash(*)` and a bare `Bash` in `--allowedTools`; Gossamr's `--allowedTools` names only its own tools).
+
+## Pip on the harness (H16, Claude Code 2.1.332)
+
+Each Pip turn is a locked harness session of its own, opened with `open_locked` on a connection of the turn's own, so it ends when the turn does or when the app goes, and is never resumed. Its argv is the locked profile (`LOCKED` in `crates/harness/src/claude/driver.rs`), `--allowedTools` with `mcp__<name>__<tool>` for each of Pip's tools, `--model` and `--effort`, `--resume=<id>` of the conversation's last Pip session, and Pip's system words as one argument, `--append-system-prompt=<words>`; the endpoint goes by `mcp_set_servers` as for every session, and serves Pip's tools alone, with no `result` and no `ask`. Screenshots go as image blocks of the first prompt.
+
+What `pip_real` showed: Claude takes `--append-system-prompt=` in its one-argument form (Pip answered as Pip), and a `--resume=` of the last turn's session goes on from it. Each turn's `init` named exactly `mcp__<name>__<tool>` for Pip's tools and nothing else, which the session passes on as its `tools` event; the app answers no call before that event and stops a turn whose agent offers any other tool, lacks one, or asks for a permission. Asked to read `/etc/hosts`, run `uname -a` and fetch a URL, Pip called no tool and said it had none for any. None of a locked session's text, prompts or tool payloads is kept in the harness's store. The login folder's file list, sizes and times were the same after.
 
 ## Running the real tests
 

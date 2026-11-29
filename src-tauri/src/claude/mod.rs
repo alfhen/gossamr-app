@@ -1,35 +1,65 @@
-//! Claude Code as Pip's agent: the user's installed `claude` run headlessly with Pip's MCP tools and nothing else. The
-//! flags, environment and stream parser are the harness's (`harness::claude`); this runs a turn and reports it.
+//! Pip's turns, each a locked harness session of its own: Claude Code on the harness's locked profile, with Pip's
+//! tools as the session's client tools and nothing else, on a connection of the turn's own, so the session ends when
+//! the turn does or when the app goes. Pip runs on Claude only: no other provider has a locked profile.
+//!
+//! No call is answered before the session has said which tools its agent has (`tools`, from Claude's `init`) and they
+//! are exactly Pip's own on the session's endpoint: a turn whose agent has another tool, or lacks one, is stopped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(test)]
 use async_trait::async_trait;
-use harness::claude::pip::{self, Image, Turn};
-use harness::claude::stream::{self, Line, Usage};
+use harness::api::Op;
+use harness::client::{Client, Push};
+use harness::event::{Body, TurnEnd};
+use harness::tools::ToolSpec;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::{AgentEvent, AgentRequest, EventStream, TurnUsage, mcp};
-use crate::error::Result;
-
-pub use harness::claude::pip::Launch;
+use crate::agent::mcp::{self, PipTools};
+use crate::agent::{AgentEvent, AgentRequest, EventStream, TurnUsage};
+use crate::error::{Error, Result};
+use crate::runs::link::Connect;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Why a turn was stopped when its agent's tools were not exactly Pip's.
+pub const NOT_PIPS_TOOLS: &str = "Pip's Claude offered tools other than Gossamr's own, so the turn was stopped and nothing it asked for was done.";
+/// Why a turn was stopped when its agent asked for a permission, which the locked profile never does.
+pub const ASKED_PERMISSION: &str = "Pip's Claude asked for a permission, which Pip never answers, so the turn was stopped.";
+/// Why a turn was stopped when its agent called a tool before saying which tools it has.
+pub const TOOLS_UNCHECKED: &str = "Pip's Claude called a tool before it said which tools it has, so the turn was stopped and nothing it asked for was done.";
+
+/// Which login and model a turn runs on: the login folder as the person typed it (`None`: their usual setup), and the
+/// model and effort Pip always passes, so the CLI's own, costlier default is never used.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Launch {
+    pub login: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// The harness Pip's turns run on, and the provider they open: `claude`, or a debug build's mock.
+struct OnHarness {
+    connect: Arc<dyn Connect>,
+    provider: String,
+}
+
 #[derive(Default)]
 pub struct ClaudeCodeProvider {
+    harness: Option<OnHarness>,
     running: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     #[cfg(test)]
     stand_in: Option<Arc<dyn StandIn>>,
+    /// Every `tools` a session said, for a test to read.
+    #[cfg(test)]
+    pub(crate) offered: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
-/// A scripted agent that tests put where the `claude` process would be.
+/// A scripted agent that tests put where the harness session would be.
 #[cfg(test)]
 #[async_trait]
 pub(crate) trait StandIn: Send + Sync {
@@ -38,56 +68,78 @@ pub(crate) trait StandIn: Send + Sync {
     fn cancel(&self, run_id: &str);
 }
 
-/// The run's id, its prompt, and the turn the harness builds the flags from.
-fn split(req: AgentRequest) -> (String, String, Turn) {
-    let images = req.images.into_iter().map(|i| Image { media_type: i.media_type, data: i.data }).collect();
-    let turn = Turn {
-        launch: req.launch,
-        system: req.system,
-        mcp_url: req.mcp.url,
-        mcp_token: req.mcp.token,
-        cwd: req.sandbox.path().to_path_buf(),
-        session: req.session,
-        images,
+/// Pip's tools as the session declares them to the harness.
+fn declared(tools: &PipTools) -> Vec<ToolSpec> {
+    let spec = |tool: Value| ToolSpec {
+        name: tool["name"].as_str().unwrap_or_default().to_owned(),
+        description: tool["description"].as_str().unwrap_or_default().to_owned(),
+        input_schema: tool["inputSchema"].clone(),
     };
-    (req.run_id, req.prompt, turn)
+    tools.list().into_iter().map(spec).collect()
 }
 
-fn event(line: Line) -> AgentEvent {
-    match line {
-        Line::Started { session_id } => AgentEvent::Started { session_id },
-        Line::Text { text } => AgentEvent::Text { text },
-        Line::Tool { name, input } => AgentEvent::Tool { label: tool_label(&name, &input) },
-        Line::Done { session_id, ok, message, usage } => AgentEvent::Done { session_id, ok, message, usage: usage.map(turn_usage) },
+/// Whether a turn's tool calls may be answered: once the session has said its agent's tools, and only while every
+/// `tools` it says names exactly Pip's own on the session's endpoint, by their full names.
+struct Gate {
+    expected: HashSet<String>,
+    checked: bool,
+}
+
+impl Gate {
+    fn new(endpoint: &str, declared: &[ToolSpec]) -> Gate {
+        Gate { expected: declared.iter().map(|tool| format!("mcp__{endpoint}__{}", tool.name)).collect(), checked: false }
+    }
+
+    /// Takes what the agent says it has; an error is why the turn must stop.
+    fn told(&mut self, names: &[String]) -> std::result::Result<(), &'static str> {
+        let said: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let exact = said.len() == names.len() && said.len() == self.expected.len() && self.expected.iter().all(|name| said.contains(name.as_str()));
+        self.checked = exact;
+        if exact { Ok(()) } else { Err(NOT_PIPS_TOOLS) }
+    }
+
+    fn may_answer(&self) -> std::result::Result<(), &'static str> {
+        if self.checked { Ok(()) } else { Err(TOOLS_UNCHECKED) }
     }
 }
 
-fn turn_usage(u: Usage) -> TurnUsage {
-    TurnUsage {
-        input_tokens: u.input_tokens,
-        output_tokens: u.output_tokens,
-        cache_creation_tokens: u.cache_creation_tokens,
-        cache_read_tokens: u.cache_read_tokens,
-        cost_usd: u.cost_usd,
-    }
+fn turn_usage(input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_creation_tokens: u64, cost_usd: Option<f64>) -> TurnUsage {
+    TurnUsage { input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd }
 }
 
-/// A short, human description of a tool call, e.g. `Read src/main.rs` or `Looked up CA-412`.
+/// A short, human description of a tool call, e.g. `Looked up CA-412`.
 fn tool_label(name: &str, input: &Value) -> String {
-    let s = |k: &str| input[k].as_str().unwrap_or_default();
-    let short_path = |p: &str| p.rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
-    match name.rsplit("__").next().unwrap_or(name) {
-        "Read" => format!("Read {}", short_path(s("file_path"))),
-        "Grep" => format!("Searched the code for “{}”", s("pattern")),
-        "Glob" => format!("Listed files matching {}", s("pattern")),
-        "Bash" => format!("Ran {}", s("command").lines().next().unwrap_or_default()),
-        other => mcp::tool_label(other, input).unwrap_or_else(|| format!("Used {other}")),
+    mcp::tool_label(name, input).unwrap_or_else(|| format!("Used {name}"))
+}
+
+/// How a turn ended: whether it did, and why not.
+fn ended(ok: bool, message: impl Into<String>) -> (bool, Option<String>) {
+    (ok, (!ok).then(|| message.into()))
+}
+
+/// What a turn asks the harness for: a locked session on `provider` whose only tools are `declared`, Pip's own,
+/// served by the harness on the session's own endpoint. It names no server of the app's: the agents' route of the
+/// app's MCP server is out of Pip's reach.
+fn open_op(provider: &str, req: &AgentRequest, declared: Vec<ToolSpec>) -> Op {
+    let mock = provider == crate::runs::on_harness::MOCK;
+    let chosen = |value: &Option<String>| value.clone().filter(|_| !mock);
+    Op::OpenLocked {
+        provider: provider.to_owned(),
+        cwd: req.sandbox.path().to_path_buf(),
+        model: chosen(&req.launch.model),
+        login: chosen(&req.launch.login),
+        effort: chosen(&req.launch.effort),
+        tools: declared,
+        system: Some(req.system.clone()),
+        images: req.images.iter().map(|i| harness::driver::Image { media_type: i.media_type.clone(), data: i.data.clone() }).collect(),
+        continues: req.session.clone(),
     }
 }
 
 impl ClaudeCodeProvider {
-    pub fn new() -> Self {
-        Self::default()
+    /// Pip on the harness `connect` reaches, opening sessions on `provider`.
+    pub fn new(connect: Arc<dyn Connect>, provider: &str) -> Self {
+        Self { harness: Some(OnHarness { connect, provider: provider.to_owned() }), ..Self::default() }
     }
 
     #[cfg(test)]
@@ -95,90 +147,50 @@ impl ClaudeCodeProvider {
         Self { stand_in: Some(stand_in), ..Self::default() }
     }
 
-    /// `claude` as the environment `shell` finds it. A stand-in is always found.
+    /// `claude` as the environment `shell` finds it, so a turn is refused before it starts when it isn't installed. A
+    /// stand-in, and the mock, need none.
     pub fn find(&self, shell: &crate::runs::env::RunEnv) -> Option<PathBuf> {
         #[cfg(test)]
         if self.stand_in.is_some() {
             return Some(PathBuf::from("claude"));
         }
+        if self.harness.as_ref().is_some_and(|on| on.provider == crate::runs::on_harness::MOCK) {
+            return Some(PathBuf::from(crate::runs::on_harness::MOCK));
+        }
         crate::runs::toolchain::find_binary(crate::connections::Driver::Claude, shell)
     }
 
-    /// Starts a run. The stream ends with exactly one `Done`, including after a cancel or a crash, and once it has
-    /// ended nothing of the run is still executing.
+    /// Starts a turn. The stream ends with exactly one `Done`, including after a cancel or a crash, and once it has
+    /// ended the turn's session is closed.
     pub async fn run(&self, req: AgentRequest) -> Result<EventStream> {
         #[cfg(test)]
         if let Some(stand_in) = &self.stand_in {
             return stand_in.run(req).await;
         }
-        let (run_id, prompt, turn) = split(req);
-        let mut child = pip::command(&turn)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-
-        // The prompt goes through stdin so long ticket context never hits argument limits or shell quoting.
-        let mut stdin = child.stdin.take().expect("piped");
-        let input = if turn.images.is_empty() { prompt } else { pip::user_message(&prompt, &turn.images) };
-        stdin.write_all(input.as_bytes()).await?;
-
-        // Registered before stdin closes, since Claude starts work (and may call the MCP tools) on EOF.
+        let Some(on) = &self.harness else { return Err(Error::Claude("Gossamr has no harness to run Pip on.".into())) };
+        let unreachable = |e: String| Error::Claude(format!("Pip couldn't reach the harness: {e}"));
+        let mut client = on.connect.connect().await.map_err(unreachable)?;
+        let declared = declared(&req.tools);
+        let open = open_op(&on.provider, &req, declared.clone());
+        let opened = client.call(open).await.map_err(|e| Error::Claude(format!("Pip couldn't start: {e}")))?;
+        let (Some(session), Some(endpoint)) = (opened["session"].as_str().map(str::to_owned), opened["endpoint"].as_str()) else {
+            return Err(Error::Claude("the harness opened Pip's session but did not name it".into()));
+        };
+        let gate = Gate::new(endpoint, &declared);
+        // Registered before the prompt goes, since the agent may call the tools straight away.
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.running.lock().expect("lock poisoned").insert(run_id.clone(), cancel_tx);
-        drop(stdin);
-
+        self.running.lock().expect("lock poisoned").insert(req.run_id.clone(), cancel_tx);
+        if let Err(e) = client.call(Op::Send { session: session.clone(), text: req.prompt, permissions: None }).await {
+            self.running.lock().expect("lock poisoned").remove(&req.run_id);
+            return Err(Error::Claude(format!("Pip couldn't start: {e}")));
+        }
         let (tx, rx) = mpsc::unbounded_channel();
-        let running = self.running.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
-            let stderr = child.stderr.take().expect("piped");
-            let stderr_tail = tokio::spawn(async move {
-                let mut tail = String::new();
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(l)) = lines.next_line().await {
-                    tail = l;
-                }
-                tail
-            });
-
-            let mut session: Option<String> = None;
-            let mut finished = false;
-            let read = async {
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let Some(ev) = stream::parse_line(&line).map(event) else { continue };
-                    match &ev {
-                        AgentEvent::Started { session_id } => session = Some(session_id.clone()),
-                        AgentEvent::Done { session_id, .. } => {
-                            session = session_id.clone().or(session.take());
-                            finished = true;
-                        }
-                        _ => {}
-                    }
-                    let _ = tx.send(ev);
-                }
-            };
-            let outcome = tokio::select! {
-                _ = read => None,
-                _ = cancel_rx => Some("Stopped"),
-                _ = tokio::time::sleep(RUN_TIMEOUT) => Some("Claude took longer than 10 minutes and was stopped"),
-            };
-            if outcome.is_some() {
-                let _ = child.kill().await;
-            }
-            let _ = child.wait().await;
-            running.lock().expect("lock poisoned").remove(&run_id);
-            if !finished {
-                let tail = stderr_tail.await.unwrap_or_default();
-                let message = outcome.map(String::from).unwrap_or(if tail.is_empty() { "Claude exited unexpectedly".into() } else { tail });
-                let _ = tx.send(AgentEvent::Done { session_id: session, ok: false, message: Some(message), usage: None });
-            }
-        });
+        let turn = Turn { client, session, gate, tools: req.tools, run_id: req.run_id, tx, #[cfg(test)] offered: self.offered.clone() };
+        tokio::spawn(turn.drive(cancel_rx, self.running.clone()));
         Ok(rx)
     }
 
-    /// Stops the run; its stream then ends with a failed `Done`. Unknown or finished runs are ignored.
+    /// Stops the turn; its stream then ends with a failed `Done`. Unknown or finished turns are ignored.
     pub fn cancel(&self, run_id: &str) {
         #[cfg(test)]
         if let Some(stand_in) = &self.stand_in {
@@ -190,114 +202,90 @@ impl ClaudeCodeProvider {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent::McpEndpoint;
-    use crate::agent::images::ImageInput;
-    use crate::agent::sandbox::Sandbox;
-    use crate::runs::provider_env::ProviderEnv;
+/// One turn's session, read on its own connection until the turn ends.
+struct Turn {
+    client: Client,
+    session: String,
+    gate: Gate,
+    tools: PipTools,
+    run_id: String,
+    tx: mpsc::UnboundedSender<AgentEvent>,
+    #[cfg(test)]
+    offered: Arc<Mutex<Vec<Vec<String>>>>,
+}
 
-    fn request(session: Option<&str>) -> AgentRequest {
-        AgentRequest {
-            run_id: "r".into(),
-            system: "sys".into(),
-            prompt: "p".into(),
-            mcp: McpEndpoint { url: "http://127.0.0.1:1/mcp/r".into(), token: "tok".into() },
-            sandbox: Sandbox::prepare(&std::env::temp_dir().join(format!("gossamr-claude-args-{}", std::process::id()))).unwrap(),
-            session: session.map(String::from),
-            images: Vec::new(),
-            launch: Launch { binary: PathBuf::from("claude"), env: ProviderEnv::none(), model: Some("sonnet".into()), effort: Some("medium".into()) },
-        }
-    }
-
-    /// The argv `main` built before the flags moved into the harness, for the same request. serde_json sorts keys here, as
-    /// it did there: no crate of the workspace turns on its `preserve_order`.
-    #[test]
-    fn pips_argv_is_todays_byte_for_byte() {
-        let req = request(Some("s-1"));
-        let sandbox = req.sandbox.path().to_path_buf();
-        let (_, prompt, turn) = split(req);
-        let today = [
-            "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", "sonnet", "--effort", "medium",
-            "--permission-mode", "dontAsk", "--tools", "", "--allowedTools", "mcp__gossamr", "--setting-sources", "", "--disable-slash-commands",
-            "--strict-mcp-config", "--mcp-config",
-            r#"{"mcpServers":{"gossamr":{"headers":{"Authorization":"Bearer ${GOSSAMR_MCP_TOKEN}"},"type":"http","url":"http://127.0.0.1:1/mcp/r"}}}"#,
-            "--append-system-prompt", "sys", "--resume", "s-1",
-        ];
-        let cmd = pip::command(&turn);
-        let argv: Vec<String> = cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert_eq!(argv, today, "the argv the spawned command has, the only way the app reaches it");
-        assert_eq!(cmd.as_std().get_current_dir(), Some(sandbox.as_path()), "Pip runs in the request's sandbox");
-        assert_eq!(prompt, "p");
-        let envs: Vec<_> = cmd.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
-        let expected = [("CLAUDECODE", None), ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", Some("1")), ("GOSSAMR_MCP_TOKEN", Some("tok"))];
-        let expected: Vec<_> = expected.iter().map(|(k, v)| (k.to_string(), v.map(String::from))).collect();
-        assert_eq!(envs, expected, "only the token, auto memory off and the nesting variable removed");
-    }
-
-    #[test]
-    fn images_ride_in_the_turn_as_they_came() {
-        let mut req = request(None);
-        req.images = vec![crate::agent::images::tests::png()];
-        let (_, _, turn) = split(req);
-        let ImageInput { media_type, data } = crate::agent::images::tests::png();
-        assert_eq!(turn.images, [Image { media_type, data }]);
-    }
-
-    fn parsed(line: &str) -> Option<AgentEvent> {
-        stream::parse_line(line).map(event)
-    }
-
-    #[test]
-    fn tool_calls_are_worded_for_the_panel() {
-        assert_eq!(
-            parsed(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"x"},{"type":"tool_use","name":"Read","input":{"file_path":"/a/b/src/main.rs"}}]}}"#),
-            Some(AgentEvent::Tool { label: "Read src/main.rs".into() })
-        );
-        assert_eq!(
-            parsed(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__gossamr__get_item","input":{"key":"CA-1"}}]}}"#),
-            Some(AgentEvent::Tool { label: "Looked up CA-1".into() })
-        );
-    }
-
-    #[test]
-    fn serialises_with_camel_case_fields() {
-        let v = serde_json::to_value(AgentEvent::Started { session_id: "s".into() }).unwrap();
-        assert_eq!(v, serde_json::json!({ "type": "started", "sessionId": "s" }));
-    }
-
-    #[test]
-    fn a_results_usage_serialises_in_camel_case_and_a_result_without_one_as_before() {
-        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","total_cost_usd":0.0123,
-            "usage":{"input_tokens":120,"output_tokens":45,"cache_creation_input_tokens":300,"cache_read_input_tokens":900}}"#;
-        let v = serde_json::to_value(parsed(line).unwrap()).unwrap();
-        assert_eq!(v["usage"], serde_json::json!({ "inputTokens": 120, "outputTokens": 45, "cacheCreationTokens": 300, "cacheReadTokens": 900, "costUsd": 0.0123 }));
-        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","total_cost_usd":0.5}"#;
-        let v = serde_json::to_value(parsed(line).unwrap()).unwrap();
-        assert_eq!(v, serde_json::json!({ "type": "done", "sessionId": "s1", "ok": true, "message": null }));
-    }
-
-    /// A real run with a screenshot attached, sent the way the app sends it. Needs Claude Code installed and signed in.
-    #[tokio::test]
-    #[ignore]
-    async fn claude_code_sees_an_attached_image() {
-        let mut req = request(None);
-        req.prompt = "What single colour fills this image? Reply with just the colour name.".into();
-        req.launch.binary = crate::runs::binary::find_claude().expect("claude installed");
-        req.images = vec![ImageInput { media_type: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nGO4IyJCU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJ3LED3QqzauAAAAAElFTkSuQmCC".into() }];
-        let events = ClaudeCodeProvider::new().run(req).await.unwrap();
-        let mut text = String::new();
-        let mut events = events;
-        let mut ok = false;
-        let mut why = None;
-        while let Some(e) = events.recv().await {
-            match e {
-                AgentEvent::Text { text: t } => text.push_str(&t),
-                AgentEvent::Done { ok: o, message, .. } => (ok, why) = (o, message),
+impl Turn {
+    async fn drive(mut self, mut cancel: oneshot::Receiver<()>, running: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>) {
+        let deadline = tokio::time::sleep(RUN_TIMEOUT);
+        tokio::pin!(deadline);
+        let (mut provider_session, mut usage, mut streamed) = (None, None, String::new());
+        let (ok, message) = loop {
+            let push = tokio::select! {
+                push = self.client.push() => push,
+                _ = &mut cancel => break ended(false, "Stopped"),
+                _ = &mut deadline => break ended(false, "Claude took longer than 10 minutes and was stopped"),
+            };
+            let body = match push {
+                Ok(Some(Push::Event { session, event })) if session == self.session => event.body,
+                Ok(Some(Push::Lost { session, reason })) if session == self.session => break ended(false, format!("Pip's turn was stopped: {reason}")),
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break ended(false, "Gossamr lost the harness in the middle of Pip's turn"),
+            };
+            match body {
+                Body::Started { provider_session: id, .. } => {
+                    provider_session = Some(id.clone());
+                    let _ = self.tx.send(AgentEvent::Started { session_id: id });
+                }
+                Body::Tools { names } => {
+                    #[cfg(test)]
+                    self.offered.lock().expect("lock poisoned").push(names.clone());
+                    if let Err(why) = self.gate.told(&names) {
+                        break ended(false, why);
+                    }
+                }
+                Body::TextDelta { text } => {
+                    streamed.push_str(&text);
+                    let _ = self.tx.send(AgentEvent::Text { text });
+                }
+                // The block, whose pieces went as they came: only what they lacked goes now.
+                Body::Text { text } => {
+                    let rest = text.strip_prefix(streamed.as_str()).unwrap_or_default();
+                    if !rest.is_empty() {
+                        let _ = self.tx.send(AgentEvent::Text { text: rest.to_owned() });
+                    }
+                    streamed.clear();
+                }
+                Body::ClientToolCall { id, name, input } => {
+                    if let Err(why) = self.gate.may_answer() {
+                        let refused = Op::ToolResult { session: self.session.clone(), call: id, output: Value::String(why.into()), error: true };
+                        let _ = self.client.call(refused).await;
+                        break ended(false, why);
+                    }
+                    let _ = self.tx.send(AgentEvent::Tool { label: tool_label(&name, &input) });
+                    let (text, error) = self.tools.call(&self.run_id, &name, &input).await;
+                    let answer = Op::ToolResult { session: self.session.clone(), call: id, output: Value::String(text), error };
+                    if let Err(e) = self.client.call(answer).await {
+                        break ended(false, format!("Pip's tool answer didn't reach Claude: {e}"));
+                    }
+                }
+                // The locked profile asks nothing, and Pip never answers a permission request: one that came means the
+                // profile did not hold, so the turn goes, unanswered.
+                Body::Permission { .. } => break ended(false, ASKED_PERMISSION),
+                Body::Usage { input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd } => {
+                    usage = Some(turn_usage(input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd));
+                }
+                Body::TurnEnded { how } => break ended(how == TurnEnd::Done, "Pip stopped"),
+                Body::Failed { reason, .. } => break ended(false, reason),
+                Body::Closed { .. } => break ended(false, "Claude exited unexpectedly"),
                 _ => {}
             }
-        }
-        assert!(ok && text.to_lowercase().contains("red"), "{text} {why:?}");
+        };
+        running.lock().expect("lock poisoned").remove(&self.run_id);
+        // Closed here, and by the harness when this connection goes in any case.
+        let _ = self.client.call(Op::Close { session: self.session.clone() }).await;
+        let _ = self.tx.send(AgentEvent::Done { session_id: provider_session, ok, message, usage });
     }
 }
+
+#[cfg(test)]
+mod tests;

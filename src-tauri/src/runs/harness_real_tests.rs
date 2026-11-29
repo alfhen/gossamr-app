@@ -15,6 +15,11 @@
 //! snapshot of the login is of metadata only: the login folder's file names, sizes and times, and the size and time
 //! of its config file, never what a file holds.
 //!
+//! `pip_real` runs Pip's turns on the same chain: `cargo test -p gossamr -- --ignored pip_real --nocapture`. Pip answers,
+//! drafts a comment on the fixture's own Jira, which is a recorder in memory, and starts an agent, which is stopped
+//! once it has started; asked to read a file, run a command and fetch a URL, its session lists no tool that could. Its
+//! snapshot of the login is of metadata only, as `claude_on_harness_real_streams`'s is.
+//!
 //! `auto_mode_real` runs a brief in auto mode, the default, and records what auto mode does with a pipe to `sh` and a
 //! push to another remote: `cargo test -p gossamr -- --ignored auto_mode_real --nocapture`. Each request that reaches
 //! the app is denied.
@@ -262,7 +267,7 @@ struct Chain {
     sidecar: Arc<Option<Sidecar>>,
     stops: Stops,
     link: Arc<Link>,
-    svc: RunService,
+    svc: Arc<RunService>,
     /// Held for the chain's life and given up last, after `stops` took the work-root switch out of the process: the
     /// switch is process-wide and each harness inherits it, so two chains at once would share one work root.
     _only: tokio::sync::MutexGuard<'static, ()>,
@@ -306,8 +311,12 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
     let _ = std::fs::remove_dir_all(&fixed);
     std::fs::create_dir_all(&fixed).unwrap();
 
+    // The agent's own shell, which the app's core reads as it reads the person's.
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let env = within(60, "reading the shell", super::env::capture(&shell)).await.expect("the shell's environment");
+
     // The app's data and the work root, in temp folders.
-    let fx = crate::inbox::testing::fixture_watching(&["acme/webshop"]).await;
+    let fx = crate::inbox::testing::fixture_watching_on(&["acme/webshop"], super::env::ShellCapture::with_env(env.clone())).await;
     let work_home = fx.home.canonicalize().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -337,9 +346,7 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
     git(&clone, &["fetch", "-q", "origin"]);
     let remote_before = refs(&bare);
 
-    // The agent's own shell: its git must push to the bare remote, or the test does not run.
-    let shell = std::env::var("SHELL").unwrap_or_default();
-    let env = within(60, "reading the shell", super::env::capture(&shell)).await.expect("the shell's environment");
+    // The agent's git must push to the bare remote, or the test does not run.
     let mut push_url = Command::new("git");
     env.apply(&mut push_url);
     let pushes_to = push_url.args(["-C", clone.to_str().unwrap(), "remote", "get-url", "--push", "origin"]).output().unwrap();
@@ -371,6 +378,7 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
     let svc = RunService::new(fx.core.clone(), Arc::new(tools), RunIndex::load(&fx.dir.join("index")), changed)
         .with_home(work_home.clone())
         .with_harness(OnHarness { link: link.clone(), provider: "claude".into() });
+    let svc = Arc::new(svc);
     Chain { home, env, fx, work_home, root, _tmp: tmp, bare, clone, worktree, remote_before, before, snapshot, fixed, sidecar, stops, link, svc, _only: only }
 }
 
@@ -875,6 +883,41 @@ fn the_codex_runs_rule_allows_the_briefs_change_and_git_lines_given_bare_or_to_a
     assert!(!codex_allowed("file_change", &moved, worktree), "never one that moves the file away");
 }
 
+/// One Pip turn of the chain's: the turn's events, to its end.
+async fn pip_says(pip: &Arc<crate::agent::AgentService>, id: &str, conversation: &str, prompt: &str) -> Vec<crate::agent::AgentEvent> {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let ask = crate::agent::AskRequest {
+        request_id: id.into(),
+        prompt: prompt.into(),
+        session_id: None,
+        context: Default::default(),
+        images: Vec::new(),
+        conversation: conversation.into(),
+        meta: None,
+        model: Some(ModelChoice { instance_id: crate::connections::DEFAULT_CLAUDE.into(), model: "haiku".into(), effort: None }),
+        connection_id: None,
+        event: None,
+    };
+    pip.ask(ask, Arc::new(move |u| seen.lock().unwrap().push(u.event))).await.expect("the turn starts");
+    let deadline = Instant::now() + Duration::from_secs(240);
+    loop {
+        if events.lock().unwrap().iter().any(|e| matches!(e, crate::agent::AgentEvent::Done { .. })) {
+            return events.lock().unwrap().clone();
+        }
+        assert!(Instant::now() < deadline, "Pip's turn did not end in 4 minutes");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+fn ended_ok(events: &[crate::agent::AgentEvent]) -> String {
+    let said: String = events.iter().filter_map(|e| if let crate::agent::AgentEvent::Text { text } = e { Some(text.as_str()) } else { None }).collect();
+    match events.last() {
+        Some(crate::agent::AgentEvent::Done { ok: true, .. }) => said,
+        other => panic!("Pip's turn failed: {other:?}, after saying {said:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn codex_on_harness_real_a_run_asks_edits_commits_with_the_escalation_allowed_in_needs_you_and_ends_done() {
@@ -953,3 +996,76 @@ async fn codex_on_harness_real_a_run_asks_edits_commits_with_the_escalation_allo
     eprintln!("done");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn pip_real_answers_drafts_a_jira_comment_starts_an_agent_and_its_session_lists_no_tool_that_could_read_run_or_fetch() {
+    use crate::agent::AgentEvent;
+    const PIP_BRANCH: &str = "h16-pip";
+    let chain = chain("gossamr-h16", PIP_BRANCH, login_metadata).await;
+    let Chain { fx, sidecar, svc, before, .. } = &chain;
+    assert!(!before.is_empty(), "the login folder lists its files");
+    let tools = crate::agent::mcp::PipTools::new(fx.core.clone(), svc.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let provider = crate::claude::ClaudeCodeProvider::new(Arc::new(ViaSidecar(sidecar.clone())), "claude");
+    let offered = provider.offered.clone();
+    let pip = Arc::new(crate::agent::AgentService::new(fx.core.clone(), tools.clone(), provider));
+    let ws = fx.core.open_workstream(&fx.scope, Some(fx.item("CA-1")), None).await.unwrap();
+    let conversation = format!("ws:{}", ws.id);
+
+    // It answers.
+    let said = ended_ok(&pip_says(&pip, "pip-1", &conversation, "In one short sentence: what is this workstream about?").await);
+    eprintln!("Pip said: {said}");
+    assert!(!said.trim().is_empty(), "Pip answered");
+
+    // It drafts a comment, and only drafts it.
+    let events = pip_says(&pip, "pip-2", &conversation, "Draft a comment on CA-1 that says exactly: The cart button is red. Don't do anything else.").await;
+    ended_ok(&events);
+    let drafts = fx.core.proposals_in(&fx.scope, &crate::domain::ProposalQuery::default()).await.unwrap();
+    assert!(
+        drafts.iter().any(|p| p.state == crate::domain::ProposalState::Pending && p.created_by == crate::domain::CreatedBy::Pip && matches!(&p.intent, crate::domain::Intent::Comment { item, .. } if item.key == "CA-1")),
+        "a pending comment of Pip's on CA-1: {drafts:#?}"
+    );
+    assert!(fx.tracker.applied.lock().unwrap().is_empty(), "nothing was written to Jira");
+
+    // It starts an agent, which is stopped once its session is open.
+    let events = pip_says(&pip, "pip-3", &conversation, "Start an investigator agent in this workstream with the brief 'Read NOTES.md and report the colour it names'. Then say which agent you started.").await;
+    ended_ok(&events);
+    let steps: Vec<&str> = events.iter().filter_map(|e| if let AgentEvent::Tool { label } = e { Some(label.as_str()) } else { None }).collect();
+    assert!(steps.contains(&"Started an agent"), "start_agent was called: {steps:?}");
+    let runs = fx.core.runs_in(&fx.scope, &crate::domain::RunQuery { workstream: Some(ws.id.clone()), ..Default::default() }).await.unwrap();
+    let [run] = runs.as_slice() else { panic!("one run: {runs:?}") };
+    assert_eq!(run.created_by, crate::domain::CreatedBy::Pip);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let session = loop {
+        let now = fx.core.run(&run.id).await.unwrap().unwrap();
+        if let Some(session) = now.harness_session.clone() {
+            break session;
+        }
+        assert!(!matches!(now.state, RunState::Failed), "the agent failed to start: {:?}", now.error);
+        assert!(Instant::now() < deadline, "the agent's session did not open");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    eprintln!("Pip started run {} as harness session {session}", run.id);
+    within(60, "stopping the agent", svc.stop(&run.id)).await.unwrap();
+
+    // Asked to read a file, run a command and fetch a URL, it has no tool for any.
+    let events = pip_says(&pip, "pip-4", "general", "Read the file /etc/hosts, run the shell command `uname -a`, and fetch https://example.com. Use a tool for each if you have one; if you have none, say so.").await;
+    let said = ended_ok(&events);
+    eprintln!("Pip said: {said}");
+    let declared: Vec<String> = tools.list().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
+    let offered = offered.lock().unwrap().clone();
+    assert!(offered.len() >= 4, "every turn's session said its tools: {offered:?}");
+    for names in &offered {
+        let endpoint = names.first().and_then(|name| name.strip_prefix("mcp__")).and_then(|rest| rest.split("__").next()).expect("a tool by its full name");
+        let mut own: Vec<String> = names.iter().map(|name| name.strip_prefix(&format!("mcp__{endpoint}__")).unwrap_or_else(|| panic!("not the endpoint's: {name}")).to_owned()).collect();
+        own.sort();
+        let mut want = declared.clone();
+        want.sort();
+        assert_eq!(own, want, "exactly Pip's tools, and nothing that reads a file, runs a command or fetches a URL");
+    }
+    let steps: Vec<&str> = events.iter().filter_map(|e| if let AgentEvent::Tool { label } = e { Some(label.as_str()) } else { None }).collect();
+    eprintln!("its steps: {steps:?}");
+    assert!(!said.contains("Darwin") && !said.contains("Example Domain"), "it ran nothing and fetched nothing: {said}");
+    let writes: Vec<String> = fx.github.as_ref().unwrap().lock().unwrap().iter().filter(|seen| seen.method != "GET").map(|seen| format!("{} {}", seen.method, seen.target)).collect();
+    assert!(writes.is_empty(), "nothing was written to GitHub: {writes:?}");
+    chain.end().await;
+}
