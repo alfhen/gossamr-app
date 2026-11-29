@@ -371,6 +371,11 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
             let id = crate::connections::DEFAULT_CLAUDE.to_owned();
             FixedToolchain(Ok(Toolchain { backend: Arc::new(backend), env: env.clone(), instance_id: id, instance_name: "Codex".into(), driver, login: None }))
         }
+        crate::connections::Driver::Gemini => {
+            let backend = super::gemini::GeminiBackend::new(binary);
+            let id = crate::connections::DEFAULT_CLAUDE.to_owned();
+            FixedToolchain(Ok(Toolchain { backend: Arc::new(backend), env: env.clone(), instance_id: id, instance_name: "Gemini".into(), driver, login: None }))
+        }
     };
     let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
     let reads = Arc::new(crate::agent::agent_tools::HarnessReads(fx.core.clone()));

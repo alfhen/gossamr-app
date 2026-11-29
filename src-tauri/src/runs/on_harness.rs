@@ -33,17 +33,18 @@ pub fn provider_for(provider: &str, driver: Driver) -> String {
     }
 }
 
-/// Whether runs on a `driver` instance open harness sessions.
-pub fn runs_on_harness(driver: Driver) -> bool {
-    matches!(driver, Driver::Claude | Driver::Codex)
+/// Whether runs on a `driver` instance open harness sessions: every provider of the table does.
+pub fn runs_on_harness(_driver: Driver) -> bool {
+    true
 }
 
-/// The provider's own words to resume `id` in Terminal.
-fn resume_words(driver: Driver, id: &str) -> Vec<String> {
-    match driver {
-        Driver::Claude => vec!["--resume".to_owned(), id.to_owned()],
-        Driver::Codex => vec!["resume".to_owned(), id.to_owned()],
-    }
+/// The provider's own words to resume `id` in Terminal, from the provider table; refused where its CLI has none.
+fn resume_words(driver: Driver, id: &str) -> Result<Vec<String>> {
+    driver.resume_in_terminal(id).ok_or_else(|| Error::Proposal(no_resume_in_terminal(driver)))
+}
+
+fn no_resume_in_terminal(driver: Driver) -> String {
+    format!("{} has no command to resume a session in Terminal, so this run stays in Gossamr.", driver.binary())
 }
 
 /// How long an old-path agent with no backend to stop it has after SIGINT before its group gets SIGKILL, as the old
@@ -885,6 +886,8 @@ impl RunService {
                 return Err(Error::Proposal(super::control::NEVER_STARTED.into()));
             }
             let resumed_by = follow.provider_session.clone().ok_or_else(|| Error::Proposal("Its session hasn't started yet, so there is nothing to open.".into()))?;
+            // Before anything stops: a CLI with no resume in Terminal must not have its session handed over.
+            resume_words(self.observing_toolchain(run).await?.driver, &resumed_by)?;
             if take_over && !unsupported && !self.core.shown(run.clone()).permissions.iter().any(|request| request.deny_only) {
                 return Err(Error::Proposal(TAKE_OVER_ONLY_DENY.into()));
             }
@@ -970,7 +973,7 @@ impl RunService {
             let tc = self.observing_toolchain(run).await?;
             let program = tc.backend.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
             let dir = self.core.data_dir().join(super::control::ATTACH_DIR);
-            let words = resume_words(tc.driver, &resumed_by);
+            let words = resume_words(tc.driver, &resumed_by)?;
             // Only while it is still handed over: the run's lock keeps a take back out, and this checks it held.
             if !self.load(&run.id).await?.handed_over {
                 return Err(Error::Proposal(TAKEN_BACK_FIRST.into()));
@@ -1022,7 +1025,7 @@ impl RunService {
         }
         let tc = self.observing_toolchain(&run).await?;
         let program = tc.backend.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
-        super::control::resume_line(tc.login.as_ref(), &program, &session_folder(&run), &resume_words(tc.driver, &resumed_by))
+        super::control::resume_line(tc.login.as_ref(), &program, &session_folder(&run), &resume_words(tc.driver, &resumed_by)?)
     }
 
     /// Resume here: on your word that you took a run handed over to Terminal back, the harness takes its session back

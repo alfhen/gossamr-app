@@ -421,6 +421,7 @@ async fn gemini_a_deny_ends_the_turn_denied_and_no_carry_on_may_follow_it() {
         other => panic!("carry on was not refused: {:?}", other.is_ok()),
     }
     assert!(GeminiDriver::new(REPLAY.into()).capabilities().deny_ends_turn, "the capability says so");
+    assert!(harness::provider::Provider::Gemini.deny_ends_turn(), "and the provider table, which the app reads, says the same");
 }
 
 #[tokio::test]

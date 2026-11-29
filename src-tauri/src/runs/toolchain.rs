@@ -169,7 +169,7 @@ impl SystemToolchain {
                 let backend = Arc::new(CodexBackend::new(binary, run_env, env.clone(), runs_root(&self.core.data_dir()), name.into(), own_folder).with_home(dirs::home_dir()));
                 Ok(Toolchain { backend, env, instance_id: id.into(), instance_name: name.into(), driver, login })
             }
-            Driver::Gemini => Err(ToolchainError::Unusable { reason: Reason::CantRun(driver), name: name.into() }),
+            Driver::Gemini => Ok(Toolchain { backend: Arc::new(super::gemini::GeminiBackend::new(binary)), env, instance_id: id.into(), instance_name: name.into(), driver, login }),
         }
     }
 }

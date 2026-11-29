@@ -1,6 +1,6 @@
 import type { ConnectionInfo, ModelChoice, ModelDefaults, Run } from "../types";
 import type { Driver } from "../lib/models";
-import { providerKinds } from "../lib/providerKinds";
+import { providerKind, providerKinds } from "../lib/providerKinds";
 import { stepKey } from "./peekLogic";
 import { DEFAULT_INSTANCE, instanceOf } from "./providerLogic";
 import { agoText } from "./watchLogic";
@@ -73,9 +73,9 @@ export const showsCode = (connections: readonly Pick<ConnectionInfo, "kind" | "e
 /** The one placeholder row standing in for a providers list that could not be read: a provider with no driver and a problem in `error`. */
 export const isUnreadableProviders = (c: Pick<ConnectionInfo, "kind"> & Partial<Pick<ConnectionInfo, "driver" | "error">>) => c.kind === "provider" && !c.driver && !!c.error;
 
-/** Only a row backed by an instance in config.json can be turned off; the others carry their connection id as `instanceId`. A provider is its own instance, except the unreadable-providers row. */
+/** Only a row backed by an instance in config.json can be turned off; the others carry their connection id as `instanceId`. A provider is its own instance, except the unreadable-providers row and one whose driver the provider table doesn't have, which stays off. */
 export const canSwitch = (c: Pick<ConnectionInfo, "id" | "instanceId" | "kind"> & Partial<Pick<ConnectionInfo, "driver" | "error">>) =>
-  (c.kind === "provider" && !isUnreadableProviders(c)) || (c.kind !== "mock" && c.kind !== "provider" && c.instanceId !== c.id);
+  (c.kind === "provider" && !isUnreadableProviders(c) && !!providerKind(c.driver)) || (c.kind !== "mock" && c.kind !== "provider" && c.instanceId !== c.id);
 
 /** The one line a connection's row in the list shows. */
 export function statusLine(c: Pick<ConnectionInfo, "kind" | "account" | "status" | "enabled"> & Partial<Pick<ConnectionInfo, "driver" | "error">>, checking: boolean): { text: string; tone: LineTone } {

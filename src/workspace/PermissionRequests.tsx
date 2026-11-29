@@ -7,6 +7,8 @@ import type { PermissionRequest, Run } from "../types";
 import { CodeBox } from "./AgentSheet";
 import { PERMISSIONS_WARNING, answeringKey, canAllow, denyOnlyWhy, openPermissions, permissionWants, requestOrdinal, runAnswerPending } from "./permissionLogic";
 import { RequestInput } from "./RequestInput";
+import { providerKind } from "../lib/providerKinds";
+import { useRunInstance } from "./runInstance";
 import { useRuns, type PermissionHover } from "./runsStore";
 
 type Size = "sm" | "md";
@@ -23,6 +25,7 @@ function useAgentName(run: Run, label?: string) {
  */
 export function PermissionItem({ run, request, label, size, where, index = 0 }: { run: Run; request: PermissionRequest; label?: string; size?: Size; where?: PermissionHover["where"]; index?: number }) {
   const name = useAgentName(run, label);
+  const instance = useRunInstance(run);
   const key = answeringKey(run.id, request.id);
   const answering = useRuns((s) => s.permissionAnswering.get(key));
   const answered = useRuns((s) => s.permissionAnswered.has(key));
@@ -58,7 +61,7 @@ export function PermissionItem({ run, request, label, size, where, index = 0 }: 
   };
   return (
     <div ref={root} onPointerEnter={note} onPointerDown={note} onPointerLeave={leave}>
-      <PermissionItemView name={name} ordinal={requestOrdinal(run, request.id)} request={request} answering={answering ?? null} held={held} unread={!seen} tall={tall} bands={bands} refused={refused} hint={hint} size={size} onAnswer={onAnswer} onMissed={(byKey) => setHint(byKey ? AIM_BY_KEY : AIM_BY_POINTER)} onTakeOver={run.harnessSession ? () => void useRuns.getState().takeOver(run.id) : undefined} />
+      <PermissionItemView name={name} ordinal={requestOrdinal(run, request.id)} request={request} answering={answering ?? null} held={held} unread={!seen} tall={tall} bands={bands} refused={refused} hint={hint} size={size} denyEndsTurn={providerKind(instance.driver)?.denyEndsTurn ?? false} onAnswer={onAnswer} onMissed={(byKey) => setHint(byKey ? AIM_BY_KEY : AIM_BY_POINTER)} onTakeOver={run.harnessSession ? () => void useRuns.getState().takeOver(run.id) : undefined} />
     </div>
   );
 }
@@ -308,11 +311,12 @@ const UNREAD = "Scroll through the whole request to allow it.";
 /** How long after a click a second one at the same spot, on what moved under it, is ignored. */
 export const REPEAT_MS = 1000;
 
-export function PermissionItemView({ name, ordinal = null, request, answering, held = null, unread = false, tall = false, bands = { area: 0, step: 0 }, refused = null, hint = null, size = "md", onAnswer, onMissed, onTakeOver }: { name: string; ordinal?: string | null; request: PermissionRequest; answering: "allow" | "deny" | null; held?: string | null; unread?: boolean; tall?: boolean; bands?: Bands; refused?: string | null; hint?: string | null; size?: Size; onAnswer(decision: "allow" | "deny", from: HTMLElement, byKey: boolean): void; onMissed?(byKey: boolean): void; onTakeOver?(): void }) {
+export function PermissionItemView({ name, ordinal = null, request, answering, held = null, unread = false, tall = false, bands = { area: 0, step: 0 }, refused = null, hint = null, size = "md", denyEndsTurn = false, onAnswer, onMissed, onTakeOver }: { name: string; ordinal?: string | null; request: PermissionRequest; answering: "allow" | "deny" | null; held?: string | null; unread?: boolean; tall?: boolean; bands?: Bands; refused?: string | null; hint?: string | null; size?: Size; /** The agent's provider ends its turn on a deny (Gemini), so Deny says so. */ denyEndsTurn?: boolean; onAnswer(decision: "allow" | "deny", from: HTMLElement, byKey: boolean): void; onMissed?(byKey: boolean): void; onTakeOver?(): void }) {
   const why = denyOnlyWhy(request);
   const off = !!answering || !!held;
   const title = held ?? undefined;
   const count = bands.step ? Math.max(1, Math.ceil(bands.area / bands.step)) : 1;
+  const deny = denyEndsTurn ? "Deny ends this turn" : "Deny";
   return (
     <div data-permission-request={request.id} className="grid gap-2">
       <p data-permission-heading tabIndex={-1} className="m-0 font-semibold text-ws-ink outline-none focus-visible:outline-2 focus-visible:outline-ws-pip">
@@ -328,7 +332,7 @@ export function PermissionItemView({ name, ordinal = null, request, answering, h
             {canAllow(request) ? "This request is taller than your screen. Scroll through it to allow it: Allow is at its end." : "This request is taller than your screen. It can only be denied, here or at its end."}
           </p>
           <AnswerButton size={size} off={off} title={title} onAnswer={(el, byKey) => onAnswer("deny", el, byKey)}>
-            Deny
+            {deny}
           </AnswerButton>
         </div>
       )}
@@ -358,7 +362,7 @@ export function PermissionItemView({ name, ordinal = null, request, answering, h
             </AnswerButton>
           )}
           <AnswerButton size={size} off={off} title={title} onAnswer={(el, byKey) => onAnswer("deny", el, byKey)}>
-            {answering === "deny" ? "Denying…" : "Deny"}
+            {answering === "deny" ? "Denying…" : deny}
           </AnswerButton>
           {/* The way out the reason names: the agent's own Claude in Terminal shows the request whole. */}
           {why && onTakeOver && (

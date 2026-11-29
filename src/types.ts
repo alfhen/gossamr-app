@@ -936,6 +936,10 @@ export interface ProviderKind {
   binary: string;
   beta: boolean;
   runsPip: boolean;
+  /** A deny ends the agent's turn, so Deny says so. */
+  denyEndsTurn: boolean;
+  /** Its CLI can resume a session in Terminal, so a run on it can be handed over. */
+  resumesInTerminal: boolean;
   signIn: string;
   signOut: string | null;
   installUrl: string;

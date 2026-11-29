@@ -1,4 +1,5 @@
 import { denyOnlyWhy } from "../workspace/permissionLogic";
+import { providerKind } from "../lib/providerKinds";
 import { AGENT_STOPPING, HANDED_OVER_ASK, HANDED_OVER_CLEANUP, NOT_HANDED_OVER, RESUMED_HERE, type AgentSettings, type PermissionRequest, type WorkFolderGit, type ChangedFile, type WorkDoc, type CleanupResult, type ContainerRef, type CodeChange, type ItemRef, Run, RunEvent, RunFailure, RunQuery, RunOutcome, RunSpec, RunsChanged, RunState, RunText } from "../types";
 import type { ClearFilter, ClearPreview, DeleteResult, ModelChoice, WorktreeInfo } from "../types";
 import { isArchivable, runsWithPendingDrafts, selectClearable } from "../lib/archiveRuns";
@@ -542,6 +543,16 @@ const CODEX_SEEDS: Seed[] = [
   { key: "WEB-101", name: "web-101-lazy-swatches-4c5d", state: "failed", minutesAgo: 9, over: { ...onCodex, error: "This Codex version is not supported: it has no turn/start (Gossamr last saw Codex 0.180.0 installed). Take over in Terminal to go on with it there.", failure: { type: "versionNotSupported", version: "0.180.0" } } },
 ];
 
+/** What a run reads after a deny ended its turn, as `STOPPED_AFTER_DENY` in src-tauri/src/runs/consumer.rs. */
+export const STOPPED_AFTER_DENY = "Stopped after a deny";
+
+/** Runs on Gemini through the harness: a command it asks to run, whose Deny ends its turn, and a run agy found signed out. */
+const onGemini = { runsOn: { instanceId: "gemini", model: "default" } };
+const GEMINI_SEEDS: Seed[] = [
+  { key: "CA-407", name: "ca-407-send-time-7d8f", state: "needsPermission", minutesAgo: 3, over: { ...onGemini, ...asking(41, [ask("perm-41", "command", "execute", "git push -u origin ca-407-send-time-7d8f", { command: "git push -u origin ca-407-send-time-7d8f" })]) } },
+  { key: "WEB-100", name: "web-100-page-speed-2a3b", state: "failed", minutesAgo: 6, over: { ...onGemini, ...harnessOf(42), error: "Gemini isn't signed in: Authentication required", failure: { type: "notSignedIn" } } },
+];
+
 /** Two failed launches that come from Gossamr's work folder: a run set up in the person's own clone, and a folder in the way of Gossamr's. */
 const CLONE_SEEDS: Seed[] = [
   { key: "CA-417", name: "ca-417-tax-table-4d5e", state: "failed", minutesAgo: 96, over: { error: FAILED_TEXT.outsideWorkFolder, failure: { type: "outsideWorkFolder", path: LEGACY_CLONE }, spec: legacySpec("CA-417", "ca-417-tax-table-4d5e") } },
@@ -550,7 +561,7 @@ const CLONE_SEEDS: Seed[] = [
 
 export interface MockRunsOptions {
   /** `busy` is the eight scripted runs and `kinds` adds one of each other role; `many` is twenty-four; `failures` is one failed launch of each kind; `stuck` adds two stopped runs that may have carried on elsewhere; `harness` adds runs on the harness in each state the page shows for them. */
-  seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex";
+  seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex" | "gemini";
   /** The moment the scripted ages count back from. Fixed by default so tests stay deterministic. */
   epoch?: number;
   /** How many runs may be live at once; another waits for a slot. */
@@ -693,7 +704,7 @@ export class MockRuns {
     this.trustRefused = !!o.trustRefused;
     this.gitRules = !!o.gitRules;
     this.prSurfaceMs = o.prSurfaceMs === undefined ? PR_SURFACE_MS : o.prSurfaceMs;
-    const seeds = o.seed === "empty" ? [] : o.seed === "many" ? manySeeds() : o.seed === "failures" ? FAILURE_SEEDS : o.seed === "stuck" ? [...SEEDS, ...STUCK_SEEDS] : o.seed === "kinds" ? [...SEEDS, ...KIND_SEEDS] : o.seed === "reports" ? [...SEEDS, ...REPORT_SEEDS] : o.seed === "clones" ? [...SEEDS, ...CLONE_SEEDS] : o.seed === "harness" ? [...SEEDS, ...HARNESS_SEEDS] : o.seed === "permissions" ? [...SEEDS, ...PERMISSION_SEEDS] : o.seed === "codex" ? [...SEEDS, ...CODEX_SEEDS] : SEEDS;
+    const seeds = o.seed === "empty" ? [] : o.seed === "many" ? manySeeds() : o.seed === "failures" ? FAILURE_SEEDS : o.seed === "stuck" ? [...SEEDS, ...STUCK_SEEDS] : o.seed === "kinds" ? [...SEEDS, ...KIND_SEEDS] : o.seed === "reports" ? [...SEEDS, ...REPORT_SEEDS] : o.seed === "clones" ? [...SEEDS, ...CLONE_SEEDS] : o.seed === "harness" ? [...SEEDS, ...HARNESS_SEEDS] : o.seed === "permissions" ? [...SEEDS, ...PERMISSION_SEEDS] : o.seed === "codex" ? [...SEEDS, ...CODEX_SEEDS] : o.seed === "gemini" ? [...SEEDS, ...GEMINI_SEEDS] : SEEDS;
     this.runs = seeds.map((s, i) => seeded(i, s, this.epoch));
     seeds.forEach((seed, i) => seed.report && this.reports.set(this.runs[i].id, seed.report));
     seeds.forEach((seed, i) => seed.unpushed && this.unpushed.add(this.runs[i].id));
@@ -934,6 +945,12 @@ export class MockRuns {
     const onlyDeny = denyOnlyWhy(asked);
     if (decision === "allow" && onlyDeny) throw new Error(onlyDeny);
     this.permissionAnswers.push({ run: id, request, decision });
+    // A provider whose deny ends the turn (agy) stops, as the consumer's `STOPPED_AFTER_DENY` says.
+    if (decision === "deny" && providerKind(this.providers.driverOf(run.runsOn?.instanceId ?? "claude"))?.denyEndsTurn) {
+      const next = this.update(id, { state: "stopped", needs: null, permissions: undefined, lastDetail: STOPPED_AFTER_DENY, endedAt: this.now(), lastProgressAt: this.now() });
+      this.changed();
+      return next;
+    }
     return this.closePermission(run, request, `${decision === "allow" ? "Allowed" : "Denied"} ${asked.tool}`);
   }
 
@@ -1336,6 +1353,8 @@ export class MockRuns {
 
   /** As `hand_over_on_harness`: a session at rest, or one waiting on a permission you take over, is closed as handed over and opened in Terminal. */
   private handOver(run: Run, takeOver: boolean) {
+    const driver = this.providers.driverOf(run.runsOn?.instanceId ?? "claude") ?? "claude";
+    if (!providerKind(driver)?.resumesInTerminal) throw new Error(`${providerKind(driver)?.binary ?? driver} has no command to resume a session in Terminal, so this run stays in Gossamr.`);
     const unsupported = run.failure?.type === "versionNotSupported";
     if (takeOver && !unsupported && !run.permissions?.some((request) => request.denyOnly)) throw new Error("Take over is for a request Gossamr can only deny. Answer this one here.");
     if (!run.handedOver) {

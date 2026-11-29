@@ -28,7 +28,7 @@ export interface MockOptions {
   jira?: 2;
   /** How the harness stands from the start: another build of the same protocol, one that can't start, one the backend can't ask, or one whose every action fails (`?mockHarness=older`, `failed`, `unreachable` or `refuses`). */
   harness?: "older" | "failed" | "unreachable" | "refuses";
-  runs?: { seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex"; epoch?: number; cap?: number; planDescription?: boolean; untrusted?: boolean; trustRefused?: boolean; gitRules?: boolean; prSurfaceMs?: number | null };
+  runs?: { seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex" | "gemini"; epoch?: number; cap?: number; planDescription?: boolean; untrusted?: boolean; trustRefused?: boolean; gitRules?: boolean; prSurfaceMs?: number | null };
 }
 
 interface Stored {
@@ -349,7 +349,7 @@ export function mockOptionsFromUrl(): MockOptions {
   options.runs = {
     // The scripted ages count back from now, so the runs look recent whenever the page is opened.
     epoch: Date.now(),
-    seed: seed === "empty" || seed === "many" || seed === "failures" || seed === "busy" || seed === "stuck" || seed === "reports" || seed === "clones" || seed === "harness" || seed === "permissions" || seed === "codex" ? seed : "kinds",
+    seed: seed === "empty" || seed === "many" || seed === "failures" || seed === "busy" || seed === "stuck" || seed === "reports" || seed === "clones" || seed === "harness" || seed === "permissions" || seed === "codex" || seed === "gemini" ? seed : "kinds",
     cap: count("runsCap"),
     planDescription: true,
     untrusted: params.get("runsUntrusted") === "1",

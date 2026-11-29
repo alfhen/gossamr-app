@@ -27,6 +27,10 @@ pub struct ProviderKind {
     pub binary: &'static str,
     pub beta: bool,
     pub runs_pip: bool,
+    /// A deny ends the agent's turn, so Needs you says so on Deny.
+    pub deny_ends_turn: bool,
+    /// Its CLI can resume a session in Terminal, so a run on it can be handed over.
+    pub resumes_in_terminal: bool,
     pub sign_in: &'static str,
     pub sign_out: Option<&'static str>,
     pub install_url: &'static str,
@@ -59,6 +63,8 @@ impl ProviderKind {
             binary: driver.binary(),
             beta: driver.beta(),
             runs_pip: driver.runs_pip(),
+            deny_ends_turn: driver.deny_ends_turn(),
+            resumes_in_terminal: driver.resume_in_terminal("").is_some(),
             sign_in: driver.sign_in(),
             sign_out: driver.sign_out(),
             install_url: install.url,

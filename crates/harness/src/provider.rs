@@ -132,6 +132,17 @@ impl Provider {
         }
     }
 
+    /// Whether the driver sets the agent's permission mode from the client's choice (`permissions` on `open`). Codex's
+    /// sandbox setting and agy's own settings decide for themselves.
+    pub fn takes_permissions(self) -> bool {
+        self == Self::Claude
+    }
+
+    /// Whether a deny ends the agent's turn, as its driver's capabilities say (agy's does, H0).
+    pub fn deny_ends_turn(self) -> bool {
+        self == Self::Gemini
+    }
+
     /// Whether its CLI can say if a login is signed in. agy has no such command, so a run is what finds it signed out.
     pub fn checks_sign_in(self) -> bool {
         self != Self::Gemini
