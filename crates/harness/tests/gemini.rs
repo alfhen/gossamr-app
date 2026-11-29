@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::*;
 use harness::driver::{Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, Secret};
 use harness::event::{Body, Decision, Event, FailKind, TurnEnd};
-use harness::gemini::driver::{GeminiDriver, Timing};
+use harness::gemini::driver::{GeminiDriver, STOP_TAKES_UP_TO, Timing};
 use harness::process::{self, Listing, Process};
 use harness::session::{Harness, Open};
 use harness::store::Store;
@@ -74,11 +74,7 @@ struct Rig {
     recs: tempfile::TempDir,
 }
 
-fn rig(fixture: &Path, pace: Option<&str>) -> Rig {
-    rig_with(fixture, pace, &[])
-}
-
-fn rig_with(fixture: &Path, pace: Option<&str>, extra: &[(&str, &str)]) -> Rig {
+fn rig_timed(fixture: &Path, pace: Option<&str>, extra: &[(&str, &str)], timing: Timing) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let (out, data, fifo) = (tmp.path().join("out"), tmp.path().join("data"), tmp.path().join("progress"));
     std::fs::create_dir_all(&out).unwrap();
@@ -104,15 +100,19 @@ fn rig_with(fixture: &Path, pace: Option<&str>, extra: &[(&str, &str)]) -> Rig {
         }
     });
     let seen = Arc::new(Mutex::new(vec![]));
-    let driver = Seeing { inner: GeminiDriver::new(REPLAY.into()).with_timing(timing()), seen: seen.clone() };
+    let driver = Seeing { inner: GeminiDriver::new(REPLAY.into()).with_timing(timing), seen: seen.clone() };
     let harness = harness_on(&data, Store::open(&data).unwrap(), driver, env);
     Rig { tmp, out, data, harness, written, seen, recs: tempfile::tempdir().unwrap() }
 }
 
 /// A rig whose `agy` plays a test's own recording.
 fn rig_of(rec: &Rec, pace: Option<&str>, extra: &[(&str, &str)]) -> Rig {
+    rig_of_timed(rec, pace, extra, timing())
+}
+
+fn rig_of_timed(rec: &Rec, pace: Option<&str>, extra: &[(&str, &str)], timing: Timing) -> Rig {
     let recs = tempfile::tempdir().unwrap();
-    let rig = rig_with(&rec.write(recs.path()), pace, extra);
+    let rig = rig_timed(&rec.write(recs.path()), pace, extra, timing);
     Rig { recs, ..rig }
 }
 
@@ -237,6 +237,24 @@ fn recorded_client(lines: &[Value]) -> (Vec<Act>, Vec<Decision>) {
     (acts, answers)
 }
 
+/// How many tool calls agy announced and reported finished from the first prompt up to the line `seq`: those the
+/// driver gives a result for. What a load replays before the first prompt is history, which the driver drops.
+fn results_by(lines: &[Value], seq: u64) -> usize {
+    let first = lines.iter().position(|line| line["dir"] == "to_agent" && line["data"]["method"] == "session/prompt").unwrap_or(lines.len());
+    let (mut announced, mut finished) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for line in lines[first..].iter().filter(|line| line["dir"] == "from_agent" && line["seq"].as_u64() <= Some(seq)) {
+        let update = &line["data"]["params"]["update"];
+        let Some(call) = update["toolCallId"].as_str() else { continue };
+        if update["sessionUpdate"] == "tool_call" {
+            announced.insert(call);
+        }
+        if matches!(update["status"].as_str(), Some("completed" | "failed")) && announced.contains(call) {
+            finished.insert(call);
+        }
+    }
+    finished.len()
+}
+
 /// Plays the recorded client through a session, loaded from a session of its own where the recording loads one, then
 /// closes it: every event up to `closed`.
 async fn play(fixture: &Path, pace: Option<&str>) -> (Rig, String, Vec<Event>) {
@@ -245,7 +263,9 @@ async fn play(fixture: &Path, pace: Option<&str>) -> (Rig, String, Vec<Event>) {
 
 /// As `play`, ending with a shutdown of the harness instead of a stop of the session, with `shut`.
 async fn play_to(fixture: &Path, pace: Option<&str>, shut: bool) -> (Rig, String, Vec<Event>) {
-    let rig = rig(fixture, pace);
+    // No recorded agy ignores SIGTERM, so it is gone well within agy's own stop window. The test's shorter one would
+    // only race a busy runner, where every recording plays at once: a stop that ends in a kill reads differently.
+    let rig = rig_timed(fixture, pace, &[], Timing { stop_takes_up_to: STOP_TAKES_UP_TO, ..timing() });
     let lines = lines_of(fixture);
     let loads = lines.iter().any(|line| line["dir"] == "to_agent" && line["data"]["method"] == "session/load");
     let (id, events) = match loads {
@@ -259,6 +279,14 @@ async fn play_to(fixture: &Path, pace: Option<&str>, shut: bool) -> (Rig, String
         match act {
             Act::Prompt(text, after) => {
                 rig.played(after).await;
+                // The session records a prompt as it takes it, so one the recording sends after a call's result waits
+                // until the driver has read that result, not only until the replay wrote it (`3-cancel`).
+                let results = results_by(&lines, after);
+                let given = tokio::time::Instant::now() + Duration::from_secs(10);
+                while client.count(|body| matches!(body, Body::ToolResult { .. })) < results {
+                    assert!(tokio::time::Instant::now() < given, "the driver gave {results} results by line {after} within 10 s: {:?}", types(&client.events()));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 rig.harness.send(&id, text).unwrap();
             }
             Act::Cancel(after) => {
@@ -303,9 +331,9 @@ fn fixtures() -> Vec<(PathBuf, Option<&'static str>)> {
 }
 
 /// The events as H2's converter writes them: a deny-ended turn ends `done` there, since the converter does not know
-/// the deny ends it, and the driver's usage and busy state are its own.
+/// the deny ends it, and the driver's usage, busy state and streamed pieces are its own.
 fn as_converted(events: Vec<Event>) -> Vec<Event> {
-    let events = events.into_iter().filter(|event| !matches!(event.body, Body::Usage { .. } | Body::Notice { .. } | Body::Background { .. }));
+    let events = events.into_iter().filter(|event| !matches!(event.body, Body::Usage { .. } | Body::Notice { .. } | Body::Background { .. } | Body::TextDelta { .. }));
     events.map(|mut event| {
         if event.body == (Body::TurnEnded { how: TurnEnd::Denied }) {
             event.body = Body::TurnEnded { how: TurnEnd::Done };
@@ -629,7 +657,11 @@ impl Rec {
 
 /// A session on a test's recording, with its client.
 async fn on(rec: &Rec, pace: Option<&str>) -> (Rig, String, Client) {
-    let rig = rig_of(rec, pace, &[]);
+    on_timed(rec, pace, timing()).await
+}
+
+async fn on_timed(rec: &Rec, pace: Option<&str>, timing: Timing) -> (Rig, String, Client) {
+    let rig = rig_of_timed(rec, pace, &[], timing);
     let (id, events) = rig.open().await;
     let client = Client::follow(&rig.harness, &id, events, vec![]);
     client.until("the session's start", |seen| seen.iter().any(|event| matches!(event.body, Body::Started { .. }))).await;
@@ -637,7 +669,7 @@ async fn on(rec: &Rec, pace: Option<&str>) -> (Rig, String, Client) {
 }
 
 fn projected(client: &Client) -> Vec<String> {
-    let seen: Vec<Event> = client.events().into_iter().filter(|event| !matches!(event.body, Body::Usage { .. })).collect();
+    let seen: Vec<Event> = client.events().into_iter().filter(|event| !matches!(event.body, Body::Usage { .. } | Body::TextDelta { .. })).collect();
     project(&seen)
 }
 
@@ -765,6 +797,85 @@ async fn gemini_r7_background_gives_its_unprompted_turn_one_start_and_one_end_an
     client.until("the prompt's turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 3).await;
     closed(&rig, &id, &client).await;
     assert_eq!(turns(&client), ["prompted 2", "turn_started", "turn_ended done", "turn_started", "text 9", "turn_ended done", "prompted 7", "turn_started", "text 2", "turn_ended done"]);
+}
+
+/// Each block's live pieces joined, in order, as a client saw them: the pieces since the last block or turn boundary,
+/// taken at the block's text. A piece is numbered 0.
+fn streamed(seen: &[Event]) -> Vec<String> {
+    let (mut blocks, mut pieces) = (vec![], String::new());
+    for event in seen {
+        match &event.body {
+            Body::TextDelta { text } => {
+                assert_eq!(event.seq, 0, "a piece is numbered 0");
+                pieces.push_str(text);
+            }
+            Body::Text { .. } => blocks.push(std::mem::take(&mut pieces)),
+            body if body.ends_turn() || *body == Body::TurnStarted => pieces.clear(),
+            _ => {}
+        }
+    }
+    blocks
+}
+
+fn stored_texts(rig: &Rig, id: &str) -> Vec<String> {
+    let stored = rig.harness.events(id, 0).unwrap();
+    assert!(stored.iter().all(|event| !matches!(event.body, Body::TextDelta { .. })), "a piece was stored");
+    stored.into_iter().filter_map(|event| match event.body {
+        Body::Text { text } => Some(text),
+        _ => None,
+    }).collect()
+}
+
+#[tokio::test]
+async fn gemini_the_pieces_of_a_recorded_turn_prompted_or_agys_own_joined_are_its_stored_block() {
+    let plays = [("1-edit-run.jsonl", None), ("r7-background.jsonl", Some("0.1"))].map(|(name, pace)| async move {
+        let (rig, id, seen) = play(&acp().join(name), pace).await;
+        (name, stored_texts(&rig, &id), streamed(&seen), seen)
+    });
+    for (name, stored, streamed, seen) in futures_util::future::join_all(plays).await {
+        assert!(!stored.is_empty(), "{name}: agy wrote text");
+        assert_eq!(streamed, stored, "{name}: each block's pieces joined are the block");
+        if name.starts_with("r7") {
+            let own = seen.iter().rposition(|event| event.body == Body::TurnStarted).unwrap();
+            assert!(seen[own..].iter().any(|event| matches!(event.body, Body::TextDelta { .. })), "agy's own turn streams too");
+        }
+    }
+}
+
+#[tokio::test]
+async fn gemini_a_secret_split_across_agys_chunks_shows_nothing_past_its_marker_live() {
+    let secret = (harness::redact::SHAPES.iter().find(|shape| shape.name == "GitHub token").unwrap().example)();
+    let mut rec = Rec::new();
+    rec.prompt(3, "go").chunk(0, &format!("Here: {}", &secret[..10])).chunk(0, &secret[10..24]).chunk(0, &format!("{} and on.", &secret[24..]));
+    rec.end_turn(0, 3).close();
+    let (rig, id, client) = on(&rec, None).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("the turn's end", |seen| seen.iter().any(|event| event.body.ends_turn())).await;
+    closed(&rig, &id, &client).await;
+    let live: String = client.events().iter().filter_map(|event| match &event.body {
+        Body::TextDelta { text } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    let past: Vec<char> = secret.chars().skip(4).collect();
+    let shown = past.windows(8).map(String::from_iter).find(|window| live.contains(window.as_str()));
+    assert_eq!(shown, None, "live text shows the secret past its marker: {live:?}");
+    assert_eq!(streamed(&client.events()), stored_texts(&rig, &id), "the pieces joined are the masked block");
+    assert!(live.starts_with("Here: ") && live.ends_with(" and on."), "the text around it streamed: {live:?}");
+}
+
+#[tokio::test]
+async fn gemini_a_block_of_white_space_alone_shows_nothing_live_and_the_next_blocks_pieces_are_that_block() {
+    let mut rec = Rec::new();
+    rec.prompt(3, "go").chunk(0, "\n").chunk(0, " ").call(0, "c1", "read_file", "read").done(0, "c1");
+    rec.chunk(0, "\n").chunk(0, "Done").chunk(0, "\n\n").chunk(0, "here.").end_turn(0, 3).close();
+    let (rig, id, client) = on(&rec, None).await;
+    rig.harness.send(&id, "go").unwrap();
+    client.until("the turn's end", |seen| seen.iter().any(|event| event.body.ends_turn())).await;
+    closed(&rig, &id, &client).await;
+    assert_eq!(stored_texts(&rig, &id), ["\nDone\n\nhere."], "the white space alone is no block");
+    assert_eq!(streamed(&client.events()), ["\nDone\n\nhere."], "and none of it went out live");
+    let call = client.events().iter().position(|event| matches!(event.body, Body::ToolCall { .. })).unwrap();
+    assert!(!client.events()[..call].iter().any(|event| matches!(event.body, Body::TextDelta { .. })), "nothing streamed before the call");
 }
 
 #[tokio::test]
@@ -926,11 +1037,13 @@ async fn gemini_agys_own_turn_does_not_end_while_a_permission_request_waits_for_
         rec.chunk(100, "next").call(150, "c2", "run_command", "execute").request(160, "p1", "run_command", "execute");
     });
     rec.answered("p1", "allow").done(0, "c2").chunk(0, "ran").close();
-    let (rig, id, client) = on(&rec, Some("1")).await;
+    // A quiet period no stall of a busy runner between the answer and agy's next line uses up.
+    let quiet = Duration::from_secs(2);
+    let (rig, id, client) = on_timed(&rec, Some("1"), Timing { quiet, ..timing() }).await;
     rig.harness.send(&id, "go").unwrap();
     client.until("the request", |seen| seen.iter().any(|event| matches!(event.body, Body::Permission { .. }))).await;
-    // The person takes over twice the quiet period to answer.
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    // The person takes longer than the quiet period to answer.
+    tokio::time::sleep(quiet + Duration::from_millis(500)).await;
     assert_eq!(client.count(Body::ends_turn), 1, "agy's own turn is still open: {:?}", types(&client.events()));
     rig.harness.answer(&id, &first_request(&client), Decision::Allow, None).expect("the answer is taken");
     client.until("agy's own turn's end", |seen| seen.iter().filter(|event| event.body.ends_turn()).count() == 2).await;
@@ -1193,19 +1306,19 @@ async fn gemini_a_command_call_agy_never_closes_does_not_make_a_later_helper_a_c
 #[tokio::test]
 async fn gemini_what_a_command_starts_after_it_left_agys_tree_keeps_the_session_busy_until_it_ends() {
     let mut rec = Rec::new();
-    rec.prompt(3, "run it").call(0, "c1", "run_command", "execute").grandchild(3_000).end_turn(0, 3);
-    rec.done(5_000, "c1").close();
+    rec.prompt(3, "run it").call(0, "c1", "run_command", "execute").grandchild(4_000).end_turn(0, 3);
+    rec.done(6_000, "c1").close();
     let (rig, id, client) = on(&rec, Some("1")).await;
     rig.harness.send(&id, "run it").unwrap();
     client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true })).await;
-    // The job that left exits a second after it starts the sleep; the sleep runs on.
+    // The job that left exits two seconds after it starts the sleep; the sleep runs on.
     let given = tokio::time::Instant::now() + Duration::from_secs(5);
     while !rig.out.join("child.pid").exists() {
         assert!(tokio::time::Instant::now() < given, "the job started its sleep");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let sleep = rig.child();
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert!(process::alive(&sleep), "the sleep runs");
     assert_eq!(client.count(|body| *body == Body::Background { running: false }), 0, "still busy while it runs");
     client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false })).await;
