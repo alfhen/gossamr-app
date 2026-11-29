@@ -349,6 +349,8 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         Body::Withheld { .. } => {}
         // Streamed text is the page's alone (`link`), and never moves a run.
         Body::TextDelta { .. } => {}
+        // Only the Gemini driver sends it, and Gemini runs reach the app with H13.
+        Body::Background { .. } => {}
     }
     waits(run, follow);
     if let Some(text) = announce_permissions(run) {
