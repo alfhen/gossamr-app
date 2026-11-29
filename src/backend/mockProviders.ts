@@ -23,7 +23,15 @@ export interface MockProvider {
   checkedAt: string;
   /** Terminal was opened on its sign-in, so the next check finds the login. */
   signInOpened?: boolean;
+  /** The version its CLI says, when a check found one. */
+  version?: string;
 }
+
+/** What Settings says of a Codex the harness was not tested on, as `untested` in src-tauri/src/inbox/provider_probes.rs. */
+export const UNTESTED_CODEX = (version: string) => `Codex ${version} has not been tested with Gossamr. Agents still run on it while it passes the harness's protocol check.`;
+
+/** The Codex versions the harness's driver was tested on, as `TESTED` in crates/harness/src/codex/driver.rs. */
+const TESTED_CODEX = ["0.171.0"];
 
 /** `~` and `~/…` start at the home folder; `.` and `..` are folded away. */
 function normalize(typed: string): string | null {
@@ -64,8 +72,10 @@ function snapshot(p: MockProvider) {
     return state === "notSignedIn" ? { ...own(kept), fix: signInCommand("claude", p.configDir) } : own(kept);
   }
   switch (state) {
-    case "ready":
-      return own({ ...found, account: null, message: "Authenticated · ChatGPT" });
+    case "ready": {
+      const untested = p.version && !TESTED_CODEX.includes(p.version) ? { warning: UNTESTED_CODEX(p.version) } : {};
+      return own({ ...found, account: null, message: "Authenticated · ChatGPT", ...(p.version ? { version: p.version } : {}), ...untested });
+    }
     case "notSignedIn":
       return own({ ...found, message: "Not signed in to Codex.", fix: signInCommand("codex", p.configDir) });
     case "notFound":

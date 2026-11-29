@@ -11,7 +11,7 @@ export const installUrl = (instance: Pick<RunInstance, "driver"> | null) => (ins
 export type FailureAct = "terminal" | "install" | "trust" | "pip" | "cleanup";
 
 export interface FailureHelp {
-  kind: "untrustedFolder" | "notSignedIn" | "modeRefused" | "claudeMissing" | "noClone" | "outsideWorkFolder" | "cloneOccupied" | "capReached" | "signingNeedsYou" | "interrupted";
+  kind: "untrustedFolder" | "notSignedIn" | "modeRefused" | "claudeMissing" | "noClone" | "outsideWorkFolder" | "cloneOccupied" | "capReached" | "signingNeedsYou" | "interrupted" | "versionNotSupported";
   /** One line for a card or row. */
   summary: string;
   /** The sheet's explanation. */
@@ -101,6 +101,18 @@ function endedHelp(run: Run): FailureHelp | null {
         detail: "Git signs each commit with your key, and your signing app said no or didn't answer. Unlock it or check its settings, then ask Pip to start the agent again. The worktree keeps what it did so far.",
         primary: START_AGAIN,
       };
+    case "versionNotSupported": {
+      const installed = run.failure.version ? `Codex ${run.failure.version}` : "This Codex version";
+      // A run whose session started goes on in its own worktree; one that never started opens Codex in the clone.
+      const where = run.harnessSession ? "resumes the agent's session in its worktree" : "opens Codex in the run's clone, for you to give it the brief";
+      return {
+        ...ended,
+        kind: "versionNotSupported",
+        summary: `${installed} isn't supported, so the agent stopped.`,
+        detail: `Gossamr's harness can't drive ${installed}: it failed the harness's protocol check. Take over in Terminal ${where}, and go on with it there. Updating or downgrading Codex to a tested version lets Pip start agents on it again.`,
+        primary: { label: "Take over in Terminal", act: "terminal" },
+      };
+    }
     case "interrupted":
       return run.worktreeRemovedAt
         ? { ...ended, kind: "interrupted", summary: "Gossamr stopped this agent when it updated how agents run.", detail: "Its worktree was removed. Ask Pip to start it again if the work still needs doing.", primary: START_AGAIN }

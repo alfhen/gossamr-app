@@ -245,7 +245,10 @@ impl Link {
     /// A change after the first says so on the run's timeline (`consumer::announce_permissions`): an answer, a take
     /// back or a change of Settings can move a run's agent to another mode.
     async fn note_permissions(&self, session: &str, permissions: AgentPermissions) {
-        let noted = self.inner.core.apply_session(session, move |run, _| {
+        let noted = self.inner.core.apply_session(session, move |run, follow| {
+            if follow.own_sandbox {
+                return Vec::new();
+            }
             run.agent_permissions = Some(permissions);
             let said = consumer::announce_permissions(run);
             said.map(|text| crate::domain::RunEvent { run_id: run.id.clone(), seq: 0, at: Utc::now(), kind: "update".into(), text: text.into(), detail: None }).into_iter().collect()
@@ -267,13 +270,24 @@ impl Link {
     /// before any of its events is applied, and the app listens for its tool calls before it is sent a prompt.
     /// Its error is in the app's words, for the run to show.
     pub async fn open(&self, run_id: &str, op: Op) -> Result<String, String> {
+        // Codex's own sandbox setting decides what it may do; the choice in Settings is Claude's alone.
+        let own_sandbox = matches!(&op, Op::Open { provider, .. } if provider == "codex");
         let asked = match &op {
-            Op::Open { permissions, .. } => Some(*permissions),
+            Op::Open { permissions, .. } if !own_sandbox => Some(*permissions),
             _ => None,
         };
         let opened = self.call(op).await.map_err(|e| format!("it didn't open a session: {e}"))?;
         let session = opened["session"].as_str().ok_or("it answered an open with no session")?.to_owned();
-        let bound = self.inner.core.bind_run_session(run_id, &session).await.map_err(|e| {
+        let bound = self.inner.core.bind_run_session(run_id, &session).await;
+        // Before the session is followed, so no event of its start finds the mark missing.
+        let bound = match bound {
+            Ok(()) if own_sandbox => self.inner.core.apply_session(&session, |_, follow| {
+                follow.own_sandbox = true;
+                Vec::new()
+            }).await.map(|_| ()),
+            other => other,
+        };
+        let bound = bound.map_err(|e| {
             eprintln!("couldn't bind session {session} to run {run_id}: {e}");
             "it opened a session but Gossamr couldn't keep it with its run".to_owned()
         });
@@ -874,7 +888,14 @@ impl Inner {
             .apply_session_reporting(session, |run, follow| {
                 fresh = event.seq == 0 || event.seq > follow.seq;
                 let report = fresh.then(|| consumer::report_of(&event.body)).flatten();
-                (consumer::fold(run, follow, &event, now), report)
+                let rows = consumer::fold(run, follow, &event, now);
+                // The version is the app's to know, from the instance's last probe: the harness's check can't read it.
+                if let (Some(crate::domain::RunFailure::VersionNotSupported { version: None }), Body::Failed { reason, .. }) = (&run.failure, &event.body) {
+                    let version = self.core.provider_version(run.instance_id());
+                    run.error = Some(super::redact::redact(&super::failure::not_supported(version.as_deref(), reason)));
+                    run.failure = Some(crate::domain::RunFailure::VersionNotSupported { version });
+                }
+                (rows, report)
             })
             .await;
         let applied = match applied {

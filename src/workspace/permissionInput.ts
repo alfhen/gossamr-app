@@ -4,8 +4,11 @@ import type { PermissionKind } from "../types";
 /** `lossy`: the placeholder stands for more than it shows, as a count of combining marks does for which marks they are. */
 export type Seg = { text: string } | { hidden: string; label: string; lossy?: true };
 
-/** A field of a request's input, by its own name: plain text as lines, or a change as the lines it removes and adds. */
-export type InputField = { name: Seg[]; type: "text"; lines: Seg[][]; valueType?: string } | { name: Seg[]; type: "change"; removed: Seg[][]; added: Seg[][]; valueType?: string };
+/** A field of a request's input, by its own name: plain text as lines, a change as the lines it removes and adds, or a diff as its lines in order, each marked by what its first character says. */
+export type InputField =
+  | { name: Seg[]; type: "text"; lines: Seg[][]; valueType?: string }
+  | { name: Seg[]; type: "change"; removed: Seg[][]; added: Seg[][]; valueType?: string }
+  | { name: Seg[]; type: "diff"; lines: { mark: "−" | "+" | null; segs: Seg[] }[] };
 
 const NAMES: Record<number, string> = { 0x00: "NUL", 0x07: "BEL", 0x08: "BS", 0x0b: "VT", 0x0c: "FF", 0x0d: "CR", 0x1b: "ESC", 0x7f: "DEL" };
 
@@ -112,6 +115,34 @@ function editFields(prefix: string, edit: Record<string, unknown>): InputField[]
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
+/** A unified diff's lines in order; a line's own first character stays in its text, and only marks it. */
+const diff = (name: string, value: string): InputField => ({
+  name: segments(name),
+  type: "diff",
+  lines: lines(value).map((segs) => {
+    const first = segs[0] && "text" in segs[0] ? segs[0].text : "";
+    const mark = first.startsWith("+") && !first.startsWith("+++") ? "+" : first.startsWith("-") && !first.startsWith("---") ? "−" : null;
+    return { mark, segs };
+  }),
+});
+
+/**
+ * One of a Codex file change's `changes`: its path first, then what it does, then its diff, and anything else it carries by
+ * name. Codex gives a file it adds or deletes as the file's text, and one it updates as a unified diff.
+ */
+function codexChangeFields(prefix: string, item: Record<string, unknown>): InputField[] {
+  const out: InputField[] = [];
+  const done = new Set<string>();
+  if ("path" in item) out.push(text(`${prefix}path`, item.path)), done.add("path");
+  if ("kind" in item) out.push(text(`${prefix}kind`, isRecord(item.kind) && Object.keys(item.kind).length === 1 && typeof item.kind.type === "string" ? item.kind.type : item.kind)), done.add("kind");
+  const how = isRecord(item.kind) ? item.kind.type : null;
+  if (typeof item.diff === "string") {
+    out.push(how === "add" ? change(`${prefix}diff`, null, item.diff) : how === "delete" ? change(`${prefix}diff`, item.diff, null) : diff(`${prefix}diff`, item.diff));
+    done.add("diff");
+  }
+  return [...out, ...Object.entries(item).filter(([key]) => !done.has(key)).map(([key, v]) => text(`${prefix}${key}`, v))];
+}
+
 /**
  * Every field of a request's input, so a person sees all an allow passes the agent: the command or path first, a file's
  * content or an edit's old and new text as a change, then every other field by its name. Nothing is cut or dropped; a
@@ -144,6 +175,11 @@ export function inputFields(kind: PermissionKind, input: unknown): InputField[] 
     if (Array.isArray(edits) && edits.length > 0 && edits.every(isRecord)) {
       edits.forEach((edit, i) => out.push(...editFields(`edits[${i}].`, edit)));
       done.add("edits");
+    }
+    const changes = value.changes;
+    if (Array.isArray(changes) && changes.length > 0 && changes.every(isRecord)) {
+      changes.forEach((item, i) => out.push(...codexChangeFields(`changes[${i}].`, item)));
+      done.add("changes");
     }
   }
   return [...out, ...Object.entries(value).filter(([key]) => !done.has(key)).map(([key, v]) => text(key, v))];

@@ -360,7 +360,7 @@ impl RunBackend for ClaudeBackend {
 
     fn terminal_words(&self, purpose: Purpose) -> Option<Vec<String>> {
         let words: &[&str] = match purpose {
-            Purpose::Trust | Purpose::SignIn => &[],
+            Purpose::Trust | Purpose::SignIn | Purpose::TakeOver => &[],
             Purpose::Mode(RefusedMode::Auto) => &["--permission-mode", "auto"],
             Purpose::Mode(RefusedMode::Bypass) => &["--dangerously-skip-permissions"],
         };

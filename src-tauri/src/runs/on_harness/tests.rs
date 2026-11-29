@@ -30,6 +30,11 @@ async fn on_harness_with(served: &Served, provider: &str, cap: usize, catch_up: 
 
 /// `on_harness_with`, where a take back waits `grace` after the app opened Terminal on the run.
 async fn on_harness_graced(served: &Served, provider: &str, cap: usize, catch_up: std::time::Duration, grace: std::time::Duration) -> Rig {
+    on_harness_tuned(served, provider, cap, catch_up, grace, |svc| svc).await
+}
+
+/// `on_harness_graced`, with the service tuned by `tune` once it is on the harness.
+async fn on_harness_tuned(served: &Served, provider: &str, cap: usize, catch_up: std::time::Duration, grace: std::time::Duration, tune: impl FnOnce(RunService) -> RunService) -> Rig {
     let fx = fixture_watching(&["acme/webshop"]).await;
     let direct = Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() });
     let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
@@ -38,7 +43,7 @@ async fn on_harness_graced(served: &Served, provider: &str, cap: usize, catch_up
     let notices = Arc::new(Notices::default());
     let link = Arc::new(Link::start(fx.core.clone(), direct, reads, notices.clone(), changed));
     let told = notices.clone();
-    let mut rig = ready_on(fx, |svc| svc.with_harness(OnHarness { link, provider: provider.into() }).with_cap(cap).with_notifier(told).with_catch_up(catch_up).with_terminal_grace(grace)).await;
+    let mut rig = ready_on(fx, |svc| tune(svc.with_harness(OnHarness { link, provider: provider.into() }).with_cap(cap).with_notifier(told).with_catch_up(catch_up).with_terminal_grace(grace))).await;
     rig.notices = notices;
     rig
 }
@@ -618,7 +623,7 @@ async fn the_move_to_the_harness_stops_each_agent_the_old_path_has_going_once_an
     assert_eq!((stopped.state, stopped.failure.clone(), stopped.error.as_deref()), (RunState::Failed, Some(crate::domain::RunFailure::Interrupted), Some(INTERRUPTED)));
     assert_eq!(rig.get(&finished).await.state, RunState::Done);
     assert_eq!(rig.get(&on_harness).await.state, RunState::Working);
-    assert!(rig.fx.core.harness_moved().await.unwrap());
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
     rig.set(&going, |r| r.state = RunState::Working).await;
     rig.svc.move_to_harness().await;
     assert_eq!(rig.cli.0.lock().unwrap().stops.len(), 1, "once");
@@ -736,7 +741,7 @@ async fn the_move_is_safe_to_run_again_after_a_crash_between_the_stop_and_its_ma
     rig.svc.move_to_harness().await;
     let after = rig.get(&going).await;
     assert_eq!((after.state, after.failure), (RunState::Failed, Some(crate::domain::RunFailure::Interrupted)));
-    assert!(rig.fx.core.harness_moved().await.unwrap(), "done the second time");
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap(), "done the second time");
     assert_eq!(rig.cli.0.lock().unwrap().stops.len(), 2, "a second stop of a stopped agent harms nothing");
 }
 
@@ -1170,7 +1175,7 @@ async fn a_run_that_ends_while_the_move_waits_for_a_launch_is_left_as_it_ended()
     drop(held);
     moving.await.unwrap();
     assert_eq!((rig.get(&going).await.state, rig.cli.0.lock().unwrap().stops.len()), (RunState::Done, 0), "not stopped, not marked interrupted");
-    assert!(rig.fx.core.harness_moved().await.unwrap());
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
 }
 
 #[tokio::test]
@@ -1181,11 +1186,11 @@ async fn the_move_is_done_only_once_every_agent_is_stopped_and_a_job_claude_no_l
     rig.cli.with(|s| s.stop_fails = true);
     rig.svc.move_to_harness().await;
     assert_eq!(rig.get(&going).await.state, RunState::Working, "a stop that failed leaves the run");
-    assert!(!rig.fx.core.harness_moved().await.unwrap(), "and the move for the next start");
+    assert!(!rig.fx.core.harness_moved("claude").await.unwrap(), "and the move for the next start");
     rig.cli.with(|s| s.stop_says = Some("No job matching 00000001".into()));
     rig.svc.move_to_harness().await;
     assert_eq!(rig.get(&going).await.failure, Some(crate::domain::RunFailure::Interrupted), "its job is gone: stopped");
-    assert!(rig.fx.core.harness_moved().await.unwrap());
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
 }
 
 #[tokio::test]
@@ -1195,7 +1200,7 @@ async fn a_launch_with_no_session_yet_keeps_the_move_for_the_next_start() {
     let run = rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap();
     rig.set(&run, |r| r.state = RunState::Launching).await;
     rig.svc.move_to_harness().await;
-    assert!(!rig.fx.core.harness_moved().await.unwrap(), "passed over, so not done");
+    assert!(!rig.fx.core.harness_moved("claude").await.unwrap(), "passed over, so not done");
 }
 
 #[tokio::test]
@@ -1337,7 +1342,7 @@ async fn the_move_marks_a_run_whose_login_cannot_be_read_interrupted_without_a_s
     let after = rig.get(&going).await;
     assert_eq!((after.state, after.failure), (RunState::Failed, Some(crate::domain::RunFailure::Interrupted)));
     assert!(rig.cli.0.lock().unwrap().stops.is_empty(), "nothing could stop it");
-    assert!(rig.fx.core.harness_moved().await.unwrap(), "and the move is done");
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap(), "and the move is done");
 }
 
 #[tokio::test]
@@ -2132,7 +2137,8 @@ fn no_pip_or_agent_tool_reaches_a_permission_answer() {
         for entry in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap()) {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() {
+            // A test module's folder holds tests only, whatever its files are called.
+            if path.is_dir() && name != "tests" {
                 walk(&path, root, found);
             } else if name.ends_with(".rs") && !name.contains("test") {
                 let text = std::fs::read_to_string(&path).unwrap();
@@ -2743,7 +2749,7 @@ async fn hand_over_a_second_open_in_terminal_waits_while_the_first_terminal_stil
     .await
     .unwrap();
     let refused = rig.svc.attach(&run.id).await.unwrap_err().to_string();
-    assert_eq!(refused, format!("Claude already runs it in Terminal (pid {pid}). Use that window, or quit it there first."));
+    assert_eq!(refused, format!("Its agent already runs in Terminal (pid {pid}). Use that window, or quit it there first."));
     assert_eq!(rig.opened.0.lock().unwrap().len(), 1, "no second Terminal");
     first.kill().await.unwrap();
     first.wait().await.unwrap();
@@ -2844,7 +2850,7 @@ async fn hand_over_a_second_open_in_terminal_retires_the_first_so_its_late_scrip
     let pid = claiming.id().unwrap();
     std::fs::rename(&second_marker, format!("{}.claimed.{pid}", second_marker.display())).unwrap();
     let refused = rig.svc.attach(&run.id).await.unwrap_err().to_string();
-    assert_eq!(refused, format!("Claude already runs it in Terminal (pid {pid}). Use that window, or quit it there first."));
+    assert_eq!(refused, format!("Its agent already runs in Terminal (pid {pid}). Use that window, or quit it there first."));
     claiming.kill().await.unwrap();
 }
 
@@ -2961,3 +2967,5 @@ async fn hand_over_resume_here_after_a_take_back_the_app_missed_follows_the_sess
     assert_eq!(rig.svc.cleanup(&run.id).await.unwrap(), crate::runs::cleanup::Cleanup::Removed);
     assert!(!sessions(&served).await.iter().any(|row| row["id"] == session.as_str() && row["running"] == true), "its agent stopped");
 }
+
+mod codex;

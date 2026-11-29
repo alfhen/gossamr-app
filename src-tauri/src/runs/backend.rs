@@ -24,6 +24,9 @@ pub enum Purpose {
     SignIn,
     /// Opens Claude where it asks for the one-time opt-in the person's permission mode needs for `--bg`.
     Mode(RefusedMode),
+    /// Opens the provider in the clone for a run whose session the harness could not open, as its version failed the
+    /// protocol check: the person runs the brief there themself.
+    TakeOver,
 }
 
 impl Purpose {
@@ -33,6 +36,7 @@ impl Purpose {
             Purpose::SignIn => "signin",
             Purpose::Mode(RefusedMode::Auto) => "auto",
             Purpose::Mode(RefusedMode::Bypass) => "bypass",
+            Purpose::TakeOver => "takeover",
         }
     }
 }

@@ -526,3 +526,13 @@ Not run yet. Use a scratch `CODEX_HOME`, a throwaway repo and a small model. Rec
 - [ ] Stop a run with SIGINT and check no child process is left.
 - [ ] Clean up the run. The worktree, branch, run folder and thread (`codex delete --force <uuid>`) are gone.
 - [ ] Check the ChatGPT.app copy and, if installed, an npm copy: does SIGINT to the pid end the real process?
+
+## Codex runs on the harness (H12, codex-cli 0.171.0, 29 Nov 2026)
+
+From `cargo test -p gossamr -- --ignored codex_on_harness_real`, on the owner's own `~/.codex` login with its own settings, in a scratch clone whose remote is a local bare repository. The run went `launching -> working -> needsPermission -> working -> needsAnswer -> working -> needsPermission -> working -> needsPermission -> working -> done`.
+
+- Under this login's settings every write outside a plain read came to Needs you: `git fetch origin main` and `git add NOTES.md && git commit -m ...` each as an `item/commandExecution/requestApproval`, and the edit of NOTES.md through `apply_patch` as an `item/fileChange/requestApproval`. A command comes as `/bin/zsh -lc '<line>'`, with `commandActions` holding the line alone.
+- A command's request lists `availableDecisions`: `accept`, `acceptWithExecpolicyAmendment` (with the amendment Codex proposes, which would allow the same command from then on) and `cancel`. Gossamr answers only `accept` or `decline`.
+- The worktree edit's request had `grantRoot: null` and its item's `changes` (path, `kind` and a unified `diff`), so it could be allowed. No request in this run asked for a root, so what `accept` does with a `grantRoot` is still not shown, and such a request stays deny-only.
+- Asked to edit with "your patch tool (apply_patch), not a shell command", Codex did. Without that it wrote the file with `printf ... > NOTES.md` under an escalation, which a reader cannot check as an edit of one file.
+- `~/.codex` held the same files before and after, apart from Codex's own run records (its `logs_`, `state_` and `thread_history_` databases, `models_cache.json`, `shell_snapshots/`, `thread-writer-locks/` and their write-ahead files). No `config.toml` was written.

@@ -437,7 +437,7 @@ const harnessOf = (i: number) => ({ harnessSession: `hs-0000-4000-8000-000000000
 /** A long command, so the page is seen to show it whole. */
 export const LONG_COMMAND = "pnpm vitest run src/campaigns/sendTime.test.ts src/campaigns/schedule.test.ts --reporter=verbose && git add src/campaigns/sendTime.ts src/campaigns/sendTime.test.ts && git commit -m \"Pick each campaign's send time from the last 30 days of opens\"";
 
-const ask = (id: string, kind: PermissionRequest["kind"], tool: string, subject: string, input: unknown, flags: { denyOnly?: true; masked?: true } = {}): PermissionRequest => ({ id, kind, tool, subject, input, ...flags });
+const ask = (id: string, kind: PermissionRequest["kind"], tool: string, subject: string, input: unknown, flags: { denyOnly?: true; masked?: true; why?: string } = {}): PermissionRequest => ({ id, kind, tool, subject, input, ...flags });
 const asking = (i: number, permissions: PermissionRequest[]): Partial<Run> => ({ ...harnessOf(i), permissions, lastDetail: "Waiting for permission" });
 
 /** A command of a few thousand lines, so the page is seen to put Allow after all of it. */
@@ -512,6 +512,33 @@ const HARNESS_SEEDS: Seed[] = [
   { key: "CA-406", name: "ca-406-translate-footer-4e5f", state: "failed", minutesAgo: 12, over: { error: "The harness couldn't start the agent: the session limit is reached", failure: { type: "other" } } },
 ];
 
+/** A Codex file change's diff, as `changes[].diff` holds it for a file it updates. */
+export const CODEX_DIFF = "@@ -1,3 +1,3 @@\n import { total } from \"./cart\";\n-export const SHIPPING = 495;\n+export const SHIPPING = 0;\n";
+
+/** The harness's reason for a Codex file change that asks for a folder, as `Body::deny_only_reason` words it. */
+export const GRANT_ROOT_WHY = "asks to write under /Users/you/Gossamr/agents/acme/webshop for the rest of the session. Codex offers no narrower Allow, and does not say whether its Allow grants that folder, so it can only be denied";
+
+/**
+ * Runs on Codex through the harness: a file change with its paths and diff, one that asks for a folder, one whose changes
+ * the harness never saw, a request for more permissions for this turn, and a run whose Codex failed the protocol check,
+ * once in the middle of its work and once before its session opened.
+ */
+const onCodex = { runsOn: { instanceId: "codex", model: "default" } };
+const CODEX_SEEDS: Seed[] = [
+  {
+    key: "CA-407",
+    name: "ca-407-send-time-7d8f",
+    state: "needsPermission",
+    minutesAgo: 4,
+    over: { ...onCodex, ...asking(21, [ask("perm-31", "file_change", "file_change", '{"changes":[…]}', { changes: [{ path: "src/cart/shipping.ts", kind: { type: "update", move_path: null }, diff: CODEX_DIFF }, { path: "src/cart/free.ts", kind: { type: "add" }, diff: "export const FREE = true;\n" }], grantRoot: null, reason: null })]) },
+  },
+  { key: "WEB-100", name: "web-100-page-speed-2a3b", state: "needsPermission", minutesAgo: 5, over: { ...onCodex, ...asking(22, [ask("perm-32", "file_change", "file_change", '{"changes":[…]}', { changes: [{ path: "src/a.ts", kind: { type: "add" }, diff: "a\n" }], grantRoot: "/Users/you/Gossamr/agents/acme/webshop", reason: "Write the cart fix" }, { denyOnly: true, why: GRANT_ROOT_WHY })]) } },
+  { key: "SUP-13", name: "sup-13-delivery-address-5c6e", state: "needsPermission", minutesAgo: 6, over: { ...onCodex, ...asking(23, [ask("perm-33", "file_change", "file_change", '{"grantRoot":null}', { grantRoot: null, reason: null }, { denyOnly: true, why: "names changes the agent never showed, so not all it asks is shown: it can only be denied" })]) } },
+  { key: "DEVOPS-472", name: "devops-472-dead-letter-8a9b", state: "needsPermission", minutesAgo: 7, over: { ...onCodex, ...asking(24, [ask("perm-34", "permissions", "permissions", '{"network":{"enabled":true}}', { permissions: { network: { enabled: true } }, reason: "Fetch the dead-letter queue" })]) } },
+  { key: "DEVOPS-473", name: "devops-473-duplicate-events-0c1d", state: "failed", minutesAgo: 8, over: { ...onCodex, ...harnessOf(25), error: "This Codex version is not supported: its initialize answer names no version (Codex 0.180.0 is installed). Take over in Terminal to go on with it there.", failure: { type: "versionNotSupported", version: "0.180.0" } } },
+  { key: "WEB-101", name: "web-101-lazy-swatches-4c5d", state: "failed", minutesAgo: 9, over: { ...onCodex, error: "This Codex version is not supported: it has no turn/start (Codex 0.180.0 is installed). Take over in Terminal to go on with it there.", failure: { type: "versionNotSupported", version: "0.180.0" } } },
+];
+
 /** Two failed launches that come from Gossamr's work folder: a run set up in the person's own clone, and a folder in the way of Gossamr's. */
 const CLONE_SEEDS: Seed[] = [
   { key: "CA-417", name: "ca-417-tax-table-4d5e", state: "failed", minutesAgo: 96, over: { error: FAILED_TEXT.outsideWorkFolder, failure: { type: "outsideWorkFolder", path: LEGACY_CLONE }, spec: legacySpec("CA-417", "ca-417-tax-table-4d5e") } },
@@ -520,7 +547,7 @@ const CLONE_SEEDS: Seed[] = [
 
 export interface MockRunsOptions {
   /** `busy` is the eight scripted runs and `kinds` adds one of each other role; `many` is twenty-four; `failures` is one failed launch of each kind; `stuck` adds two stopped runs that may have carried on elsewhere; `harness` adds runs on the harness in each state the page shows for them. */
-  seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions";
+  seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex";
   /** The moment the scripted ages count back from. Fixed by default so tests stay deterministic. */
   epoch?: number;
   /** How many runs may be live at once; another waits for a slot. */
@@ -663,7 +690,7 @@ export class MockRuns {
     this.trustRefused = !!o.trustRefused;
     this.gitRules = !!o.gitRules;
     this.prSurfaceMs = o.prSurfaceMs === undefined ? PR_SURFACE_MS : o.prSurfaceMs;
-    const seeds = o.seed === "empty" ? [] : o.seed === "many" ? manySeeds() : o.seed === "failures" ? FAILURE_SEEDS : o.seed === "stuck" ? [...SEEDS, ...STUCK_SEEDS] : o.seed === "kinds" ? [...SEEDS, ...KIND_SEEDS] : o.seed === "reports" ? [...SEEDS, ...REPORT_SEEDS] : o.seed === "clones" ? [...SEEDS, ...CLONE_SEEDS] : o.seed === "harness" ? [...SEEDS, ...HARNESS_SEEDS] : o.seed === "permissions" ? [...SEEDS, ...PERMISSION_SEEDS] : SEEDS;
+    const seeds = o.seed === "empty" ? [] : o.seed === "many" ? manySeeds() : o.seed === "failures" ? FAILURE_SEEDS : o.seed === "stuck" ? [...SEEDS, ...STUCK_SEEDS] : o.seed === "kinds" ? [...SEEDS, ...KIND_SEEDS] : o.seed === "reports" ? [...SEEDS, ...REPORT_SEEDS] : o.seed === "clones" ? [...SEEDS, ...CLONE_SEEDS] : o.seed === "harness" ? [...SEEDS, ...HARNESS_SEEDS] : o.seed === "permissions" ? [...SEEDS, ...PERMISSION_SEEDS] : o.seed === "codex" ? [...SEEDS, ...CODEX_SEEDS] : SEEDS;
     this.runs = seeds.map((s, i) => seeded(i, s, this.epoch));
     seeds.forEach((seed, i) => seed.report && this.reports.set(this.runs[i].id, seed.report));
     seeds.forEach((seed, i) => seed.unpushed && this.unpushed.add(this.runs[i].id));
@@ -1289,6 +1316,8 @@ export class MockRuns {
   attach(id: string, takeOver = false) {
     const run = this.get(id);
     if (run?.harnessSession) return this.handOver(run, takeOver);
+    // A Codex the harness couldn't drive, before its session opened: Codex opens in the clone.
+    if (takeOver && run?.state === "failed" && run.failure?.type === "versionNotSupported") return void this.attachCommands.push("codex");
     if (takeOver) throw new Error("Only a run on the harness can be taken over in Terminal.");
     if (!run?.shortId) throw new Error("that run has no session to attach to yet");
     if (run.runsOn && !this.providers.has(run.runsOn.instanceId)) throw new Error("That Claude was removed. Pick another.");
@@ -1304,13 +1333,14 @@ export class MockRuns {
 
   /** As `hand_over_on_harness`: a session at rest, or one waiting on a permission you take over, is closed as handed over and opened in Terminal. */
   private handOver(run: Run, takeOver: boolean) {
-    if (takeOver && !run.permissions?.some((request) => request.denyOnly)) throw new Error("Take over is for a request Gossamr can only deny. Answer this one here.");
+    const unsupported = run.failure?.type === "versionNotSupported";
+    if (takeOver && !unsupported && !run.permissions?.some((request) => request.denyOnly)) throw new Error("Take over is for a request Gossamr can only deny. Answer this one here.");
     if (!run.handedOver) {
       if (run.state === "working" || run.state === "launching") throw new Error("Its agent is in the middle of a turn, and opening it in Terminal would cut that turn short. Wait for the turn to end, or stop it first.");
       if (run.state === "needsAnswer" || (run.state === "needsPermission" && !takeOver)) throw new Error("It is waiting on you; answer or stop it first.");
     }
     this.attached.push(run.id);
-    this.attachCommands.push("claude --resume");
+    this.attachCommands.push(unsupported ? "codex resume" : "claude --resume");
     if (run.handedOver) return;
     const cut = run.state === "needsPermission";
     // As the harness's agent takes a moment to go, so the box says "Stopping its agent…" first.
@@ -1327,7 +1357,9 @@ export class MockRuns {
     const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
     // The provider's own session id, as the harness's follow holds it, never the harness's.
     const provider = run.harnessSession.replace(/^hs-/, "1b2c3d4e-");
-    return `cd ${quote(run.expectedWorktree)} && ${quote("/usr/local/bin/claude")} ${quote("--resume")} ${quote(provider)}`;
+    // Each provider's own resume: Codex resumes a thread by `resume <id>`.
+    const codex = this.providers.driverOf(run.runsOn?.instanceId ?? "claude") === "codex";
+    return `cd ${quote(run.expectedWorktree)} && ${quote(codex ? "/opt/homebrew/bin/codex" : "/usr/local/bin/claude")} ${quote(codex ? "resume" : "--resume")} ${quote(provider)}`;
   }
 
   /** Resume here: the session is taken back and started again, so it takes messages again. */

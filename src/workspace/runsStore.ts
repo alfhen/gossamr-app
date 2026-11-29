@@ -543,7 +543,8 @@ export const useRuns = create<RunsState>((set, get) => ({
       const run = get().runs.find((r) => r.id === id);
       const failure = run?.failure;
       const instanceId = run?.runsOn?.instanceId ?? DEFAULT_INSTANCE;
-      if (failure?.type === "modeRefused") await backend.runsAcceptMode(id, failure.mode);
+      if (failure?.type === "versionNotSupported") await backend.runsTakeOver(id);
+      else if (failure?.type === "modeRefused") await backend.runsAcceptMode(id, failure.mode);
       else if (failure?.type === "notSignedIn")
         await (instanceOf(useWorkspace.getState().connections, instanceId)?.driver === "codex" ? backend.connectionOpenTerminal(instanceId) : backend.runsSignIn(id));
       else await backend.runsTrustFolder(id);

@@ -231,8 +231,8 @@ impl RunBackend for CodexBackend {
         session.session_id.iter().flat_map(|thread| ["resume".to_owned(), thread.clone()]).collect()
     }
 
-    fn terminal_words(&self, _purpose: Purpose) -> Option<Vec<String>> {
-        None
+    fn terminal_words(&self, purpose: Purpose) -> Option<Vec<String>> {
+        (purpose == Purpose::TakeOver).then(Vec::new)
     }
 
     fn scratch_dir(&self, session: &Session, _dirs: &Folders) -> BackendResult<PathBuf> {

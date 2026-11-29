@@ -425,6 +425,9 @@ pub enum RunFailure {
     SigningNeedsYou,
     /// An agent an earlier release started, stopped when its runs moved to the harness. Its worktree stays.
     Interrupted,
+    /// The installed Codex failed the harness's protocol check, at the start or later. `version` is what `codex
+    /// --version` said last, when Gossamr knows it.
+    VersionNotSupported { version: Option<String> },
     Other,
 }
 
@@ -650,6 +653,10 @@ pub struct PermissionRequest {
     /// has it whole, or it holds an integer the page can't hold exactly (`consumer::shows_exactly`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deny_only: bool,
+    /// Why the harness takes only a deny of it, in its words after "It ": a Codex file change that asks for a folder
+    /// for the rest of the session, or names changes it never showed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl Run {
@@ -838,6 +845,10 @@ pub struct SessionFollow {
     /// next start.
     #[serde(default)]
     pub calls: Vec<(String, String, serde_json::Value)>,
+    /// The agent's own sandbox setting decides what it may do, as Codex's does: Gossamr's choice of permissions is not
+    /// sent to it, so the run shows none.
+    #[serde(default)]
+    pub own_sandbox: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

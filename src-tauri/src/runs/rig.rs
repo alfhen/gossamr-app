@@ -257,6 +257,34 @@ pub fn on_channel(channel: Arc<super::agent_config::AgentChannel>) -> impl FnOnc
     }
 }
 
+/// A service whose toolchains say their instance is on `driver`, so runs take that driver's path.
+pub fn driven(driver: crate::connections::Driver) -> impl FnOnce(RunService) -> RunService {
+    move |mut svc| {
+        svc.tools = Arc::new(Driven { inner: svc.tools.clone(), driver });
+        svc
+    }
+}
+
+struct Driven {
+    inner: Arc<dyn ToolchainSource>,
+    driver: crate::connections::Driver,
+}
+
+#[async_trait::async_trait]
+impl ToolchainSource for Driven {
+    async fn get(&self) -> Result<Toolchain, ToolchainError> {
+        self.inner.get().await.map(|tc| Toolchain { driver: self.driver, ..tc })
+    }
+
+    async fn for_instance(&self, id: &str) -> Result<Toolchain, ToolchainError> {
+        self.inner.for_instance(id).await.map(|tc| Toolchain { driver: self.driver, ..tc })
+    }
+
+    async fn observe_instance(&self, id: &str) -> Result<Toolchain, ToolchainError> {
+        self.inner.observe_instance(id).await.map(|tc| Toolchain { driver: self.driver, ..tc })
+    }
+}
+
 /// A service whose toolchains run on `backend`.
 pub fn backed_by(backend: Arc<dyn RunBackend>) -> impl FnOnce(RunService) -> RunService {
     move |mut svc| {

@@ -539,6 +539,8 @@ export interface PermissionRequest {
   masked?: boolean;
   /** It can only be denied: the harness cut it, it is masked, its kind is one Gossamr can't read, Gossamr no longer has it whole, or it holds an integer JavaScript can't hold exactly (beyond ±(2^53 − 1)). */
   denyOnly?: boolean;
+  /** Why the harness takes only a deny of it, in its words after "It ": a Codex file change that asks for a folder for the rest of the session, or names changes it never showed. */
+  why?: string;
 }
 
 export type RunState = "queued" | "launching" | "working" | "needsAnswer" | "needsPermission" | "systemBlocked" | "done" | "failed" | "stopped" | "unknown";
@@ -558,6 +560,7 @@ export type RunFailure =
   | { type: "cloneOccupied"; path: string }
   | { type: "capReached" }
   | { type: "signingNeedsYou" }
+  | { type: "versionNotSupported"; version: string | null }
   | { type: "interrupted" }
   | { type: "other" };
 
@@ -1002,6 +1005,8 @@ export interface ProbeSnapshot {
   fix: string | null;
   /** Login variables the shell sets that this provider's own folder overrides. Names only. */
   ignored?: string[];
+  /** A word of warning beside the state, as for a Codex version Gossamr was not tested on. */
+  warning?: string;
   checkedAt: string;
 }
 

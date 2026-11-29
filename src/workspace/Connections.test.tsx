@@ -223,6 +223,13 @@ describe("a provider in the list", () => {
     expect(view({ connections: [jira, gh, claude], selectedId: jira.id })).toContain("Sync now");
   });
 
+  it("warns beside a Codex's state when its version was not tested with Gossamr, and says nothing otherwise", () => {
+    const warning = "Codex 0.180.0 has not been tested with Gossamr. Agents still run on it while it passes the harness's protocol check.";
+    const codex = { ...claude, id: "codex", instanceId: "codex", displayName: "Codex", driver: "codex" as const, status: { ...claudeSnapshot("ready", CHECKED), version: "0.180.0", warning } };
+    expect(view({ connections: [jira, gh, codex], selectedId: "codex" })).toContain("has not been tested with Gossamr. Agents still run on it while it passes the harness&#x27;s protocol check.");
+    expect(view({ connections: [jira, gh, { ...codex, status: { ...codex.status, warning: undefined } }], selectedId: "codex" })).not.toContain("has not been tested");
+  });
+
   it("shows the sign-in command with Copy, Open Terminal and a check that says the command was run", () => {
     const out = view({ connections: [jira, gh, { ...claude, status: { ...claudeSnapshot("notSignedIn", CHECKED), fix: "claude auth login" } }], selectedId: "claude" });
     expect(out).toContain("claude auth login");

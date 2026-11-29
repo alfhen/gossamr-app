@@ -100,7 +100,7 @@ pub struct RunService {
     pub focus: tokio::sync::Notify,
     /// When this service was made, so recovery can tell a slot wait from before a restart from one of this session's.
     pub(super) started_at: DateTime<Utc>,
-    /// Set once the app has a harness: Claude runs open sessions there from then on.
+    /// Set once the app has a harness: Claude and Codex runs open sessions there from then on.
     pub(super) harness: Option<super::on_harness::OnHarness>,
     /// How long the carry on after a harness start waits for the app to catch up, once the harness answers.
     pub(super) catch_up: Duration,
@@ -338,7 +338,7 @@ impl RunService {
             Ok(_) => return Err(Failure::NoClone(format!("{} isn't a clone of {}: its origin is another repository", clone.display(), spec.repo))),
             Err(why) => return Err(Failure::NoClone(format!("Git couldn't read the origin of {} ({why})", clone.display()))),
         }
-        if self.harness.is_some() && tc.driver == crate::connections::Driver::Claude {
+        if self.harness.is_some() && super::on_harness::runs_on_harness(tc.driver) {
             return tc.backend.preflight_on_harness(clone).await;
         }
         tc.backend.preflight(clone).await
@@ -393,12 +393,12 @@ impl RunService {
         self.store(run).await?;
         self.remember(run);
 
-        if self.harness.is_some() && tc.driver == crate::connections::Driver::Claude {
+        if self.harness.is_some() && super::on_harness::runs_on_harness(tc.driver) {
             // The harness keeps its own limit, and a session past it waits there in order, so the run holds no slot here.
             if let Err(e) = self.index.mark_terminal(&run.id) {
                 eprintln!("couldn't update the run index: {e}");
             }
-            if let Err(why) = self.open_on_harness(run, model).await? {
+            if let Err(why) = self.open_on_harness(run, model, tc.driver).await? {
                 self.fail(run, &why).await?;
             }
             return Ok(true);

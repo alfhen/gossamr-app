@@ -464,7 +464,7 @@ fn permission_the_run_lists_each_open_request_whole_in_the_order_asked_and_drops
     p.seq += 1;
     let cut = Event { seq: p.seq, ms: 1_700_000_000_000, body: Body::Permission { id: "p4".into(), kind: PermissionKind::Command, tool: "Bash".into(), input: json!("echo aaa") }, cut: Some(9) };
     fold(&mut p.run, &mut p.follow, &cut, Utc::now());
-    let request = |id: &str, kind, tool: &str, subject: &str, input: &Value, deny_only| PermissionRequest { id: id.into(), kind, tool: tool.into(), subject: subject.into(), input: input.clone(), masked: false, deny_only };
+    let request = |id: &str, kind, tool: &str, subject: &str, input: &Value, deny_only| PermissionRequest { why: None, id: id.into(), kind, tool: tool.into(), subject: subject.into(), input: input.clone(), masked: false, deny_only };
     assert_eq!(p.run.permissions, [
         request("p1", PermissionKind::Command, "Bash", &long, &inputs[0], false),
         request("p2", PermissionKind::FileChange, "Edit", "src/cart.ts", &inputs[1], false),
@@ -661,7 +661,7 @@ fn permission_a_run_saved_before_it_kept_its_requests_gets_them_whole_from_the_h
     let asked = [Event { seq: 4, ms: 0, body: commit, cut: None }];
     recover_permissions(&mut p.run, &p.follow, &asked);
     assert_eq!(p.run.permissions[0], whole[0], "read again whole");
-    assert_eq!(p.run.permissions[1], PermissionRequest { id: "p2".into(), kind: PermissionKind::Other, tool: String::new(), subject: "Wants to use Edit: src/cart.ts".into(), input: Value::Null, masked: false, deny_only: true });
+    assert_eq!(p.run.permissions[1], PermissionRequest { why: None, id: "p2".into(), kind: PermissionKind::Other, tool: String::new(), subject: "Wants to use Edit: src/cart.ts".into(), input: Value::Null, masked: false, deny_only: true });
     let rebuilt = p.run.permissions.clone();
     recover_permissions(&mut p.run, &p.follow, &[]);
     assert_eq!(p.run.permissions, rebuilt, "what the run has is kept, in the follow's order");

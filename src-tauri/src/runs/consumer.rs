@@ -144,7 +144,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         }
         Body::Permission { id, kind, tool, input } => {
             let harness_cut = event.cut.is_some();
-            let asked = request(id.clone(), kind, tool.clone(), input, harness_cut);
+            let asked = with_reason(request(id.clone(), kind, tool.clone(), input, harness_cut), &event.body);
             let what = summary(&tool, &asked.input, harness_cut);
             follow.permissions.push((id, asked.deny_only, cut(&redact(&format!("Wants to use {what}")), NEEDS_KEPT)));
             run.permissions.push(asked);
@@ -273,7 +273,11 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             drop_answer(run, follow);
             run.state = RunState::Failed;
             run.error = Some(cut(&redact(&reason), DETAIL_KEPT));
-            run.failure = Some(if kind == FailKind::SignedOut { RunFailure::NotSignedIn } else { RunFailure::Other });
+            run.failure = Some(match kind {
+                FailKind::SignedOut => RunFailure::NotSignedIn,
+                FailKind::VersionNotSupported => RunFailure::VersionNotSupported { version: None },
+                _ => RunFailure::Other,
+            });
             run.ended_at = Some(now);
             rows.add("error", &reason, None);
         }
@@ -396,18 +400,18 @@ pub fn recover_permissions(run: &mut Run, follow: &SessionFollow, asked: &[Event
             continue;
         }
         let read = asked.iter().find_map(|event| match readable(&event.body) {
-            Some(Body::Permission { id: got, kind, tool, input }) if got == *id => Some((kind, tool, input, event.cut.is_some())),
+            Some(Body::Permission { id: got, kind, tool, input }) if got == *id => Some((kind, tool, input, event.cut.is_some(), &event.body)),
             _ => None,
         });
         run.permissions.push(match read {
             // The follow's flag is an older build's, which knew fewer reasons: either one denies.
-            Some((kind, tool, input, cut)) => {
-                let read = request(id.clone(), kind, tool, input, cut);
+            Some((kind, tool, input, cut, body)) => {
+                let read = with_reason(request(id.clone(), kind, tool, input, cut), body);
                 PermissionRequest { deny_only: *deny_only || read.deny_only, ..read }
             }
             None => {
                 let masked = need.contains(harness::redact::MASK) || need.contains(super::redact::MASK);
-                PermissionRequest { id: id.clone(), kind: PermissionKind::Other, tool: String::new(), subject: need.clone(), input: Value::Null, masked, deny_only: true }
+                PermissionRequest { id: id.clone(), kind: PermissionKind::Other, tool: String::new(), subject: need.clone(), input: Value::Null, masked, deny_only: true, why: None }
             }
         });
     }
@@ -691,8 +695,16 @@ pub fn harness_copy(event: &Event) -> Option<PermissionRequest> {
         return None;
     }
     match readable(&event.body)? {
-        Body::Permission { id, kind, tool, input } => Some(build(id, kind, tool, input, event.cut.is_some(), false)),
+        Body::Permission { id, kind, tool, input } => Some(with_reason(build(id, kind, tool, input, event.cut.is_some(), false), &event.body)),
         _ => None,
+    }
+}
+
+/// `asked`, deny-only with the harness's reason where the harness takes only a deny of it (`Body::deny_only_reason`).
+fn with_reason(asked: PermissionRequest, body: &Body) -> PermissionRequest {
+    match body.deny_only_reason() {
+        Some(why) => PermissionRequest { deny_only: true, why: Some(why), ..asked },
+        None => asked,
     }
 }
 
@@ -703,7 +715,7 @@ fn build(id: String, kind: PermissionKind, tool: String, input: Value, cut: bool
     let (input, ours) = if ours { masked_copy(&input) } else { (input, false) };
     let masked = ours || holds_mask(&input);
     let deny_only = cut || masked || kind == PermissionKind::Other || !input.is_object() || !shows_exactly(&input) || stacks_marks(&input);
-    PermissionRequest { id, kind, tool, subject: subject(&input), input, masked, deny_only }
+    PermissionRequest { id, kind, tool, subject: subject(&input), input, masked, deny_only, why: None }
 }
 
 /// Whether the input holds a field beside the one `subject` shows.

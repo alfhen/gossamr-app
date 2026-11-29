@@ -227,6 +227,26 @@ async fn codex_a_resume_goes_by_thread_id_with_its_own_fresh_token() {
     assert!(!second.requests().iter().any(|request| request["method"] == "thread/start"), "resumed, not started again");
 }
 
+/// What AGENTS.md rule 4 says Gossamr adds to a Codex agent on the harness, and nothing else.
+#[tokio::test]
+async fn codex_a_thread_start_carries_exactly_its_folder_the_endpoint_the_guard_and_a_chosen_model() {
+    let run = Run::new();
+    one_turn(&run, run.launch(&[], None, Some("gpt-7"), None)).await;
+    let params = &run.request("thread/start")["params"];
+    let keys = |value: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(params), ["config", "cwd", "developerInstructions", "model"]);
+    assert_eq!(keys(&params["config"]), ["mcp_servers"]);
+    let servers = params["config"]["mcp_servers"].as_object().unwrap();
+    assert_eq!(servers.len(), 1, "the session's own endpoint alone");
+    let (_, server) = servers.iter().next().unwrap();
+    assert_eq!(keys(server), ["default_tools_approval_mode", "http_headers", "tool_timeout_sec", "url"]);
+    assert_eq!(keys(&server["http_headers"]), ["Authorization"]);
+}
+
 #[tokio::test]
 async fn codex_the_guard_goes_as_the_threads_developer_instructions() {
     let run = Run::new();

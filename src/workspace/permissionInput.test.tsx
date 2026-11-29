@@ -5,7 +5,8 @@ import { hides, inexactIn, inputFields, lines, placeholder, segments, type Input
 
 const flat = (segs: Seg[]) => segs.map((s) => ("text" in s ? s.text : s.hidden)).join("");
 const names = (fields: InputField[]) => fields.map((f) => flat(f.name));
-const textOf = (field: InputField) => (field.type === "text" ? field.lines.map(flat) : [...field.removed.map((l) => `-${flat(l)}`), ...field.added.map((l) => `+${flat(l)}`)]);
+const textOf = (field: InputField) =>
+  field.type === "text" ? field.lines.map(flat) : field.type === "diff" ? field.lines.map((l) => `${l.mark ?? " "}|${flat(l.segs)}`) : [...field.removed.map((l) => `-${flat(l)}`), ...field.added.map((l) => `+${flat(l)}`)];
 const ENTITIES: Record<string, string> = { "&quot;": '"', "&#x27;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" };
 /** The text on screen: markup gone, each entity decoded once. */
 const shown = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&quot;|&#x27;|&lt;|&gt;|&amp;/g, (e) => ENTITIES[e]);
@@ -22,6 +23,34 @@ describe("what a terminal would hide", () => {
 
   it("keeps line breaks as lines, and an empty line as one", () => {
     expect(lines("one\n\nthree").map(flat)).toEqual(["one", "", "three"]);
+  });
+});
+
+describe("a Codex file change", () => {
+  const input = {
+    changes: [
+      { path: "src/cart/shipping.ts", kind: { type: "update", move_path: null }, diff: "@@ -1,2 +1,2 @@\n keep\n-export const SHIPPING = 495;\n+export const SHIPPING = 0;" },
+      { path: "src/cart/free.ts", kind: { type: "add" }, diff: "export const FREE = true;" },
+    ],
+    grantRoot: null,
+    reason: null,
+  };
+
+  it("shows each change's path, what it does and its diff, in order, and every other field by its name", () => {
+    const fields = inputFields("file_change", input);
+    expect(names(fields)).toEqual(["changes[0].path", "changes[0].kind", "changes[0].diff", "changes[1].path", "changes[1].kind", "changes[1].diff", "grantRoot", "reason"]);
+    expect(textOf(fields[0])).toEqual(["src/cart/shipping.ts"]);
+    expect(textOf(fields[1])).toEqual(['{\n  "type": "update",\n  "move_path": null\n}'.split("\n")].flat());
+    expect(textOf(fields[2])).toEqual([" |@@ -1,2 +1,2 @@", " | keep", "−|-export const SHIPPING = 495;", "+|+export const SHIPPING = 0;"]);
+    expect(textOf(fields[4])).toEqual(["add"]);
+    expect(textOf(fields[5])).toEqual(["+export const FREE = true;"], );
+  });
+
+  it("marks each diff line for a screen reader by what it removes or adds", () => {
+    const html = renderToStaticMarkup(<RequestInput kind="file_change" input={input} />);
+    expect(shown(html)).toContain("Removed: -export const SHIPPING = 495;");
+    expect(shown(html)).toContain("Added: +export const SHIPPING = 0;");
+    expect(shown(html)).toContain("src/cart/shipping.ts");
   });
 });
 

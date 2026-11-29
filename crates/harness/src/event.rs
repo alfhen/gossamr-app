@@ -224,6 +224,18 @@ impl Body {
         matches!(self, Body::Permission { kind: PermissionKind::FileChange, tool, input, .. } if tool == CODEX_FILE_CHANGE && input.get("changes").is_none())
     }
 
+    /// Why only a deny may answer this request, worded to follow its name, as the session refuses an Allow of it and
+    /// a client shows it: it names changes it never showed, or asks for a lasting root.
+    pub fn deny_only_reason(&self) -> Option<String> {
+        if self.hides_its_changes() {
+            return Some("names changes the agent never showed, so not all it asks is shown: it can only be denied".into());
+        }
+        let root = self.lasting_root()?;
+        Some(format!(
+            "asks to write under {root} for the rest of the session. Codex offers no narrower Allow, and does not say whether its Allow grants that folder, so it can only be denied"
+        ))
+    }
+
     /// The event without its private fields.
     pub fn withheld(&self) -> Body {
         if let Body::Withheld { .. } = self {

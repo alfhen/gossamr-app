@@ -427,6 +427,8 @@ export class MockBackend implements Backend {
     );
     this.runs.workstreams = this.workstreams;
     this.runs.providers = this.providers;
+    // Codex runs need their instance: a ready Codex whose version the harness was not tested on.
+    if (options.runs?.seed === "codex") Object.assign(this.providers.add("codex", "Codex"), { probe: "ready", version: "0.180.0" });
     this.runs.choiceFor = (workstream) => (workstream ? this.workstreams.get(workstream)?.workstream.agentsModel : null) ?? this.models.get().agents;
     // A draft made, approved or skipped in a workstream goes in its audit, by whoever did it.
     this.proposals.hasConnection = (id) => this.connectorFor(id) !== undefined;
