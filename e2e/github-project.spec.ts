@@ -37,6 +37,25 @@ test("a GitHub Project added in Settings lists under Tickets with its columns, a
   await expect(peek.getByRole("group", { name: "On GitHub" })).toContainText("Size: Small");
 });
 
+test("a project item shows the end of its node id, and the card, the List row and the peek name the whole id on hover", async ({ page }) => {
+  // The mock's ids start the same, as GitHub's do within a project.
+  const id = "PVTI_lADOBx9kQs4AxYz7zgRm1Ok8";
+  await openApp(page, "runs=empty");
+  await addProject(page, "acme/7");
+  await rail(page).getByRole("button", { name: "Roadmap" }).click();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  const board = page.locator('section[aria-label="Roadmap board"]');
+  await expect(board.getByTitle(id, { exact: true })).toHaveText("…Rm1Ok8");
+
+  await board.getByText("Import fails on large files").click();
+  await expect(peekSheet(page).getByTitle(`${id}. j and k browse, esc closes`, { exact: true })).toHaveText("…Rm1Ok8");
+  await page.keyboard.press("Escape");
+  await expect(peekSheet(page)).toHaveCount(0);
+
+  await page.getByRole("button", { name: "List", exact: true }).click();
+  await expect(page.getByTitle(id, { exact: true })).toHaveText("…Rm1Ok8");
+});
+
 test("the same project twice is refused in the form, and Columns saves the field you pick", async ({ page }) => {
   await openApp(page, "runs=empty");
   await addProject(page, "acme/7");
