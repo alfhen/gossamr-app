@@ -160,11 +160,11 @@ export function ListRow(p: RowProps) {
       <span className="flex min-w-0 items-center gap-1.5">
         <AttentionDot needsMe={p.needsMe} unread={p.unread} />
         <span title={item.project ? item.item.key : undefined} className="truncate font-mono text-sm font-semibold text-ws-ink2">{shownKey(item)}</span>
-        <ProjectTag project={item.project} />
       </span>
       <span ref={cell} className="flex min-w-0 items-center gap-2">
         {/* The title gives way first, down to a few letters; past that the badges turn into icons, each named and with a
             tooltip, so a narrow row loses none of them. The title's tooltip names them all too. */}
+        <ProjectTag project={item.project} className="shrink" />
         <span data-row-title title={[item.title, ...badgeWords(p, item.status.name)].join(" · ")} className="min-w-[6ch] shrink-[100] truncate">
           {item.title}
         </span>

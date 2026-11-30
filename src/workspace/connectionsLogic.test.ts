@@ -192,7 +192,7 @@ describe("a GitHub Project's address", () => {
   });
 
   it("refuses anything else", () => {
-    for (const bad of ["", "acme", "acme/0", "acme/x", "-acme/7", "https://example.com/orgs/acme/projects/7", "acme/shop#12"]) expect(parseProject(bad)).toBeNull();
+    for (const bad of ["", "acme", "acme/0", "acme/x", "-acme/7", "https://example.com/orgs/acme/projects/7", "acme/shop#12", "acme/9007199254740993"]) expect(parseProject(bad)).toBeNull();
   });
 
   it("is shown from the connection's id", () => {

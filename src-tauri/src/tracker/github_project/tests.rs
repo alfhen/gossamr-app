@@ -464,6 +464,33 @@ async fn a_field_an_error_left_out_fails_the_read_instead_of_moving_every_item_t
 }
 
 #[tokio::test]
+async fn a_field_an_error_left_out_that_isnt_the_column_field_doesnt_stop_the_read() {
+    let error = json!({ "type": "FORBIDDEN", "message": "Field not accessible", "path": ["repositoryOwner", "projectV2", "fields", "nodes", 2] });
+    let body = with_errors(page_with(vec![status_field(), Value::Null], vec![issue("PVTI_b", 12, todo())], None, 4000), json!([error]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let db = Db::in_memory().unwrap();
+    sync_into(&db, &tracker).await;
+    assert_eq!(cached(&db)[0].status.name, "Todo");
+}
+
+#[tokio::test]
+async fn an_item_github_keeps_refusing_doesnt_age_out() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    let pulled = sync::pull(&tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &WatchSet::default()).await.unwrap();
+    db.upsert_items(&pulled.tracked, "2026-01-01T00:00:00Z").unwrap();
+
+    let mut sso = issue("PVTI_b", 12, todo());
+    sso["content"] = Value::Null;
+    let body = with_errors(page(vec![draft("PVTI_a", "Sketch", todo()), sso], None), json!([error_at(1, "content")]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(pulled.complete && !pulled.cut_short, "a whole read, which may age items out");
+    assert_eq!(cached(&db).iter().map(|i| i.item.key.as_str()).collect::<Vec<_>>(), ["PVTI_a", "PVTI_b"], "months old, but GitHub still lists it");
+}
+
+#[tokio::test]
 async fn a_redacted_node_is_stored_as_redacted_even_when_an_error_points_at_it() {
     let db = Db::in_memory().unwrap();
     let whole = page(vec![issue("PVTI_b", 12, todo())], None);

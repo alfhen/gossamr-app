@@ -73,3 +73,17 @@ test("the same project twice is refused in the form, and Columns saves the field
   await detail.getByRole("button", { name: "Save" }).click();
   await expect(detail).toContainText("From Priority, plus No Status");
 });
+
+test("a List row's owner/repo#n gives way inside the title column on a narrow window and names itself on hover", async ({ page }) => {
+  await openApp(page, "runs=empty");
+  await addProject(page, "acme/7");
+  await rail(page).getByRole("button", { name: "Roadmap" }).click();
+  await page.getByRole("button", { name: "List", exact: true }).click();
+  await page.setViewportSize({ width: 560, height: 700 });
+  const row = page.getByRole("option").filter({ hasText: "Import fails on large files" });
+  const key = row.getByTitle("PVTI_lADOBx9kQs4AxYz7zgRm1Ok8", { exact: true });
+  expect(await key.evaluate((e) => e.scrollWidth <= e.clientWidth), "the key shows whole").toBe(true);
+  const tag = await row.getByTitle("acme/shop#12", { exact: true }).boundingBox();
+  const title = await row.locator("[data-row-title]").boundingBox();
+  expect(tag!.x + tag!.width).toBeLessThanOrEqual(title!.x);
+});

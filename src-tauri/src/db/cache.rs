@@ -251,6 +251,16 @@ impl Db {
         Ok(self.conn.execute("DELETE FROM items WHERE connection_id = ?1 AND synced_at < ?2", params![connection_id, before])?)
     }
 
+    /// Marks the connection's items `ids` as synced at `at` without changing them, so an item a read saw but couldn't
+    /// answer doesn't age out.
+    pub fn touch_items(&self, connection_id: &str, ids: &[String], at: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare("UPDATE items SET synced_at = ?3 WHERE connection_id = ?1 AND external_id = ?2")?;
+        for id in ids {
+            stmt.execute(params![connection_id, id, at])?;
+        }
+        Ok(())
+    }
+
     /// Drops the connection's items other than `keep`, and their events, after a read that saw every item it has.
     pub fn retain_items(&self, connection_id: &str, keep: &[&str]) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;

@@ -332,8 +332,9 @@ impl Client {
                 return Err(Error::CodeHost { status: 404, message: format!("GitHub has no project {owner}/{number} that {} can see.", self.login) });
             };
             let (more, next) = (project.items.page_info.has_next_page, project.items.page_info.end_cursor);
-            // Without every field, the read can't tell which column an item is in.
-            if read.is_none() && project.fields.nodes.iter().any(Option::is_none) {
+            // With the column field among those an error left out, the read can't tell which column an item is in.
+            let has_column = project.fields.nodes.iter().flatten().any(|f| f.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(field)));
+            if read.is_none() && !has_column && project.fields.nodes.iter().any(Option::is_none) {
                 let message = answer.errors.first().map_or("GitHub left out one of the project's fields.".into(), |e| e.message.clone());
                 return Err(Error::CodeHost { status: 502, message });
             }

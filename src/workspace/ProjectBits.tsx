@@ -7,13 +7,15 @@ const KIND: Record<ProjectItem["content"], string> = { draftIssue: "Draft issue"
  * the end of it is shown and the whole id goes in the tooltip. */
 export const shownKey = (item: WorkItem) => (item.project ? `…${item.item.key.slice(-6)}` : item.item.key);
 
-/** What a project item is beside its key: `owner/repo#n` once it has an issue or pull request, then whether it is archived. */
-export function ProjectTag({ project, className = "" }: { project: ProjectItem | undefined; className?: string }) {
+/** What a project item is beside its key: `owner/repo#n` once it has an issue or pull request, then whether it is archived.
+ * Where it may shrink, it truncates and names itself in a tooltip. */
+export function ProjectTag({ project, className = "shrink-0" }: { project: ProjectItem | undefined; className?: string }) {
   if (!project) return null;
+  const text = project.reference ?? KIND[project.content];
   return (
-    <span className={`flex shrink-0 items-center gap-1.5 text-sm text-ws-ink3 ${className}`}>
-      <span className="font-mono">{project.reference ?? KIND[project.content]}</span>
-      {project.archived && <span className="text-xs">Archived</span>}
+    <span className={`flex min-w-0 items-center gap-1.5 text-sm text-ws-ink3 ${className}`}>
+      <span title={text} className="truncate font-mono">{text}</span>
+      {project.archived && <span className="shrink-0 text-xs">Archived</span>}
     </span>
   );
 }

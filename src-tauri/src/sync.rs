@@ -165,6 +165,7 @@ pub fn store(
     let extra_context = pulled.context.iter().filter(|c| !pulled.tracked.iter().any(|t| t.item == c.item));
     let items: Vec<WorkItem> = pulled.tracked.iter().chain(extra_context).cloned().collect();
     let upserted = db.upsert_items(&items, &at)?;
+    db.touch_items(connection_id, &pulled.kept, &at)?;
     // Only a read that reached every page may say what has left; a read cut short keeps what it didn't reach.
     if pulled.complete {
         let seen = items.iter().map(|i| i.item.external_id.as_str()).chain(pulled.kept.iter().map(String::as_str));

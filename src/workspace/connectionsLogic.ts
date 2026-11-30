@@ -173,7 +173,7 @@ export function parseProject(text: string): { owner: string; number: number } | 
   const t = text.trim();
   const m = /^(?:https:\/\/github\.com\/(?:orgs|users)\/)?([A-Za-z0-9][A-Za-z0-9-]*)\/(?:projects\/)?(\d+)(?:[/?#].*)?$/.exec(t);
   const number = m ? Number(m[2]) : 0;
-  return m && number > 0 ? { owner: m[1], number } : null;
+  return m && Number.isSafeInteger(number) && number > 0 ? { owner: m[1], number } : null;
 }
 
 /** A project connection's `owner/number`, from its id `ghproject:<owner>/<number>:<login>`. */
