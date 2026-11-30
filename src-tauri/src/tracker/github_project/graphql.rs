@@ -301,6 +301,33 @@ impl Client {
         Self { http, base: base.trim_end_matches('/').into(), credentials, login: login.into() }
     }
 
+    /// One query or mutation, answered with its `data`. Any error fails it, since a mutation GitHub answers with an
+    /// error made no change.
+    pub async fn post(&self, query: &str, variables: serde_json::Value) -> Result<serde_json::Value> {
+        let token = self.credentials.token().await?;
+        let res = self.http.post(format!("{}/graphql", self.base)).bearer_auth(&token).json(&json!({ "query": query, "variables": variables })).send().await?;
+        let (status, headers) = (res.status().as_u16(), res.headers().clone());
+        let text = res.text().await?;
+        if status != 200 {
+            return Err(error_for(status, &headers, &text, Utc::now().timestamp()));
+        }
+        #[derive(Deserialize)]
+        struct Raw {
+            data: Option<serde_json::Value>,
+            #[serde(default)]
+            errors: Vec<GraphError>,
+        }
+        let raw: Raw = serde_json::from_str(&text)?;
+        if raw.errors.iter().any(|e| e.kind.as_deref() == Some("INSUFFICIENT_SCOPES")) {
+            return Err(Error::CodeHost { status: 403, message: held_for(&self.login, &token) });
+        }
+        match (raw.data, raw.errors.first()) {
+            (_, Some(e)) => Err(Error::CodeHost { status: 422, message: e.message.clone() }),
+            (Some(data), None) => Ok(data),
+            (None, None) => Err(Error::CodeHost { status: 502, message: "GitHub answered with nothing.".into() }),
+        }
+    }
+
     /// Every item of `owner`'s project `number`, with each one's value of `field`, unless the points budget runs low
     /// first.
     pub async fn read(&self, owner: &str, number: u64, field: &str) -> Result<Read> {

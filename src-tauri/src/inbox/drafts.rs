@@ -142,9 +142,11 @@ impl Core {
     pub async fn propose(&self, scope: &Scope, mut draft: Draft) -> Result<Proposal> {
         let at = Utc::now();
         self.with_db_for(scope, |db| {
-            if draft.basis.is_none() {
-                if let Some(target) = draft.intent.target() {
-                    draft.basis = db.item(target)?.as_ref().map(Basis::of);
+            if let Some(target) = draft.intent.target() {
+                let item = db.item(target)?;
+                super::projects::refuse_for_project_item(&draft.intent, item.as_ref())?;
+                if draft.basis.is_none() {
+                    draft.basis = item.as_ref().map(Basis::of);
                 }
             }
             proposals::create(db, draft, at)

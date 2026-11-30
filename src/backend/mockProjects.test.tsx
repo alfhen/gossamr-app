@@ -1,10 +1,11 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { docFromText } from "../lib/docs";
 import { heldNote } from "../lib/proposals";
 import type { Proposal, WorkFilter } from "../types";
 import { ProjectFacts, ProjectTag, shownKey } from "../workspace/ProjectBits";
 import { MockBackend } from "./mock";
-import { waitingForWrite } from "./mockProject";
+import { NO_COMMENTS, REDACTED_REFUSAL, waitingForWrite } from "./mockProject";
 
 const ID = "ghproject:acme/7:ada";
 const all: WorkFilter = { type: "and", filters: [] };
@@ -19,17 +20,30 @@ describe("the mock's GitHub Projects", () => {
     expect(shownKey(items[0])).toBe(`…${items[0].item.key.slice(-6)}`);
   });
 
+  it("moves an item only once its draft is approved, and refuses a comment on a draft issue and any draft on a redacted item", async () => {
+    const b = new MockBackend();
+    await b.githubProjectAdd("ada", "acme", 7);
+    const items = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
+    const [draftIssue, issue, , redacted] = items;
+    const move = await b.proposalsCreate({ type: "transition", item: issue.item, to: "no-status" });
+    expect((await b.cacheItem(issue.item))?.status.name).toBe("In Progress");
+    await b.proposalsApprove(move.id);
+    expect((await b.cacheItem(issue.item))?.status.name).toBe("No Status");
+    await expect(b.proposalsCreate({ type: "comment", item: draftIssue.item, body: docFromText("Hi") })).rejects.toThrow(NO_COMMENTS);
+    await expect(b.proposalsCreate({ type: "transition", item: redacted.item, to: "opt_done" })).rejects.toThrow(REDACTED_REFUSAL);
+  });
+
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {
     const b = new MockBackend();
     expect(await b.githubProjectAdd("Ada", "Acme", 7)).toBe(ID);
     await expect(b.githubProjectAdd("ada", "acme", 7)).rejects.toThrow("You already have acme/7 as ada.");
   });
 
-  it("lists it under Tickets with drafts waiting for the project scope, and its items in the project's columns", async () => {
+  it("lists it under Tickets, and its items in the project's columns", async () => {
     const b = new MockBackend();
     await b.githubProjectAdd("ada", "acme", 7);
     const row = (await b.connectionsList()).find((c) => c.id === ID)!;
-    expect([row.kind, row.account, row.held]).toEqual(["githubProject", "ada", waitingForWrite("ada")]);
+    expect([row.kind, row.account, row.held]).toEqual(["githubProject", "ada", undefined]);
     const [container] = (await b.cacheContainers()).filter((c) => c.ref.connectionId === ID);
     expect(container.workflow.statuses.map((s) => s.name)).toEqual(["No Status", "Todo", "In Progress", "Done"]);
     const items = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
@@ -66,8 +80,8 @@ describe("the mock's GitHub Projects", () => {
     expect((await b.cacheSearch(all)).some((i) => i.item.connectionId === ID)).toBe(false);
   });
 
-  it("holds a draft on one of its items, in the words the desktop refuses it with", async () => {
-    const b = new MockBackend();
+  it("holds a draft on one of its items while its token can only read, in the words the desktop refuses it with", async () => {
+    const b = new MockBackend({ projectScope: "read" });
     await b.githubProjectAdd("ada", "acme", 7);
     const [item] = await b.cacheSearch(all).then((all) => all.filter((i) => i.item.connectionId === ID));
     const draft = { state: { type: "pending" }, intent: { type: "transition", item: item.item, to: "opt_done" } } as unknown as Proposal;

@@ -233,6 +233,11 @@ T1a didn't fit in 800 lines, so it lands as two pull requests. The entry below c
 
 ### T1b. GitHub Projects: writing
 
+T1b doesn't fit in 800 lines, so it lands as two pull requests. The entry below covers both.
+
+- **T1b-1, moves and comments:** a status move and a move to "No Status", a comment on an item's issue or pull request, and the refusals: no write to a redacted item, and no comment draft for a draft issue. Its real test covers the move, the clear and the comment.
+- **T1b-2, new items:** a new draft issue, a new issue, and turning a draft issue into an issue, each naming a repository the draft shows before you approve. Its real test covers the conversion.
+
 - **Touches:** the `github_project` tracker's writes, drafts and their review UI, the mock and e2e.
 - **Does:** writes go only through drafts you approve, as for Jira:
   - a status move sends `updateProjectV2ItemFieldValue` with `singleSelectOptionId`, and a move to "No Status" sends `clearProjectV2ItemFieldValue`;
@@ -331,7 +336,7 @@ T1a didn't fit in 800 lines, so it lands as two pull requests. The entry below c
 | 2 | H4a, H4b, H5a, H5b | One after the other |
 | 3 | H6, H7a, H7b, H8 | One after the other; H9 beside them |
 | 4 | H10, H11, H12, H13, H14 | One after the other |
-| 4b | T1a-1, T1a-2, T1b | One after the other, after H13, since they all change connections and Settings. Dogfooding takes its work items from a GitHub Project once T1a-2 lands |
+| 4b | T1a-1, T1a-2, T1b-1, T1b-2 | One after the other, after H13, since they all change connections and Settings. Dogfooding takes its work items from a GitHub Project once T1a-2 lands |
 | 5 | H15, H16 | Parallel: page, Pip |
 | 6 | H17 | H19 beside it |
 | 7 | H18 | |

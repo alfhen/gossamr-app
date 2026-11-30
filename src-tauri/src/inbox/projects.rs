@@ -4,8 +4,20 @@ use super::{Core, Result};
 use crate::auth::{Account, Scope, SignedIn, Site};
 use crate::config::AppConfig;
 use crate::connections::{self, Binding};
+use crate::domain::{Intent, ProjectContent, WorkItem};
 use crate::error::Error;
 use crate::tracker::{Connection, ConnectionKind};
+
+/// What a project item can't take, checked when a draft is made: no write reaches a redacted item, and a draft issue
+/// has no comments. The tracker checks GitHub's own answer again when the draft is approved.
+pub(super) fn refuse_for_project_item(intent: &Intent, item: Option<&WorkItem>) -> Result<()> {
+    let Some(project) = item.and_then(|i| i.project.as_ref()).filter(|_| intent.write().is_some()) else { return Ok(()) };
+    match (project.content, intent) {
+        (ProjectContent::Redacted, _) => Err(crate::tracker::project_redacted()),
+        (ProjectContent::DraftIssue, Intent::Comment { .. }) => Err(crate::tracker::project_no_comments()),
+        _ => Ok(()),
+    }
+}
 
 impl Core {
     /// The Jira sign-ins, then the registered GitHub Projects in the order they were added.
@@ -104,7 +116,7 @@ pub(crate) mod tests {
     use crate::codehost::github::testserver::{add_route, serve, Server};
     use crate::domain::{CreatedBy, Doc, Filter, Intent, ItemRef, Origin, ProjectContent, ProposalState};
     use crate::sync::Trigger;
-    use crate::tracker::testing::project::{answer, draft, issue, page, page_with, todo, LOGIN, OWNER};
+    use crate::tracker::testing::project::{answer, draft, issue, mutated, mutations, page, page_with, redacted, target_answer, todo, LOGIN, OWNER};
     use crate::tracker::Registry;
 
     /// A Core whose project connections read from the servers given by connection id, signed in to nothing else.
@@ -172,7 +184,7 @@ pub(crate) mod tests {
         let ws = core.open_workstream(&scope, Some(item.clone()), None).await.unwrap();
         let conversation = format!("{id}:{}", item.key);
         core.pip_turn_begin(&scope, &conversation, "r1", "What next?", &Default::default(), "done").await.unwrap();
-        let draft = crate::proposals::Draft { origin: Origin::Board, created_by: CreatedBy::User, intent: Intent::Comment { item: item.clone(), body: Doc::paragraph("Looks good") }, label: None, basis: None };
+        let draft = crate::proposals::Draft { origin: Origin::Board, created_by: CreatedBy::User, intent: Intent::Transition { item: item.clone(), to: "opt_done".into() }, label: None, basis: None };
         let proposal = core.propose(&scope, draft).await.unwrap();
 
         add_route(&server.routes, "POST /graphql", vec![answer(&page(vec![issue("PVTI_k", 12, todo())], None), "project")]);
@@ -187,6 +199,35 @@ pub(crate) mod tests {
         assert_eq!(target.state, ProposalState::Pending);
         let ItemRef { external_id, .. } = target.intent.target().unwrap().clone();
         assert!(core.cache_item(&ItemRef { connection_id: id.clone(), key: external_id.clone(), external_id }).await.unwrap().is_some(), "and so does the draft");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_without_an_approved_draft_and_approving_a_move_sends_it_once() {
+        let (core, _, item, server) = synced_project().await;
+        let proposal = core.draft_as_user(Intent::Transition { item: item.clone(), to: "opt_done".into() }, None).await.unwrap();
+        assert!(mutations(&server).is_empty(), "a draft writes nothing");
+
+        let page_again = page(vec![draft("PVTI_lADOmixedCase", "Sketch", todo())], None);
+        let replies = vec![answer(&target_answer("DRAFT_ISSUE", serde_json::json!({ "__typename": "DraftIssue" })), "project"), answer(&mutated("updateProjectV2ItemFieldValue"), "project"), answer(&page_again, "project")];
+        add_route(&server.routes, "POST /graphql", replies);
+        let done = core.approve_proposal(&proposal.id).await.unwrap();
+        assert_eq!(done.state, ProposalState::Applied, "{:?}", done.error);
+        let sent = mutations(&server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["variables"]["input"]["itemId"], item.external_id.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_draft_to_a_redacted_item_and_a_comment_on_a_draft_issue_are_refused_when_made() {
+        let (core, _, item, server) = synced_project().await;
+        let comment = core.draft_as_user(Intent::Comment { item: item.clone(), body: Doc::paragraph("Hi") }, None).await.unwrap_err();
+        assert_eq!(comment.to_string(), crate::tracker::project_no_comments().to_string());
+
+        add_route(&server.routes, "POST /graphql", vec![answer(&page(vec![redacted("PVTI_lADOmixedCase")], None), "project")]);
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let refused = core.draft_as_user(Intent::Transition { item, to: "opt_done".into() }, None).await.unwrap_err();
+        assert_eq!(refused.to_string(), crate::tracker::project_redacted().to_string());
+        assert!(mutations(&server).is_empty());
     }
 
     #[tokio::test]
@@ -290,12 +331,9 @@ pub(crate) mod tests {
         assert!(schedules[&id].due(now + Duration::minutes(11), Trigger::Timer));
     }
 
-    /// On the owner's scratch Project, named as `GOSSAMR_PROJECT=<owner>/<number>` and read as `GOSSAMR_PROJECT_LOGIN`
-    /// through the real `gh`. It holds a draft issue, an issue and a pull request. The test only reads, and stops when
-    /// the login lacks `read:project` rather than refreshing its scopes.
-    #[tokio::test]
-    #[ignore = "reads a real GitHub Project through the real gh"]
-    async fn github_project_read_real() {
+    /// A Core on the real GitHub Project `GOSSAMR_PROJECT` as `GOSSAMR_PROJECT_LOGIN`, synced once. It stops when the
+    /// login's token has none of `scopes`, and never refreshes them.
+    async fn real_core(scopes: &[&str]) -> (Arc<Core>, Connection, std::path::PathBuf) {
         let project = std::env::var("GOSSAMR_PROJECT").expect("GOSSAMR_PROJECT=<owner>/<number>");
         let login = std::env::var("GOSSAMR_PROJECT_LOGIN").expect("GOSSAMR_PROJECT_LOGIN=<gh login>");
         let (owner, number) = project.split_once('/').and_then(|(o, n)| Some((o.to_string(), n.parse::<u64>().ok()?))).expect("<owner>/<number>");
@@ -305,9 +343,9 @@ pub(crate) mod tests {
         let credentials = crate::auth::GithubAuth::for_test(http.clone(), crate::codehost::github::API_BASE, dirs).credentials(&login);
         let token = credentials.token().await.expect("gh gives a token for the login");
         let res = http.get(format!("{}/user", crate::codehost::github::API_BASE)).bearer_auth(&token).send().await.unwrap();
-        let scopes = res.headers().get("x-oauth-scopes").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        let has = |s: &str| scopes.split(',').any(|x| x.trim() == s);
-        assert!(has("read:project") || has("project"), "{login} has no read:project, so the test stops. The owner can add it in Terminal; the test never does.");
+        let held = res.headers().get("x-oauth-scopes").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let has = |s: &str| held.split(',').any(|x| x.trim() == s);
+        assert!(scopes.iter().any(|s| has(s)), "{login} has none of {scopes:?}, so the test stops. The owner can add it in Terminal; the test never does.");
 
         let core = core_reading(HashMap::new());
         let dir = core.data_dir.clone();
@@ -320,6 +358,64 @@ pub(crate) mod tests {
         for (_, result) in core.sync_if_due(Trigger::Now).await {
             result.expect("the project syncs");
         }
+        (core, connection, dir)
+    }
+
+    /// Writes to a real scratch GitHub Project, only through drafts it approves itself. It moves the project's first
+    /// draft issue to another column, clears its column, then puts it back where it was. With
+    /// `GOSSAMR_PROJECT_COMMENT=1` it also comments once on the project's first issue. It runs only when
+    /// `GOSSAMR_PROJECT_WRITE` names the same project as `GOSSAMR_PROJECT`, and stops if the login lacks `project`.
+    #[tokio::test]
+    #[ignore = "writes to a real scratch GitHub Project through the real gh"]
+    async fn github_project_write_real() {
+        let project = std::env::var("GOSSAMR_PROJECT").expect("GOSSAMR_PROJECT=<owner>/<number>");
+        assert_eq!(std::env::var("GOSSAMR_PROJECT_WRITE").ok().as_deref(), Some(project.as_str()), "GOSSAMR_PROJECT_WRITE must name the scratch project too");
+        let (core, connection, dir) = real_core(&["project"]).await;
+        let scope = scope(&connection);
+        let now = |core: Arc<Core>, key: String| {
+            let scope = scope.clone();
+            async move {
+                let items = core.search_cached(&scope, &Filter::And { filters: vec![] }).await.unwrap();
+                items.into_iter().find(|i| i.item.key == key).expect("the item is still in the project")
+            }
+        };
+        let approve = |core: Arc<Core>, intent: Intent| async move {
+            let drafted = core.draft_as_user(intent, None).await.unwrap();
+            let done = core.approve_proposal(&drafted.id).await.unwrap();
+            assert_eq!(done.state, ProposalState::Applied, "{:?}", done.error);
+            for (_, result) in core.sync_if_due(Trigger::Now).await {
+                result.expect("the project syncs");
+            }
+        };
+
+        let items = core.search_cached(&scope, &Filter::And { filters: vec![] }).await.unwrap();
+        let item = items.iter().find(|i| i.project.as_ref().is_some_and(|p| p.content == ProjectContent::DraftIssue)).expect("the project holds a draft issue").clone();
+        let before = item.status.id.clone();
+        let columns = core.containers_in(&scope).await.unwrap()[0].workflow.statuses.clone();
+        let other = columns.iter().find(|s| s.id != before && s.id != crate::tracker::testing::project::NO_STATUS_ID).expect("another column").id.clone();
+        let key = item.item.key.clone();
+
+        approve(core.clone(), Intent::Transition { item: item.item.clone(), to: other.clone() }).await;
+        assert_eq!(now(core.clone(), key.clone()).await.status.id, other, "the approved move moved it");
+        approve(core.clone(), Intent::Transition { item: item.item.clone(), to: crate::tracker::testing::project::NO_STATUS_ID.into() }).await;
+        assert_eq!(now(core.clone(), key.clone()).await.status.id, crate::tracker::testing::project::NO_STATUS_ID, "the approved clear cleared it");
+        approve(core.clone(), Intent::Transition { item: item.item.clone(), to: before.clone() }).await;
+        assert_eq!(now(core.clone(), key).await.status.id, before, "it is back where it was");
+
+        if std::env::var("GOSSAMR_PROJECT_COMMENT").as_deref() == Ok("1") {
+            let issue = items.iter().find(|i| i.project.as_ref().is_some_and(|p| p.content == ProjectContent::Issue)).expect("the project holds an issue");
+            approve(core.clone(), Intent::Comment { item: issue.item.clone(), body: Doc::paragraph("A test comment from Gossamr's real write test.") }).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On the owner's scratch Project, named as `GOSSAMR_PROJECT=<owner>/<number>` and read as `GOSSAMR_PROJECT_LOGIN`
+    /// through the real `gh`. It holds a draft issue, an issue and a pull request. The test only reads, and stops when
+    /// the login lacks `read:project` rather than refreshing its scopes.
+    #[tokio::test]
+    #[ignore = "reads a real GitHub Project through the real gh"]
+    async fn github_project_read_real() {
+        let (core, connection, dir) = real_core(&["read:project", "project"]).await;
         let items = core.search_cached(&scope(&connection), &Filter::And { filters: vec![] }).await.unwrap();
         let columns: Vec<String> = core.containers_in(&scope(&connection)).await.unwrap()[0].workflow.statuses.iter().map(|s| s.id.clone()).collect();
         let kinds: Vec<ProjectContent> = items.iter().filter_map(|i| i.project.as_ref().map(|p| p.content)).collect();

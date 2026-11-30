@@ -122,7 +122,7 @@ export const agentsPush = (activeLogin: string | null) =>
 export function actingAs(c: Pick<ConnectionInfo, "kind" | "workspace" | "account" | "status">): string[] {
   if (c.kind === "github") return [`Drafts post as ${c.workspace} via GitHub.`, agentsPush(c.status?.activeLogin ?? null)];
   if (c.kind === "jira") return [`Drafts post as ${c.account} via Jira.`];
-  if (c.kind === "githubProject") return [`Gossamr reads this project as ${c.account} and changes nothing on GitHub yet.`];
+  if (c.kind === "githubProject") return [`Drafts post as ${c.account} via GitHub. Gossamr changes the project only when you approve one.`];
   return [];
 }
 

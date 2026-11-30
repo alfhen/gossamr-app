@@ -1,7 +1,10 @@
-//! A GitHub Project (Projects v2) as a read-only `WorkTracker`. An item is the project item, keyed for life by its
-//! node id, so a draft issue that becomes an issue keeps its key. Its issue or pull request shows beside the key.
+//! A GitHub Project (Projects v2) as a `WorkTracker`. An item is the project item, keyed for life by its node id, so a
+//! draft issue that becomes an issue keeps its key. Its issue or pull request shows beside the key. It writes only
+//! what you approve (`write.rs`).
 
 mod graphql;
+mod write;
+pub use write::{no_comments, redacted};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -223,7 +226,7 @@ impl GithubProjectTracker {
 }
 
 fn read_only<T>() -> Result<T> {
-    Err(Error::Proposal("Gossamr can't change GitHub Projects yet.".into()))
+    Err(Error::Proposal("A GitHub Project takes no files.".into()))
 }
 
 fn unsupported<T>(what: &str) -> Result<T> {
@@ -295,8 +298,11 @@ impl WorkTracker for GithubProjectTracker {
         Ok(Vec::new())
     }
 
-    async fn apply_with_files(&self, _: &Write, _: &[Uploaded]) -> Result<Applied> {
-        read_only()
+    async fn apply_with_files(&self, write: &Write, files: &[Uploaded]) -> Result<Applied> {
+        if !files.is_empty() {
+            return Err(Error::Proposal("A GitHub Project takes no files.".into()));
+        }
+        write::apply(&self.client, self.field.as_deref().unwrap_or(STATUS_FIELD), write).await
     }
 
     async fn attach(&self, _: &ItemRef, _: &str, _: &str, _: Vec<u8>) -> Result<Uploaded> {

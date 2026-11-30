@@ -498,6 +498,12 @@ export class MockBackend implements Backend {
   /** Drafts live in memory; `proposals.draft` stands in for the assistant. */
   readonly proposals = new MockProposals(async (intent, already) => {
     if (this.applyToConnector(intent, already)) return this.appliedToConnector;
+    const project = this.projects.get(targetOf(intent)?.connectionId ?? "");
+    if (project) {
+      project.apply(intent);
+      this.cacheListeners.forEach((l) => l({ connectionId: project.connectionId }));
+      return [];
+    }
     switch (intent.type) {
       case "comment":
         await this.comment(intent.item.key, docText(intent.body));
@@ -772,6 +778,9 @@ export class MockBackend implements Backend {
   }
 
   proposalsCreate(intent: Intent, label: string | null = null) {
+    const target = targetOf(intent);
+    const refused = target && this.projects.get(target.connectionId)?.refusal(intent);
+    if (refused) return Promise.reject(new Error(refused));
     return this.proposals.create(intent, label);
   }
 
@@ -1453,6 +1462,7 @@ export class MockBackend implements Backend {
   /** As `Core::add_github_project`: a sample project read with `read:project` alone, refused once it is there. */
   async githubProjectAdd(login: string, owner: string, number: number) {
     const project = new MockProject(login, owner, number);
+    project.readOnly = this.options.projectScope === "read";
     if (this.projects.has(project.connectionId)) throw new Error(`You already have ${owner}/${number} as ${login}.`);
     this.projects.set(project.connectionId, project);
     this.connectionsListeners.forEach((l) => l());

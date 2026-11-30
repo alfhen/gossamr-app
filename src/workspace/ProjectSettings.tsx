@@ -54,7 +54,7 @@ export function AddProjectForm({ login, onAdd, onCancel }: { login: string; onAd
       }}
     >
       <h3 className="font-display m-0 text-base font-semibold">Add a GitHub Project</h3>
-      <p className="m-0 text-ws-ink2">Gossamr reads it with the token gh holds for the login, and changes nothing on GitHub.</p>
+      <p className="m-0 text-ws-ink2">Gossamr reads it with the token gh holds for the login, and changes it only through drafts you approve.</p>
       {found && logins.length === 0 ? (
         <p role="alert" className="m-0 text-sm text-ws-blocked">
           {found.message ?? "gh has no login on github.com that GitHub accepts."} {found.fix && <code>{found.fix}</code>}

@@ -44,7 +44,7 @@ The token is only as safe as `gh` keeps it: in the macOS Keychain, or in plain t
 
 ## Connecting a GitHub Project
 
-A GitHub Project (Projects v2) can stand in for a Jira project. Gossamr reads it through `gh` as one login, and changes nothing on it yet.
+A GitHub Project (Projects v2) can stand in for a Jira project. Gossamr reads it through `gh` as one login. It changes the project only through drafts you approve: a move to another column, and a comment on an item's issue or pull request.
 
 1. Make sure that login's token has the `read:project` scope. If it doesn't, run `gh auth switch -u <login>`, then `gh auth refresh -s project`, in Terminal. Gossamr never runs either command.
 2. In Settings › Connections, choose **+ Add**, then **GitHub Project**. Pick one of the logins `gh` holds, and enter the project as `owner/number` or as its link.

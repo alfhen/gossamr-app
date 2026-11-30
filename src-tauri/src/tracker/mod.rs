@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod github_project;
+pub use github_project::{no_comments as project_no_comments, redacted as project_redacted};
 mod jira;
 
 use std::collections::HashMap;
