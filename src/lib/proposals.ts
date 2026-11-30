@@ -45,12 +45,13 @@ export function connectionOf(p: Proposal, connections: readonly ConnectionInfo[]
   return connections.find((c) => c.id === id) ?? null;
 }
 
-/** What a pending draft says while its connection is off or being checked again, as `Core::refuse_while_held` words the refusal. Null when it can be approved. */
+/** What a pending draft says while its connection is off, being checked again or can only read, as `Core::refuse_while_held` words the refusal. Null when it can be approved. */
 export function heldNote(p: Proposal, connections: readonly ConnectionInfo[]): string | null {
   const c = p.state.type === "pending" ? connectionOf(p, connections) : null;
   if (!c) return null;
   if (!c.enabled) return `${c.displayName} is off. This draft waits until you turn it on.`;
-  return c.rechecking ? `Checking this draft against ${c.displayName}.` : null;
+  if (c.rechecking) return `Checking this draft against ${c.displayName}.`;
+  return c.held ? `${c.held} This draft waits until then.` : null;
 }
 
 const UNIT = { m: "minute", h: "hour", d: "day" } as const;

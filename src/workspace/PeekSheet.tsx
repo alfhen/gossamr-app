@@ -35,6 +35,7 @@ import { ButtonGroup } from "../components/ButtonGroup";
 import { focusPip, useItemWorkstream, useWorkstreams } from "./workstreamsStore";
 import { useToasts } from "./toasts";
 import { isTypingTarget } from "../lib/keys";
+import { ProjectFacts } from "./ProjectBits";
 
 /**
  * The peek's "Start a workstream": the workstream opens as `start` shows it, which over Agents is its detail, so closing the
@@ -156,7 +157,7 @@ export function PeekView(p: PeekViewProps) {
       )}
       <div className={`ws-sheet pointer-events-auto flex h-full min-h-0 flex-col ${draft ? "outline-2 -outline-offset-[5px] outline-dashed outline-ws-pip" : ""}`}>
         <div data-peek-head data-under={under || undefined} className="ws-sheet-head z-10 flex shrink-0 items-center gap-2 px-3 py-2.5">
-          <span title={draft ? undefined : "j and k browse, esc closes"} className={`shrink-0 font-mono text-sm font-semibold ${draft ? "text-ws-pip" : "text-ws-ink2"}`}>{item.item.key}</span>
+          <span title={draft ? undefined : "j and k browse, esc closes"} className={`min-w-0 shrink truncate font-mono text-sm font-semibold ${draft ? "text-ws-pip" : "text-ws-ink2"}`}>{item.item.key}</span>
           <SiteChip site={p.site} />
           {draft?.nav}
           <span className="min-w-0 flex-1" />
@@ -186,6 +187,7 @@ export function PeekView(p: PeekViewProps) {
               </p>
             )}
             {draft ? draft.title : <h2 className="font-display m-0 text-[20px] leading-tight font-semibold [overflow-wrap:anywhere]">{item.title}</h2>}
+            {!draft && <ProjectFacts project={item.project} />}
             {draft ? (
               draft.meta
             ) : (

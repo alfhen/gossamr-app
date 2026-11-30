@@ -463,6 +463,15 @@ async fn github_project_add(app: AppHandle, core: State<'_, CoreState>, login: S
     Ok(id)
 }
 
+/// Picks the single-select field a project's columns come from; none goes back to Status.
+#[tauri::command]
+async fn github_project_field(app: AppHandle, core: State<'_, CoreState>, connection_id: String, field: Option<String>) -> Result<()> {
+    core.set_project_field(&connection_id, field.as_deref()).await?;
+    publish(&app);
+    core.wake.notify_one();
+    Ok(())
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -1223,6 +1232,7 @@ pub fn run() {
             code_pull_diff,
             github_connect,
             github_project_add,
+            github_project_field,
             github_gh_accounts,
             github_open_login,
             proposals_list,

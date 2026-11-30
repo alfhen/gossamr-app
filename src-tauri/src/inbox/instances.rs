@@ -92,6 +92,7 @@ fn provider_row(id: String, display_name: String) -> ConnectionInfo {
         status: None,
         rechecking: false,
         held: None,
+        field: None,
     }
 }
 

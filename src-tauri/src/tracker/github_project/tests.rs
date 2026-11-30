@@ -108,8 +108,8 @@ pub(crate) fn waiting(login: &str) -> String {
 }
 
 /// A tracker for `connection` that reads from `base` with `token`, as the registry would build one.
-pub(crate) fn tracker_for(base: &str, token: &'static str, connection: &Connection) -> Arc<dyn WorkTracker> {
-    Arc::new(GithubProjectTracker::new(reqwest::Client::new(), base, Arc::new(crate::auth::FixedToken(token)), connection, None))
+pub(crate) fn tracker_for(base: &str, token: &'static str, connection: &Connection, field: Option<String>) -> Arc<dyn WorkTracker> {
+    Arc::new(GithubProjectTracker::new(reqwest::Client::new(), base, Arc::new(crate::auth::FixedToken(token)), connection, field))
 }
 
 pub(crate) fn tracker_on(server: &Server, token: &'static str, field: Option<&str>) -> GithubProjectTracker {

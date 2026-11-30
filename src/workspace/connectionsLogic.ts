@@ -29,7 +29,7 @@ export function groupedConnections<T extends Pick<ConnectionInfo, "kind">>(conne
 }
 
 /** A provider entry's id is its driver's id in the provider table. */
-export type AddEntryId = "github" | "jira" | Driver;
+export type AddEntryId = "github" | "jira" | "githubProject" | Driver;
 
 export interface AddEntry {
   id: AddEntryId;
@@ -44,6 +44,7 @@ export function addEntries(providers = providersShown): AddEntry[] {
   const entries: AddEntry[] = [
     { id: "github", group: "Code", label: "GitHub account", line: "Pull requests, branches and checks." },
     { id: "jira", group: "Tickets", label: "Jira account", line: "Tickets from one Jira site." },
+    { id: "githubProject", group: "Tickets", label: "GitHub Project", line: "Items from one project, read through gh." },
   ];
   if (providers) {
     for (const kind of providerKinds()) {
@@ -121,6 +122,7 @@ export const agentsPush = (activeLogin: string | null) =>
 export function actingAs(c: Pick<ConnectionInfo, "kind" | "workspace" | "account" | "status">): string[] {
   if (c.kind === "github") return [`Drafts post as ${c.workspace} via GitHub.`, agentsPush(c.status?.activeLogin ?? null)];
   if (c.kind === "jira") return [`Drafts post as ${c.account} via Jira.`];
+  if (c.kind === "githubProject") return [`Gossamr reads this project as ${c.account} and changes nothing on GitHub yet.`];
   return [];
 }
 
@@ -129,6 +131,7 @@ export function removalWarning(c: Pick<ConnectionInfo, "kind" | "displayName" | 
   if (c.kind === "github") {
     return `Remove ${c.displayName}? Gossamr deletes the pull requests and branches it cached for ${c.workspace} and closes the drafts that post as ${c.workspace}. Your gh login and GitHub stay as they are.`;
   }
+  if (c.kind === "githubProject") return `Remove ${c.displayName}? Gossamr deletes the items it cached for it and closes the drafts made for it. The project and your gh login stay as they are.`;
   if (c.kind === "provider") return `Remove ${c.displayName}? Gossamr stops offering it. Runs and Pip conversations that used it keep their history, and your login and folder stay as they are. Settings and workstreams set to it need a new choice.`;
   return `Remove ${c.displayName}? Gossamr deletes the tickets it cached, forgets your token and closes the drafts for it. Jira stays as it is.`;
 }
@@ -164,3 +167,14 @@ export function providersNeedingSignIn(connections: readonly ConnectionInfo[], r
     .filter((c) => c.kind === "provider" && c.enabled && c.status?.state === "notSignedIn" && used.has(c.instanceId))
     .map((c) => ({ id: c.id, kind: c.kind, displayName: c.displayName, instanceId: c.instanceId, signIn: instanceOf(connections, c.instanceId).signIn }));
 }
+
+/** `owner` and `number` from `owner/number` or a project's link on GitHub, such as `https://github.com/orgs/acme/projects/7/views/1`. */
+export function parseProject(text: string): { owner: string; number: number } | null {
+  const t = text.trim();
+  const m = /^(?:https:\/\/github\.com\/(?:orgs|users)\/)?([A-Za-z0-9][A-Za-z0-9-]*)\/(?:projects\/)?(\d+)(?:[/?#].*)?$/.exec(t);
+  const number = m ? Number(m[2]) : 0;
+  return m && number > 0 ? { owner: m[1], number } : null;
+}
+
+/** A project connection's `owner/number`, from its id `ghproject:<owner>/<number>:<login>`. */
+export const projectOf = (connectionId: string) => connectionId.replace(/^ghproject:/, "").replace(/:[^:]*$/, "");

@@ -1084,6 +1084,8 @@ export interface ConnectionInfo {
   rechecking: boolean;
   /** Why its drafts can't be approved yet, as for a GitHub Project read without the `project` scope. */
   held?: string;
+  /** The field a GitHub Project's columns come from, when you picked one instead of Status. */
+  field?: string;
 }
 
 /**

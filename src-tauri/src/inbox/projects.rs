@@ -66,6 +66,21 @@ impl Core {
         Ok(connection.id)
     }
 
+    /// Picks the single-select field whose options are `connection_id`'s columns; `None` goes back to Status.
+    pub async fn set_project_field(&self, connection_id: &str, field: Option<&str>) -> Result<()> {
+        let Some(connection) = self.registry.connection(connection_id).filter(|c| c.kind == ConnectionKind::GithubProject) else {
+            return Err(Error::Input("That isn't a GitHub Project.".into()));
+        };
+        let field = field.map(str::trim).filter(|f| !f.is_empty());
+        AppConfig::update(&self.data_dir, |config| {
+            if let Some(i) = config.connections.iter_mut().find(|i| i.bound_to.as_deref() == Some(connection_id)) {
+                i.config.field = field.map(String::from);
+            }
+        })?;
+        self.registry.register(connection);
+        Ok(())
+    }
+
     /// Unregisters a project and deletes its cache. `gh` keeps its login.
     pub(super) fn forget_project(&self, connection_id: &str) {
         if let Some(connection) = self.registry.connection(connection_id) {
@@ -98,9 +113,10 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("gossamr-projects-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&dir).unwrap();
         AppConfig::update(&dir, |c| c.version = connections::VERSION).unwrap();
+        let data_dir = dir.clone();
         let registry = Registry::new(move |c| {
             let (base, token) = servers.get(&c.id).cloned().expect("a server for each project");
-            crate::tracker::testing::project::tracker_for(&base, token, c)
+            crate::tracker::testing::project::tracker_for(&base, token, c, connections::project_field(&AppConfig::load(&data_dir), &c.id))
         });
         Arc::new(Core::new(Arc::new(Auth::signed_out(reqwest::Client::new())), registry, dir))
     }
@@ -239,6 +255,26 @@ pub(crate) mod tests {
         core.add_github_project(LOGIN, OWNER, 7).await.unwrap();
         core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
         assert_eq!(server.seen.lock().unwrap().len(), 2, "one read to add it and one to sync it");
+    }
+
+    #[tokio::test]
+    async fn picking_a_field_gives_the_columns_from_the_next_sync_and_the_row_shows_it() {
+        let priority = serde_json::json!({ "id": "PVTSSF_p", "name": "Priority", "options": [{ "id": "p1", "name": "P1" }] });
+        let value = serde_json::json!({ "optionId": "p1", "name": "P1", "field": { "id": "PVTSSF_p", "name": "Priority" } });
+        let server = served(&page_with(vec![priority], vec![draft("PVTI_a", "Sketch", Some(value))], None, 4000), "read:project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        let connection = listed(&core, OWNER, 7, LOGIN);
+        let notice = core.sync_if_due(Trigger::Now).await.remove(0).1.unwrap().notice;
+        assert!(notice.unwrap().contains("Pick the field that gives the board's columns: Priority."));
+        assert_eq!(one_item(&core, &connection).await.status.name, "No Status");
+
+        core.set_project_field(&id, Some(" Priority ")).await.unwrap();
+        assert!(core.sync_if_due(Trigger::Now).await.remove(0).1.unwrap().notice.is_none());
+        assert_eq!(one_item(&core, &connection).await.status.name, "P1");
+        let row = core.connections().await.unwrap().into_iter().find(|c| c.id == id).unwrap();
+        assert_eq!(row.field.as_deref(), Some("Priority"));
+        assert!(core.set_project_field("jira:site:me", Some("Status")).await.is_err(), "only a project has a field to pick");
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ import { AgeChip, AttentionDot, Avatar, SiteChip, StatusPill } from "./CanvasBit
 import { PrBadge } from "./DevBits";
 import { selectHow, showsAge } from "./canvasShared";
 import { Button } from "../components/Button";
+import { keyClass, ProjectTag } from "./ProjectBits";
 
 export interface CardDraft {
   id: string;
@@ -126,7 +127,8 @@ export function ItemCard(p: ItemCardProps) {
       <Cobweb level={p.wither} />
       <div className="flex items-center gap-1.5">
         <AttentionDot needsMe={p.needsMe} unread={p.unread} />
-        <span className="font-mono text-sm font-semibold text-ws-ink2">{item.item.key}</span>
+        <span title={item.project ? item.item.key : undefined} className={`font-mono text-sm font-semibold text-ws-ink2 ${keyClass(item)}`}>{item.item.key}</span>
+        <ProjectTag project={item.project} />
         <SiteChip site={p.site} />
         {item.kind === "bug" && <span title="Bug" aria-label="Bug" className="text-[9px] text-ws-blocked">●</span>}
         {priority && (

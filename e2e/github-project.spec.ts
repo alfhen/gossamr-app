@@ -1,0 +1,56 @@
+import { expect, test, type Page } from "@playwright/test";
+import { openApp, peekSheet } from "./support/app";
+
+const rail = (page: Page) => page.locator("aside", { has: page.getByRole("navigation", { name: "Workspace" }) });
+
+async function addProject(page: Page, project: string) {
+  await rail(page).getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "+ Add" }).click();
+  await page.getByRole("menuitem", { name: /^GitHub Project/ }).click();
+  const form = page.getByRole("form", { name: "Add a GitHub Project" });
+  await form.getByRole("textbox", { name: "GitHub login" }).fill("ada");
+  await form.getByRole("textbox", { name: "Project" }).fill(project);
+  await form.getByRole("button", { name: "Add project" }).click();
+  await expect(form).toHaveCount(0);
+}
+
+test("a GitHub Project added in Settings lists under Tickets with its columns, and its items show on the board in them", async ({ page }) => {
+  await openApp(page, "runs=empty");
+  await addProject(page, "https://github.com/orgs/acme/projects/7/views/1");
+  const detail = page.getByRole("region", { name: "Roadmap details" });
+  await expect(detail).toContainText("acme/7");
+  await expect(detail).toContainText("From Status, plus No Status");
+  await expect(detail).toContainText("Gossamr reads this project as ada and changes nothing on GitHub yet.");
+
+  await rail(page).getByRole("button", { name: "Roadmap" }).click();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  const board = page.locator('section[aria-label="Roadmap board"]');
+  await expect(board).toBeVisible();
+  for (const [column, count] of [["No Status", 1], ["Todo", 1], ["In Progress", 1], ["Done", 2]] as const) await expect(board.getByLabel(`${column}, ${count}`)).toBeVisible();
+  await expect(board).toContainText("acme/shop#12");
+  await expect(board).toContainText("Draft issue");
+  await expect(board).toContainText("You can't see this item");
+
+  await board.getByText("Import fails on large files").click();
+  const peek = peekSheet(page);
+  await expect(peek.getByRole("group", { name: "On GitHub" })).toContainText("Open on GitHub");
+  await expect(peek.getByRole("group", { name: "On GitHub" })).toContainText("Size: Small");
+});
+
+test("the same project twice is refused in the form, and Columns saves the field you pick", async ({ page }) => {
+  await openApp(page, "runs=empty");
+  await addProject(page, "acme/7");
+  await page.getByRole("button", { name: "+ Add" }).click();
+  await page.getByRole("menuitem", { name: /^GitHub Project/ }).click();
+  const form = page.getByRole("form", { name: "Add a GitHub Project" });
+  await form.getByRole("textbox", { name: "GitHub login" }).fill("ada");
+  await form.getByRole("textbox", { name: "Project" }).fill("acme/7");
+  await form.getByRole("button", { name: "Add project" }).click();
+  await expect(form.getByRole("alert")).toHaveText("You already have acme/7 as ada.");
+  await form.getByRole("button", { name: "Cancel" }).click();
+
+  const detail = page.getByRole("region", { name: "Roadmap details" });
+  await detail.getByRole("textbox", { name: "Field for the columns" }).fill("Priority");
+  await detail.getByRole("button", { name: "Save" }).click();
+  await expect(detail).toContainText("From Priority, plus No Status");
+});
