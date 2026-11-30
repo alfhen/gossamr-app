@@ -261,7 +261,7 @@ async fn list(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
         "done" => Some(vec![RunState::Done]),
         other => return Err(format!("state must be active, needs, done or all, not {other}")),
     };
-    let key = opt(args, "key").map(str::to_uppercase);
+    let key = opt(args, "key").map(super::key_arg);
     if let Some(key) = &key {
         reachable(st, pip, key).await?;
     }

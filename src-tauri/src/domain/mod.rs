@@ -25,7 +25,7 @@ pub use event::{Event, EventKind, FeedCursor, FeedEntry, FeedPage, FeedQuery, Su
 pub use filter::{Filter, FilterContext};
 pub use item::{
     Comment, Container, ContainerRef, Identity, ItemKind, ItemRef, Link, LinkKind, Person,
-    PersonRef, Priority, WorkItem,
+    PersonRef, Priority, ProjectContent, ProjectItem, WorkItem,
 };
 pub use proposal::{
     reconcile, Basis, BodyChange, CreatedBy, DiffSide, Intent, MaybePosted, PostedReview, ReviewComment, TitleChange, DESCRIPTION_LIMIT, SUMMARY_LIMIT, NewItem, Origin, Patch, Proposal, ProposalQuery, ProposalState, ReconcileContext,
@@ -110,6 +110,7 @@ pub(crate) mod fixtures {
             last_commenter: None,
             extra: serde_json::Value::Null,
             unwatched: false,
+            project: None,
         }
     }
 }

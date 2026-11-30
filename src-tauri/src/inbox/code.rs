@@ -134,6 +134,7 @@ fn info(session: &GithubSession, last_sync_at: Option<String>, error: Option<(St
         reauth: false,
         status: None,
         rechecking: false,
+        held: None,
     }
 }
 

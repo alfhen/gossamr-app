@@ -21,6 +21,12 @@ pub struct InstanceConfig {
     pub login: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<u64>,
+    /// A GitHub Project's `<owner>/<number>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The single-select field the person picked for a project's columns, instead of Status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +136,8 @@ pub fn logins(providers: &[ProviderInstance]) -> Vec<harness::provider::Login> {
 pub enum RowKind {
     Jira,
     Github,
+    #[serde(rename = "githubProject")]
+    GithubProject,
     Provider,
 }
 
@@ -138,6 +146,7 @@ impl From<ConnectionKind> for RowKind {
         match kind {
             ConnectionKind::Jira => Self::Jira,
             ConnectionKind::Github => Self::Github,
+            ConnectionKind::GithubProject => Self::GithubProject,
         }
     }
 }
@@ -180,12 +189,23 @@ impl Binding {
         let config = InstanceConfig { host: Some("github.com".into()), login: Some(login.into()), ..Default::default() };
         Self { kind: ConnectionKind::Github, connection_id: crate::tracker::Connection::github_id(login), name: login.into(), chosen_name: None, config }
     }
+
+    pub fn github_project(connection: &crate::tracker::Connection) -> Self {
+        let config = InstanceConfig { host: Some("github.com".into()), login: Some(connection.account.clone()), project: Some(connection.workspace.clone()), ..Default::default() };
+        Self { kind: ConnectionKind::GithubProject, connection_id: connection.id.clone(), name: connection.display_name.clone(), chosen_name: None, config }
+    }
+}
+
+/// The field a project connection's columns come from, when the person picked one.
+pub fn project_field(config: &AppConfig, connection_id: &str) -> Option<String> {
+    config.connections.iter().find(|i| i.bound_to.as_deref() == Some(connection_id)).and_then(|i| i.config.field.clone())
 }
 
 fn kind_name(kind: ConnectionKind) -> &'static str {
     match kind {
         ConnectionKind::Jira => "jira",
         ConnectionKind::Github => "github",
+        ConnectionKind::GithubProject => "ghproject",
     }
 }
 
@@ -229,6 +249,12 @@ pub fn bind(config: &mut AppConfig, binding: Binding) -> Result<(), AlreadyBound
                 (None, None) => binding.name.clone(),
             };
             push_instance(config, binding, display_name);
+        }
+        ConnectionKind::GithubProject => {
+            if !config.connections.iter().any(|i| i.bound_to.as_deref() == Some(binding.connection_id.as_str())) {
+                let name = binding.name.clone();
+                push_instance(config, binding, name);
+            }
         }
         ConnectionKind::Github => {
             if config.connections.iter().any(|i| i.bound_to.as_deref() == Some(binding.connection_id.as_str())) {

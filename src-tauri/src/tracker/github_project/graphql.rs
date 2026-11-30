@@ -1,0 +1,384 @@
+//! One Projects v2 query over GitHub's GraphQL API, paged over every item, archived ones included. It only reads.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::auth::CredentialSource;
+use crate::codehost::github::http::error_for;
+use crate::error::{Error, Result};
+
+/// `ProjectV2.items` orders by position only and has no changed-since filter, so every sync reads every item.
+/// `fieldValueByName` on a field the project doesn't have answers null with no error (seen on GitHub), so a project
+/// with no Status field reads normally.
+const QUERY: &str = r#"query($owner: String!, $number: Int!, $after: String, $field: String!) {
+  rateLimit { cost limit remaining resetAt }
+  repositoryOwner(login: $owner) {
+    ... on User { projectV2(number: $number) { ...P } }
+    ... on Organization { projectV2(number: $number) { ...P } }
+  }
+}
+fragment P on ProjectV2 {
+  title url
+  fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
+  items(first: 100, after: $after, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id type isArchived createdAt updatedAt
+      status: fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } } }
+      fieldValues(first: 30) { nodes {
+        ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } }
+        ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { id name } } }
+        ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2FieldCommon { id name } } }
+        ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2FieldCommon { id name } } }
+        ... on ProjectV2ItemFieldIterationValue { title field { ... on ProjectV2FieldCommon { id name } } }
+      } }
+      content {
+        ... on DraftIssue { title body createdAt updatedAt creator { login } assignees(first: 5) { nodes { login } } }
+        ... on Issue { title body url number state createdAt updatedAt repository { nameWithOwner } author { login } assignees(first: 5) { nodes { login } } labels(first: 10) { nodes { name } } }
+        ... on PullRequest { title body url number state isDraft createdAt updatedAt repository { nameWithOwner } author { login } assignees(first: 5) { nodes { login } } labels(first: 10) { nodes { name } } }
+      }
+    }
+  }
+}"#;
+
+/// Paging stops while a fifth of the login's points is left: the code host's reads and `gh` itself share them.
+const RESERVE_DIVISOR: u64 = 5;
+/// Below half the points, the next sync waits this long instead of the usual minute.
+const SLOW_DIVISOR: u64 = 2;
+pub const SLOW_INTERVAL: Duration = Duration::minutes(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimit {
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SelectOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Field {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub options: Option<Vec<SelectOption>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Nodes<T> {
+    #[serde(default = "Vec::new")]
+    pub nodes: Vec<T>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Login {
+    pub login: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Name {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Repository {
+    pub name_with_owner: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Content {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub url: Option<String>,
+    pub number: Option<u64>,
+    pub state: Option<String>,
+    pub is_draft: Option<bool>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub repository: Option<Repository>,
+    pub author: Option<Login>,
+    pub creator: Option<Login>,
+    pub assignees: Option<Nodes<Login>>,
+    pub labels: Option<Nodes<Name>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldValue {
+    pub option_id: Option<String>,
+    pub name: Option<String>,
+    pub text: Option<String>,
+    pub number: Option<f64>,
+    pub date: Option<String>,
+    pub title: Option<String>,
+    pub field: Option<Field>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub is_archived: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// The value of the column field, read by name: `fieldValues` can stop before it on a wide project.
+    pub status: Option<FieldValue>,
+    #[serde(default)]
+    pub field_values: Nodes<FieldValue>,
+    pub content: Option<Content>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Items {
+    page_info: PageInfo,
+    /// An item GitHub couldn't answer is null.
+    nodes: Vec<Option<Item>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Project {
+    title: String,
+    url: String,
+    fields: Nodes<Field>,
+    items: Items,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Owner {
+    project_v2: Option<Project>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Data {
+    rate_limit: Option<RateLimit>,
+    repository_owner: Option<Owner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GraphError {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: String,
+    /// Where the error left a null in the answer, as field names and list indexes.
+    #[serde(default)]
+    path: Vec<serde_json::Value>,
+}
+
+impl GraphError {
+    /// The index on its page of the item the error is in.
+    fn item(&self) -> Option<u64> {
+        self.path.windows(3).find_map(|w| (w[0] == "items" && w[1] == "nodes").then(|| w[2].as_u64()).flatten())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Answer {
+    data: Option<Data>,
+    #[serde(default)]
+    errors: Vec<GraphError>,
+}
+
+/// Everything one sync read of a project.
+#[derive(Debug)]
+pub struct Read {
+    pub title: String,
+    pub url: String,
+    /// The project's single-select fields, which can give the board's columns.
+    pub fields: Vec<Field>,
+    pub items: Vec<Item>,
+    /// Every page was read, so an item not among `items` has left the project.
+    pub complete: bool,
+    /// The read missed items: a page came with errors, or it stopped before the last page, on the budget or on an
+    /// answer it couldn't trust.
+    pub cut_short: bool,
+    /// GitHub's first error on a page that also had data.
+    pub error: Option<String>,
+    /// When the next sync may run, if sooner would spend points the login needs elsewhere.
+    pub slow_until: Option<DateTime<Utc>>,
+    pub access: Access,
+    /// Why drafts can't be approved, when the token can only read.
+    pub held: Option<String>,
+}
+
+/// Who made the token `gh` gives, which decides what the person can do about a missing scope.
+fn missing_scope(login: &str, token: &str) -> String {
+    if token.starts_with("github_pat_") {
+        format!("The token gh gives for {login} is a fine-grained token, which Gossamr doesn't support for GitHub Projects.")
+    } else if !token.starts_with("gho_") {
+        format!("The token gh gives for {login} wasn't made by gh (an exported GH_TOKEN or a personal access token), so gh can't add the scope. Give that token read:project on GitHub.")
+    } else {
+        format!("{login} can't read GitHub Projects yet. Run `gh auth switch -u {login}`, then `gh auth refresh -s project`, in Terminal.")
+    }
+}
+
+/// What a draft on a project read with `read:project` alone waits for.
+pub fn waiting_for_write(login: &str) -> String {
+    format!("{login} can read this project but not change it. Run `gh auth switch -u {login}`, then `gh auth refresh -s project`, in Terminal.")
+}
+
+/// `waiting_for_write`, worded for a token `gh` didn't make, which `gh auth refresh` can't change.
+fn held_for(login: &str, token: &str) -> String {
+    if token.starts_with("github_pat_") {
+        format!("The token gh gives for {login} is a fine-grained token, so Gossamr only reads this project.")
+    } else if !token.starts_with("gho_") {
+        format!("The token gh gives for {login} wasn't made by gh, so gh can't add the project scope. Give that token the project scope on GitHub.")
+    } else {
+        waiting_for_write(login)
+    }
+}
+
+/// The access a classic token's scopes give, `None` when it gives none, and `Read` when the token lists no scopes
+/// (a fine-grained or app token), whose access shows only when a query is refused.
+fn access_of(scopes: Option<&str>) -> Option<Access> {
+    let Some(scopes) = scopes else { return Some(Access::Read) };
+    let has = |s: &str| scopes.split(',').any(|x| x.trim() == s);
+    if has("project") {
+        Some(Access::Write)
+    } else if has("read:project") {
+        Some(Access::Read)
+    } else {
+        None
+    }
+}
+
+pub struct Client {
+    http: reqwest::Client,
+    base: String,
+    credentials: Arc<dyn CredentialSource>,
+    login: String,
+}
+
+impl Client {
+    pub fn new(http: reqwest::Client, base: &str, credentials: Arc<dyn CredentialSource>, login: &str) -> Self {
+        Self { http, base: base.trim_end_matches('/').into(), credentials, login: login.into() }
+    }
+
+    /// Every item of `owner`'s project `number`, with each one's value of `field`, unless the points budget runs low
+    /// first.
+    pub async fn read(&self, owner: &str, number: u64, field: &str) -> Result<Read> {
+        let token = self.credentials.token().await?;
+        let refused = || Error::CodeHost { status: 403, message: missing_scope(&self.login, &token) };
+        let mut after: Option<String> = None;
+        let mut read: Option<Read> = None;
+        loop {
+            let body = json!({ "query": QUERY, "variables": { "owner": owner, "number": number, "after": after, "field": field } });
+            let res = self.http.post(format!("{}/graphql", self.base)).bearer_auth(&token).json(&body).send().await?;
+            let (status, headers) = (res.status().as_u16(), res.headers().clone());
+            let text = res.text().await?;
+            if status != 200 {
+                return Err(error_for(status, &headers, &text, Utc::now().timestamp()));
+            }
+            let access = access_of(headers.get("x-oauth-scopes").and_then(|v| v.to_str().ok())).ok_or_else(refused)?;
+            let answer: Answer = serde_json::from_str(&text)?;
+            if answer.errors.iter().any(|e| e.kind.as_deref() == Some("INSUFFICIENT_SCOPES")) {
+                return Err(refused());
+            }
+            // GitHub answers a spent primary limit with a 200, an error and no data.
+            let spent = headers.get("x-ratelimit-remaining").is_some_and(|v| v == "0");
+            if answer.data.is_none() && (spent || answer.errors.iter().any(|e| e.kind.as_deref() == Some("RATE_LIMITED"))) {
+                return Err(error_for(429, &headers, &text, Utc::now().timestamp()));
+            }
+            let data = answer.data.ok_or_else(|| Error::CodeHost { status: 502, message: answer.errors.first().map_or("GitHub answered with nothing.".into(), |e| e.message.clone()) })?;
+            let Some(project) = data.repository_owner.and_then(|o| o.project_v2) else {
+                if token.starts_with("github_pat_") {
+                    return Err(refused());
+                }
+                return Err(Error::CodeHost { status: 404, message: format!("GitHub has no project {owner}/{number} that {} can see.", self.login) });
+            };
+            let (more, next) = (project.items.page_info.has_next_page, project.items.page_info.end_cursor);
+            let so_far = read.get_or_insert(Read {
+                title: project.title,
+                url: project.url,
+                fields: project.fields.nodes.into_iter().filter(|f| f.options.is_some()).collect(),
+                items: Vec::new(),
+                complete: false,
+                cut_short: false,
+                error: None,
+                slow_until: None,
+                held: (access == Access::Read).then(|| held_for(&self.login, &token)),
+                access,
+            });
+            // An error leaves nulls where GitHub couldn't answer, so an item it touched keeps its cached row instead.
+            // An error with no path can't say which item it touched: one with no content that isn't redacted did.
+            let touched: Vec<u64> = answer.errors.iter().filter_map(GraphError::item).collect();
+            let errors = !answer.errors.is_empty();
+            let answered = project.items.nodes.into_iter().enumerate().filter_map(|(i, item)| {
+                let item = item?;
+                let blank = errors && item.content.is_none() && item.kind != "REDACTED";
+                (!blank && !touched.contains(&(i as u64))).then_some(item)
+            });
+            so_far.items.extend(answered);
+            if let Some(e) = answer.errors.first() {
+                so_far.cut_short = true;
+                so_far.error.get_or_insert_with(|| e.message.clone());
+            }
+            let rate = data.rate_limit;
+            let low = |divisor: u64| rate.as_ref().is_some_and(|r| r.remaining.saturating_mul(divisor) < r.limit);
+            // A page that says there is more without saying where can't be read on from.
+            if more && (next.is_none() || next == after) {
+                so_far.cut_short = true;
+                break;
+            }
+            if !more {
+                so_far.complete = so_far.error.is_none();
+                so_far.slow_until = low(SLOW_DIVISOR).then(|| Utc::now() + SLOW_INTERVAL);
+                break;
+            }
+            if low(RESERVE_DIVISOR) {
+                so_far.cut_short = true;
+                so_far.slow_until = rate.map(|r| r.reset_at);
+                break;
+            }
+            after = next;
+        }
+        Ok(read.expect("the loop reads at least one page"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_classic_token_reads_with_read_project_writes_with_project_and_is_refused_with_neither() {
+        assert_eq!(access_of(Some("repo, read:project")), Some(Access::Read));
+        assert_eq!(access_of(Some("project, repo")), Some(Access::Write));
+        assert_eq!(access_of(Some("repo, read:org")), None);
+        assert_eq!(access_of(None), Some(Access::Read), "a token with no scope list is judged by GitHub's answer");
+    }
+
+    #[test]
+    fn the_missing_scope_message_names_the_login_and_says_when_gh_did_not_make_the_token() {
+        assert!(missing_scope("octo", "gho_x").contains("`gh auth switch -u octo`, then `gh auth refresh -s project`"));
+        assert!(missing_scope("octo", "ghp_x").contains("wasn't made by gh"));
+        assert!(missing_scope("octo", "github_pat_x").contains("fine-grained"));
+    }
+}

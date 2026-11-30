@@ -30,6 +30,9 @@ mod fan_out;
 mod instances;
 mod models;
 mod probes;
+mod projects;
+#[cfg(test)]
+pub(crate) use projects::tests as project_testing;
 mod provider_probes;
 mod providers;
 pub use providers::{provider_kinds, ProviderKind};
@@ -93,7 +96,8 @@ const APP_DB: &str = "app.sqlite";
 /// and runs share `APP_DB`; `Db::for_connection` keeps each account's out of the other's view.
 fn db_file(connection: &Connection) -> String {
     let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>();
-    format!("inbox-{}-{}.sqlite", safe(&connection.workspace), safe(&connection.account))
+    let kind = if connection.kind == tracker::ConnectionKind::GithubProject { "ghproject-" } else { "" };
+    format!("inbox-{kind}{}-{}.sqlite", safe(&connection.workspace), safe(&connection.account))
 }
 
 /// The ticket a tracker left in `extra` for the inbox.
@@ -177,6 +181,9 @@ pub struct ConnectionInfo {
     pub status: Option<crate::probe::Snapshot>,
     /// It was turned back on and its first sync hasn't finished, so its waiting drafts are still being checked.
     pub rechecking: bool,
+    /// Why its drafts can't be approved yet, as for a GitHub Project read without the `project` scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 #[derive(Default)]
@@ -194,6 +201,10 @@ struct JiraSync {
     error: Option<String>,
     reauth: bool,
     syncing: bool,
+    /// Why the connection's drafts can't be approved yet, from its last sync.
+    held: Option<String>,
+    /// The last sync asked the next one to wait until then.
+    slow_until: Option<chrono::DateTime<Utc>>,
 }
 
 /// The person's login shell in the app. A test build gets a fixed environment instead, so a test that gives no shell
@@ -257,6 +268,8 @@ pub struct Synced {
     pub proposals_changed: bool,
     /// Whether the watch settings changed, as when a small catalog was watched whole.
     pub watch_changed: bool,
+    /// Something the person must fix that didn't stop the sync, shown as the connection's error.
+    pub notice: Option<String>,
 }
 
 impl Core {
@@ -442,7 +455,7 @@ impl Core {
     pub(super) async fn unregister_jira(&self, connection_id: &str) {
         self.registry.remove(connection_id);
         self.jira_sync.lock().expect("sync lock poisoned").remove(connection_id);
-        if !self.auth.accounts().await.iter().any(|s| self.registry.connection(&s.connection.id).is_some()) {
+        if !self.accounts().await.iter().any(|s| self.registry.connection(&s.connection.id).is_some()) {
             self.settle_pip_turns(crate::db::DISCONNECTED).await;
         }
     }
@@ -462,6 +475,7 @@ impl Core {
         for session in registered {
             self.registry.register(session.connection);
         }
+        self.restore_projects();
         self.restore_code().await;
     }
 
@@ -477,7 +491,7 @@ impl Core {
     /// The primary connection: the first signed-in account that is on, or the first one when all are off. Work that
     /// isn't about a particular connection starts here.
     pub async fn primary(&self) -> Result<SignedIn> {
-        let registered: Vec<SignedIn> = self.auth.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
+        let registered: Vec<SignedIn> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
         if registered.len() > 1 {
             let off = self.off_names();
             if let Some(on) = registered.iter().find(|s| off.name(&s.connection.id).is_none()) {
@@ -495,16 +509,16 @@ impl Core {
     /// registered, or whose account has changed, is refused: work started for it must not run as another account.
     async fn identity_for(&self, scope: &Scope) -> Result<(Connection, Site, Account)> {
         let Some(connection) = self.registry.connection(&scope.connection_id) else {
-            return Err(if self.auth.accounts().await.is_empty() { Error::NotSignedIn } else { Error::SiteChanged });
+            return Err(if self.accounts().await.is_empty() { Error::NotSignedIn } else { Error::SiteChanged });
         };
-        let signed_in = self.auth.accounts().await.into_iter().find(|s| s.connection.id == connection.id && &s.scope == scope);
+        let signed_in = self.accounts().await.into_iter().find(|s| s.connection.id == connection.id && &s.scope == scope);
         signed_in.map(|s| (connection, s.site, s.me)).ok_or(Error::SiteChanged)
     }
 
     /// The Jira accounts whose items are shown: registered and on, in the order they were added. Signed out is an
     /// error; every account off is none.
     async fn on_accounts(&self) -> Result<Vec<SignedIn>> {
-        let registered: Vec<SignedIn> = self.auth.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
+        let registered: Vec<SignedIn> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
         if registered.is_empty() {
             return Err(Error::NotSignedIn);
         }
@@ -514,7 +528,7 @@ impl Core {
 
     /// The scope of the registered connection `connection_id`, on or off: what a read that names its connection runs as.
     pub(super) async fn scope_of(&self, connection_id: &str) -> Result<Scope> {
-        let accounts = self.auth.accounts().await;
+        let accounts = self.accounts().await;
         if accounts.is_empty() {
             return Err(Error::NotSignedIn);
         }
@@ -620,7 +634,7 @@ impl Core {
     /// Syncs each Jira connection that is on and due. Each has its own schedule, so one that is rate limited waits alone.
     pub async fn sync_if_due(&self, trigger: Trigger) -> Vec<(String, Result<Synced>)> {
         let mut out = Vec::new();
-        for session in self.auth.accounts().await {
+        for session in self.accounts().await {
             let id = session.connection.id.clone();
             if self.registry.connection(&id).is_none() || self.off_name(&id).is_some() {
                 continue;
@@ -636,6 +650,9 @@ impl Core {
                 let mut schedules = self.schedules.lock().expect("schedule lock poisoned");
                 let schedule = schedules.entry(id.clone()).or_default();
                 schedule.finished(Utc::now(), result.is_ok());
+                if let Some(until) = self.sync_state(&id).slow_until {
+                    schedule.defer(until);
+                }
                 if let Err(Error::RateLimited { retry_after_secs, .. }) = &result {
                     schedule.defer(Utc::now() + Duration::seconds(i64::try_from(*retry_after_secs).unwrap_or(i64::MAX / 1000)));
                 }
@@ -662,6 +679,7 @@ impl Core {
         let (watch, watch_changed) = self.settle_watch_mode(scope, tracker.as_ref(), watch).await?;
         let plan = sync::plan(&state, started);
         let pulled = sync::pull(tracker.as_ref(), &connection_id, plan, &state, &known_epics, &unread_after, started, &watch).await?;
+        self.update_sync(&connection_id, |state| (state.held, state.slow_until) = (pulled.held.clone(), pulled.slow_until));
 
         self.with_db_for(scope, |db| {
             let stored = sync::store(db, &connection_id, &me.account_id, &pulled, plan, started, &unread_after)?;
@@ -683,6 +701,7 @@ impl Core {
                 changed: stored.upserted.any() || containers_changed,
                 proposals_changed: revised > 0,
                 watch_changed,
+                notice: pulled.notice.clone(),
             })
         })
         .await
@@ -732,7 +751,7 @@ impl Core {
     /// The scope of every registered, signed-in connection, in the order they were added. Off ones are included: their
     /// runs and workstreams stay reachable.
     pub async fn scopes(&self) -> Vec<Scope> {
-        self.auth.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect()
+        self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect()
     }
 
     /// The signed-in scope, for work that starts now.
@@ -900,7 +919,7 @@ impl Core {
     /// Each signed-in Jira connection with how its sync is going, then the GitHub ones.
     pub async fn connections(&self) -> Result<Vec<ConnectionInfo>> {
         let mut out = Vec::new();
-        for SignedIn { scope, site, me, .. } in self.auth.accounts().await {
+        for SignedIn { scope, site, me, .. } in self.accounts().await {
             let Ok(connection) = self.connection(&scope) else { continue };
             let last_sync_at = self.with_db_for(&scope, |db| db.meta(LAST_SYNC)).await?;
             let sync = self.sync_state(&connection.id);
@@ -922,6 +941,7 @@ impl Core {
                 reauth: sync.reauth,
                 status: None,
                 rechecking: false,
+                held: sync.held,
             });
         }
         out.extend(self.code_connections());

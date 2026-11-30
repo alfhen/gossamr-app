@@ -454,6 +454,15 @@ async fn github_connect(app: AppHandle, core: State<'_, CoreState>, login: Optio
     Ok(connected)
 }
 
+/// Adds a GitHub Project, read as `login` with the token `gh` holds, once a first read works. It writes nothing to GitHub.
+#[tauri::command]
+async fn github_project_add(app: AppHandle, core: State<'_, CoreState>, login: String, owner: String, number: u64) -> Result<String> {
+    let id = core.add_github_project(&login, &owner, number).await?;
+    publish(&app);
+    core.wake.notify_one();
+    Ok(id)
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -948,7 +957,7 @@ fn spawn_sync_loop(app: AppHandle, core: CoreState) {
             for (connection_id, result) in core.sync_if_due(trigger).await {
                 match result {
                     Ok(synced) => {
-                        core.set_error(&connection_id, None);
+                        core.set_error(&connection_id, synced.notice.clone());
                         if synced.changed {
                             cache_changed(&app, &synced.connection_id);
                             // On its own task, so a wake that holds the waker never holds up the next sync.
@@ -1074,7 +1083,6 @@ pub fn run() {
             display::watch(app.handle().clone());
             let http = net::client();
             let auth = Arc::new(Auth::load(http.clone()));
-            let registry = tracker::Registry::jira(http.clone(), auth.clone());
             let data_dir = match config::app_data_override() {
                 Some(dir) => dir,
                 None => {
@@ -1085,6 +1093,7 @@ pub fn run() {
                     dir
                 }
             };
+            let registry = tracker::Registry::app(http.clone(), auth.clone(), data_dir.clone());
             let code = inbox::CodeService::new(http.clone());
             let core: CoreState = Arc::new(Core::new(auth, registry, data_dir).with_code(code));
             tauri::async_runtime::block_on(core.adopt_instances());
@@ -1213,6 +1222,7 @@ pub fn run() {
             code_review_access,
             code_pull_diff,
             github_connect,
+            github_project_add,
             github_gh_accounts,
             github_open_login,
             proposals_list,

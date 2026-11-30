@@ -68,6 +68,13 @@ pub struct Pulled {
     pub containers: Option<Vec<Container>>,
     /// Watched containers the tracker refused while reading the followed items.
     pub inaccessible: Vec<ContainerRef>,
+    /// The tracker read every item it has, so a cached item this pull didn't bring is gone.
+    pub complete: bool,
+    /// The tracker stopped before it read every item, so no cached item may go for being old either.
+    pub cut_short: bool,
+    pub slow_until: Option<DateTime<Utc>>,
+    pub notice: Option<String>,
+    pub held: Option<String>,
 }
 
 /// Fetches what `plan` calls for, within what `watch` follows. `known_epics` are epics already cached, whose children may have
@@ -90,7 +97,10 @@ pub async fn pull(
     };
     let opts = SearchOptions { limit: TRACKED_LIMIT, history_since: Some(history_since.into()), updated_since_minutes };
     let followed = tracker.followed(TRACKED_WINDOW_DAYS, scope, &opts).await?;
+    let read = followed.items.len();
     let tracked: Vec<WorkItem> = followed.items.into_iter().filter(|i| scope.allows(&i.container.external_id)).collect();
+    // A read the watch scope narrowed no longer holds every item, so it can't say what has left.
+    let complete = followed.complete && tracked.len() == read;
 
     let mut epics: Vec<ItemRef> = Vec::new();
     let known = known_epics.iter().map(String::as_str);
@@ -114,12 +124,23 @@ pub async fn pull(
     // again is noticed.
     let watched: Vec<ContainerRef> = watch.watches.iter().map(|w| w.container.clone()).collect();
     let containers = match (containers_due, scope) {
+        _ if followed.containers.is_some() => followed.containers,
         (false, _) => None,
         (true, ContainerScope::Everything) => tracker.containers().await.ok(),
         (true, ContainerScope::Only(_)) if watched.is_empty() => Some(Vec::new()),
         (true, ContainerScope::Only(_)) => tracker.containers_of(&watched).await.ok(),
     };
-    Ok(Pulled { tracked, context, containers, inaccessible: followed.inaccessible })
+    Ok(Pulled {
+        tracked,
+        context,
+        containers,
+        inaccessible: followed.inaccessible,
+        complete,
+        cut_short: followed.cut_short,
+        slow_until: followed.slow_until,
+        notice: followed.notice,
+        held: followed.held,
+    })
 }
 
 pub struct Stored {
@@ -141,6 +162,10 @@ pub fn store(
     let extra_context = pulled.context.iter().filter(|c| !pulled.tracked.iter().any(|t| t.item == c.item));
     let items: Vec<WorkItem> = pulled.tracked.iter().chain(extra_context).cloned().collect();
     let upserted = db.upsert_items(&items, &at)?;
+    // Only a read that reached every page may say what has left; a read cut short keeps what it didn't reach.
+    if pulled.complete {
+        db.retain_items(connection_id, &items.iter().map(|i| i.item.external_id.as_str()).collect::<Vec<_>>())?;
+    }
 
     let derived: Vec<NewEvent> = tickets.iter().flat_map(|t| derive(t, me)).collect();
     db.insert_events(&derived, unread_after)?;
@@ -152,7 +177,9 @@ pub fn store(
     state.cursor = Some(at.clone());
     if plan == Plan::Full {
         state.full_at = Some(at.clone());
-        db.prune_items(connection_id, &stamp(started - Duration::days(KEEP_DAYS)))?;
+        if !pulled.cut_short {
+            db.prune_items(connection_id, &stamp(started - Duration::days(KEEP_DAYS)))?;
+        }
         db.prune_pip_turns(&stamp(started - Duration::days(KEEP_DAYS)))?;
         if watch.mode == WatchMode::Selected {
             db.prune_unwatched(connection_id, &stamp(started - Duration::days(UNWATCH_GRACE_DAYS)))?;
@@ -343,7 +370,7 @@ mod tests {
             self.calls.lock().unwrap().push("followed".into());
             self.scopes.lock().unwrap().push(scope.clone());
             self.opts.lock().unwrap().push(opts.clone());
-            Ok(Followed { items: self.followed.clone(), inaccessible: self.refuse.clone() })
+            Ok(Followed { items: self.followed.clone(), inaccessible: self.refuse.clone(), ..Default::default() })
         }
         async fn children(&self, parents: &[ItemRef], opts: &SearchOptions) -> Result<Vec<WorkItem>> {
             let ids: Vec<&str> = parents.iter().map(|p| p.external_id.as_str()).collect();

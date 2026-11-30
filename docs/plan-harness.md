@@ -200,7 +200,7 @@ H0 showed the person's own setup only partly for Codex and Gemini, because the p
 
 ### T1. GitHub Projects as a tracker
 
-A repo planned in a GitHub Project, Gossamr's own among them, has no Jira project to give its work items. T1 serves the goal "work with the tools you already use". `docs/goals.md` names only Jira and Linear as trackers; the maintainer adds GitHub Projects there in a PR of their own. T1 lands as two steps: T1a reads, T1b writes. Dogfooding can start on T1a.
+A repo planned in a GitHub Project, Gossamr's own among them, has no Jira project to give its work items. T1 serves the goal "work with the tools you already use". `docs/goals.md` names only Jira and Linear as trackers; the maintainer adds GitHub Projects there in a PR of their own. T1 lands as three steps: T1a-1 reads, T1a-2 shows what it reads, T1b writes. Dogfooding can start once T1a-2 lands.
 
 **Shared by both steps:**
 
@@ -211,6 +211,11 @@ A repo planned in a GitHub Project, Gossamr's own among them, has no Jira projec
 - **Status:** the project's Status field, or another single-select field the person picks. Its options, plus "No Status" for an item with no value, are the board's columns. Moves go from any column to any other (`TransitionModel::Any`). The board shows the field's value only. A status move never opens or closes an issue, and the project's own workflows (item closed, PR merged) may move an item again afterwards. Other fields (iteration, number, date, text, multi-select) show on the item.
 
 ### T1a. GitHub Projects: reading
+
+T1a didn't fit in 800 lines, so it lands as two pull requests. The entry below covers both. The regression tests and the real acceptance test are T1a-1's.
+
+- **T1a-1, the backend:** the `github_project` tracker, the connection kind, its `config.json` instance and its cache file. Core reads, syncs, starts workstreams and holds drafts for a project connection as it does for a Jira sign-in. It also covers the scopes, the points budget, removal only after a complete read, the Status field with a field named in `config.json`, and `github_project_add`.
+- **T1a-2, the UI:** in Settings, "Add a project" on a GitHub login and the field picker. On the board, List and peek, `owner/repo#n` beside the key, archived, redacted and the other fields. It also shows the scope message and the drafts' "waiting for the project scope" note, and adds the mock's project items and an e2e spec.
 
 - **Touches:** `tracker/` (a `github_project` tracker beside `jira`), `tracker/mod.rs` (`ConnectionKind`), `connections.rs`, Settings (add a project to a GitHub login), the board, Inbox and peek where they assume Jira, the mock and e2e.
 - **Does:** everything under "Shared by both steps", read only. A workstream can start from a project item. The sync polls, because Projects' webhooks (`projects_v2_item`) need an endpoint GitHub can reach, which a Mac app has none of. `ProjectV2.items` orders only by position and has no documented changed-since filter, so each sync pages through every item, archived ones included (`archivedStates`). An item no longer in the project leaves the cache, but only after a read that reached every page; a read the budget cut short removes nothing. An archived item shows as archived. The sync has a budget in GraphQL points, read from `rateLimit`, because the code host's reads and `gh` itself share the login's limit. It slows down rather than stopping when the budget runs low.
@@ -326,7 +331,7 @@ A repo planned in a GitHub Project, Gossamr's own among them, has no Jira projec
 | 2 | H4a, H4b, H5a, H5b | One after the other |
 | 3 | H6, H7a, H7b, H8 | One after the other; H9 beside them |
 | 4 | H10, H11, H12, H13, H14 | One after the other |
-| 4b | T1a, T1b | One after the other, after H13, since both change connections and Settings. Dogfooding takes its work items from a GitHub Project once T1a lands |
+| 4b | T1a-1, T1a-2, T1b | One after the other, after H13, since they all change connections and Settings. Dogfooding takes its work items from a GitHub Project once T1a-2 lands |
 | 5 | H15, H16 | Parallel: page, Pip |
 | 6 | H17 | H19 beside it |
 | 7 | H18 | |
