@@ -70,6 +70,8 @@ pub struct Pulled {
     pub inaccessible: Vec<ContainerRef>,
     /// The tracker read every item it has, so a cached item this pull didn't bring is gone.
     pub complete: bool,
+    /// The tracker stopped before it read every item, so no cached item may go for being old either.
+    pub cut_short: bool,
     pub slow_until: Option<DateTime<Utc>>,
     pub notice: Option<String>,
     pub held: Option<String>,
@@ -95,7 +97,10 @@ pub async fn pull(
     };
     let opts = SearchOptions { limit: TRACKED_LIMIT, history_since: Some(history_since.into()), updated_since_minutes };
     let followed = tracker.followed(TRACKED_WINDOW_DAYS, scope, &opts).await?;
+    let read = followed.items.len();
     let tracked: Vec<WorkItem> = followed.items.into_iter().filter(|i| scope.allows(&i.container.external_id)).collect();
+    // A read the watch scope narrowed no longer holds every item, so it can't say what has left.
+    let complete = followed.complete && tracked.len() == read;
 
     let mut epics: Vec<ItemRef> = Vec::new();
     let known = known_epics.iter().map(String::as_str);
@@ -130,7 +135,8 @@ pub async fn pull(
         context,
         containers,
         inaccessible: followed.inaccessible,
-        complete: followed.complete,
+        complete,
+        cut_short: followed.cut_short,
         slow_until: followed.slow_until,
         notice: followed.notice,
         held: followed.held,
@@ -171,7 +177,9 @@ pub fn store(
     state.cursor = Some(at.clone());
     if plan == Plan::Full {
         state.full_at = Some(at.clone());
-        db.prune_items(connection_id, &stamp(started - Duration::days(KEEP_DAYS)))?;
+        if !pulled.cut_short {
+            db.prune_items(connection_id, &stamp(started - Duration::days(KEEP_DAYS)))?;
+        }
         db.prune_pip_turns(&stamp(started - Duration::days(KEEP_DAYS)))?;
         if watch.mode == WatchMode::Selected {
             db.prune_unwatched(connection_id, &stamp(started - Duration::days(UNWATCH_GRACE_DAYS)))?;

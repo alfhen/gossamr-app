@@ -20,11 +20,12 @@ impl Core {
         let ids = config.connections.iter().filter(|i| i.kind == ConnectionKind::GithubProject).filter_map(|i| i.bound_to.as_deref());
         ids.filter_map(|id| self.registry.connection(id))
             .map(|connection| {
-                let login = connection.account.clone();
+                // People on a project's items are lower-cased, since GitHub logins ignore case.
+                let me = connection.account.to_ascii_lowercase();
                 SignedIn {
-                    scope: Scope { connection_id: connection.id.clone(), account_id: login.clone() },
+                    scope: Scope { connection_id: connection.id.clone(), account_id: me.clone() },
                     site: Site { cloud_id: connection.workspace.clone(), name: connection.display_name.clone(), url: String::new() },
-                    me: Account { account_id: login.clone(), name: login, avatar_url: None },
+                    me: Account { account_id: me, name: connection.account.clone(), avatar_url: None },
                     email: String::new(),
                     connection,
                 }
@@ -59,6 +60,9 @@ impl Core {
             let _ = connections::bind(config, Binding::github_project(&connection));
         })?;
         self.registry.register(connection.clone());
+        // One project is the whole catalog, so it is watched whole without another read to decide that.
+        let scope = Scope { connection_id: connection.id.clone(), account_id: connection.account.to_ascii_lowercase() };
+        self.with_db_for(&scope, |db| db.set_watch_mode_if_unset(&connection.id, crate::domain::WatchMode::Everything, &super::now_iso())).await?;
         Ok(connection.id)
     }
 
@@ -73,7 +77,7 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -109,7 +113,7 @@ mod tests {
     }
 
     fn scope(c: &Connection) -> Scope {
-        Scope { connection_id: c.id.clone(), account_id: c.account.clone() }
+        Scope { connection_id: c.id.clone(), account_id: c.account.to_ascii_lowercase() }
     }
 
     async fn one_item(core: &Core, c: &Connection) -> crate::domain::WorkItem {
@@ -120,6 +124,21 @@ mod tests {
 
     async fn served(body: &str, scopes: &str) -> Server {
         serve(vec![("POST /graphql", vec![answer(body, scopes)])]).await
+    }
+
+    /// A Core with one synced project holding a draft issue whose node id has lower-case letters, and that item.
+    pub(crate) async fn synced_project() -> (Arc<Core>, Scope, ItemRef, Server) {
+        let server = served(&page(vec![draft("PVTI_lADOmixedCase", "Sketch", todo())], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id, (server.base.clone(), "gho_test"))]));
+        let connection = listed(&core, OWNER, 7, LOGIN);
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let item = one_item(&core, &connection).await.item;
+        (core, scope(&connection), item, server)
+    }
+
+    pub(crate) async fn insert_run(core: &Core, scope: &Scope, run: &crate::domain::Run) {
+        core.with_db_for(scope, |db| db.insert_run(run)).await.unwrap();
     }
 
     #[tokio::test]
@@ -186,6 +205,40 @@ mod tests {
         let row = core.connections().await.unwrap().into_iter().find(|c| c.id == id).unwrap();
         assert_eq!(row.held.as_deref(), Some(crate::tracker::testing::project::waiting(LOGIN).as_str()));
         assert_eq!(server.seen.lock().unwrap().len(), 2, "a read for the watch choice and one for the sync, and no write");
+    }
+
+    #[tokio::test]
+    async fn a_login_with_capitals_reaches_gh_as_typed_and_its_items_assigned_to_it_are_yours() {
+        let mut shouted = issue("PVTI_b", 12, todo());
+        shouted["content"]["assignees"] = serde_json::json!({ "nodes": [{ "login": "ANN" }] });
+        let server = served(&page(vec![shouted], None), "read:project").await;
+        let gh = crate::auth::fake_gh("unused");
+        let script = "#!/bin/sh\n[ \"$*\" = \"auth token -h github.com -u Ann\" ] && echo gho_typed\n";
+        std::fs::write(gh[0].join("gh"), script).unwrap();
+        let dir = core_reading(HashMap::new()).data_dir.clone();
+        let http = reqwest::Client::new();
+        let github = crate::auth::GithubAuth::for_test(http.clone(), &server.base, gh);
+        let registry = Registry::app_with(http.clone(), Arc::new(Auth::signed_out(http)), dir.clone(), github);
+        let core = Arc::new(Core::new(Arc::new(Auth::signed_out(reqwest::Client::new())), registry, dir));
+        let connection = listed(&core, OWNER, 7, "Ann");
+        for (_, result) in core.sync_if_due(Trigger::Now).await {
+            result.expect("gh gives the token for the login as typed");
+        }
+        assert_eq!(server.header_of(0, "authorization").as_deref(), Some("Bearer gho_typed"));
+        let item = one_item(&core, &connection).await;
+        let me = core.cache_me().await.unwrap();
+        assert_eq!(item.assignee.unwrap().account_id, "ann", "GitHub's ANN is the Ann you typed");
+        assert!(me.accounts.iter().any(|a| a.account_id == "ann" && a.connection_id == connection.id));
+    }
+
+    #[tokio::test]
+    async fn adding_a_project_reads_it_once_before_its_first_sync() {
+        let server = served(&page(vec![draft("PVTI_a", "Sketch", todo())], None), "read:project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        core.add_github_project(LOGIN, OWNER, 7).await.unwrap();
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        assert_eq!(server.seen.lock().unwrap().len(), 2, "one read to add it and one to sync it");
     }
 
     #[tokio::test]

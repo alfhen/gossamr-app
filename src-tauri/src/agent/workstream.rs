@@ -347,7 +347,7 @@ async fn open(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
     let scope = &pip.scope;
     let item = match opt(args, "key") {
         Some(key) => {
-            let key = key.to_uppercase();
+            let key = super::key_arg(key);
             reachable(st, pip, &key).await?;
             Some(item_ref(scope, &key))
         }
@@ -685,6 +685,29 @@ mod tests {
         assert!(pip_ask(&r).await.is_some());
         r.fx.core.close_workstream(&r.fx.scope, &r.ws.id).await.unwrap();
         assert!(r.err("in-ws", "ask_person", json!({ "question": "Late?" })).await.contains("is closed"));
+    }
+
+    #[tokio::test]
+    async fn pip_opens_a_workstream_on_a_project_item_and_lists_its_runs_by_its_key_as_given() {
+        let (core, scope, item, _server) = crate::inbox::project_testing::synced_project().await;
+        let runs: PipRuns = Arc::default();
+        runs.lock().unwrap().insert("general".into(), PipRun::new(scope.clone()));
+        let st = McpState { core: core.clone(), sink: Arc::new(|_| {}), workstreams: Arc::new(|_| {}), view: Arc::new(|_, _, _| {}), runs, driver: FakePlanner::unused() };
+        let call = |name: &'static str, args: Value| {
+            let st = &st;
+            async move {
+                let r = call_tool(st, "general", &json!({ "name": name, "arguments": args })).await;
+                (r["content"][0]["text"].as_str().unwrap().to_string(), r["isError"].as_bool().unwrap())
+            }
+        };
+        let (opened, error) = call("open_workstream", json!({ "key": item.key })).await;
+        assert!(!error && opened.starts_with("Opened workstream "), "{opened}");
+
+        let run = Run::queued("r1".into(), "p-r1".into(), scope.connection_id.clone(), Some(item.clone()), run_spec(), Utc::now());
+        crate::inbox::project_testing::insert_run(&core, &scope, &run).await;
+        let (listed, error) = call("list_runs", json!({ "key": item.key })).await;
+        assert!(!error && listed.contains("1 runs, newest first") && listed.contains("r1 · PVTI_lADOmixedCase"), "{listed}");
+        assert_eq!(crate::agent::key_arg("ca-1"), "CA-1", "a Jira key is still read in capitals");
     }
 
     #[tokio::test]

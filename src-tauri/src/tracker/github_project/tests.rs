@@ -117,6 +117,12 @@ pub(crate) fn tracker_on(server: &Server, token: &'static str, field: Option<&st
     GithubProjectTracker::new(reqwest::Client::new(), &server.base, Arc::new(crate::auth::FixedToken(token)), &connection, field.map(String::from))
 }
 
+/// `reply`, then an error for any read past it: a server repeats its last reply, so a read that should stop on a page
+/// that says there is more would otherwise read it for ever.
+fn then_stop(reply: Reply) -> Vec<Reply> {
+    vec![reply, Reply::status(500, "{\"message\":\"read past where it should have stopped\"}")]
+}
+
 async fn served(replies: Vec<Reply>) -> (Server, GithubProjectTracker) {
     let server = serve(vec![("POST /graphql", replies)]).await;
     let tracker = tracker_on(&server, "gho_test", None);
@@ -179,7 +185,7 @@ async fn a_read_cut_short_by_the_points_budget_removes_no_item_and_waits_for_the
     sync_into(&db, &tracker).await;
 
     let low = page_with(vec![status_field()], vec![draft("PVTI_a", "Sketch", todo())], Some("cursor1"), 900);
-    let (server, tracker) = served(vec![answer(&low, "read:project")]).await;
+    let (server, tracker) = served(then_stop(answer(&low, "read:project"))).await;
     let pulled = sync_into(&db, &tracker).await;
     assert_eq!(server.seen.lock().unwrap().len(), 1, "no page past the reserve");
     assert!(!pulled.complete);
@@ -289,4 +295,115 @@ async fn nothing_is_written_to_github() {
         let query = serde_json::from_str::<Value>(&s.body).unwrap()["query"].as_str().unwrap().to_string();
         assert!(query.starts_with("query(") && !query.contains("mutation"), "{query}");
     }
+}
+
+#[tokio::test]
+async fn an_item_missing_from_a_read_cut_short_is_not_reported_gone() {
+    let low = page_with(vec![status_field()], vec![draft("PVTI_a", "Sketch", todo())], Some("cursor1"), 900);
+    let (_s, tracker) = served(then_stop(answer(&low, "read:project"))).await;
+    let elsewhere = Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_far");
+    let e = tracker.item(&elsewhere, "").await.unwrap_err();
+    assert!(matches!(e, crate::error::Error::Api { status: 503, .. }), "{e:?}");
+
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    assert!(matches!(tracker.item(&elsewhere, "").await.unwrap_err(), crate::error::Error::Api { status: 404, .. }), "only a whole read may say it's gone");
+}
+
+#[tokio::test]
+async fn a_spent_points_limit_answered_with_a_200_waits_for_the_reset() {
+    let reset = (Utc::now() + Duration::minutes(20)).timestamp().to_string();
+    let limited = json!({ "data": null, "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }] }).to_string();
+    let reply = Reply::ok(&limited).header("x-oauth-scopes", "read:project").header("x-ratelimit-remaining", "0").header("x-ratelimit-reset", &reset);
+    let (_s, tracker) = served(vec![reply]).await;
+    match tracker.followed(30, &crate::domain::ContainerScope::Everything, &SearchOptions::default()).await.unwrap_err() {
+        crate::error::Error::RateLimited { retry_after_secs, .. } => assert!((1100..=1200).contains(&retry_after_secs), "{retry_after_secs}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_says_there_is_more_without_a_cursor_or_with_errors_removes_nothing() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let mut no_cursor: Value = serde_json::from_str(&page(vec![draft("PVTI_a", "Sketch", todo())], None)).unwrap();
+    no_cursor["data"]["repositoryOwner"]["projectV2"]["items"]["pageInfo"]["hasNextPage"] = json!(true);
+    let mut with_errors: Value = serde_json::from_str(&page(vec![draft("PVTI_a", "Sketch", todo())], None)).unwrap();
+    with_errors["errors"] = json!([{ "type": "FORBIDDEN", "message": "Resource not accessible" }]);
+    for body in [no_cursor, with_errors] {
+        let (server, tracker) = served(then_stop(answer(&body.to_string(), "read:project"))).await;
+        let pulled = sync_into(&db, &tracker).await;
+        assert!(!pulled.complete && pulled.cut_short);
+        assert_eq!(server.seen.lock().unwrap().len(), 1);
+        assert_eq!(cached(&db).len(), 2, "PVTI_b stays");
+    }
+
+    let first = page(vec![draft("PVTI_a", "Sketch", todo())], Some("cursor1"));
+    let (server, tracker) = served(vec![answer(&first, "read:project"), answer(&first, "read:project"), Reply::status(500, "{}")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(pulled.cut_short && !pulled.complete, "a cursor that doesn't move stops the read");
+    assert_eq!(server.seen.lock().unwrap().len(), 2);
+    assert_eq!(cached(&db).len(), 2);
+}
+
+#[tokio::test]
+async fn a_read_cut_short_keeps_even_an_item_old_enough_to_age_out() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    let pulled = sync::pull(&tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &WatchSet::default()).await.unwrap();
+    db.upsert_items(&pulled.tracked, "2026-01-01T00:00:00Z").unwrap();
+
+    let low = page_with(vec![status_field()], vec![draft("PVTI_a", "Sketch", todo())], Some("cursor1"), 900);
+    let (_s, tracker) = served(then_stop(answer(&low, "read:project"))).await;
+    sync_into(&db, &tracker).await;
+    assert_eq!(cached(&db).len(), 2, "months old, but the read never reached it");
+}
+
+#[tokio::test]
+async fn a_scope_that_narrows_the_read_removes_nothing() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+    let none_watched = WatchSet { mode: crate::domain::WatchMode::Selected, watches: vec![] };
+    let pulled = sync::pull(&tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &none_watched).await.unwrap();
+    assert!(!pulled.complete);
+    sync::store(&db, &connection_id(), LOGIN, &pulled, Plan::Full, Utc::now(), "2000-01-01T00:00:00Z").unwrap();
+    assert_eq!(cached(&db).len(), 1);
+}
+
+#[tokio::test]
+async fn the_column_value_is_read_by_name_when_the_item_has_more_values_than_one_page() {
+    let mut item = issue("PVTI_b", 12, None);
+    item["status"] = status("opt_doing", "In Progress");
+    let (server, tracker) = served(vec![answer(&page(vec![item], None), "read:project")]).await;
+    let read = tracker.followed(30, &crate::domain::ContainerScope::Everything, &SearchOptions::default()).await.unwrap();
+    assert_eq!(read.items[0].status.name, "In Progress");
+    assert_eq!(requests(&server)[0]["variables"]["field"], "Status");
+}
+
+#[tokio::test]
+async fn drafts_held_on_a_token_gh_didnt_make_say_what_can_change_it_and_a_refused_fine_grained_token_says_so() {
+    let body = page(vec![draft("PVTI_a", "Sketch", todo())], None);
+    let server = serve(vec![("POST /graphql", vec![Reply::ok(&body)])]).await;
+    for (token, says) in [("ghp_exported", "wasn't made by gh"), ("github_pat_fine", "fine-grained token, so Gossamr only reads")] {
+        let tracker = tracker_on(&server, token, None);
+        let read = tracker.followed(30, &crate::domain::ContainerScope::Everything, &SearchOptions::default()).await.unwrap();
+        assert!(read.held.as_deref().unwrap().contains(says), "{token}: {:?}", read.held);
+    }
+    let nothing = json!({ "data": { "rateLimit": null, "repositoryOwner": { "projectV2": null } }, "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve" }] }).to_string();
+    let server = serve(vec![("POST /graphql", vec![Reply::ok(&nothing)])]).await;
+    let e = tracker_on(&server, "github_pat_fine", None).followed(30, &crate::domain::ContainerScope::Everything, &SearchOptions::default()).await.unwrap_err().to_string();
+    assert!(e.contains("fine-grained"), "{e}");
+}
+
+#[test]
+fn a_project_connection_keeps_the_login_as_typed_and_its_id_and_people_lower_cased() {
+    let c = Connection::github_project("Acme", 7, "Ann-Smith", "Roadmap");
+    assert_eq!((c.id.as_str(), c.account.as_str()), ("ghproject:acme/7:ann-smith", "Ann-Smith"));
+    assert_eq!(person(&c.id, "Ann-Smith").account_id, "ann-smith");
 }

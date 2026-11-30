@@ -116,6 +116,8 @@ pub struct Followed {
     pub inaccessible: Vec<ContainerRef>,
     /// The read holds every item the connection has, so a cached item not among them is gone.
     pub complete: bool,
+    /// The read stopped before it held every item, so nothing may be taken out of the cache for not being in it.
+    pub cut_short: bool,
     /// The next sync waits until then, so the login keeps points for its other work.
     pub slow_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Something the person must fix that didn't stop the read.
@@ -231,11 +233,15 @@ impl Registry {
     /// Jira trackers, and GitHub Project ones that ask `gh` for each token and read the picked field from `config.json`.
     pub fn app(http: reqwest::Client, auth: Arc<Auth>, data_dir: std::path::PathBuf) -> Self {
         let github = crate::auth::GithubAuth::new(http.clone());
+        Self::app_with(http, auth, data_dir, github)
+    }
+
+    pub(crate) fn app_with(http: reqwest::Client, auth: Arc<Auth>, data_dir: std::path::PathBuf, github: crate::auth::GithubAuth) -> Self {
         Self::new(move |c| -> Arc<dyn WorkTracker> {
             match c.kind {
                 ConnectionKind::GithubProject => {
                     let field = crate::connections::project_field(&crate::config::AppConfig::load(&data_dir), &c.id);
-                    Arc::new(github_project::GithubProjectTracker::new(http.clone(), crate::codehost::github::API_BASE, github.credentials(&c.account), c, field))
+                    Arc::new(github_project::GithubProjectTracker::new(http.clone(), github.api(), github.credentials(&c.account), c, field))
                 }
                 _ => Arc::new(jira::JiraTracker::new(http.clone(), auth.clone(), c)),
             }

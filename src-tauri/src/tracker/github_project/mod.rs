@@ -16,9 +16,10 @@ use crate::domain::{
 };
 use crate::error::{Error, Result};
 use crate::model::{self, CachedTicket, Uploaded};
-use graphql::{Access, Client, Field, Item, Read};
+use graphql::{Client, Field, Item, Read};
 
-pub use graphql::waiting_for_write;
+#[cfg(test)]
+use graphql::waiting_for_write;
 
 /// The field whose options are the board's columns, unless the person picks another single-select field.
 pub const STATUS_FIELD: &str = "Status";
@@ -26,11 +27,12 @@ pub const STATUS_FIELD: &str = "Status";
 pub const NO_STATUS: &str = "no-status";
 
 impl Connection {
-    /// `ghproject:<owner>/<number>:<login>`, with its own cache file apart from the code host's `github:<login>`.
+    /// `ghproject:<owner>/<number>:<login>`, with its own cache file apart from the code host's `github:<login>`. The
+    /// id is lower-cased, and `account` keeps the login as typed, because `gh auth token -u` matches it exactly.
     pub fn github_project(owner: &str, number: u64, login: &str, title: &str) -> Self {
         let workspace = format!("{}/{number}", owner.to_ascii_lowercase());
-        let account = login.to_ascii_lowercase();
-        Self { id: format!("ghproject:{workspace}:{account}"), kind: ConnectionKind::GithubProject, workspace, account, display_name: title.into() }
+        let id = format!("ghproject:{workspace}:{}", login.to_ascii_lowercase());
+        Self { id, kind: ConnectionKind::GithubProject, workspace, account: login.into(), display_name: title.into() }
     }
 
     /// The project's owner and number, for a GitHub Project connection.
@@ -65,8 +67,9 @@ fn workflow_of(field: Option<&Field>) -> Workflow {
     Workflow { statuses, transitions: Transitions::Any }
 }
 
+/// GitHub logins ignore case, so people are kept lower-cased to match the signed-in login however it was typed.
 fn person(connection_id: &str, login: &str) -> PersonRef {
-    PersonRef { connection_id: connection_id.into(), account_id: login.into() }
+    PersonRef { connection_id: connection_id.into(), account_id: login.to_ascii_lowercase() }
 }
 
 fn content_of(kind: &str) -> ProjectContent {
@@ -85,9 +88,12 @@ fn work_item(connection_id: &str, container: &ContainerRef, field: Option<&Field
     let field_id = field.and_then(|f| f.id.as_deref());
     let mut status = no_status();
     let mut fields = Vec::new();
-    for v in item.field_values.nodes {
+    for v in item.status.into_iter().chain(item.field_values.nodes) {
         let Some(name) = v.field.as_ref().and_then(|f| f.name.clone()) else { continue };
         if v.option_id.is_some() && v.field.as_ref().and_then(|f| f.id.as_deref()) == field_id {
+            if status.id != NO_STATUS {
+                continue;
+            }
             let option = v.option_id.unwrap_or_default();
             let name = v.name.unwrap_or_default();
             status = StatusDef { category: category_of(&name), id: option, name };
@@ -175,9 +181,8 @@ fn followed_of(connection_id: &str, picked: Option<&str>, read: Read) -> Followe
         }
     });
     let container = Container { container_ref: container_ref.clone(), key: owner_number, name: title, workflow: workflow_of(field) };
-    let held = (read.access == Access::Read).then(|| waiting_for_write(connection_id.rsplit(':').next().unwrap_or_default()));
     let items = read.items.into_iter().map(|i| work_item(connection_id, &container_ref, field, i)).collect();
-    Followed { items, inaccessible: Vec::new(), complete: read.complete, slow_until: read.slow_until, notice, held, containers: Some(vec![container]) }
+    Followed { items, inaccessible: Vec::new(), complete: read.complete, cut_short: read.cut_short, slow_until: read.slow_until, notice, held: read.held, containers: Some(vec![container]) }
 }
 
 /// `<owner>/<number>` of a project connection's id, the id of its one container.
@@ -201,7 +206,8 @@ impl GithubProjectTracker {
 
     async fn read(&self) -> Result<Followed> {
         let (owner, number) = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
-        let followed = followed_of(&self.connection.id, self.field.as_deref(), self.client.read(owner, number).await?);
+        let read = self.client.read(owner, number, self.field.as_deref().unwrap_or(STATUS_FIELD)).await?;
+        let followed = followed_of(&self.connection.id, self.field.as_deref(), read);
         *self.seen.lock().expect("project lock poisoned") = followed.containers.as_ref().and_then(|c| c.first().cloned());
         Ok(followed)
     }
@@ -246,8 +252,14 @@ impl WorkTracker for GithubProjectTracker {
     }
 
     async fn item(&self, item: &ItemRef, _: &str) -> Result<WorkItem> {
-        let found = self.read().await?.items.into_iter().find(|i| i.item == *item);
-        found.ok_or_else(|| Error::Api { status: 404, message: format!("{} is no longer in the project", item.key) })
+        let read = self.read().await?;
+        let complete = read.complete;
+        match read.items.into_iter().find(|i| i.item == *item) {
+            Some(found) => Ok(found),
+            // Only a read that reached every page may say the item is gone; a 404 makes Core forget it.
+            None if complete => Err(Error::Api { status: 404, message: format!("{} is no longer in the project", item.key) }),
+            None => Err(Error::Api { status: 503, message: "Gossamr couldn't read the whole project just now. It tries again at the next sync.".into() }),
+        }
     }
 
     async fn containers(&self) -> Result<Vec<Container>> {

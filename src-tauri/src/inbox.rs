@@ -31,6 +31,8 @@ mod instances;
 mod models;
 mod probes;
 mod projects;
+#[cfg(test)]
+pub(crate) use projects::tests as project_testing;
 mod provider_probes;
 mod providers;
 pub use providers::{provider_kinds, ProviderKind};
@@ -453,7 +455,7 @@ impl Core {
     pub(super) async fn unregister_jira(&self, connection_id: &str) {
         self.registry.remove(connection_id);
         self.jira_sync.lock().expect("sync lock poisoned").remove(connection_id);
-        if !self.auth.accounts().await.iter().any(|s| self.registry.connection(&s.connection.id).is_some()) {
+        if !self.accounts().await.iter().any(|s| self.registry.connection(&s.connection.id).is_some()) {
             self.settle_pip_turns(crate::db::DISCONNECTED).await;
         }
     }

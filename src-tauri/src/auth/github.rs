@@ -54,6 +54,11 @@ impl GithubAuth {
         Self { http, api: base.into(), gh_dirs, token_dropped: Mutex::default() }
     }
 
+    /// The REST and GraphQL API's base address.
+    pub fn api(&self) -> &str {
+        &self.api
+    }
+
     pub fn gh_dirs(&self) -> &[PathBuf] {
         &self.gh_dirs
     }

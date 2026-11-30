@@ -137,6 +137,15 @@ fn general() -> String {
     GENERAL_CONVERSATION.into()
 }
 
+/// A key as a tool was given it: a Jira key (`ca-1`) in capitals, and any other, such as a GitHub Project item's
+/// case-sensitive node id, as typed.
+pub(crate) fn key_arg(key: &str) -> String {
+    let jira = key.split_once('-').is_some_and(|(project, number)| {
+        project.starts_with(|c: char| c.is_ascii_alphabetic()) && project.chars().all(|c| c.is_ascii_alphanumeric()) && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+    });
+    if jira { key.to_uppercase() } else { key.to_string() }
+}
+
 /// The conversation `raw` names, with the legacy `workspace` read as `general` so a page that still sends it keeps
 /// working.
 pub fn conversation_id(raw: &str) -> String {

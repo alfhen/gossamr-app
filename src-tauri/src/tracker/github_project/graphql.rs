@@ -11,7 +11,7 @@ use crate::codehost::github::http::error_for;
 use crate::error::{Error, Result};
 
 /// `ProjectV2.items` orders by position only and has no changed-since filter, so every sync reads every item.
-const QUERY: &str = r#"query($owner: String!, $number: Int!, $after: String) {
+const QUERY: &str = r#"query($owner: String!, $number: Int!, $after: String, $field: String!) {
   rateLimit { cost limit remaining resetAt }
   repositoryOwner(login: $owner) {
     ... on User { projectV2(number: $number) { ...P } }
@@ -25,6 +25,7 @@ fragment P on ProjectV2 {
     pageInfo { hasNextPage endCursor }
     nodes {
       id type isArchived createdAt updatedAt
+      status: fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } } }
       fieldValues(first: 30) { nodes {
         ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } }
         ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { id name } } }
@@ -135,6 +136,8 @@ pub struct Item {
     pub is_archived: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The value of the column field, read by name: `fieldValues` can stop before it on a wide project.
+    pub status: Option<FieldValue>,
     #[serde(default)]
     pub field_values: Nodes<FieldValue>,
     pub content: Option<Content>,
@@ -200,9 +203,13 @@ pub struct Read {
     pub items: Vec<Item>,
     /// Every page was read, so an item not among `items` has left the project.
     pub complete: bool,
+    /// The read stopped before the last page, on the budget or on an answer it couldn't trust.
+    pub cut_short: bool,
     /// When the next sync may run, if sooner would spend points the login needs elsewhere.
     pub slow_until: Option<DateTime<Utc>>,
     pub access: Access,
+    /// Why drafts can't be approved, when the token can only read.
+    pub held: Option<String>,
 }
 
 /// Who made the token `gh` gives, which decides what the person can do about a missing scope.
@@ -219,6 +226,17 @@ fn missing_scope(login: &str, token: &str) -> String {
 /// What a draft on a project read with `read:project` alone waits for.
 pub fn waiting_for_write(login: &str) -> String {
     format!("{login} can read this project but not change it. Run `gh auth switch -u {login}`, then `gh auth refresh -s project`, in Terminal.")
+}
+
+/// `waiting_for_write`, worded for a token `gh` didn't make, which `gh auth refresh` can't change.
+fn held_for(login: &str, token: &str) -> String {
+    if token.starts_with("github_pat_") {
+        format!("The token gh gives for {login} is a fine-grained token, so Gossamr only reads this project.")
+    } else if !token.starts_with("gho_") {
+        format!("The token gh gives for {login} wasn't made by gh, so gh can't add the project scope. Give that token the project scope on GitHub.")
+    } else {
+        waiting_for_write(login)
+    }
 }
 
 /// The access a classic token's scopes give, `None` when it gives none, and `Read` when the token lists no scopes
@@ -247,14 +265,15 @@ impl Client {
         Self { http, base: base.trim_end_matches('/').into(), credentials, login: login.into() }
     }
 
-    /// Every item of `owner`'s project `number`, unless the points budget runs low first.
-    pub async fn read(&self, owner: &str, number: u64) -> Result<Read> {
+    /// Every item of `owner`'s project `number`, with each one's value of `field`, unless the points budget runs low
+    /// first.
+    pub async fn read(&self, owner: &str, number: u64, field: &str) -> Result<Read> {
         let token = self.credentials.token().await?;
         let refused = || Error::CodeHost { status: 403, message: missing_scope(&self.login, &token) };
         let mut after: Option<String> = None;
         let mut read: Option<Read> = None;
         loop {
-            let body = json!({ "query": QUERY, "variables": { "owner": owner, "number": number, "after": after } });
+            let body = json!({ "query": QUERY, "variables": { "owner": owner, "number": number, "after": after, "field": field } });
             let res = self.http.post(format!("{}/graphql", self.base)).bearer_auth(&token).json(&body).send().await?;
             let (status, headers) = (res.status().as_u16(), res.headers().clone());
             let text = res.text().await?;
@@ -266,29 +285,46 @@ impl Client {
             if answer.errors.iter().any(|e| e.kind.as_deref() == Some("INSUFFICIENT_SCOPES")) {
                 return Err(refused());
             }
+            // GitHub answers a spent primary limit with a 200, an error and no data.
+            let spent = headers.get("x-ratelimit-remaining").is_some_and(|v| v == "0");
+            if answer.data.is_none() && (spent || answer.errors.iter().any(|e| e.kind.as_deref() == Some("RATE_LIMITED"))) {
+                return Err(error_for(429, &headers, &text, Utc::now().timestamp()));
+            }
             let data = answer.data.ok_or_else(|| Error::CodeHost { status: 502, message: answer.errors.first().map_or("GitHub answered with nothing.".into(), |e| e.message.clone()) })?;
             let Some(project) = data.repository_owner.and_then(|o| o.project_v2) else {
+                if token.starts_with("github_pat_") {
+                    return Err(refused());
+                }
                 return Err(Error::CodeHost { status: 404, message: format!("GitHub has no project {owner}/{number} that {} can see.", self.login) });
             };
-            let next = project.items.page_info.has_next_page.then_some(project.items.page_info.end_cursor).flatten();
+            let (more, next) = (project.items.page_info.has_next_page, project.items.page_info.end_cursor);
             let so_far = read.get_or_insert(Read {
                 title: project.title,
                 url: project.url,
                 fields: project.fields.nodes.into_iter().filter(|f| f.options.is_some()).collect(),
                 items: Vec::new(),
                 complete: false,
+                cut_short: false,
                 slow_until: None,
+                held: (access == Access::Read).then(|| held_for(&self.login, &token)),
                 access,
             });
             so_far.items.extend(project.items.nodes);
             let rate = data.rate_limit;
             let low = |divisor: u64| rate.as_ref().is_some_and(|r| r.remaining.saturating_mul(divisor) < r.limit);
-            if next.is_none() {
+            // A page with errors beside its data, or one that says there is more without saying where, can't vouch
+            // for what is missing.
+            if !answer.errors.is_empty() || (more && (next.is_none() || next == after)) {
+                so_far.cut_short = true;
+                break;
+            }
+            if !more {
                 so_far.complete = true;
                 so_far.slow_until = low(SLOW_DIVISOR).then(|| Utc::now() + SLOW_INTERVAL);
                 break;
             }
             if low(RESERVE_DIVISOR) {
+                so_far.cut_short = true;
                 so_far.slow_until = rate.map(|r| r.reset_at);
                 break;
             }
