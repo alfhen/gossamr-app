@@ -287,6 +287,7 @@ impl Client {
         let token = self.credentials.token().await?;
         let refused = || Error::CodeHost { status: 403, message: missing_scope(&self.login, &token) };
         let mut after: Option<String> = None;
+        let mut cursors = std::collections::HashSet::new();
         let mut read: Option<Read> = None;
         loop {
             let body = json!({ "query": QUERY, "variables": { "owner": owner, "number": number, "after": after, "field": field } });
@@ -342,8 +343,8 @@ impl Client {
             }
             let rate = data.rate_limit;
             let low = |divisor: u64| rate.as_ref().is_some_and(|r| r.remaining.saturating_mul(divisor) < r.limit);
-            // A page that says there is more without saying where can't be read on from.
-            if more && (next.is_none() || next == after) {
+            // A page that says there is more without a cursor this read hasn't had can't be read on from.
+            if more && next.as_ref().is_none_or(|n| !cursors.insert(n.clone())) {
                 so_far.cut_short = true;
                 break;
             }

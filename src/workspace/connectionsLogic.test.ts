@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { claudeSnapshot, githubSnapshot, jiraSnapshot } from "../backend/mockProbes";
 import type { ConnectionInfo, ModelDefaults, Run } from "../types";
-import { actingAs, addEntries, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, rowAfter, shownConnections, showsCode, statusLine, parseProject, projectOf } from "./connectionsLogic";
+import { actingAs, addEntries, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, rowAfter, shownConnections, showsCode, statusLine, parseProject, pickLogin, projectOf } from "./connectionsLogic";
 
 const CHECKED = "2026-10-30T11:57:00Z";
 const base: ConnectionInfo = { id: "github:ada", instanceId: "github", displayName: "GitHub", enabled: true, kind: "github", workspace: "ada", url: null, account: "Ada Example", lastSyncAt: null, syncing: false, error: null, transient: false, reauth: false, status: null, rechecking: false };
@@ -197,6 +197,14 @@ describe("a GitHub Project's address", () => {
 
   it("is shown from the connection's id", () => {
     expect(projectOf("ghproject:acme/7:ada")).toBe("acme/7");
+  });
+
+  it("is read as a login gh holds, in gh's own spelling, since gh matches the login's case", () => {
+    const found = { installed: true, message: null, fix: null, accounts: [{ login: "Ann", active: false, usable: true }, { login: "ada", active: true, usable: true }, { login: "old", active: false, usable: false }] };
+    expect(pickLogin(found, "ann")).toBe("Ann");
+    expect(pickLogin(found, "nobody")).toBe("ada");
+    expect(pickLogin(found, "old")).toBe("ada");
+    expect(pickLogin({ ...found, accounts: [] }, "ann")).toBe("");
   });
 });
 

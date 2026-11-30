@@ -1,4 +1,4 @@
-import type { ConnectionInfo, ModelChoice, ModelDefaults, Run } from "../types";
+import type { ConnectionInfo, GhAccounts, ModelChoice, ModelDefaults, Run } from "../types";
 import type { Driver } from "../lib/models";
 import { providerKind, providerKinds } from "../lib/providerKinds";
 import { stepKey } from "./peekLogic";
@@ -178,3 +178,10 @@ export function parseProject(text: string): { owner: string; number: number } | 
 
 /** A project connection's `owner/number`, from its id `ghproject:<owner>/<number>:<login>`. */
 export const projectOf = (connectionId: string) => connectionId.replace(/^ghproject:/, "").replace(/:[^:]*$/, "");
+
+/** The login of `found` to read as: `login` in gh's own spelling, since `gh auth token -u` matches case, else gh's active one. */
+export function pickLogin(found: GhAccounts, login: string): string {
+  const usable = found.accounts.filter((a) => a.usable) ?? [];
+  return (usable.find((a) => a.login.toLowerCase() === login.toLowerCase()) ?? usable.find((a) => a.active) ?? usable[0])?.login ?? "";
+}
+

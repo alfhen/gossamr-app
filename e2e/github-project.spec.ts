@@ -8,7 +8,7 @@ async function addProject(page: Page, project: string) {
   await page.getByRole("button", { name: "+ Add" }).click();
   await page.getByRole("menuitem", { name: /^GitHub Project/ }).click();
   const form = page.getByRole("form", { name: "Add a GitHub Project" });
-  await form.getByRole("textbox", { name: "GitHub login" }).fill("ada");
+  await expect(form.getByRole("combobox", { name: "GitHub login" })).toHaveValue("ada");
   await form.getByRole("textbox", { name: "Project" }).fill(project);
   await form.getByRole("button", { name: "Add project" }).click();
   await expect(form).toHaveCount(0);
@@ -43,7 +43,7 @@ test("the same project twice is refused in the form, and Columns saves the field
   await page.getByRole("button", { name: "+ Add" }).click();
   await page.getByRole("menuitem", { name: /^GitHub Project/ }).click();
   const form = page.getByRole("form", { name: "Add a GitHub Project" });
-  await form.getByRole("textbox", { name: "GitHub login" }).fill("ada");
+  await expect(form.getByRole("combobox", { name: "GitHub login" })).toHaveValue("ada");
   await form.getByRole("textbox", { name: "Project" }).fill("acme/7");
   await form.getByRole("button", { name: "Add project" }).click();
   await expect(form.getByRole("alert")).toHaveText("You already have acme/7 as ada.");

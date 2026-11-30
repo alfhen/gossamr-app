@@ -343,6 +343,15 @@ async fn a_page_that_says_there_is_more_without_a_cursor_or_with_one_that_doesnt
     assert!(pulled.cut_short && !pulled.complete, "a cursor that doesn't move stops the read");
     assert_eq!(server.seen.lock().unwrap().len(), 2);
     assert_eq!(cached(&db).len(), 2);
+
+    let second = page(vec![draft("PVTI_a", "Sketch", todo())], Some("cursor2"));
+    let back = page(vec![draft("PVTI_a", "Sketch", todo())], Some("cursor1"));
+    let replies = vec![answer(&first, "read:project"), answer(&second, "read:project"), answer(&back, "read:project"), Reply::status(500, "{}")];
+    let (server, tracker) = served(replies).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(pulled.cut_short && !pulled.complete, "a cursor that comes round again stops the read");
+    assert_eq!(server.seen.lock().unwrap().len(), 3);
+    assert_eq!(cached(&db).len(), 2);
 }
 
 /// `body` with `errors` beside its data.
