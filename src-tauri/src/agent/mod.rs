@@ -137,12 +137,13 @@ fn general() -> String {
     GENERAL_CONVERSATION.into()
 }
 
-/// A key as a tool was given it: a Jira key (`ca-1`) in capitals, and any other, such as a GitHub Project item's
-/// case-sensitive node id, as typed.
+/// A key as a tool was given it: a Jira key (`ca-1`, `ab_c-12`) in capitals, and any other, such as a GitHub Project
+/// item's case-sensitive node id (`PVTI_…`, which can look like a Jira key), as typed.
 pub(crate) fn key_arg(key: &str) -> String {
-    let jira = key.split_once('-').is_some_and(|(project, number)| {
-        project.starts_with(|c: char| c.is_ascii_alphabetic()) && project.chars().all(|c| c.is_ascii_alphanumeric()) && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
-    });
+    let jira = !key.starts_with("PVTI_")
+        && key.split_once('-').is_some_and(|(project, number)| {
+            project.starts_with(|c: char| c.is_ascii_alphabetic()) && project.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+        });
     if jira { key.to_uppercase() } else { key.to_string() }
 }
 
@@ -794,6 +795,14 @@ impl AgentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jira_key_with_an_underscore_is_put_in_capitals_and_a_project_item_s_node_id_never_is() {
+        assert_eq!(key_arg("ab_c-12"), "AB_C-12");
+        assert_eq!(key_arg("ca-1"), "CA-1");
+        assert_eq!(key_arg("PVTI_x-1"), "PVTI_x-1");
+        assert_eq!(key_arg("PVTI_lADOabc"), "PVTI_lADOabc");
+    }
 
     #[test]
     fn the_ask_request_takes_images_and_works_without_them() {

@@ -96,6 +96,7 @@ import { MockHarness } from "./mockHarness";
 import type { Driver } from "../lib/models";
 import type { AuthStatus, TokenSignIn } from "./auth";
 import type { Backend, ReadScope } from "./types";
+import { MockProject } from "./mockProject";
 
 export type { MockOptions };
 
@@ -1095,14 +1096,19 @@ export class MockBackend implements Backend {
   }
 
   async cacheSearch(filter: WorkFilter, opts: ReadScope = {}) {
-    return this.onConnectors.flatMap((c) => c.search(filter, opts.includeUnwatched)).sort((a, b) => b.updated.localeCompare(a.updated));
+    const projects = [...this.projects.values()].filter((p) => p.enabled).flatMap((p) => p.search(filter));
+    return [...this.onConnectors.flatMap((c) => c.search(filter, opts.includeUnwatched)), ...projects].sort((a, b) => b.updated.localeCompare(a.updated));
   }
 
   async cacheItem(ref: ItemRef) {
+    const project = this.projects.get(ref.connectionId);
+    if (project) return project.enabled ? project.item(ref) : null;
     return this.connectorFor(ref.connectionId)?.cacheItem(ref) ?? null;
   }
 
   async peekItem(ref: ItemRef) {
+    const project = this.projects.get(ref.connectionId);
+    if (project) return project.item(ref);
     const connector = this.connectorFor(ref.connectionId);
     if (!connector) return null;
     return connector.peek(ref) ?? (connector === this.connector ? this.pastTicket(ref) : null);
@@ -1142,7 +1148,7 @@ export class MockBackend implements Backend {
   }
 
   async cacheContainers(opts: ReadScope = {}) {
-    return this.onConnectors.flatMap((c) => c.listContainers(opts.includeUnwatched));
+    return [...this.onConnectors.flatMap((c) => c.listContainers(opts.includeUnwatched)), ...[...this.projects.values()].filter((p) => p.enabled).map((p) => p.container)];
   }
 
   async watchGet(): Promise<WatchState[]> {
@@ -1231,7 +1237,7 @@ export class MockBackend implements Backend {
   /** The commands Terminal was opened on, oldest first. */
   readonly terminals: string[] = [];
   /** GitHub Projects added, by connection id. */
-  private readonly projects = new Set<string>();
+  private readonly projects = new Map<string, MockProject>();
   readonly revealedFolders: string[] = [];
   private readonly names = new Map<string, string>();
   /** The provider instances: the default Claude, until it is removed, and the ones added. */
@@ -1304,6 +1310,13 @@ export class MockBackend implements Backend {
       this.connectionsListeners.forEach((l) => l());
       return;
     }
+    const project = this.projects.get(target.id);
+    if (project) {
+      project.enabled = enabled;
+      this.connectionsListeners.forEach((l) => l());
+      this.cacheListeners.forEach((l) => l({ connectionId: target.id }));
+      return;
+    }
     if (target.kind === "jira") {
       const account = this.accounts.find((a) => a.instanceId === instanceId);
       if (account) account.enabled = enabled;
@@ -1322,6 +1335,13 @@ export class MockBackend implements Backend {
     const target = (await this.connectionsList()).find((c) => c.instanceId === instanceId);
     if (!target) throw new Error("This connection is gone. Reopen Settings.");
     if (target.kind === "mock") throw new Error("The sample data is built in, so it can't be removed.");
+    if (target.kind === "githubProject") {
+      this.retireDraftsOf(target.id, `${target.displayName} was removed.`, target.displayName);
+      this.projects.delete(target.id);
+      this.connectionsListeners.forEach((l) => l());
+      this.cacheListeners.forEach((l) => l({ connectionId: target.id }));
+      return;
+    }
     const account = this.accounts.findIndex((a) => a.instanceId === instanceId);
     if (account >= 0) {
       this.retireDraftsOf(target.id, `${target.displayName} was removed.`, target.displayName);
@@ -1385,7 +1405,8 @@ export class MockBackend implements Backend {
     });
     const claude = this.providers.rows();
     const unreadable: ConnectionInfo[] = this.providersProblem ? [{ ...sample, id: "providers", instanceId: "providers", displayName: "Models", enabled: false, kind: "provider", workspace: "", url: "", account: "", error: this.providersProblem, reauth: false, status: null }] : [];
-    const all = [sample, ...accounts, ...(this.github.connected ? [this.github.info()] : []), ...claude, ...unreadable];
+    const projects = [...this.projects.values()].map((p) => p.info());
+    const all = [sample, ...accounts, ...projects, ...(this.github.connected ? [this.github.info()] : []), ...claude, ...unreadable];
     return all.map((c) => ({ ...c, displayName: this.names.get(c.instanceId) ?? c.displayName }));
   }
 
@@ -1429,12 +1450,21 @@ export class MockBackend implements Backend {
     return this.github.connect(login);
   }
 
-  /** As `Core::add_github_project`, without a read: the id it would make, refused once it is there. */
+  /** As `Core::add_github_project`: a sample project read with `read:project` alone, refused once it is there. */
   async githubProjectAdd(login: string, owner: string, number: number) {
-    const id = `ghproject:${owner.toLowerCase()}/${number}:${login.toLowerCase()}`;
-    if (this.projects.has(id)) throw new Error(`You already have ${owner}/${number} as ${login}.`);
-    this.projects.add(id);
-    return id;
+    const project = new MockProject(login, owner, number);
+    if (this.projects.has(project.connectionId)) throw new Error(`You already have ${owner}/${number} as ${login}.`);
+    this.projects.set(project.connectionId, project);
+    this.connectionsListeners.forEach((l) => l());
+    this.cacheListeners.forEach((l) => l({ connectionId: project.connectionId }));
+    return project.connectionId;
+  }
+
+  async githubProjectField(connectionId: string, field: string | null) {
+    const project = this.projects.get(connectionId);
+    if (!project) throw new Error("That isn't a GitHub Project.");
+    project.field = field?.trim() || null;
+    this.connectionsListeners.forEach((l) => l());
   }
 
   async githubAccounts() {

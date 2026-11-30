@@ -184,7 +184,7 @@ fn followed_of(connection_id: &str, picked: Option<&str>, read: Read) -> Followe
     let notice = (!notices.is_empty()).then(|| notices.join(" "));
     let container = Container { container_ref: container_ref.clone(), key: owner_number, name: title, workflow: workflow_of(field) };
     let items = read.items.into_iter().map(|i| work_item(connection_id, &container_ref, field, i)).collect();
-    Followed { items, inaccessible: Vec::new(), complete: read.complete, cut_short: read.cut_short, slow_until: read.slow_until, notice, held: read.held, containers: Some(vec![container]) }
+    Followed { items, inaccessible: Vec::new(), complete: read.complete, kept: read.kept, cut_short: read.cut_short, slow_until: read.slow_until, notice, held: read.held, containers: Some(vec![container]) }
 }
 
 /// `<owner>/<number>` of a project connection's id, the id of its one container.
@@ -255,7 +255,7 @@ impl WorkTracker for GithubProjectTracker {
 
     async fn item(&self, item: &ItemRef, _: &str) -> Result<WorkItem> {
         let read = self.read().await?;
-        let complete = read.complete;
+        let complete = read.complete && !read.kept.contains(&item.external_id);
         match read.items.into_iter().find(|i| i.item == *item) {
             Some(found) => Ok(found),
             // Only a read that reached every page may say the item is gone; a 404 makes Core forget it.

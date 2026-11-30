@@ -42,6 +42,15 @@ Gossamr signs in through `gh`. It never asks for a GitHub token and never stores
 
 The token is only as safe as `gh` keeps it: in the macOS Keychain, or in plain text in `hosts.yml` if you signed in to `gh` with `--insecure-storage`. Gossamr also gets every scope `gh` holds. If `gh` has no login for the account, or isn't installed, the connection shows **Not signed in** or **Not found** with the command to run in its details, and a banner says so. Gossamr never signs out or switches accounts. **Open Terminal** opens Terminal running `gh auth login -h github.com` for you to finish, and signing in a new account makes it `gh`'s active account; `gh auth switch` changes it back. Your agents run with your shell environment and git setup, so they clone and push with whatever credentials git and `gh` find there (git's credential helper or SSH key, an exported `GH_TOKEN`, otherwise `gh`'s active account). That may not be the account a Gossamr connection reads, and when it is the same account, GitHub's audit log can't tell what you approved in Gossamr from what an agent did on its own.
 
+## Connecting a GitHub Project
+
+A GitHub Project (Projects v2) can stand in for a Jira project. Gossamr reads it through `gh` as one login, and changes nothing on it yet.
+
+1. Make sure that login's token has the `read:project` scope. If it doesn't, run `gh auth switch -u <login>`, then `gh auth refresh -s project`, in Terminal. Gossamr never runs either command.
+2. In Settings › Connections, choose **+ Add**, then **GitHub Project**. Pick one of the logins `gh` holds, and enter the project as `owner/number` or as its link.
+
+The project's Status field gives the board's columns, plus **No Status** for items with no value. A project without a Status field asks you to pick another single-select field under **Columns**. Each sync reads every item, archived ones included, and slows down when the login's GitHub points run low. An item keeps its place when a draft issue becomes an issue, along with its workstream, Pip's conversation and its drafts.
+
 ## The workspace
 
 The app opens in the workspace, with Inbox, Board, List and Work over the local cache, with a rail of projects and saved views, tabs, a command palette (`⌘K`), a peek sheet for one ticket and Pip, the assistant, docked on the right (`⌘J`). `⌘R` (View > Reload) reloads the window; it only redraws the page and restarts nothing in the app. Everything is read from the local cache, so it starts with the last data when offline. The assistant only proposes: dropping a card on a column, a comment written in the peek sheet and Pip's suggestions all become drafts, and nothing is written to Jira until you approve one.

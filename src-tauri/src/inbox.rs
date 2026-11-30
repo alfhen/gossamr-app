@@ -184,6 +184,9 @@ pub struct ConnectionInfo {
     /// Why its drafts can't be approved yet, as for a GitHub Project read without the `project` scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// The field a GitHub Project's columns come from, when you picked one instead of Status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 #[derive(Default)]
@@ -919,10 +922,12 @@ impl Core {
     /// Each signed-in Jira connection with how its sync is going, then the GitHub ones.
     pub async fn connections(&self) -> Result<Vec<ConnectionInfo>> {
         let mut out = Vec::new();
+        let config = AppConfig::load(&self.data_dir);
         for SignedIn { scope, site, me, .. } in self.accounts().await {
             let Ok(connection) = self.connection(&scope) else { continue };
             let last_sync_at = self.with_db_for(&scope, |db| db.meta(LAST_SYNC)).await?;
             let sync = self.sync_state(&connection.id);
+            let field = connections::project_field(&config, &connection.id);
             out.push(ConnectionInfo {
                 instance_id: connection.id.clone(),
                 display_name: site.name.clone(),
@@ -942,6 +947,7 @@ impl Core {
                 status: None,
                 rechecking: false,
                 held: sync.held,
+                field,
             });
         }
         out.extend(self.code_connections());

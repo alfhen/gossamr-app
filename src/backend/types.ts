@@ -107,6 +107,8 @@ export interface Backend {
   githubConnect(login?: string): Promise<ConnectionInfo>;
   /** Adds `owner`'s GitHub Project `number`, read as `login` with the token `gh` holds, once a first read works. Resolves to its connection id. Nothing is written to GitHub. */
   githubProjectAdd(login: string, owner: string, number: number): Promise<string>;
+  /** Picks the single-select field a project's columns come from, from its next sync; null goes back to Status. */
+  githubProjectField(connectionId: string, field: string | null): Promise<void>;
   /** The logins `gh` holds on github.com, asked of `gh` each time. */
   githubAccounts(): Promise<GhAccounts>;
   /** Opens Terminal on `gh auth login`. */

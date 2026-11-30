@@ -108,8 +108,8 @@ pub(crate) fn waiting(login: &str) -> String {
 }
 
 /// A tracker for `connection` that reads from `base` with `token`, as the registry would build one.
-pub(crate) fn tracker_for(base: &str, token: &'static str, connection: &Connection) -> Arc<dyn WorkTracker> {
-    Arc::new(GithubProjectTracker::new(reqwest::Client::new(), base, Arc::new(crate::auth::FixedToken(token)), connection, None))
+pub(crate) fn tracker_for(base: &str, token: &'static str, connection: &Connection, field: Option<String>) -> Arc<dyn WorkTracker> {
+    Arc::new(GithubProjectTracker::new(reqwest::Client::new(), base, Arc::new(crate::auth::FixedToken(token)), connection, field))
 }
 
 pub(crate) fn tracker_on(server: &Server, token: &'static str, field: Option<&str>) -> GithubProjectTracker {
@@ -343,6 +343,15 @@ async fn a_page_that_says_there_is_more_without_a_cursor_or_with_one_that_doesnt
     assert!(pulled.cut_short && !pulled.complete, "a cursor that doesn't move stops the read");
     assert_eq!(server.seen.lock().unwrap().len(), 2);
     assert_eq!(cached(&db).len(), 2);
+
+    let second = page(vec![draft("PVTI_a", "Sketch", todo())], Some("cursor2"));
+    let back = page(vec![draft("PVTI_a", "Sketch", todo())], Some("cursor1"));
+    let replies = vec![answer(&first, "read:project"), answer(&second, "read:project"), answer(&back, "read:project"), Reply::status(500, "{}")];
+    let (server, tracker) = served(replies).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(pulled.cut_short && !pulled.complete, "a cursor that comes round again stops the read");
+    assert_eq!(server.seen.lock().unwrap().len(), 3);
+    assert_eq!(cached(&db).len(), 2);
 }
 
 /// `body` with `errors` beside its data.
@@ -390,6 +399,136 @@ async fn an_item_an_error_left_blank_keeps_its_cached_title_body_and_column() {
     let items = cached(&db);
     assert_eq!((items[0].title.as_str(), items[0].body.plain_text().as_str()), ("Sketch", "Plan it"), "an error with no path, and no content");
     assert_eq!(items[1].status.name, "Todo", "an error whose path points at the item");
+}
+
+#[tokio::test]
+async fn an_error_on_an_item_that_came_back_keeps_that_item_and_still_removes_what_left() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo()), issue("PVTI_c", 14, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let mut sso = issue("PVTI_b", 12, todo());
+    sso["content"] = Value::Null;
+    let mut error = error_at(1, "content");
+    error["message"] = json!("Resource protected by organization SAML enforcement.");
+    let body = with_errors(page(vec![draft("PVTI_a", "Sketch", todo()), sso], None), json!([error]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(pulled.complete, "the error names an item that came back, so the read still knows every item");
+    assert!(!pulled.cut_short, "nor did it miss one, so old items may age out");
+    let items = cached(&db);
+    assert_eq!(items.iter().map(|i| i.item.key.as_str()).collect::<Vec<_>>(), ["PVTI_a", "PVTI_b"], "PVTI_c left");
+    assert_eq!(items[1].title, "Thing 12");
+    assert!(pulled.notice.as_deref().is_some_and(|n| n.contains("SAML")));
+    let kept = Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_b");
+    assert!(matches!(tracker.item(&kept, "").await.unwrap_err(), crate::error::Error::Api { status: 503, .. }), "not reported gone");
+}
+
+#[tokio::test]
+async fn nulls_github_leaves_in_lists_and_a_null_path_dont_fail_the_read() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let mut b = issue("PVTI_b", 12, todo());
+    b["content"]["assignees"]["nodes"] = json!([null, { "login": LOGIN }]);
+    b["content"]["labels"]["nodes"] = json!([null]);
+    b["fieldValues"]["nodes"].as_array_mut().unwrap().push(Value::Null);
+    let mut assignee = error_at(0, "content");
+    assignee["path"].as_array_mut().unwrap().extend([json!("assignees"), json!("nodes"), json!(0)]);
+    let errors = json!([assignee, { "message": "Something went wrong.", "path": null }]);
+    let body = with_errors(page_with(vec![status_field()], vec![b, draft("PVTI_a", "Sketch", todo())], None, 4000), errors);
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(!pulled.complete, "an error with no path can't say what it missed");
+    let items = cached(&db);
+    assert_eq!(items.iter().map(|i| i.item.key.as_str()).collect::<Vec<_>>(), ["PVTI_a", "PVTI_b"]);
+    assert_eq!(items[1].labels, ["bug"], "the touched item keeps its cached labels");
+}
+
+#[tokio::test]
+async fn a_field_an_error_left_out_fails_the_read_instead_of_moving_every_item_to_no_status() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let error = json!({ "type": "FORBIDDEN", "message": "Field not accessible", "path": ["repositoryOwner", "projectV2", "fields", "nodes", 1] });
+    let body = with_errors(page_with(vec![Value::Null], vec![issue("PVTI_b", 12, todo())], None, 4000), json!([error]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let pulled = sync::pull(&tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &WatchSet::default()).await;
+    assert!(matches!(pulled, Err(crate::error::Error::CodeHost { status: 502, ref message }) if message == "Field not accessible"), "{:?}", pulled.err());
+    assert_eq!(cached(&db)[0].status.name, "Todo");
+}
+
+#[tokio::test]
+async fn a_field_an_error_left_out_that_isnt_the_column_field_doesnt_stop_the_read() {
+    let error = json!({ "type": "FORBIDDEN", "message": "Field not accessible", "path": ["repositoryOwner", "projectV2", "fields", "nodes", 2] });
+    let body = with_errors(page_with(vec![status_field(), Value::Null], vec![issue("PVTI_b", 12, todo())], None, 4000), json!([error]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let db = Db::in_memory().unwrap();
+    let pulled = sync_into(&db, &tracker).await;
+    assert_eq!(cached(&db)[0].status.name, "Todo");
+    assert!(pulled.complete, "every item came back");
+}
+
+#[tokio::test]
+async fn a_column_field_picked_in_other_letters_is_read_by_the_project_s_own_spelling() {
+    let unread = issue("PVTI_b", 12, None);
+    let mut by_name = issue("PVTI_b", 12, None);
+    by_name["status"] = status("opt_todo", "Todo");
+    let server = serve(vec![("POST /graphql", vec![answer(&page(vec![unread], None), "read:project"), answer(&page(vec![by_name], None), "read:project")])]).await;
+    let tracker = tracker_on(&server, "gho_test", Some("status"));
+    let db = Db::in_memory().unwrap();
+    sync_into(&db, &tracker).await;
+    let asked: Vec<Value> = requests(&server).iter().map(|r| r["variables"]["field"].clone()).collect();
+    assert_eq!(asked, [json!("status"), json!("Status")]);
+    assert_eq!(cached(&db)[0].status.name, "Todo");
+}
+
+#[tokio::test]
+async fn an_item_github_keeps_refusing_doesnt_age_out() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    let pulled = sync::pull(&tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &WatchSet::default()).await.unwrap();
+    db.upsert_items(&pulled.tracked, "2026-01-01T00:00:00Z").unwrap();
+
+    let mut sso = issue("PVTI_b", 12, todo());
+    sso["content"] = Value::Null;
+    let body = with_errors(page(vec![draft("PVTI_a", "Sketch", todo()), sso], None), json!([error_at(1, "content")]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(pulled.complete && !pulled.cut_short, "a whole read, which may age items out");
+    assert_eq!(cached(&db).iter().map(|i| i.item.key.as_str()).collect::<Vec<_>>(), ["PVTI_a", "PVTI_b"], "months old, but GitHub still lists it");
+}
+
+#[tokio::test]
+async fn a_redacted_node_is_stored_as_redacted_even_when_an_error_points_at_it() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let body = with_errors(page(vec![redacted("PVTI_b")], None), json!([error_at(0, "content")]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+    assert_eq!(cached(&db)[0].title, "You can't see this item");
+}
+
+#[tokio::test]
+async fn a_null_item_with_no_error_removes_nothing() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let (_s, tracker) = served(vec![answer(&page(vec![Value::Null, draft("PVTI_a", "Sketch", todo())], None), "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(!pulled.complete);
+    assert_eq!(cached(&db).len(), 2);
 }
 
 #[tokio::test]

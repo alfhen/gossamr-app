@@ -11,6 +11,7 @@ import { AgeChip, AttentionDot, Avatar, SiteChip, StatusPill } from "./CanvasBit
 import { PrBadge } from "./DevBits";
 import { selectHow, showsAge } from "./canvasShared";
 import { Button } from "../components/Button";
+import { ProjectTag, shownKey } from "./ProjectBits";
 
 export interface CardDraft {
   id: string;
@@ -124,9 +125,10 @@ export function ItemCard(p: ItemCardProps) {
       }`}
     >
       <Cobweb level={p.wither} />
-      <div className="flex items-center gap-1.5">
+      <div className="flex min-w-0 items-center gap-1.5">
         <AttentionDot needsMe={p.needsMe} unread={p.unread} />
-        <span className="font-mono text-sm font-semibold text-ws-ink2">{item.item.key}</span>
+        <span title={item.project ? item.item.key : undefined} className="shrink-0 font-mono text-sm font-semibold text-ws-ink2">{shownKey(item)}</span>
+        <ProjectTag project={item.project} className="shrink" />
         <SiteChip site={p.site} />
         {item.kind === "bug" && <span title="Bug" aria-label="Bug" className="text-[9px] text-ws-blocked">●</span>}
         {priority && (
@@ -134,7 +136,7 @@ export function ItemCard(p: ItemCardProps) {
             {priority.glyph}
           </span>
         )}
-        <Button variant="plain" size="sm" iconOnly className="ml-auto opacity-0 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100" aria-haspopup="menu" aria-expanded={p.menuOpen} aria-label={`Actions for ${item.item.key}`} onClick={(ev) => { ev.stopPropagation(); p.onMenu(!p.menuOpen); }}>
+        <Button variant="plain" size="sm" iconOnly className="ml-auto shrink-0 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100" aria-haspopup="menu" aria-expanded={p.menuOpen} aria-label={`Actions for ${item.item.key}`} onClick={(ev) => { ev.stopPropagation(); p.onMenu(!p.menuOpen); }}>
           ⋯
         </Button>
       </div>
@@ -220,7 +222,7 @@ export function GhostCard({ item, draft, onApprove, onSkip }: { item: WorkItem; 
   return (
     <article aria-label={`Draft: ${item.item.key} moves here`} className="rounded-[10px] border-[1.5px] border-dashed border-ws-pip bg-ws-pip-soft px-2.5 py-2">
       <div className="flex items-center gap-1.5">
-        <span className="font-mono text-sm font-semibold text-ws-ink2">{item.item.key}</span>
+        <span title={item.project ? item.item.key : undefined} className="font-mono text-sm font-semibold text-ws-ink2">{shownKey(item)}</span>
         <span className="ml-auto text-xs font-semibold text-ws-pip"><PipGlyph /> draft move</span>
       </div>
       <p className="my-1 truncate text-ws-ink2">{item.title}</p>

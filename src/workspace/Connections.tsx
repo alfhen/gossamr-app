@@ -9,8 +9,9 @@ import { useWorkspace } from "../workspaceStore";
 import { removeConnection } from "./connectionRemoval";
 import { setConnectionEnabled } from "./connectionToggle";
 import { AddMenu } from "./AddMenu";
-import { actingAs, addEntries, canSwitch, groupedConnections, hasRealConnection, isUnreadableProviders, OFF_DETAIL, oldestCheck, PROVIDER_OFF_DETAIL, providersShown, removalWarning, rowAfter, statusLine, syncLine, type AddEntry, type AddEntryId, type LineTone } from "./connectionsLogic";
-import { useConnectionsUi } from "./connectionsUi";
+import { actingAs, addEntries, canSwitch, projectOf, groupedConnections, hasRealConnection, isUnreadableProviders, OFF_DETAIL, oldestCheck, PROVIDER_OFF_DETAIL, providersShown, removalWarning, rowAfter, statusLine, syncLine, type AddEntry, type AddEntryId, type LineTone } from "./connectionsLogic";
+import { FIELD, useConnectionsUi } from "./connectionsUi";
+import { AddProjectForm, ColumnsField } from "./ProjectSettings";
 import { isJira } from "./domains";
 import { useGithubUi } from "./githubUi";
 import { useJiraUi } from "./jiraUi";
@@ -87,6 +88,11 @@ export interface ConnectionsViewProps {
   /** What + Add offers. */
   addable: readonly AddEntry[];
   onAdd(id: AddEntryId): void;
+  /** The login the Add a GitHub Project form starts with, while it is open. */
+  addingProject?: string | null;
+  onAddProject?(login: string, owner: string, number: number): Promise<void>;
+  onCancelProject?(): void;
+  onProjectField?(field: string | null): Promise<void>;
 }
 
 interface RowProps {
@@ -184,7 +190,6 @@ function StatusField({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
   );
 }
 
-const FIELD = "min-w-0 rounded-lg border border-ws-sep2 bg-ws-win px-3 py-1.5 font-normal outline-none focus:border-ws-accent";
 
 function NameField({ name, onRename }: { name: string; onRename(name: string): Promise<boolean> }) {
   const [draft, setDraft] = useState<string | null>(null);
@@ -356,15 +361,26 @@ function Detail({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
             </Button>
           </div>
         </Field>
-        <Field label="Watching">
-          <p className="m-0">{watchSummary(watch, nounFor(c.kind))}</p>
-          <div>
-            <Button variant="quiet" size="sm" onClick={p.onManage}>
-              {c.kind === "github" ? "Manage repositories" : "Manage projects"}
-            </Button>
-          </div>
-        </Field>
-        {!sample && <Field label={c.kind === "github" ? "Host" : "Site"}>{c.kind === "github" ? "github.com" : c.workspace}</Field>}
+        {c.kind === "githubProject" ? (
+          <>
+            <Field label="Columns">
+              <ColumnsField field={c.field} onSave={(field) => p.onProjectField?.(field) ?? Promise.resolve()} />
+            </Field>
+            <Field label="Project">{projectOf(c.id)}</Field>
+          </>
+        ) : (
+          <>
+            <Field label="Watching">
+              <p className="m-0">{watchSummary(watch, nounFor(c.kind))}</p>
+              <div>
+                <Button variant="quiet" size="sm" onClick={p.onManage}>
+                  {c.kind === "github" ? "Manage repositories" : "Manage projects"}
+                </Button>
+              </div>
+            </Field>
+            {!sample && <Field label={c.kind === "github" ? "Host" : "Site"}>{c.kind === "github" ? "github.com" : c.workspace}</Field>}
+          </>
+        )}
         </>
       )}
       {actingAs(c).map((line) => (
@@ -410,6 +426,7 @@ export function ConnectionsView(p: ConnectionsViewProps) {
           )),
         ])}
       </ul>
+      {p.addingProject != null && p.onAddProject && <AddProjectForm login={p.addingProject} onAdd={p.onAddProject} onCancel={() => p.onCancelProject?.()} />}
       {p.defaults}
       {selected && <Detail key={selected.id} c={selected} p={p} />}
     </div>
@@ -425,6 +442,7 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
   const [confirming, setConfirming] = useState<string | null>(null);
   const [pending, setPending] = useState<string[]>([]);
   const [toggling, setToggling] = useState<string[]>([]);
+  const [addingProject, setAddingProject] = useState<string | null>(null);
   const current = connections.find((c) => c.id === selectedId) ?? groupedConnections(connections)[0]?.rows[0];
   const select = (id: string) => {
     setConfirming(null);
@@ -516,8 +534,25 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
       onConnectGithub={() => useGithubUi.getState().openConnect()}
       defaults={providersShown && connections.some((c) => c.kind === "provider") ? <ModelsSection onDefaults={onDefaults} /> : null}
       addable={addEntries()}
+      addingProject={addingProject}
+      onAddProject={async (login, owner, number) => {
+        const backend = useWorkspace.getState().backend;
+        if (!backend) return;
+        const id = await backend.githubProjectAdd(login, owner, number);
+        setAddingProject(null);
+        await useWorkspace.getState().refreshConnections();
+        select(id);
+      }}
+      onCancelProject={() => setAddingProject(null)}
+      onProjectField={async (field) => {
+        const backend = useWorkspace.getState().backend;
+        if (!backend || !current) return;
+        await backend.githubProjectField(current.id, field);
+        await useWorkspace.getState().refreshConnections();
+      }}
       onAdd={(id) => {
-        if (id === "github") useGithubUi.getState().openConnect();
+        if (id === "githubProject") setAddingProject(connections.find((c) => c.kind === "github")?.workspace ?? "");
+        else if (id === "github") useGithubUi.getState().openConnect();
         else if (id === "jira") useJiraUi.getState().openConnect();
         else useProviderUi.getState().openAdd(id);
       }}

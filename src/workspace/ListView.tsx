@@ -12,6 +12,7 @@ import type { ItemCardProps } from "./ItemCard";
 import { listGroups, selectionAfterCollapse, visibleOrder, type ListGroup } from "./listLogic";
 import { stepKey } from "./peekLogic";
 import { useTabs } from "./tabsStore";
+import { ProjectTag, shownKey } from "./ProjectBits";
 import { useCards } from "./useCards";
 
 const rowId = (key: string) => `row-${key}`;
@@ -158,11 +159,12 @@ export function ListRow(p: RowProps) {
     >
       <span className="flex min-w-0 items-center gap-1.5">
         <AttentionDot needsMe={p.needsMe} unread={p.unread} />
-        <span className="truncate font-mono text-sm font-semibold text-ws-ink2">{item.item.key}</span>
+        <span title={item.project ? item.item.key : undefined} className="truncate font-mono text-sm font-semibold text-ws-ink2">{shownKey(item)}</span>
       </span>
       <span ref={cell} className="flex min-w-0 items-center gap-2">
         {/* The title gives way first, down to a few letters; past that the badges turn into icons, each named and with a
             tooltip, so a narrow row loses none of them. The title's tooltip names them all too. */}
+        <ProjectTag project={item.project} className="max-w-[40%] shrink" />
         <span data-row-title title={[item.title, ...badgeWords(p, item.status.name)].join(" · ")} className="min-w-[6ch] shrink-[100] truncate">
           {item.title}
         </span>

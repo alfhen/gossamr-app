@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
 use crate::auth::CredentialSource;
@@ -78,9 +78,16 @@ pub struct Field {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub struct Nodes<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(default = "Vec::new", deserialize_with = "without_nulls")]
     pub nodes: Vec<T>,
+}
+
+/// A list with the nulls an error left in it taken out. The error's path marks the item it is in as touched, so that
+/// item isn't stored with the shorter list.
+fn without_nulls<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<Option<T>>>::deserialize(d)?.into_iter().flatten().flatten().collect())
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,11 +168,17 @@ struct Items {
 }
 
 #[derive(Debug, Deserialize)]
+struct Fields {
+    nodes: Vec<Option<Field>>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Project {
     title: String,
     url: String,
-    fields: Nodes<Field>,
+    /// Kept with its nulls: a field an error left out may be the one the columns come from.
+    fields: Fields,
     items: Items,
 }
 
@@ -189,13 +202,18 @@ struct GraphError {
     message: String,
     /// Where the error left a null in the answer, as field names and list indexes.
     #[serde(default)]
-    path: Vec<serde_json::Value>,
+    path: Option<Vec<serde_json::Value>>,
 }
 
 impl GraphError {
     /// The index on its page of the item the error is in.
     fn item(&self) -> Option<u64> {
-        self.path.windows(3).find_map(|w| (w[0] == "items" && w[1] == "nodes").then(|| w[2].as_u64()).flatten())
+        self.path.as_deref()?.windows(3).find_map(|w| (w[0] == "items" && w[1] == "nodes").then(|| w[2].as_u64()).flatten())
+    }
+
+    /// The error is in one of the project's fields, which leaves every item there.
+    fn in_fields(&self) -> bool {
+        self.path.as_deref().is_some_and(|p| p.windows(2).any(|w| w[0] == "fields" && w[1] == "nodes"))
     }
 }
 
@@ -216,11 +234,13 @@ pub struct Read {
     pub items: Vec<Item>,
     /// Every page was read, so an item not among `items` has left the project.
     pub complete: bool,
-    /// The read missed items: a page came with errors, or it stopped before the last page, on the budget or on an
-    /// answer it couldn't trust.
+    /// The read missed items: an error it couldn't place on an item that came back, a null item, or a stop before the
+    /// last page, on the budget or on an answer it couldn't trust.
     pub cut_short: bool,
     /// GitHub's first error on a page that also had data.
     pub error: Option<String>,
+    /// Items an error touched, which keep what the cache has for them.
+    pub kept: Vec<String>,
     /// When the next sync may run, if sooner would spend points the login needs elsewhere.
     pub slow_until: Option<DateTime<Utc>>,
     pub access: Access,
@@ -287,7 +307,11 @@ impl Client {
         let token = self.credentials.token().await?;
         let refused = || Error::CodeHost { status: 403, message: missing_scope(&self.login, &token) };
         let mut after: Option<String> = None;
+        let mut cursors = std::collections::HashSet::new();
+        // Whether every item there is came back, under an error or not, so one the read didn't bring has left.
+        let mut whole = true;
         let mut read: Option<Read> = None;
+        let mut field = field.to_string();
         loop {
             let body = json!({ "query": QUERY, "variables": { "owner": owner, "number": number, "after": after, "field": field } });
             let res = self.http.post(format!("{}/graphql", self.base)).bearer_auth(&token).json(&body).send().await?;
@@ -314,41 +338,58 @@ impl Client {
                 return Err(Error::CodeHost { status: 404, message: format!("GitHub has no project {owner}/{number} that {} can see.", self.login) });
             };
             let (more, next) = (project.items.page_info.has_next_page, project.items.page_info.end_cursor);
+            // With the column field among those an error left out, the read can't tell which column an item is in.
+            let column = project.fields.nodes.iter().flatten().filter_map(|f| f.name.as_deref()).find(|n| n.eq_ignore_ascii_case(&field));
+            if read.is_none() && column.is_none() && project.fields.nodes.iter().any(Option::is_none) {
+                let message = answer.errors.first().map_or("GitHub left out one of the project's fields.".into(), |e| e.message.clone());
+                return Err(Error::CodeHost { status: 502, message });
+            }
+            // `fieldValueByName` matches case exactly, so the first page is read again with the project's spelling.
+            if let Some(spelled) = column.filter(|n| *n != field) {
+                field = spelled.to_string();
+                continue;
+            }
             let so_far = read.get_or_insert(Read {
                 title: project.title,
                 url: project.url,
-                fields: project.fields.nodes.into_iter().filter(|f| f.options.is_some()).collect(),
+                fields: project.fields.nodes.into_iter().flatten().filter(|f| f.options.is_some()).collect(),
                 items: Vec::new(),
                 complete: false,
                 cut_short: false,
                 error: None,
+                kept: Vec::new(),
                 slow_until: None,
                 held: (access == Access::Read).then(|| held_for(&self.login, &token)),
                 access,
             });
             // An error leaves nulls where GitHub couldn't answer, so an item it touched keeps its cached row instead.
-            // An error with no path can't say which item it touched: one with no content that isn't redacted did.
-            let touched: Vec<u64> = answer.errors.iter().filter_map(GraphError::item).collect();
-            let errors = !answer.errors.is_empty();
-            let answered = project.items.nodes.into_iter().enumerate().filter_map(|(i, item)| {
-                let item = item?;
-                let blank = errors && item.content.is_none() && item.kind != "REDACTED";
-                (!blank && !touched.contains(&(i as u64))).then_some(item)
-            });
-            so_far.items.extend(answered);
+            // An error with no path can't say which item it touched: one with no content did. A REDACTED node is
+            // GitHub's whole answer for its item, whatever the error says.
+            let nodes = project.items.nodes;
+            let touched: Vec<usize> = answer.errors.iter().filter_map(GraphError::item).map(|i| i as usize).collect();
+            let pathless = answer.errors.iter().any(|e| e.item().is_none() && !e.in_fields());
+            whole &= nodes.iter().all(Option::is_some) && !pathless && touched.iter().all(|&i| nodes.get(i).is_some_and(Option::is_some));
+            for (i, item) in nodes.into_iter().enumerate() {
+                let Some(item) = item else { continue };
+                if item.kind != "REDACTED" && (touched.contains(&i) || (pathless && item.content.is_none())) {
+                    so_far.kept.push(item.id);
+                } else {
+                    so_far.items.push(item);
+                }
+            }
             if let Some(e) = answer.errors.first() {
-                so_far.cut_short = true;
                 so_far.error.get_or_insert_with(|| e.message.clone());
             }
             let rate = data.rate_limit;
             let low = |divisor: u64| rate.as_ref().is_some_and(|r| r.remaining.saturating_mul(divisor) < r.limit);
-            // A page that says there is more without saying where can't be read on from.
-            if more && (next.is_none() || next == after) {
+            // A page that says there is more without a cursor this read hasn't had can't be read on from.
+            if more && next.as_ref().is_none_or(|n| !cursors.insert(n.clone())) {
                 so_far.cut_short = true;
                 break;
             }
             if !more {
-                so_far.complete = so_far.error.is_none();
+                so_far.complete = whole;
+                so_far.cut_short = !whole;
                 so_far.slow_until = low(SLOW_DIVISOR).then(|| Utc::now() + SLOW_INTERVAL);
                 break;
             }
