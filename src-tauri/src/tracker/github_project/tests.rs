@@ -323,7 +323,7 @@ async fn a_spent_points_limit_answered_with_a_200_waits_for_the_reset() {
 }
 
 #[tokio::test]
-async fn a_page_that_says_there_is_more_without_a_cursor_or_with_errors_removes_nothing() {
+async fn a_page_that_says_there_is_more_without_a_cursor_or_with_one_that_doesnt_move_removes_nothing() {
     let db = Db::in_memory().unwrap();
     let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
     let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
@@ -331,15 +331,11 @@ async fn a_page_that_says_there_is_more_without_a_cursor_or_with_errors_removes_
 
     let mut no_cursor: Value = serde_json::from_str(&page(vec![draft("PVTI_a", "Sketch", todo())], None)).unwrap();
     no_cursor["data"]["repositoryOwner"]["projectV2"]["items"]["pageInfo"]["hasNextPage"] = json!(true);
-    let mut with_errors: Value = serde_json::from_str(&page(vec![draft("PVTI_a", "Sketch", todo())], None)).unwrap();
-    with_errors["errors"] = json!([{ "type": "FORBIDDEN", "message": "Resource not accessible" }]);
-    for body in [no_cursor, with_errors] {
-        let (server, tracker) = served(then_stop(answer(&body.to_string(), "read:project"))).await;
-        let pulled = sync_into(&db, &tracker).await;
-        assert!(!pulled.complete && pulled.cut_short);
-        assert_eq!(server.seen.lock().unwrap().len(), 1);
-        assert_eq!(cached(&db).len(), 2, "PVTI_b stays");
-    }
+    let (server, tracker) = served(then_stop(answer(&no_cursor.to_string(), "read:project"))).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(!pulled.complete && pulled.cut_short);
+    assert_eq!(server.seen.lock().unwrap().len(), 1);
+    assert_eq!(cached(&db).len(), 2, "PVTI_b stays");
 
     let first = page(vec![draft("PVTI_a", "Sketch", todo())], Some("cursor1"));
     let (server, tracker) = served(vec![answer(&first, "read:project"), answer(&first, "read:project"), Reply::status(500, "{}")]).await;
@@ -347,6 +343,53 @@ async fn a_page_that_says_there_is_more_without_a_cursor_or_with_errors_removes_
     assert!(pulled.cut_short && !pulled.complete, "a cursor that doesn't move stops the read");
     assert_eq!(server.seen.lock().unwrap().len(), 2);
     assert_eq!(cached(&db).len(), 2);
+}
+
+/// `body` with `errors` beside its data.
+fn with_errors(body: String, errors: Value) -> String {
+    let mut body: Value = serde_json::from_str(&body).unwrap();
+    body["errors"] = errors;
+    body.to_string()
+}
+
+fn error_at(index: u64, field: &str) -> Value {
+    json!({ "type": "FORBIDDEN", "message": "Resource not accessible", "path": ["repositoryOwner", "projectV2", "items", "nodes", index, field] })
+}
+
+#[tokio::test]
+async fn a_page_with_errors_beside_its_data_reads_on_but_removes_nothing_and_says_what_github_said() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo()), issue("PVTI_c", 14, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let first = with_errors(page(vec![Value::Null, draft("PVTI_a", "Sketch", todo())], Some("cursor1")), json!([error_at(0, "fieldValues")]));
+    let second = page(vec![issue("PVTI_c", 14, todo())], None);
+    let (server, tracker) = served(vec![answer(&first, "read:project"), answer(&second, "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert_eq!(server.seen.lock().unwrap().len(), 2, "the read goes on past the page with errors");
+    assert!(!pulled.complete && pulled.cut_short);
+    assert_eq!(cached(&db).len(), 3, "PVTI_b, which GitHub couldn't answer, stays");
+    assert!(pulled.notice.as_deref().is_some_and(|n| n.contains("Resource not accessible")), "{:?}", pulled.notice);
+}
+
+#[tokio::test]
+async fn an_item_an_error_left_blank_keeps_its_cached_title_body_and_column() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let mut blank = draft("PVTI_a", "Sketch", todo());
+    blank["content"] = Value::Null;
+    let errors = json!([{ "message": "Something went wrong while executing your query." }, error_at(1, "status")]);
+    let body = with_errors(page(vec![blank, issue("PVTI_b", 12, None)], None), errors);
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let items = cached(&db);
+    assert_eq!((items[0].title.as_str(), items[0].body.plain_text().as_str()), ("Sketch", "Plan it"), "an error with no path, and no content");
+    assert_eq!(items[1].status.name, "Todo", "an error whose path points at the item");
 }
 
 #[tokio::test]

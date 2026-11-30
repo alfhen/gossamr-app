@@ -171,7 +171,7 @@ fn followed_of(connection_id: &str, picked: Option<&str>, read: Read) -> Followe
     let (owner_number, title) = (container_id(connection_id), read.title.clone());
     let container_ref = ContainerRef { connection_id: connection_id.into(), external_id: owner_number.clone() };
     let field = status_field(&read.fields, picked);
-    let notice = field.is_none().then(|| {
+    let missing_field = field.is_none().then(|| {
         let names: Vec<&str> = read.fields.iter().filter_map(|f| f.name.as_deref()).collect();
         let wanted = picked.unwrap_or(STATUS_FIELD);
         if names.is_empty() {
@@ -180,6 +180,8 @@ fn followed_of(connection_id: &str, picked: Option<&str>, read: Read) -> Followe
             format!("{title} has no {wanted} field. Pick the field that gives the board's columns: {}.", names.join(", "))
         }
     });
+    let notices: Vec<String> = read.error.iter().map(|e| format!("GitHub answered part of {title} with an error, so some items may be out of date: {e}")).chain(missing_field).collect();
+    let notice = (!notices.is_empty()).then(|| notices.join(" "));
     let container = Container { container_ref: container_ref.clone(), key: owner_number, name: title, workflow: workflow_of(field) };
     let items = read.items.into_iter().map(|i| work_item(connection_id, &container_ref, field, i)).collect();
     Followed { items, inaccessible: Vec::new(), complete: read.complete, cut_short: read.cut_short, slow_until: read.slow_until, notice, held: read.held, containers: Some(vec![container]) }

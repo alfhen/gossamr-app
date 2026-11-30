@@ -11,6 +11,8 @@ use crate::codehost::github::http::error_for;
 use crate::error::{Error, Result};
 
 /// `ProjectV2.items` orders by position only and has no changed-since filter, so every sync reads every item.
+/// `fieldValueByName` on a field the project doesn't have answers null with no error (seen on GitHub), so a project
+/// with no Status field reads normally.
 const QUERY: &str = r#"query($owner: String!, $number: Int!, $after: String, $field: String!) {
   rateLimit { cost limit remaining resetAt }
   repositoryOwner(login: $owner) {
@@ -154,7 +156,8 @@ struct PageInfo {
 #[serde(rename_all = "camelCase")]
 struct Items {
     page_info: PageInfo,
-    nodes: Vec<Item>,
+    /// An item GitHub couldn't answer is null.
+    nodes: Vec<Option<Item>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +187,16 @@ struct GraphError {
     #[serde(rename = "type")]
     kind: Option<String>,
     message: String,
+    /// Where the error left a null in the answer, as field names and list indexes.
+    #[serde(default)]
+    path: Vec<serde_json::Value>,
+}
+
+impl GraphError {
+    /// The index on its page of the item the error is in.
+    fn item(&self) -> Option<u64> {
+        self.path.windows(3).find_map(|w| (w[0] == "items" && w[1] == "nodes").then(|| w[2].as_u64()).flatten())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,8 +216,11 @@ pub struct Read {
     pub items: Vec<Item>,
     /// Every page was read, so an item not among `items` has left the project.
     pub complete: bool,
-    /// The read stopped before the last page, on the budget or on an answer it couldn't trust.
+    /// The read missed items: a page came with errors, or it stopped before the last page, on the budget or on an
+    /// answer it couldn't trust.
     pub cut_short: bool,
+    /// GitHub's first error on a page that also had data.
+    pub error: Option<String>,
     /// When the next sync may run, if sooner would spend points the login needs elsewhere.
     pub slow_until: Option<DateTime<Utc>>,
     pub access: Access,
@@ -305,21 +321,34 @@ impl Client {
                 items: Vec::new(),
                 complete: false,
                 cut_short: false,
+                error: None,
                 slow_until: None,
                 held: (access == Access::Read).then(|| held_for(&self.login, &token)),
                 access,
             });
-            so_far.items.extend(project.items.nodes);
+            // An error leaves nulls where GitHub couldn't answer, so an item it touched keeps its cached row instead.
+            // An error with no path can't say which item it touched: one with no content that isn't redacted did.
+            let touched: Vec<u64> = answer.errors.iter().filter_map(GraphError::item).collect();
+            let errors = !answer.errors.is_empty();
+            let answered = project.items.nodes.into_iter().enumerate().filter_map(|(i, item)| {
+                let item = item?;
+                let blank = errors && item.content.is_none() && item.kind != "REDACTED";
+                (!blank && !touched.contains(&(i as u64))).then_some(item)
+            });
+            so_far.items.extend(answered);
+            if let Some(e) = answer.errors.first() {
+                so_far.cut_short = true;
+                so_far.error.get_or_insert_with(|| e.message.clone());
+            }
             let rate = data.rate_limit;
             let low = |divisor: u64| rate.as_ref().is_some_and(|r| r.remaining.saturating_mul(divisor) < r.limit);
-            // A page with errors beside its data, or one that says there is more without saying where, can't vouch
-            // for what is missing.
-            if !answer.errors.is_empty() || (more && (next.is_none() || next == after)) {
+            // A page that says there is more without saying where can't be read on from.
+            if more && (next.is_none() || next == after) {
                 so_far.cut_short = true;
                 break;
             }
             if !more {
-                so_far.complete = true;
+                so_far.complete = so_far.error.is_none();
                 so_far.slow_until = low(SLOW_DIVISOR).then(|| Utc::now() + SLOW_INTERVAL);
                 break;
             }
