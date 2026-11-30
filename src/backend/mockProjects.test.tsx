@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { heldNote } from "../lib/proposals";
 import type { Proposal, WorkFilter } from "../types";
-import { ProjectFacts, ProjectTag } from "../workspace/ProjectBits";
+import { ProjectFacts, ProjectTag, shownKey } from "../workspace/ProjectBits";
 import { MockBackend } from "./mock";
 import { waitingForWrite } from "./mockProject";
 
@@ -10,6 +10,15 @@ const ID = "ghproject:acme/7:ada";
 const all: WorkFilter = { type: "and", filters: [] };
 
 describe("the mock's GitHub Projects", () => {
+  it("shows each item under a key of its own, though every node id of a project starts the same", async () => {
+    const b = new MockBackend();
+    await b.githubProjectAdd("ada", "acme", 7);
+    const items = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
+    expect(new Set(items.map((i) => i.item.key.slice(0, 20))).size).toBe(1);
+    expect(new Set(items.map(shownKey)).size).toBe(items.length);
+    expect(shownKey(items[0])).toBe(`…${items[0].item.key.slice(-6)}`);
+  });
+
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {
     const b = new MockBackend();
     expect(await b.githubProjectAdd("Ada", "Acme", 7)).toBe(ID);

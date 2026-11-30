@@ -2,6 +2,8 @@ import { docFromText } from "../lib/docs";
 import { compileFilter } from "../lib/filter";
 import type { ConnectionInfo, ItemRef, ProjectItem, StatusDef, WorkContainer, WorkFilter, WorkItem } from "../types";
 
+/** Node ids as GitHub makes them: every item of a project shares the start. */
+const ID = "PVTI_lADOBx9kQs4AxYz7zgRm1";
 const NO_STATUS: StatusDef = { id: "no-status", name: "No Status", category: "todo" };
 const OPTIONS: StatusDef[] = [
   { id: "opt_todo", name: "Todo", category: "todo" },
@@ -59,11 +61,11 @@ export class MockProject {
       fields: number ? [["Size", "Small"]] : [],
     });
     this.items = [
-      item("PVTI_mockDraft1", "Sketch the import screen", OPTIONS[0], content("draftIssue", null, null), "A first pass, before it has a repository."),
-      item("PVTI_mockIssue12", "Import fails on large files", OPTIONS[1], content("issue", 12, "open"), "Files over 2 MB stop halfway."),
-      item("PVTI_mockPull13", "Stream the import", OPTIONS[2], content("pullRequest", 13, "merged")),
-      item("PVTI_mockHidden", "You can't see this item", NO_STATUS, content("redacted", null, null)),
-      item("PVTI_mockOld9", "Old spike", OPTIONS[2], content("issue", 9, "closed", true)),
+      item(`${ID}Nf0`, "Sketch the import screen", OPTIONS[0], content("draftIssue", null, null), "A first pass, before it has a repository."),
+      item(`${ID}Ok8`, "Import fails on large files", OPTIONS[1], content("issue", 12, "open"), "Files over 2 MB stop halfway."),
+      item(`${ID}P2w`, "Stream the import", OPTIONS[2], content("pullRequest", 13, "merged")),
+      item(`${ID}Qa4`, "You can't see this item", NO_STATUS, content("redacted", null, null)),
+      item(`${ID}Rz6`, "Old spike", OPTIONS[2], content("issue", 9, "closed", true)),
     ];
   }
 

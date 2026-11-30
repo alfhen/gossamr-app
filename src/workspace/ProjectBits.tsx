@@ -3,8 +3,9 @@ import { openOnGithub } from "./githubUi";
 
 const KIND: Record<ProjectItem["content"], string> = { draftIssue: "Draft issue", issue: "Issue", pullRequest: "Pull request", redacted: "Hidden" };
 
-/** A project item's key is its whole node id, so a card shows the start of it and names the rest in a tooltip. */
-export const keyClass = (item: WorkItem) => (item.project ? "max-w-[11ch] truncate" : "");
+/** The key as shown. A project item's key is its node id, whose start is the same for every item of a project, so
+ * the end of it is shown and the whole id goes in the tooltip. */
+export const shownKey = (item: WorkItem) => (item.project ? `…${item.item.key.slice(-6)}` : item.item.key);
 
 /** What a project item is beside its key: `owner/repo#n` once it has an issue or pull request, then whether it is archived. */
 export function ProjectTag({ project, className = "" }: { project: ProjectItem | undefined; className?: string }) {

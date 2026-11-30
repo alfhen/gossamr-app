@@ -168,11 +168,17 @@ struct Items {
 }
 
 #[derive(Debug, Deserialize)]
+struct Fields {
+    nodes: Vec<Option<Field>>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Project {
     title: String,
     url: String,
-    fields: Nodes<Field>,
+    /// Kept with its nulls: a field an error left out may be the one the columns come from.
+    fields: Fields,
     items: Items,
 }
 
@@ -223,8 +229,8 @@ pub struct Read {
     pub items: Vec<Item>,
     /// Every page was read, so an item not among `items` has left the project.
     pub complete: bool,
-    /// The read missed items: a page came with errors, or it stopped before the last page, on the budget or on an
-    /// answer it couldn't trust.
+    /// The read missed items: an error it couldn't place on an item that came back, a null item, or a stop before the
+    /// last page, on the budget or on an answer it couldn't trust.
     pub cut_short: bool,
     /// GitHub's first error on a page that also had data.
     pub error: Option<String>,
@@ -326,10 +332,15 @@ impl Client {
                 return Err(Error::CodeHost { status: 404, message: format!("GitHub has no project {owner}/{number} that {} can see.", self.login) });
             };
             let (more, next) = (project.items.page_info.has_next_page, project.items.page_info.end_cursor);
+            // Without every field, the read can't tell which column an item is in.
+            if read.is_none() && project.fields.nodes.iter().any(Option::is_none) {
+                let message = answer.errors.first().map_or("GitHub left out one of the project's fields.".into(), |e| e.message.clone());
+                return Err(Error::CodeHost { status: 502, message });
+            }
             let so_far = read.get_or_insert(Read {
                 title: project.title,
                 url: project.url,
-                fields: project.fields.nodes.into_iter().filter(|f| f.options.is_some()).collect(),
+                fields: project.fields.nodes.into_iter().flatten().filter(|f| f.options.is_some()).collect(),
                 items: Vec::new(),
                 complete: false,
                 cut_short: false,
@@ -355,7 +366,6 @@ impl Client {
                 }
             }
             if let Some(e) = answer.errors.first() {
-                so_far.cut_short = true;
                 so_far.error.get_or_insert_with(|| e.message.clone());
             }
             let rate = data.rate_limit;
@@ -367,6 +377,7 @@ impl Client {
             }
             if !more {
                 so_far.complete = whole;
+                so_far.cut_short = !whole;
                 so_far.slow_until = low(SLOW_DIVISOR).then(|| Utc::now() + SLOW_INTERVAL);
                 break;
             }
