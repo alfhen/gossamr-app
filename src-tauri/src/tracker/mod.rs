@@ -116,6 +116,8 @@ pub struct Followed {
     pub inaccessible: Vec<ContainerRef>,
     /// The read holds every item the connection has, so a cached item not among them is gone.
     pub complete: bool,
+    /// Ids of items the read saw but couldn't answer in full, which stay as cached.
+    pub kept: Vec<String>,
     /// The read stopped before it held every item, so nothing may be taken out of the cache for not being in it.
     pub cut_short: bool,
     /// The next sync waits until then, so the login keeps points for its other work.

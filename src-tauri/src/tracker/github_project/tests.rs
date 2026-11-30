@@ -402,6 +402,78 @@ async fn an_item_an_error_left_blank_keeps_its_cached_title_body_and_column() {
 }
 
 #[tokio::test]
+async fn an_error_on_an_item_that_came_back_keeps_that_item_and_still_removes_what_left() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo()), issue("PVTI_c", 14, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let mut sso = issue("PVTI_b", 12, todo());
+    sso["content"] = Value::Null;
+    let mut error = error_at(1, "content");
+    error["message"] = json!("Resource protected by organization SAML enforcement.");
+    let body = with_errors(page(vec![draft("PVTI_a", "Sketch", todo()), sso], None), json!([error]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(pulled.complete, "the error names an item that came back, so the read still knows every item");
+    let items = cached(&db);
+    assert_eq!(items.iter().map(|i| i.item.key.as_str()).collect::<Vec<_>>(), ["PVTI_a", "PVTI_b"], "PVTI_c left");
+    assert_eq!(items[1].title, "Thing 12");
+    assert!(pulled.notice.as_deref().is_some_and(|n| n.contains("SAML")));
+    let kept = Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_b");
+    assert!(matches!(tracker.item(&kept, "").await.unwrap_err(), crate::error::Error::Api { status: 503, .. }), "not reported gone");
+}
+
+#[tokio::test]
+async fn nulls_github_leaves_in_lists_and_a_null_path_dont_fail_the_read() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let mut b = issue("PVTI_b", 12, todo());
+    b["content"]["assignees"]["nodes"] = json!([null, { "login": LOGIN }]);
+    b["content"]["labels"]["nodes"] = json!([null]);
+    b["fieldValues"]["nodes"].as_array_mut().unwrap().push(Value::Null);
+    let mut assignee = error_at(0, "content");
+    assignee["path"].as_array_mut().unwrap().extend([json!("assignees"), json!("nodes"), json!(0)]);
+    let errors = json!([assignee, { "message": "Something went wrong.", "path": null }]);
+    let body = with_errors(page_with(vec![status_field(), Value::Null], vec![b, draft("PVTI_a", "Sketch", todo())], None, 4000), errors);
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(!pulled.complete, "an error with no path can't say what it missed");
+    let items = cached(&db);
+    assert_eq!(items.iter().map(|i| i.item.key.as_str()).collect::<Vec<_>>(), ["PVTI_a", "PVTI_b"]);
+    assert_eq!(items[1].labels, ["bug"], "the touched item keeps its cached labels");
+}
+
+#[tokio::test]
+async fn a_redacted_node_is_stored_as_redacted_even_when_an_error_points_at_it() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let body = with_errors(page(vec![redacted("PVTI_b")], None), json!([error_at(0, "content")]));
+    let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+    assert_eq!(cached(&db)[0].title, "You can't see this item");
+}
+
+#[tokio::test]
+async fn a_null_item_with_no_error_removes_nothing() {
+    let db = Db::in_memory().unwrap();
+    let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);
+    let (_s, tracker) = served(vec![answer(&whole, "read:project")]).await;
+    sync_into(&db, &tracker).await;
+
+    let (_s, tracker) = served(vec![answer(&page(vec![Value::Null, draft("PVTI_a", "Sketch", todo())], None), "read:project")]).await;
+    let pulled = sync_into(&db, &tracker).await;
+    assert!(!pulled.complete);
+    assert_eq!(cached(&db).len(), 2);
+}
+
+#[tokio::test]
 async fn a_read_cut_short_keeps_even_an_item_old_enough_to_age_out() {
     let db = Db::in_memory().unwrap();
     let whole = page(vec![draft("PVTI_a", "Sketch", todo()), issue("PVTI_b", 12, todo())], None);

@@ -70,6 +70,8 @@ pub struct Pulled {
     pub inaccessible: Vec<ContainerRef>,
     /// The tracker read every item it has, so a cached item this pull didn't bring is gone.
     pub complete: bool,
+    /// Items the tracker saw but couldn't answer in full, which stay as cached.
+    pub kept: Vec<String>,
     /// The tracker stopped before it read every item, so no cached item may go for being old either.
     pub cut_short: bool,
     pub slow_until: Option<DateTime<Utc>>,
@@ -136,6 +138,7 @@ pub async fn pull(
         containers,
         inaccessible: followed.inaccessible,
         complete,
+        kept: followed.kept,
         cut_short: followed.cut_short,
         slow_until: followed.slow_until,
         notice: followed.notice,
@@ -164,7 +167,8 @@ pub fn store(
     let upserted = db.upsert_items(&items, &at)?;
     // Only a read that reached every page may say what has left; a read cut short keeps what it didn't reach.
     if pulled.complete {
-        db.retain_items(connection_id, &items.iter().map(|i| i.item.external_id.as_str()).collect::<Vec<_>>())?;
+        let seen = items.iter().map(|i| i.item.external_id.as_str()).chain(pulled.kept.iter().map(String::as_str));
+        db.retain_items(connection_id, &seen.collect::<Vec<_>>())?;
     }
 
     let derived: Vec<NewEvent> = tickets.iter().flat_map(|t| derive(t, me)).collect();
