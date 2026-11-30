@@ -113,7 +113,11 @@ test("a project item's move waits as a draft until you approve it, and a draft i
 
   const hidden = board.locator("article").filter({ hasText: "You can't see this item" });
   await expect(hidden).toHaveAttribute("draggable", "false");
-  await hidden.click();
+  const actions = hidden.getByRole("button", { name: /^Actions for / });
+  await actions.click();
+  await expect(hidden.getByText("No moves from No Status")).toBeVisible();
+  await actions.click();
+  await hidden.getByText("You can't see this item").click();
   await expect(peek.getByRole("button", { name: "No Status", exact: true })).toBeDisabled();
   await expect(peek.locator("#peek-composer")).toHaveCount(0);
 

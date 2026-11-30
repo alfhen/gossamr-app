@@ -786,6 +786,9 @@ export class MockBackend implements Backend {
 
   /** Stores a draft the way the assistant would, for the scripted Pip. */
   async pipDraft(intent: Intent, label: string | null, requestId: string) {
+    const target = targetOf(intent);
+    const refused = target && this.projects.get(target.connectionId)?.refusal(intent);
+    if (refused) throw new Error(refused);
     return this.proposals.draft(intent, label, requestId, this.workstreamOfDraft(requestId, intent));
   }
 

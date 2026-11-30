@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { claudeSnapshot, githubSnapshot, jiraSnapshot } from "../backend/mockProbes";
 import type { ConnectionInfo, ModelDefaults, Run } from "../types";
-import { actingAs, addEntries, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, rowAfter, shownConnections, showsCode, statusLine, parseProject, pickLogin, projectOf } from "./connectionsLogic";
+import { actingAs, addEntries, AGENTS_GH, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, rowAfter, shownConnections, showsCode, statusLine, parseProject, pickLogin, projectOf } from "./connectionsLogic";
 
 const CHECKED = "2026-10-30T11:57:00Z";
 const base: ConnectionInfo = { id: "github:ada", instanceId: "github", displayName: "GitHub", enabled: true, kind: "github", workspace: "ada", url: null, account: "Ada Example", lastSyncAt: null, syncing: false, error: null, transient: false, reauth: false, status: null, rechecking: false };
@@ -115,6 +115,7 @@ describe("the list's keys and times", () => {
   it("names the account drafts post as, and for GitHub the one agents push as", () => {
     expect(actingAs(github("ready"))).toEqual(["Drafts post as ada via GitHub.", "gh's active account is ada. Agents clone and push with your own git and gh setup, which may be a different account."]);
     expect(actingAs(base)).toEqual(["Drafts post as ada via GitHub.", "Agents clone and push with your own git and gh setup, which may be a different account."]);
+    expect(actingAs({ ...base, kind: "githubProject" })).toEqual(["Drafts post as Ada Example via GitHub. Gossamr changes the project only when you approve one.", AGENTS_GH]);
     expect(actingAs(github("off"))[1]).toContain("your own git and gh setup");
     expect(actingAs(github("error"))[1]).toContain("your own git and gh setup");
     expect(actingAs(github("notSignedIn"))[1]).toContain("your own git and gh setup");

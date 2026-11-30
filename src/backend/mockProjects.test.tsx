@@ -31,6 +31,7 @@ describe("the mock's GitHub Projects", () => {
     expect((await b.cacheItem(issue.item))?.status.name).toBe("No Status");
     await expect(b.proposalsCreate({ type: "comment", item: draftIssue.item, body: docFromText("Hi") })).rejects.toThrow(NO_COMMENTS);
     await expect(b.proposalsCreate({ type: "transition", item: redacted.item, to: "opt_done" })).rejects.toThrow(REDACTED_REFUSAL);
+    await expect(b.pipDraft({ type: "comment", item: draftIssue.item, body: docFromText("Hi") }, null, "r1")).rejects.toThrow(NO_COMMENTS);
   });
 
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {

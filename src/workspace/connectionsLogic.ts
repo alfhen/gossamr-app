@@ -115,6 +115,9 @@ export function oldestCheck(connections: Pick<ConnectionInfo, "status">[]): stri
 }
 
 /** What the detail pane and the Connect GitHub sheet say about the account agents clone and push as. */
+/** Rule 1's caveat wherever the app promises that Gossamr writes only what you approve. */
+export const AGENTS_GH = "Agents can still run gh themselves with your own setup, without asking in Auto.";
+
 export const agentsPush = (activeLogin: string | null) =>
   activeLogin ? `gh's active account is ${activeLogin}. Agents clone and push with your own git and gh setup, which may be a different account.` : "Agents clone and push with your own git and gh setup, which may be a different account.";
 
@@ -122,7 +125,7 @@ export const agentsPush = (activeLogin: string | null) =>
 export function actingAs(c: Pick<ConnectionInfo, "kind" | "workspace" | "account" | "status">): string[] {
   if (c.kind === "github") return [`Drafts post as ${c.workspace} via GitHub.`, agentsPush(c.status?.activeLogin ?? null)];
   if (c.kind === "jira") return [`Drafts post as ${c.account} via Jira.`];
-  if (c.kind === "githubProject") return [`Drafts post as ${c.account} via GitHub. Gossamr changes the project only when you approve one.`];
+  if (c.kind === "githubProject") return [`Drafts post as ${c.account} via GitHub. Gossamr changes the project only when you approve one.`, AGENTS_GH];
   return [];
 }
 

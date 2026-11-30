@@ -302,7 +302,8 @@ impl WorkTracker for GithubProjectTracker {
         if !files.is_empty() {
             return Err(Error::Proposal("A GitHub Project takes no files.".into()));
         }
-        write::apply(&self.client, self.field.as_deref().unwrap_or(STATUS_FIELD), write).await
+        let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
+        write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write).await
     }
 
     async fn attach(&self, _: &ItemRef, _: &str, _: &str, _: Vec<u8>) -> Result<Uploaded> {

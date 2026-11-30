@@ -236,7 +236,7 @@ T1a didn't fit in 800 lines, so it lands as two pull requests. The entry below c
 T1b doesn't fit in 800 lines, so it lands as two pull requests. The entry below covers both.
 
 - **T1b-1, moves and comments:** a status move and a move to "No Status", a comment on an item's issue or pull request, and the refusals: no write to a redacted item, and no comment draft for a draft issue. Its real test covers the move, the clear and the comment.
-- **T1b-2, new items:** a new draft issue, a new issue, and turning a draft issue into an issue, each naming a repository the draft shows before you approve. Its real test covers the conversion.
+- **T1b-2, new items:** a new draft issue in the project, which has no repository, then a new issue and turning a draft issue into an issue, which each name a repository the draft shows before you approve. Its real test covers the conversion.
 
 - **Touches:** the `github_project` tracker's writes, drafts and their review UI, the mock and e2e.
 - **Does:** writes go only through drafts you approve, as for Jira:

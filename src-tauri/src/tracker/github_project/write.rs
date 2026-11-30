@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde_json::json;
 
-use super::graphql::{Client, Field, Nodes};
+use super::graphql::{Client, Field, Login, Nodes};
 use super::NO_STATUS;
 use crate::domain::{ItemRef, Write};
 use crate::error::{Error, Result};
@@ -15,7 +15,7 @@ const TARGET: &str = r#"query($item: ID!) {
     ... on ProjectV2Item {
       type
       content { ... on Issue { id } ... on PullRequest { id } }
-      project { id fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } }
+      project { id number owner { ... on User { login } ... on Organization { login } } fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } }
     }
   }
 }"#;
@@ -44,17 +44,23 @@ struct Content {
 #[derive(Deserialize)]
 struct Project {
     id: String,
+    number: u64,
+    owner: Option<Login>,
     fields: Nodes<Field>,
 }
 
-/// The item behind `item`, refused when it is redacted.
-async fn target(client: &Client, item: &ItemRef) -> Result<(Target, Project)> {
+/// The item behind `item`, refused when it is redacted or in a project other than `owner`'s `number`.
+async fn target(client: &Client, (owner, number): (&str, u64), item: &ItemRef) -> Result<(Target, Project)> {
     let found: Found = serde_json::from_value(client.post(TARGET, json!({ "item": item.external_id })).await?)?;
     let mut target = found.node.ok_or_else(|| Error::Api { status: 404, message: format!("{} is no longer in the project", item.key) })?;
     if target.kind.as_deref() == Some("REDACTED") {
         return Err(redacted());
     }
     let project = target.project.take().ok_or_else(|| Error::Api { status: 404, message: format!("{} is no longer in the project", item.key) })?;
+    // The token can write to every project the login can, so a draft naming another project's item stops here.
+    if project.number != number || !project.owner.as_ref().is_some_and(|o| o.login.eq_ignore_ascii_case(owner)) {
+        return Err(Error::Proposal(format!("That item isn't in {owner}/{number}, so Gossamr writes nothing to it.")));
+    }
     Ok((target, project))
 }
 
@@ -66,11 +72,12 @@ pub fn no_comments() -> Error {
     Error::Proposal("A draft issue has no comments on GitHub.".into())
 }
 
-/// `write` on the project, as the person approved it. `field` is the single-select field the columns come from.
-pub async fn apply(client: &Client, field: &str, write: &Write) -> Result<Applied> {
+/// `write` on `owner`'s project `number`, as the person approved it. `field` is the single-select field the columns
+/// come from.
+pub async fn apply(client: &Client, project: (&str, u64), field: &str, write: &Write) -> Result<Applied> {
     match write {
         Write::Transition { item, to } => {
-            let (_, project) = target(client, item).await?;
+            let (_, project) = target(client, project, item).await?;
             let column = project.fields.nodes.iter().find(|f| f.options.is_some() && f.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(field)));
             let Some((field_id, options)) = column.and_then(|f| Some((f.id.clone()?, f.options.as_deref()?))) else {
                 return Err(Error::Proposal(format!("The project has no {field} field now.")));
@@ -87,7 +94,7 @@ pub async fn apply(client: &Client, field: &str, write: &Write) -> Result<Applie
             }
         }
         Write::Comment { item, body } => {
-            let (target, _) = target(client, item).await?;
+            let (target, _) = target(client, project, item).await?;
             // Only an issue or a pull request answers with an id (`TARGET`), and only they take comments.
             let subject = target.content.and_then(|c| c.id).ok_or_else(no_comments)?;
             client.post(COMMENT, json!({ "input": { "subjectId": subject, "body": body.to_markdown() } })).await?;

@@ -591,7 +591,11 @@ fn a_project_connection_keeps_the_login_as_typed_and_its_id_and_people_lower_cas
 
 /// GitHub's answer about a project item before a write: its type, its content, and its project's fields.
 pub(crate) fn target_answer(kind: &str, content: Value) -> String {
-    json!({ "data": { "node": { "type": kind, "content": content, "project": { "id": "PVT_roadmap", "fields": { "nodes": [{}, status_field()] } } } } }).to_string()
+    target_in(kind, content, OWNER, 7)
+}
+
+fn target_in(kind: &str, content: Value, owner: &str, number: u64) -> String {
+    json!({ "data": { "node": { "type": kind, "content": content, "project": { "id": "PVT_roadmap", "number": number, "owner": { "login": owner }, "fields": { "nodes": [{}, status_field()] } } } } }).to_string()
 }
 
 pub(crate) fn mutated(name: &str) -> String {
@@ -664,4 +668,16 @@ async fn a_redacted_item_takes_no_write_and_a_draft_issue_no_comment_and_an_opti
     let (server, result) = applied(draft_issue, Write::Transition { item: item_a(), to: "opt_gone".into() }).await;
     assert!(result.is_err());
     assert!(mutations(&server).is_empty());
+}
+
+#[tokio::test]
+async fn an_item_of_another_project_takes_no_write_though_the_login_could_write_there() {
+    let issue = json!({ "id": "I_12" });
+    for (owner, number) in [("ACME", 8), ("elsewhere", 7)] {
+        let (server, result) = applied(then_stop(answer(&target_in("ISSUE", issue.clone(), owner, number), "project")), Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Hi") }).await;
+        assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("isn't in acme/7")), "{result:?}");
+        assert!(mutations(&server).is_empty());
+    }
+    let (_, result) = applied(vec![answer(&target_in("ISSUE", issue, "ACME", 7), "project"), answer(&json!({ "data": { "addComment": { "commentEdge": null } } }).to_string(), "project")], Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Hi") }).await;
+    result.expect("the owner's login matches whatever its case");
 }
