@@ -91,6 +91,7 @@ fn provider_row(id: String, display_name: String) -> ConnectionInfo {
         reauth: false,
         status: None,
         rechecking: false,
+        held: None,
     }
 }
 
@@ -260,13 +261,14 @@ impl Core {
         let _gate = self.draft_gate.lock().await;
         let target = self.removal_target(instance_id).await?;
         self.refuse_while_posting(&target.connection_id, &target.name).await?;
-        if target.kind == ConnectionKind::Jira {
+        if target.kind != ConnectionKind::Github {
             self.refuse_while_review_listed_under_is_posting(&target.connection_id, &target.name).await?;
             self.refuse_while_running(&target.connection_id).await?;
         }
         match target.kind {
             ConnectionKind::Github => self.forget_github(&target).await?,
             ConnectionKind::Jira => self.forget_jira(&target.connection_id).await?,
+            ConnectionKind::GithubProject => self.forget_project(&target.connection_id),
         }
         let workstreams = match self.close_drafts_for(&target).await {
             Ok(workstreams) => workstreams,
@@ -337,6 +339,9 @@ impl Core {
         if self.is_rechecking(connection_id) {
             let name = AppConfig::load(&self.data_dir).connections.iter().find(|i| i.bound_to.as_deref().unwrap_or(&i.id) == connection_id).map(|i| i.display_name.clone());
             return Err(Error::Proposal(format!("Checking this draft against {}.", name.as_deref().unwrap_or("the connection"))));
+        }
+        if let Some(held) = self.sync_state(connection_id).held {
+            return Err(Error::Proposal(format!("{held} This draft waits until then.")));
         }
         Ok(())
     }

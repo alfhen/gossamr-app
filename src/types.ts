@@ -211,6 +211,23 @@ export interface WorkItem {
   extra: null;
   /** Set on an item read live from a container that isn't watched. It isn't stored, so it is read-only. */
   unwatched?: boolean;
+  /** Set on an item of a GitHub Project. */
+  project?: ProjectItem;
+}
+
+/** A GitHub Project item's content. A redacted one is in a repository the login can't see. */
+export type ProjectContent = "draftIssue" | "issue" | "pullRequest" | "redacted";
+
+export interface ProjectItem {
+  content: ProjectContent;
+  /** `owner/repo#number` once the item is an issue or a pull request: shown beside the key, never the key. */
+  reference: string | null;
+  url: string | null;
+  /** The issue's or pull request's own state on GitHub: open, closed, merged or draft. */
+  state: string | null;
+  archived: boolean;
+  /** The item's other field values, as the project names them. */
+  fields: [string, string][];
 }
 
 /** The query language for views and search. The backend narrows in SQL and then applies it exactly. */
@@ -1044,7 +1061,7 @@ export interface ConnectionInfo {
   instanceId: string;
   displayName: string;
   enabled: boolean;
-  kind: "jira" | "github" | "mock" | "provider";
+  kind: "jira" | "github" | "githubProject" | "mock" | "provider";
   /** Which CLI a provider row runs, by its id in the provider table. Absent on the others. An id the table doesn't have is an entry of config.json this build can't run; its row is off and its `error` says so. */
   driver?: string;
   /** The folder a provider's login is kept in, as typed. Absent when it uses its CLI's own default. */
@@ -1065,6 +1082,8 @@ export interface ConnectionInfo {
   status: ProbeSnapshot | null;
   /** It was turned back on and its first sync hasn't finished, so its waiting drafts can't be approved yet. */
   rechecking: boolean;
+  /** Why its drafts can't be approved yet, as for a GitHub Project read without the `project` scope. */
+  held?: string;
 }
 
 /**

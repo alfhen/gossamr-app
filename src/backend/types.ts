@@ -105,6 +105,8 @@ export interface Backend {
   connectionRemove(instanceId: string): Promise<void>;
   /** Connects the account `gh` holds for `login`, or its active account with none. Gossamr reads `gh`'s token as it needs it and keeps none. */
   githubConnect(login?: string): Promise<ConnectionInfo>;
+  /** Adds `owner`'s GitHub Project `number`, read as `login` with the token `gh` holds, once a first read works. Resolves to its connection id. Nothing is written to GitHub. */
+  githubProjectAdd(login: string, owner: string, number: number): Promise<string>;
   /** The logins `gh` holds on github.com, asked of `gh` each time. */
   githubAccounts(): Promise<GhAccounts>;
   /** Opens Terminal on `gh auth login`. */

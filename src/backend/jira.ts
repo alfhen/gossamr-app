@@ -149,6 +149,10 @@ export class JiraBackend implements Backend {
     return invoke<ConnectionInfo>("github_connect", { login });
   }
 
+  githubProjectAdd(login: string, owner: string, number: number) {
+    return invoke<string>("github_project_add", { login, owner, number });
+  }
+
   githubAccounts() {
     return invoke<GhAccounts>("github_gh_accounts");
   }

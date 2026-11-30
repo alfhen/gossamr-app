@@ -1230,6 +1230,8 @@ export class MockBackend implements Backend {
 
   /** The commands Terminal was opened on, oldest first. */
   readonly terminals: string[] = [];
+  /** GitHub Projects added, by connection id. */
+  private readonly projects = new Set<string>();
   readonly revealedFolders: string[] = [];
   private readonly names = new Map<string, string>();
   /** The provider instances: the default Claude, until it is removed, and the ones added. */
@@ -1425,6 +1427,14 @@ export class MockBackend implements Backend {
 
   async githubConnect(login?: string) {
     return this.github.connect(login);
+  }
+
+  /** As `Core::add_github_project`, without a read: the id it would make, refused once it is there. */
+  async githubProjectAdd(login: string, owner: string, number: number) {
+    const id = `ghproject:${owner.toLowerCase()}/${number}:${login.toLowerCase()}`;
+    if (this.projects.has(id)) throw new Error(`You already have ${owner}/${number} as ${login}.`);
+    this.projects.add(id);
+    return id;
   }
 
   async githubAccounts() {

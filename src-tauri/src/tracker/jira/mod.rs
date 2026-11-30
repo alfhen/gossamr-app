@@ -64,10 +64,10 @@ where
     let mut mentions = true;
     loop {
         let Some(q) = jql::followed_in(window_days, since, &watches, mentions) else {
-            return Ok(Followed { items: Vec::new(), inaccessible });
+            return Ok(Followed { items: Vec::new(), inaccessible, ..Default::default() });
         };
         match run(q).await {
-            Ok(items) => return Ok(Followed { items, inaccessible }),
+            Ok(items) => return Ok(Followed { items, inaccessible, ..Default::default() }),
             Err(Error::Api { status: 400, message }) => {
                 let keys: Vec<&str> = watches.iter().map(|w| w.container.external_id.as_str()).collect();
                 if let Some(bad) = jql::bad_project(&message, &keys) {
@@ -165,7 +165,7 @@ impl WorkTracker for JiraTracker {
     async fn followed(&self, window_days: u32, scope: &ContainerScope, opts: &SearchOptions) -> Result<Followed> {
         match scope {
             ContainerScope::Everything => {
-                Ok(Followed { items: self.query(&jql::followed(window_days, opts.updated_since_minutes), opts).await?, inaccessible: Vec::new() })
+                Ok(Followed { items: self.query(&jql::followed(window_days, opts.updated_since_minutes), opts).await?, ..Default::default() })
             }
             ContainerScope::Only(watches) => self.followed_in(window_days, watches, opts).await,
         }

@@ -6,6 +6,7 @@
 // Search by filter, comments and capabilities wait for the views and the assistant that will call them.
 #![allow(dead_code)]
 
+mod github_project;
 mod jira;
 
 use std::collections::HashMap;
@@ -27,6 +28,7 @@ use crate::model::Uploaded;
 pub enum ConnectionKind {
     Jira,
     Github,
+    GithubProject,
 }
 
 /// One signed-in account on one workspace (a Jira site, a Linear organisation).
@@ -112,6 +114,16 @@ pub struct Followed {
     pub items: Vec<WorkItem>,
     /// Containers the tracker refused and the query went on without.
     pub inaccessible: Vec<ContainerRef>,
+    /// The read holds every item the connection has, so a cached item not among them is gone.
+    pub complete: bool,
+    /// The next sync waits until then, so the login keeps points for its other work.
+    pub slow_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Something the person must fix that didn't stop the read.
+    pub notice: Option<String>,
+    /// Why the connection's drafts can't be approved yet, when it can read but not write.
+    pub held: Option<String>,
+    /// The containers the read saw, which then need no read of their own.
+    pub containers: Option<Vec<Container>>,
 }
 
 /// A way to move an item, as offered to the person.
@@ -216,6 +228,20 @@ impl Registry {
         Self::new(move |c| Arc::new(jira::JiraTracker::new(http.clone(), auth.clone(), c)))
     }
 
+    /// Jira trackers, and GitHub Project ones that ask `gh` for each token and read the picked field from `config.json`.
+    pub fn app(http: reqwest::Client, auth: Arc<Auth>, data_dir: std::path::PathBuf) -> Self {
+        let github = crate::auth::GithubAuth::new(http.clone());
+        Self::new(move |c| -> Arc<dyn WorkTracker> {
+            match c.kind {
+                ConnectionKind::GithubProject => {
+                    let field = crate::connections::project_field(&crate::config::AppConfig::load(&data_dir), &c.id);
+                    Arc::new(github_project::GithubProjectTracker::new(http.clone(), crate::codehost::github::API_BASE, github.credentials(&c.account), c, field))
+                }
+                _ => Arc::new(jira::JiraTracker::new(http.clone(), auth.clone(), c)),
+            }
+        })
+    }
+
     /// Adds a signed-in connection, or replaces it after a new sign-in so its tracker is built from the new details.
     pub fn register(&self, connection: Connection) {
         self.trackers.lock().expect("registry lock poisoned").remove(&connection.id);
@@ -246,7 +272,7 @@ impl Registry {
 pub fn item_from_ticket(connection: &Connection, t: &crate::model::CachedTicket) -> Option<WorkItem> {
     match connection.kind {
         ConnectionKind::Jira => Some(jira::item_from_ticket(&connection.id, t)),
-        ConnectionKind::Github => None,
+        ConnectionKind::Github | ConnectionKind::GithubProject => None,
     }
 }
 
@@ -254,7 +280,7 @@ pub fn item_from_ticket(connection: &Connection, t: &crate::model::CachedTicket)
 pub fn comments_from_ticket(connection: &Connection, t: &crate::model::CachedTicket) -> Vec<Comment> {
     match connection.kind {
         ConnectionKind::Jira => jira::comments_from_ticket(&connection.id, t),
-        ConnectionKind::Github => Vec::new(),
+        ConnectionKind::Github | ConnectionKind::GithubProject => Vec::new(),
     }
 }
 
@@ -262,7 +288,7 @@ pub fn comments_from_ticket(connection: &Connection, t: &crate::model::CachedTic
 pub fn flattened_by_rewrite(connection: &Connection, t: &crate::model::CachedTicket) -> Vec<String> {
     match connection.kind {
         ConnectionKind::Jira => t.description_doc.as_ref().map(jira::flattened).unwrap_or_default(),
-        ConnectionKind::Github => Vec::new(),
+        ConnectionKind::Github | ConnectionKind::GithubProject => Vec::new(),
     }
 }
 
@@ -281,6 +307,8 @@ pub(crate) mod testing {
 
     use super::*;
     use crate::model::CachedTicket;
+
+    pub(crate) use super::github_project::tests as project;
 
     /// A tracker that only records what it is asked to apply and answers from a script (success when it runs out).
     #[derive(Default)]

@@ -152,6 +152,33 @@ pub struct WorkItem {
     /// Read live from a container that isn't watched, and not stored.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unwatched: bool,
+    /// Set on an item of a GitHub Project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectItem>,
+}
+
+/// What a GitHub Project item's content is. A redacted one is in a repository the login can't see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectContent {
+    DraftIssue,
+    Issue,
+    PullRequest,
+    Redacted,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectItem {
+    pub content: ProjectContent,
+    /// `owner/repo#number` once the item is an issue or a pull request: shown beside the key, never the key.
+    pub reference: Option<String>,
+    pub url: Option<String>,
+    /// The issue's or pull request's own state on GitHub: open, closed, merged or draft.
+    pub state: Option<String>,
+    pub archived: bool,
+    /// The item's other field values, as the project names them.
+    pub fields: Vec<(String, String)>,
 }
 
 #[cfg(test)]

@@ -1,0 +1,246 @@
+//! GitHub Project connections in Core. `gh` gives their token on every call, so a registered one counts as signed in.
+
+use super::{Core, Result};
+use crate::auth::{Account, Scope, SignedIn, Site};
+use crate::config::AppConfig;
+use crate::connections::{self, Binding};
+use crate::error::Error;
+use crate::tracker::{Connection, ConnectionKind};
+
+impl Core {
+    /// The Jira sign-ins, then the registered GitHub Projects in the order they were added.
+    pub(super) async fn accounts(&self) -> Vec<SignedIn> {
+        let mut all = self.auth.accounts().await;
+        all.extend(self.project_accounts());
+        all
+    }
+
+    fn project_accounts(&self) -> Vec<SignedIn> {
+        let config = AppConfig::load(&self.data_dir);
+        let ids = config.connections.iter().filter(|i| i.kind == ConnectionKind::GithubProject).filter_map(|i| i.bound_to.as_deref());
+        ids.filter_map(|id| self.registry.connection(id))
+            .map(|connection| {
+                let login = connection.account.clone();
+                SignedIn {
+                    scope: Scope { connection_id: connection.id.clone(), account_id: login.clone() },
+                    site: Site { cloud_id: connection.workspace.clone(), name: connection.display_name.clone(), url: String::new() },
+                    me: Account { account_id: login.clone(), name: login, avatar_url: None },
+                    email: String::new(),
+                    connection,
+                }
+            })
+            .collect()
+    }
+
+    /// Registers the GitHub Projects in `config.json`. Nothing is read from GitHub until one syncs.
+    pub(super) fn restore_projects(&self) {
+        let config = AppConfig::load(&self.data_dir);
+        if !connections::is_live(&config) {
+            return;
+        }
+        for i in config.connections.iter().filter(|i| i.kind == ConnectionKind::GithubProject) {
+            let project = i.config.project.as_deref().and_then(|p| p.split_once('/')).and_then(|(owner, n)| Some((owner, n.parse().ok()?)));
+            if let (Some((owner, number)), Some(login)) = (project, i.config.login.as_deref()) {
+                self.registry.register(Connection::github_project(owner, number, login, &i.display_name));
+            }
+        }
+    }
+
+    /// Adds `owner`'s project `number`, read as `login`, once a first read of it works. The read writes nothing.
+    pub async fn add_github_project(&self, login: &str, owner: &str, number: u64) -> Result<String> {
+        let probe = Connection::github_project(owner, number, login, "");
+        if self.registry.connection(&probe.id).is_some() {
+            return Err(Error::Input(format!("You already have {owner}/{number} as {login}.")));
+        }
+        let title = self.registry.tracker(&probe).containers().await?.into_iter().next().map(|c| c.name).unwrap_or_default();
+        self.registry.remove(&probe.id);
+        let connection = Connection::github_project(owner, number, login, &title);
+        AppConfig::update(&self.data_dir, |config| {
+            let _ = connections::bind(config, Binding::github_project(&connection));
+        })?;
+        self.registry.register(connection.clone());
+        Ok(connection.id)
+    }
+
+    /// Unregisters a project and deletes its cache. `gh` keeps its login.
+    pub(super) fn forget_project(&self, connection_id: &str) {
+        if let Some(connection) = self.registry.connection(connection_id) {
+            self.registry.remove(connection_id);
+            self.jira_sync.lock().expect("sync lock poisoned").remove(connection_id);
+            self.delete_cache(&connection);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use chrono::{Duration, Utc};
+
+    use super::*;
+    use crate::auth::Auth;
+    use crate::codehost::github::testserver::{add_route, serve, Server};
+    use crate::domain::{CreatedBy, Doc, Filter, Intent, ItemRef, Origin, ProjectContent, ProposalState};
+    use crate::sync::Trigger;
+    use crate::tracker::testing::project::{answer, draft, issue, page, page_with, todo, LOGIN, OWNER};
+    use crate::tracker::Registry;
+
+    /// A Core whose project connections read from the servers given by connection id, signed in to nothing else.
+    fn core_reading(servers: HashMap<String, (String, &'static str)>) -> Arc<Core> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("gossamr-projects-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir_all(&dir).unwrap();
+        AppConfig::update(&dir, |c| c.version = connections::VERSION).unwrap();
+        let registry = Registry::new(move |c| {
+            let (base, token) = servers.get(&c.id).cloned().expect("a server for each project");
+            crate::tracker::testing::project::tracker_for(&base, token, c)
+        });
+        Arc::new(Core::new(Arc::new(Auth::signed_out(reqwest::Client::new())), registry, dir))
+    }
+
+    fn listed(core: &Core, owner: &str, number: u64, login: &str) -> Connection {
+        let connection = Connection::github_project(owner, number, login, "Roadmap");
+        AppConfig::update(&core.data_dir, |config| connections::bind(config, Binding::github_project(&connection)).unwrap()).unwrap();
+        core.registry.register(connection.clone());
+        connection
+    }
+
+    fn scope(c: &Connection) -> Scope {
+        Scope { connection_id: c.id.clone(), account_id: c.account.clone() }
+    }
+
+    async fn one_item(core: &Core, c: &Connection) -> crate::domain::WorkItem {
+        let found = core.search_cached(&scope(c), &Filter::And { filters: vec![] }).await.unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.into_iter().next().unwrap()
+    }
+
+    async fn served(body: &str, scopes: &str) -> Server {
+        serve(vec![("POST /graphql", vec![answer(body, scopes)])]).await
+    }
+
+    #[tokio::test]
+    async fn a_draft_issue_turned_into_an_issue_keeps_its_key_workstream_pip_conversation_and_drafts() {
+        let server = served(&page(vec![draft("PVTI_k", "Sketch", todo())], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        assert_eq!(core.add_github_project(LOGIN, OWNER, 7).await.unwrap(), id);
+        let connection = core.registry.connection(&id).unwrap();
+        assert_eq!(connection.display_name, "Roadmap");
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let scope = scope(&connection);
+        let item = one_item(&core, &connection).await.item;
+
+        let ws = core.open_workstream(&scope, Some(item.clone()), None).await.unwrap();
+        let conversation = format!("{id}:{}", item.key);
+        core.pip_turn_begin(&scope, &conversation, "r1", "What next?", &Default::default(), "done").await.unwrap();
+        let draft = crate::proposals::Draft { origin: Origin::Board, created_by: CreatedBy::User, intent: Intent::Comment { item: item.clone(), body: Doc::paragraph("Looks good") }, label: None, basis: None };
+        let proposal = core.propose(&scope, draft).await.unwrap();
+
+        add_route(&server.routes, "POST /graphql", vec![answer(&page(vec![issue("PVTI_k", 12, todo())], None), "project")]);
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let now = one_item(&core, &connection).await;
+        assert_eq!(now.item.key, item.key, "the key is the project item's, not the issue's");
+        let shown = now.project.unwrap();
+        assert_eq!((shown.content, shown.reference.as_deref()), (ProjectContent::Issue, Some("acme/shop#12")));
+        assert_eq!(core.open_workstream(&scope, Some(now.item.clone()), None).await.unwrap().id, ws.id, "the workstream still finds it");
+        assert_eq!(core.pip_turns(&conversation).await.unwrap().len(), 1, "so does Pip's conversation");
+        let target = core.with_app_db(|db| Ok(db.proposal(&proposal.id)?.unwrap())).await.unwrap();
+        assert_eq!(target.state, ProposalState::Pending);
+        let ItemRef { external_id, .. } = target.intent.target().unwrap().clone();
+        assert!(core.cache_item(&ItemRef { connection_id: id.clone(), key: external_id.clone(), external_id }).await.unwrap().is_some(), "and so does the draft");
+    }
+
+    #[tokio::test]
+    async fn a_token_with_neither_scope_turns_off_only_its_own_project() {
+        let body = page(vec![draft("PVTI_a", "Sketch", todo())], None);
+        let (refused, fine) = (served(&body, "repo").await, served(&body, "read:project").await);
+        let ann = Connection::github_project(OWNER, 7, LOGIN, "");
+        let bo = Connection::github_project(OWNER, 8, "bo", "");
+        let core = core_reading(HashMap::from([(ann.id.clone(), (refused.base.clone(), "gho_a")), (bo.id.clone(), (fine.base.clone(), "gho_b"))]));
+        listed(&core, OWNER, 7, LOGIN);
+        let bo = listed(&core, OWNER, 8, "bo");
+        let results: HashMap<String, Result<_>> = core.sync_if_due(Trigger::Now).await.into_iter().collect();
+        let e = results[&ann.id].as_ref().err().unwrap().to_string();
+        assert!(e.starts_with("ann can't read GitHub Projects yet. Run `gh auth switch -u ann`"), "{e}");
+        assert!(results[&bo.id].is_ok());
+        let shown = core.cache_search(&Filter::And { filters: vec![] }, false).await.unwrap();
+        assert_eq!(shown.iter().map(|i| i.item.connection_id.as_str()).collect::<Vec<_>>(), [bo.id.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn a_project_read_with_read_project_alone_syncs_and_its_drafts_wait_for_the_project_scope() {
+        let server = served(&page(vec![draft("PVTI_a", "Sketch", todo())], None), "read:project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        let connection = listed(&core, OWNER, 7, LOGIN);
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let item = one_item(&core, &connection).await.item;
+        let draft = crate::proposals::Draft { origin: Origin::Board, created_by: CreatedBy::User, intent: Intent::Transition { item, to: "opt_done".into() }, label: None, basis: None };
+        let proposal = core.propose(&scope(&connection), draft).await.unwrap();
+        let e = core.approve_proposal(&proposal.id).await.unwrap_err().to_string();
+        assert!(e.starts_with("ann can read this project but not change it.") && e.ends_with("This draft waits until then."), "{e}");
+        let row = core.connections().await.unwrap().into_iter().find(|c| c.id == id).unwrap();
+        assert_eq!(row.held.as_deref(), Some(crate::tracker::testing::project::waiting(LOGIN).as_str()));
+        assert_eq!(server.seen.lock().unwrap().len(), 2, "a read for the watch choice and one for the sync, and no write");
+    }
+
+    #[tokio::test]
+    async fn a_sync_near_the_points_budget_puts_off_the_next_one() {
+        let server = served(&page_with(vec![], vec![draft("PVTI_a", "Sketch", None)], None, 1500), "read:project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        listed(&core, OWNER, 7, LOGIN);
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let schedules = core.schedules.lock().unwrap();
+        let now = Utc::now();
+        assert!(!schedules[&id].due(now + Duration::minutes(5), Trigger::Timer), "an ordinary sync would be due after a minute");
+        assert!(schedules[&id].due(now + Duration::minutes(11), Trigger::Timer));
+    }
+
+    /// On the owner's scratch Project, named as `GOSSAMR_PROJECT=<owner>/<number>` and read as `GOSSAMR_PROJECT_LOGIN`
+    /// through the real `gh`. It holds a draft issue, an issue and a pull request. The test only reads, and stops when
+    /// the login lacks `read:project` rather than refreshing its scopes.
+    #[tokio::test]
+    #[ignore = "reads a real GitHub Project through the real gh"]
+    async fn github_project_read_real() {
+        let project = std::env::var("GOSSAMR_PROJECT").expect("GOSSAMR_PROJECT=<owner>/<number>");
+        let login = std::env::var("GOSSAMR_PROJECT_LOGIN").expect("GOSSAMR_PROJECT_LOGIN=<gh login>");
+        let (owner, number) = project.split_once('/').and_then(|(o, n)| Some((o.to_string(), n.parse::<u64>().ok()?))).expect("<owner>/<number>");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs: Vec<std::path::PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin"].iter().map(std::path::PathBuf::from).chain(std::env::split_paths(&path)).collect();
+        let http = crate::net::client();
+        let credentials = crate::auth::GithubAuth::for_test(http.clone(), crate::codehost::github::API_BASE, dirs).credentials(&login);
+        let token = credentials.token().await.expect("gh gives a token for the login");
+        let res = http.get(format!("{}/user", crate::codehost::github::API_BASE)).bearer_auth(&token).send().await.unwrap();
+        let scopes = res.headers().get("x-oauth-scopes").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let has = |s: &str| scopes.split(',').any(|x| x.trim() == s);
+        assert!(has("read:project") || has("project"), "{login} has no read:project, so the test stops. The owner can add it in Terminal; the test never does.");
+
+        let core = core_reading(HashMap::new());
+        let dir = core.data_dir.clone();
+        let core = Arc::new(Core::new(
+            Arc::new(Auth::signed_out(http.clone())),
+            Registry::new(move |c| crate::tracker::testing::project::real_tracker(http.clone(), credentials.clone(), c)),
+            dir.clone(),
+        ));
+        let connection = listed(&core, &owner, number, &login);
+        for (_, result) in core.sync_if_due(Trigger::Now).await {
+            result.expect("the project syncs");
+        }
+        let items = core.search_cached(&scope(&connection), &Filter::And { filters: vec![] }).await.unwrap();
+        let columns: Vec<String> = core.containers_in(&scope(&connection)).await.unwrap()[0].workflow.statuses.iter().map(|s| s.id.clone()).collect();
+        let kinds: Vec<ProjectContent> = items.iter().filter_map(|i| i.project.as_ref().map(|p| p.content)).collect();
+        for kind in [ProjectContent::DraftIssue, ProjectContent::Issue, ProjectContent::PullRequest] {
+            assert!(kinds.contains(&kind), "the project holds a {kind:?}: {kinds:?}");
+        }
+        for i in &items {
+            assert!(columns.contains(&i.status.id), "{} sits in a column of the board", i.item.key);
+            println!("{:?} {} in {}", i.project.as_ref().unwrap().content, i.project.as_ref().unwrap().reference.as_deref().unwrap_or("(draft)"), i.status.name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
