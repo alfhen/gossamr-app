@@ -74,10 +74,18 @@ test("the same project twice is refused in the form, and Columns saves the field
   await expect(detail).toContainText("From Priority, plus No Status");
 });
 
-test("a List row's owner/repo#n gives way inside the title column on a narrow window and names itself on hover", async ({ page }) => {
+test("a long owner/repo#n gives way on a card and in a List row on a narrow window, and names itself on hover", async ({ page }) => {
   await openApp(page, "runs=empty");
   await addProject(page, "acme/7");
   await rail(page).getByRole("button", { name: "Roadmap" }).click();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  await page.setViewportSize({ width: 900, height: 700 });
+  const card = page.locator('section[aria-label="Roadmap board"] article').filter({ hasText: "Stream the import" });
+  const actions = await card.getByRole("button", { name: /^Actions for / }).boundingBox();
+  const box = await card.boundingBox();
+  expect(actions!.x + actions!.width, "the actions button stays in the card").toBeLessThanOrEqual(box!.x + box!.width);
+  await expect(card.getByTitle("acme/storefront-platform#1342", { exact: true })).toBeVisible();
+
   await page.getByRole("button", { name: "List", exact: true }).click();
   await page.setViewportSize({ width: 560, height: 700 });
   const row = page.getByRole("option").filter({ hasText: "Import fails on large files" });
@@ -86,4 +94,8 @@ test("a List row's owner/repo#n gives way inside the title column on a narrow wi
   const tag = await row.getByTitle("acme/shop#12", { exact: true }).boundingBox();
   const title = await row.locator("[data-row-title]").boundingBox();
   expect(tag!.x + tag!.width).toBeLessThanOrEqual(title!.x);
+  const long = page.getByRole("option").filter({ hasText: "Stream the import" });
+  const longTag = await long.getByTitle("acme/storefront-platform#1342", { exact: true }).boundingBox();
+  const cell = await long.locator("[data-row-title]").locator("..").boundingBox();
+  expect(longTag!.width, "the title keeps most of the column").toBeLessThanOrEqual(cell!.width * 0.4 + 1);
 });

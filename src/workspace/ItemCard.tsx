@@ -125,10 +125,10 @@ export function ItemCard(p: ItemCardProps) {
       }`}
     >
       <Cobweb level={p.wither} />
-      <div className="flex items-center gap-1.5">
+      <div className="flex min-w-0 items-center gap-1.5">
         <AttentionDot needsMe={p.needsMe} unread={p.unread} />
-        <span title={item.project ? item.item.key : undefined} className="font-mono text-sm font-semibold text-ws-ink2">{shownKey(item)}</span>
-        <ProjectTag project={item.project} />
+        <span title={item.project ? item.item.key : undefined} className="shrink-0 font-mono text-sm font-semibold text-ws-ink2">{shownKey(item)}</span>
+        <ProjectTag project={item.project} className="shrink" />
         <SiteChip site={p.site} />
         {item.kind === "bug" && <span title="Bug" aria-label="Bug" className="text-[9px] text-ws-blocked">●</span>}
         {priority && (
@@ -136,7 +136,7 @@ export function ItemCard(p: ItemCardProps) {
             {priority.glyph}
           </span>
         )}
-        <Button variant="plain" size="sm" iconOnly className="ml-auto opacity-0 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100" aria-haspopup="menu" aria-expanded={p.menuOpen} aria-label={`Actions for ${item.item.key}`} onClick={(ev) => { ev.stopPropagation(); p.onMenu(!p.menuOpen); }}>
+        <Button variant="plain" size="sm" iconOnly className="ml-auto shrink-0 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100" aria-haspopup="menu" aria-expanded={p.menuOpen} aria-label={`Actions for ${item.item.key}`} onClick={(ev) => { ev.stopPropagation(); p.onMenu(!p.menuOpen); }}>
           ⋯
         </Button>
       </div>

@@ -210,6 +210,11 @@ impl GraphError {
     fn item(&self) -> Option<u64> {
         self.path.as_deref()?.windows(3).find_map(|w| (w[0] == "items" && w[1] == "nodes").then(|| w[2].as_u64()).flatten())
     }
+
+    /// The error is in one of the project's fields, which leaves every item there.
+    fn in_fields(&self) -> bool {
+        self.path.as_deref().is_some_and(|p| p.windows(2).any(|w| w[0] == "fields" && w[1] == "nodes"))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,6 +311,7 @@ impl Client {
         // Whether every item there is came back, under an error or not, so one the read didn't bring has left.
         let mut whole = true;
         let mut read: Option<Read> = None;
+        let mut field = field.to_string();
         loop {
             let body = json!({ "query": QUERY, "variables": { "owner": owner, "number": number, "after": after, "field": field } });
             let res = self.http.post(format!("{}/graphql", self.base)).bearer_auth(&token).json(&body).send().await?;
@@ -333,10 +339,15 @@ impl Client {
             };
             let (more, next) = (project.items.page_info.has_next_page, project.items.page_info.end_cursor);
             // With the column field among those an error left out, the read can't tell which column an item is in.
-            let has_column = project.fields.nodes.iter().flatten().any(|f| f.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(field)));
-            if read.is_none() && !has_column && project.fields.nodes.iter().any(Option::is_none) {
+            let column = project.fields.nodes.iter().flatten().filter_map(|f| f.name.as_deref()).find(|n| n.eq_ignore_ascii_case(&field));
+            if read.is_none() && column.is_none() && project.fields.nodes.iter().any(Option::is_none) {
                 let message = answer.errors.first().map_or("GitHub left out one of the project's fields.".into(), |e| e.message.clone());
                 return Err(Error::CodeHost { status: 502, message });
+            }
+            // `fieldValueByName` matches case exactly, so the first page is read again with the project's spelling.
+            if let Some(spelled) = column.filter(|n| *n != field) {
+                field = spelled.to_string();
+                continue;
             }
             let so_far = read.get_or_insert(Read {
                 title: project.title,
@@ -356,7 +367,7 @@ impl Client {
             // GitHub's whole answer for its item, whatever the error says.
             let nodes = project.items.nodes;
             let touched: Vec<usize> = answer.errors.iter().filter_map(GraphError::item).map(|i| i as usize).collect();
-            let pathless = answer.errors.iter().any(|e| e.item().is_none());
+            let pathless = answer.errors.iter().any(|e| e.item().is_none() && !e.in_fields());
             whole &= nodes.iter().all(Option::is_some) && !pathless && touched.iter().all(|&i| nodes.get(i).is_some_and(Option::is_some));
             for (i, item) in nodes.into_iter().enumerate() {
                 let Some(item) = item else { continue };

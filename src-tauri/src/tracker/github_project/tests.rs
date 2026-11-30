@@ -469,7 +469,22 @@ async fn a_field_an_error_left_out_that_isnt_the_column_field_doesnt_stop_the_re
     let body = with_errors(page_with(vec![status_field(), Value::Null], vec![issue("PVTI_b", 12, todo())], None, 4000), json!([error]));
     let (_s, tracker) = served(vec![answer(&body, "read:project")]).await;
     let db = Db::in_memory().unwrap();
+    let pulled = sync_into(&db, &tracker).await;
+    assert_eq!(cached(&db)[0].status.name, "Todo");
+    assert!(pulled.complete, "every item came back");
+}
+
+#[tokio::test]
+async fn a_column_field_picked_in_other_letters_is_read_by_the_project_s_own_spelling() {
+    let unread = issue("PVTI_b", 12, None);
+    let mut by_name = issue("PVTI_b", 12, None);
+    by_name["status"] = status("opt_todo", "Todo");
+    let server = serve(vec![("POST /graphql", vec![answer(&page(vec![unread], None), "read:project"), answer(&page(vec![by_name], None), "read:project")])]).await;
+    let tracker = tracker_on(&server, "gho_test", Some("status"));
+    let db = Db::in_memory().unwrap();
     sync_into(&db, &tracker).await;
+    let asked: Vec<Value> = requests(&server).iter().map(|r| r["variables"]["field"].clone()).collect();
+    assert_eq!(asked, [json!("status"), json!("Status")]);
     assert_eq!(cached(&db)[0].status.name, "Todo");
 }
 

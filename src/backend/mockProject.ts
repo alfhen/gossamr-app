@@ -52,10 +52,10 @@ export class MockProject {
       extra: null,
       project,
     });
-    const content = (kind: ProjectItem["content"], number: number | null, state: string | null, archived = false): ProjectItem => ({
+    const content = (kind: ProjectItem["content"], number: number | null, state: string | null, archived = false, repo = "acme/shop"): ProjectItem => ({
       content: kind,
-      reference: number ? `acme/shop#${number}` : null,
-      url: number ? `https://github.com/acme/shop/${kind === "pullRequest" ? "pull" : "issues"}/${number}` : null,
+      reference: number ? `${repo}#${number}` : null,
+      url: number ? `https://github.com/${repo}/${kind === "pullRequest" ? "pull" : "issues"}/${number}` : null,
       state,
       archived,
       fields: number ? [["Size", "Small"]] : [],
@@ -63,7 +63,7 @@ export class MockProject {
     this.items = [
       item(`${ID}Nf0`, "Sketch the import screen", OPTIONS[0], content("draftIssue", null, null), "A first pass, before it has a repository."),
       item(`${ID}Ok8`, "Import fails on large files", OPTIONS[1], content("issue", 12, "open"), "Files over 2 MB stop halfway."),
-      item(`${ID}P2w`, "Stream the import", OPTIONS[2], content("pullRequest", 13, "merged")),
+      item(`${ID}P2w`, "Stream the import", OPTIONS[2], content("pullRequest", 1342, "merged", false, "acme/storefront-platform")),
       item(`${ID}Qa4`, "You can't see this item", NO_STATUS, content("redacted", null, null)),
       item(`${ID}Rz6`, "Old spike", OPTIONS[2], content("issue", 9, "closed", true)),
     ];
