@@ -3,6 +3,7 @@ import { type AgentPermissions, type AgentSettings, type Run, type WorkFolderGit
 import { Box, Btn, Sec, SheetFrame } from "./AgentSheet";
 import { Icon } from "./AgentIcons";
 import { roleLabel } from "../lib/roles";
+import { shownKey, wholeKey } from "../lib/shownKey";
 import { slotWaiters, stopAllLabel, stopAllText, stoppable } from "./agentsLogic";
 
 export interface CleanupOffer {
@@ -90,7 +91,7 @@ export function AgentsSettingsView({ runs, stopping, keepRunning, settings, work
                 {active.map((r) => (
                   <tr key={r.id} className="border-t border-ws-sep align-top">
                     <td className="py-1.5 pr-2 whitespace-nowrap">
-                      <span className="font-mono font-semibold">{r.item?.key ?? "task"}</span> <span className="text-ws-ink3">{roleLabel(r.spec.role)}</span>
+                      <span title={r.item ? wholeKey(r.item) : undefined} className="font-mono font-semibold">{r.item ? shownKey(r.item) : "task"}</span> <span className="text-ws-ink3">{roleLabel(r.spec.role)}</span>
                     </td>
                     <td className="selectable py-1.5 font-mono text-sm break-all text-ws-ink2">{r.expectedWorktree}</td>
                   </tr>

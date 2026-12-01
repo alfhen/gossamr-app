@@ -195,6 +195,7 @@ describe("words on a card", () => {
     expect(runTitle(r, "  ")).toBe(`Investigator ${r.item!.key}`);
     expect(runTitle({ ...r, item: null, spec: { ...r.spec, brief: "Why is checkout\n slow?" } }, null)).toBe("Why is checkout slow?");
     expect(runTitle({ ...r, item: null, spec: { ...r.spec, brief: "  " } }, null)).toBe("Investigator payments");
+    expect(runTitle({ ...r, item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } }, null)).toBe("Investigator …abc123");
   });
 
   it("shows the first sentence of a result", () => {

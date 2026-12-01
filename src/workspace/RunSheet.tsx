@@ -322,7 +322,7 @@ function Facts({ run, now, ticketTitle, on }: { run: Run; now: number; ticketTit
 export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide, events, streamed = null, disk, confirmStop, outcome, answering, opened, trust, answerSent = false, cleanup = null, slotPlace = null, stoppedHere = false, on }: RunSheetViewProps) {
   const view = useStateView(run, now);
   const stop = stopControl(run);
-  const title = runTitle(run, ticketTitle, shownKey);
+  const title = runTitle(run, ticketTitle);
   // A request that closed under the pointer keeps its place until the pointer leaves, so the sheet below doesn't move up.
   const closing = useClosingIn(run, "sheet");
   const attention = openPermissions(run).length > 0 || closing || ["needsPermission", "needsAnswer", "systemBlocked", "unknown", "failed", "queued"].includes(run.state) || answerable(run) || (!!run.handedOver && !!run.harnessSession) || (!!run.resumedHere && !!run.harnessSession);

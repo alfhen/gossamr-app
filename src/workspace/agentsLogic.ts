@@ -1,4 +1,5 @@
 import { humanDuration } from "../lib/runNames";
+import { shownKey } from "../lib/shownKey";
 import { relativeTime } from "../lib/views";
 import { roleLabel, stepOf } from "../lib/roles";
 import { runLabels } from "../lib/workstreamStage";
@@ -108,12 +109,12 @@ export const repoName = (repo: string) => repo.split("/").pop() ?? repo;
 export const branchOf = (run: Pick<Run, "branch" | "spec">) => run.branch ?? `worktree-${run.spec.name}`;
 
 /** The ticket's own title when it is cached; for a run with no ticket, its brief; otherwise what the run is for, from the role and the key. */
-export function runTitle(run: Pick<Run, "item" | "spec">, ticketTitle: string | null | undefined, key: (ref: NonNullable<Run["item"]>) => string = (ref) => ref.key): string {
+export function runTitle(run: Pick<Run, "item" | "spec">, ticketTitle: string | null | undefined): string {
   if (ticketTitle?.trim()) return ticketTitle.trim();
   const brief = !run.item ? run.spec.brief.trim().replace(/\s+/g, " ") : "";
   if (brief) return brief.length > 90 ? `${brief.slice(0, 89).trimEnd()}…` : brief;
   const role = roleLabel(run.spec.role);
-  return run.item ? `${role} ${key(run.item)}` : `${role} ${repoName(run.spec.repo)}`;
+  return run.item ? `${role} ${shownKey(run.item)}` : `${role} ${repoName(run.spec.repo)}`;
 }
 
 /** `approve Bash: git push` as `{ tool: "Bash", command: "git push" }`; anything else is shown whole. */

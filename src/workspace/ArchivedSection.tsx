@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { sizeText } from "../lib/archiveRuns";
+import { shownKey, wholeKey } from "../lib/shownKey";
 import type { Run, WorktreeInfo } from "../types";
 import { Btn } from "./AgentSheet";
 import { ageText, runTitle } from "./agentsLogic";
@@ -100,7 +101,7 @@ export function ArchivedSectionView({ runs, open, now, ticketTitle, asking, onTo
             <div key={run.id} data-archived-run={run.id} className="border-b border-ws-sep bg-ws-win last:border-b-0">
               <div className="flex items-center gap-3 px-3.5 py-2">
                 <span className="min-w-0 flex-1 truncate">
-                  <span className="font-mono text-sm font-semibold text-ws-ink2">{run.item?.key ?? "none"}</span> <span className="font-semibold">{runTitle(run, ticketTitle(run))}</span>
+                  <span title={run.item ? wholeKey(run.item) : undefined} className="font-mono text-sm font-semibold text-ws-ink2">{run.item ? shownKey(run.item) : "none"}</span> <span className="font-semibold">{runTitle(run, ticketTitle(run))}</span>
                 </span>
                 <time dateTime={run.archivedAt ?? undefined} className="shrink-0 text-sm text-ws-ink3 tabular-nums" title="Archived">
                   {ageText({ endedAt: run.archivedAt ?? null, queuedAt: run.queuedAt }, now)}
