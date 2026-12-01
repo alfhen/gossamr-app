@@ -156,6 +156,13 @@ describe("PeekView", () => {
     expect(view()).not.toContain("Copy the id");
   });
 
+  it("names a titled project crumb and blocker by title and then the whole id", () => {
+    const other = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1def456", key: "PVTI_lADOBx9kQs4AxYz7zgRm1def456" };
+    const out = view({ crumb: { ref: other, title: "The epic" }, links: [{ kind: "blockedBy", label: "Blocked by", ref: other, title: "The blocker" }] });
+    expect(out).toContain('title="The epic · PVTI_lADOBx9kQs4AxYz7zgRm1def456"');
+    expect(out).toContain('title="The blocker · PVTI_lADOBx9kQs4AxYz7zgRm1def456"');
+  });
+
   it("shows the epic above the title, what a draft would move it to, and who blocks it", () => {
     const parent = ws().items["mock:DEVOPS-480"];
     const blocker = { kind: "blockedBy" as const, label: "Blocked by", ref: ws().items["mock:DEVOPS-471"].item, title: null };
