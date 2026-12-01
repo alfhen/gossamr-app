@@ -99,6 +99,11 @@ impl CodeService {
         connection
     }
 
+    pub(super) fn login(&self) -> Option<String> {
+        let sessions = self.sessions.lock().expect("session lock poisoned");
+        sessions.keys().min().and_then(|id| sessions.get(id)).map(|s| s.login.clone())
+    }
+
     pub(super) fn session(&self, id: &str) -> Result<GithubSession> {
         self.sessions.lock().expect("session lock poisoned").get(id).cloned().ok_or(Error::NotSignedIn)
     }
@@ -251,6 +256,11 @@ impl Core {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
         Ok(())
+    }
+
+    /// The first GitHub account's login, for a person with no tracker yet.
+    pub(super) fn code_login(&self) -> Option<String> {
+        self.code.login()
     }
 
     pub(super) fn code_connections(&self) -> Vec<super::ConnectionInfo> {
@@ -1241,6 +1251,25 @@ pub(crate) mod tests {
         let registry = Registry::new(|_| unreachable!("no tracker for GitHub"));
         let core = Core::new(Arc::new(Auth::signed_out(http)), registry, dir.clone()).with_code(code);
         Fx { core, server, dir }
+    }
+
+    #[tokio::test]
+    async fn github_alone_opens_the_workspace_with_no_tickets_and_nothing_connected_still_reads_as_signed_out() {
+        let fx = fixture(REPOS).await;
+        let everything = crate::domain::Filter::And { filters: vec![] };
+        let before = fx.core.jira_status().await.unwrap();
+        assert!(before.site.is_none() && before.github.is_none(), "with nothing connected the first-run screen shows");
+        assert!(matches!(fx.core.cache_search(&everything, false).await, Err(Error::NotSignedIn)));
+
+        fx.core.github_connect(Some("ann")).await.unwrap();
+        let status = fx.core.jira_status().await.unwrap();
+        assert!(status.site.is_none() && status.me.is_none());
+        assert_eq!(status.github.as_deref(), Some("ann"));
+        assert!(fx.core.cache_search(&everything, false).await.unwrap().is_empty());
+        let me = fx.core.cache_me().await.unwrap();
+        assert_eq!((me.display_name.as_str(), me.accounts.len()), ("ann", 0));
+        let pip = fx.core.scope().await.unwrap_err().to_string();
+        assert_eq!(pip, "Add a GitHub Project or a Jira account in Settings first", "Pip says what it needs instead of naming Jira");
     }
 
     #[tokio::test]

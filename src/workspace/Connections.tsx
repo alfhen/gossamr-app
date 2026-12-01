@@ -540,7 +540,7 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
         if (!backend) return;
         const id = await backend.githubProjectAdd(login, owner, number);
         setAddingProject(null);
-        await useWorkspace.getState().refreshConnections();
+        await Promise.all([useWorkspace.getState().refreshConnections(), useWorkspace.getState().refreshMe()]);
         select(id);
       }}
       onCancelProject={() => setAddingProject(null)}

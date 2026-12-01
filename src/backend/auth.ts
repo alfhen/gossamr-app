@@ -19,6 +19,8 @@ export interface AuthStatus {
   email: string | null;
   /** `YYYY-MM-DD`, as the person said when they pasted the token. */
   expiresOn: string | null;
+  /** The GitHub login of a person with no Jira site or GitHub Project yet. */
+  github?: string | null;
 }
 
 /** What the Connect Jira sheet sends. */
@@ -42,5 +44,10 @@ export const auth = {
 /** What the first-run screen asks of `gh`, before any connection exists. */
 export const firstRun = {
   github: () => invoke<ProbeSnapshot>("first_run_github"),
+  /** Connects the login gh is using, then reads what the app is signed in to. */
+  githubConnect: async () => {
+    await invoke("github_connect", { login: null });
+    return invoke<AuthStatus>("auth_status");
+  },
   openTerminal: () => invoke<void>("first_run_open_terminal"),
 };

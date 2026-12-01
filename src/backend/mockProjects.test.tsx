@@ -19,6 +19,15 @@ describe("the mock's GitHub Projects", () => {
     expect(shownKey(items[0])).toBe(`…${items[0].item.key.slice(-6)}`);
   });
 
+  it("with GitHub alone has no tracker and no sample, and a project added makes you its login there", async () => {
+    const b = new MockBackend({ githubOnly: true });
+    expect((await b.connectionsList()).map((c) => c.kind)).not.toContain("mock");
+    expect(await b.cacheSearch(all)).toEqual([]);
+    expect(await b.cacheMe()).toEqual({ displayName: "ada", accounts: [] });
+    await b.githubProjectAdd("Ada", "acme", 7);
+    expect(await b.cacheMe()).toEqual({ displayName: "Ada", accounts: [{ connectionId: ID, accountId: "ada" }] });
+  });
+
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {
     const b = new MockBackend();
     expect(await b.githubProjectAdd("Ada", "Acme", 7)).toBe(ID);

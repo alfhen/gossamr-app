@@ -113,6 +113,9 @@ pub struct AuthStatus {
     pub me: Option<Account>,
     pub email: Option<String>,
     pub expires_on: Option<String>,
+    /// The GitHub login of a person with no Jira site or GitHub Project yet, so the page opens the workspace, where one
+    /// can be added.
+    pub github: Option<String>,
 }
 
 /// The signed-in connection and account a piece of work belongs to. Work started for one scope is refused once the
@@ -280,6 +283,7 @@ impl Auth {
             me: primary.map(|s| s.me.clone()),
             email: primary.map(|s| s.email.clone()),
             expires_on: primary.map(|s| s.expires_on.clone()),
+            github: None,
         })
     }
 

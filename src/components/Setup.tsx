@@ -28,12 +28,13 @@ function Row({ badge, name, line, action, children }: { badge: string; name: str
   );
 }
 
-function GithubRow({ api }: { api: FirstRunApi }) {
+function GithubRow({ api, onSignedIn }: { api: FirstRunApi; onSignedIn: (s: AuthStatus) => void }) {
   const [snapshot, setSnapshot] = useState<ProbeSnapshot | null>(null);
   const [checking, setChecking] = useState(true);
   const [copied, setCopied] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const live = useRef(true);
 
   const check = async () => {
@@ -78,7 +79,33 @@ function GithubRow({ api }: { api: FirstRunApi }) {
     }
   };
 
-  return <GithubRowView snapshot={snapshot} checking={checking} copied={copied} opening={opening} problem={problem} onCopy={(c) => void copy(c)} onOpenTerminal={() => void openTerminal()} onCheck={() => void check()} />;
+  const connect = async () => {
+    setProblem(null);
+    setConnecting(true);
+    try {
+      const status = await api.githubConnect();
+      if (live.current) onSignedIn(status);
+    } catch (e) {
+      if (live.current) setProblem(`Couldn't connect GitHub: ${messageOf(e)}`);
+    } finally {
+      if (live.current) setConnecting(false);
+    }
+  };
+
+  return (
+    <GithubRowView
+      snapshot={snapshot}
+      checking={checking}
+      copied={copied}
+      opening={opening}
+      connecting={connecting}
+      problem={problem}
+      onCopy={(c) => void copy(c)}
+      onOpenTerminal={() => void openTerminal()}
+      onCheck={() => void check()}
+      onContinue={() => void connect()}
+    />
+  );
 }
 
 export interface GithubRowViewProps {
@@ -86,17 +113,25 @@ export interface GithubRowViewProps {
   checking: boolean;
   copied: boolean;
   opening?: boolean;
+  connecting?: boolean;
   problem: string | null;
   onCopy(command: string): void;
   onOpenTerminal(): void;
   onCheck(): void;
+  /** Opens the workspace on GitHub alone; shown once gh is signed in. */
+  onContinue?(): void;
 }
 
-export function GithubRowView({ snapshot, checking, copied, opening = false, problem, onCopy, onOpenTerminal, onCheck }: GithubRowViewProps) {
+export function GithubRowView({ snapshot, checking, copied, opening = false, connecting = false, problem, onCopy, onOpenTerminal, onCheck, onContinue }: GithubRowViewProps) {
   const line = statusLine({ kind: "github", account: "", status: snapshot, enabled: true }, checking);
   const ready = snapshot?.state === "ready";
+  const action = ready && !checking && onContinue && (
+    <Button variant="primary" size="sm" disabled={connecting} onClick={onContinue}>
+      Continue with GitHub
+    </Button>
+  );
   return (
-    <Row badge="GH" name="GitHub" line={line}>
+    <Row badge="GH" name="GitHub" line={line} action={action}>
       {snapshot && !checking && (
         <>
           <p data-probe={snapshot.state} className="m-0 text-sm text-ws-ink2">
@@ -140,13 +175,13 @@ function JiraRow({ api, onSignedIn }: { api: FirstRunApi; onSignedIn: (s: AuthSt
       line={{ text: "Not connected", tone: "quiet" }}
       action={
         !open && (
-          <Button variant="primary" size="sm" onClick={() => setOpen(true)}>
+          <Button size="sm" onClick={() => setOpen(true)}>
             Connect Jira
           </Button>
         )
       }
     >
-      {open && <ConnectJiraForm api={api} onConnected={onSignedIn} onCancel={() => setOpen(false)} />}
+      {open ? <ConnectJiraForm api={api} onConnected={onSignedIn} onCancel={() => setOpen(false)} /> : <p className="m-0 text-sm text-ws-ink2">Optional. A GitHub Project can be your tracker instead: add it in Settings.</p>}
     </Row>
   );
 }
@@ -160,7 +195,7 @@ export function Setup({ api, onSignedIn, onUseSampleData }: { api: FirstRunApi; 
           <p className="mt-1 mb-0 text-ws-ink2">Pip drafts and you approve what Gossamr posts to Jira or GitHub. By default, agents can push and run gh without asking you. You can change that in Agent settings.</p>
         </div>
         <ul aria-label="Accounts" className="m-0 grid list-none border-y border-ws-sep p-0">
-          <GithubRow api={api} />
+          <GithubRow api={api} onSignedIn={onSignedIn} />
           <JiraRow api={api} onSignedIn={onSignedIn} />
         </ul>
         <div>

@@ -26,6 +26,8 @@ export interface MockOptions {
   reviewAccess?: "none";
   /** 2 adds a second Jira account with its own site, which shares the project key CA and the ticket key CA-402 with the first (`?jira=2`). */
   jira?: 2;
+  /** No Jira and no sample data: GitHub alone, as a person who starts without Jira (`?mockJira=none`). */
+  githubOnly?: boolean;
   /** How the harness stands from the start: another build of the same protocol, one that can't start, one the backend can't ask, or one whose every action fails (`?mockHarness=older`, `failed`, `unreachable` or `refuses`). */
   harness?: "older" | "failed" | "unreachable" | "refuses";
   runs?: { seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex" | "gemini"; epoch?: number; cap?: number; planDescription?: boolean; untrusted?: boolean; trustRefused?: boolean; gitRules?: boolean; prSurfaceMs?: number | null };
@@ -340,6 +342,7 @@ export function mockOptionsFromUrl(): MockOptions {
   const jiraToken = params.get("mockJiraToken");
   if (jiraToken === "expiring" || jiraToken === "refused") options.jiraToken = jiraToken;
   if (params.get("jira") === "2") options.jira = 2;
+  if (params.get("mockJira") === "none") options.githubOnly = true;
   const pace = count("pipPace");
   if (pace) options.pipPace = pace;
   if (params.get("mockReviewAccess") === "none") options.reviewAccess = "none";

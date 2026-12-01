@@ -443,11 +443,13 @@ impl Core {
     }
 
     /// The site and account of the primary connection, so the page labels the session with the account it shows. A
-    /// token no connection is registered for is not shown: every Jira call would refuse it.
+    /// token no connection is registered for is not shown: every Jira call would refuse it. A GitHub Project is its
+    /// project and login; with neither, the GitHub login, if any.
     pub async fn jira_status(&self) -> Result<AuthStatus> {
         match self.primary().await {
+            Ok(primary) if primary.connection.kind == tracker::ConnectionKind::GithubProject => Ok(AuthStatus { site: Some(primary.site), me: Some(primary.me), ..AuthStatus::default() }),
             Ok(primary) => self.auth.status(Some(&primary.connection.id)).await,
-            Err(_) => Ok(AuthStatus::default()),
+            Err(_) => Ok(AuthStatus { github: self.code_login(), ..AuthStatus::default() }),
         }
     }
 
@@ -518,12 +520,12 @@ impl Core {
         signed_in.map(|s| (connection, s.site, s.me)).ok_or(Error::SiteChanged)
     }
 
-    /// The Jira accounts whose items are shown: registered and on, in the order they were added. Signed out is an
-    /// error; every account off is none.
+    /// The tracker accounts whose items are shown: registered and on, in the order they were added. Signed out of
+    /// everything is an error; every account off, or GitHub with no tracker yet, is none.
     async fn on_accounts(&self) -> Result<Vec<SignedIn>> {
         let registered: Vec<SignedIn> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
         if registered.is_empty() {
-            return Err(Error::NotSignedIn);
+            return if self.code_login().is_some() { Ok(Vec::new()) } else { Err(Error::NotSignedIn) };
         }
         let off = self.off_names();
         Ok(registered.into_iter().filter(|s| off.name(&s.connection.id).is_none()).collect())
@@ -869,8 +871,12 @@ impl Core {
     pub async fn cache_me(&self) -> Result<Identity> {
         let on = self.on_accounts().await?;
         let Some(first) = on.first() else {
-            let (scope, _, me) = self.identity().await?;
-            return Ok(identity_of(&scope.connection_id, &me));
+            if let Ok((scope, _, me)) = self.identity().await {
+                return Ok(identity_of(&scope.connection_id, &me));
+            }
+            // GitHub alone: no tracker account owns an item yet.
+            let login = self.code_login().ok_or(Error::NotSignedIn)?;
+            return Ok(Identity { display_name: login, accounts: Vec::new() });
         };
         let mut identity = identity_of(&first.scope.connection_id, &first.me);
         identity.accounts = on.iter().flat_map(|s| identity_of(&s.scope.connection_id, &s.me).accounts).collect();

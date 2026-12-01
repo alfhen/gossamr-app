@@ -9,11 +9,11 @@ import { useWorkspace } from "./workspaceStore";
 
 const KEY = "gossamr-account";
 
-/** The desktop backend runs whenever a Jira account is signed in, however many there are. */
-export const isSignedInToJira = (status: AuthStatus | null) => !!(status?.site && status.me);
+/** The desktop backend runs whenever a Jira account or a GitHub Project is signed in, or GitHub alone. */
+export const isSignedIn = (status: AuthStatus | null) => !!((status?.site && status.me) || status?.github);
 
-/** One key for every Jira sign-in, so adding or removing an account keeps the tabs and saved views. */
-export const accountKey = (status: AuthStatus | null) => (isSignedInToJira(status) ? "jira" : "mock");
+/** One key for every sign-in, so adding or removing an account keeps the tabs and saved views. */
+export const accountKey = (status: AuthStatus | null) => (isSignedIn(status) ? "jira" : "mock");
 
 const lastAccount = (): string | null => {
   const raw = readStored(KEY) as { id?: unknown } | null;

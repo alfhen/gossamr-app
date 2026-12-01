@@ -12,7 +12,7 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    #[error("Not signed in to Jira")]
+    #[error("Add a GitHub Project or a Jira account in Settings first")]
     NotSignedIn,
     #[error("You're now signed in to a different Jira site or account, so this was cancelled")]
     SiteChanged,

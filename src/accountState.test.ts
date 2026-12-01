@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { accountKey, isSignedInToJira, resetAccountState } from "./accountState";
+import { accountKey, isSignedIn, resetAccountState } from "./accountState";
 import type { AuthStatus } from "./backend/auth";
 import { MockBackend } from "./backend/mock";
 import { useClaude } from "./claudeStore";
@@ -82,10 +82,16 @@ describe("the account key with several Jira accounts", () => {
   });
 
   it("chooses the desktop backend for any signed-in status and the sample for none", () => {
-    expect(isSignedInToJira(signedIn("beta", "bo"))).toBe(true);
-    expect(isSignedInToJira(none)).toBe(false);
-    expect(isSignedInToJira(null)).toBe(false);
+    expect(isSignedIn(signedIn("beta", "bo"))).toBe(true);
+    expect(isSignedIn(none)).toBe(false);
+    expect(isSignedIn(null)).toBe(false);
     expect(accountKey(none)).not.toBe(accountKey(signedIn("acme", "ann")));
+  });
+
+  it("chooses the desktop backend for GitHub alone, with the same key as a Jira sign-in", () => {
+    const github: AuthStatus = { ...none, github: "ann" };
+    expect(isSignedIn(github)).toBe(true);
+    expect(accountKey(github)).toBe(accountKey(signedIn("acme", "ann")));
   });
 });
 
