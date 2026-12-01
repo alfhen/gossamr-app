@@ -12,7 +12,8 @@ import type { ItemCardProps } from "./ItemCard";
 import { listGroups, selectionAfterCollapse, visibleOrder, type ListGroup } from "./listLogic";
 import { stepKey } from "./peekLogic";
 import { useTabs } from "./tabsStore";
-import { ProjectTag, shownKey } from "./ProjectBits";
+import { shownKey, wholeKey } from "../lib/shownKey";
+import { ProjectTag } from "./ProjectBits";
 import { useCards } from "./useCards";
 
 const rowId = (key: string) => `row-${key}`;
@@ -159,7 +160,7 @@ export function ListRow(p: RowProps) {
     >
       <span className="flex min-w-0 items-center gap-1.5">
         <AttentionDot needsMe={p.needsMe} unread={p.unread} />
-        <span title={item.project ? item.item.key : undefined} className="truncate font-mono text-sm font-semibold text-ws-ink2">{shownKey(item)}</span>
+        <span title={wholeKey(item.item)} className="truncate font-mono text-sm font-semibold text-ws-ink2">{shownKey(item.item)}</span>
       </span>
       <span ref={cell} className="flex min-w-0 items-center gap-2">
         {/* The title gives way first, down to a few letters; past that the badges turn into icons, each named and with a

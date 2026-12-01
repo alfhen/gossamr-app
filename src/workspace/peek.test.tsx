@@ -94,6 +94,21 @@ describe("DraftCard", () => {
   });
 });
 
+describe("drafts on a project item", () => {
+  const ref = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
+  it("name the item by its id's end in titles, cards and previews", () => {
+    const move = proposal({ intent: { type: "transition", item: ref, to: "opt_done" }, label: "Done" });
+    expect(draftTitle(move)).toBe("Move …abc123");
+    const out = card(move, { statusName: "Done" });
+    expect(out).toContain("…abc123");
+    expect(out).not.toContain(">PVTI_");
+    const preview = renderToStaticMarkup(<DraftPreview proposal={move} statusName="Done" targetTitle="Ship it" onOpen={vi.fn()} />);
+    expect(preview).toContain("Move …abc123 to Done");
+    expect(preview).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(preview).not.toContain(">PVTI_");
+  });
+});
+
 describe("PeekView", () => {
   const item = () => ws().items["mock:DEVOPS-473"];
   const view = (over: Partial<PeekViewProps> = {}) =>
@@ -128,6 +143,17 @@ describe("PeekView", () => {
     expect(out).toContain("Jonas Berg");
     expect(out).toContain("Body text");
     expect(out).toContain("No comments yet.");
+  });
+
+  it("gives a project item's id a button in the head that names the whole id and copies it", () => {
+    const ref = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
+    const other = { ...ref, externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1def456", key: "PVTI_lADOBx9kQs4AxYz7zgRm1def456" };
+    const out = view({ item: { ...item(), item: ref, project: { content: "draftIssue", reference: null, url: null, state: null, archived: false, fields: [] } }, crumb: { ref: other, title: null }, links: [{ kind: "relates", label: "Relates to", ref: other, title: null }] });
+    expect(out).toMatch(/<button type="button" aria-label="Copy the id PVTI_lADOBx9kQs4AxYz7zgRm1abc123" title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123\. Click to copy\.[^"]*"[^>]*>…abc123<\/button>/);
+    expect(out).toContain(">…def456<");
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1def456"');
+    expect(out).not.toMatch(/>PVTI_/);
+    expect(view()).not.toContain("Copy the id");
   });
 
   it("shows the epic above the title, what a draft would move it to, and who blocks it", () => {

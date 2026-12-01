@@ -2,7 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { heldNote } from "../lib/proposals";
 import type { Proposal, WorkFilter } from "../types";
-import { ProjectFacts, ProjectTag, shownKey } from "../workspace/ProjectBits";
+import { shownKey } from "../lib/shownKey";
+import { ProjectFacts, ProjectTag } from "../workspace/ProjectBits";
 import { MockBackend } from "./mock";
 import { waitingForWrite } from "./mockProject";
 
@@ -15,8 +16,8 @@ describe("the mock's GitHub Projects", () => {
     await b.githubProjectAdd("ada", "acme", 7);
     const items = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
     expect(new Set(items.map((i) => i.item.key.slice(0, 20))).size).toBe(1);
-    expect(new Set(items.map(shownKey)).size).toBe(items.length);
-    expect(shownKey(items[0])).toBe(`…${items[0].item.key.slice(-6)}`);
+    expect(new Set(items.map((i) => shownKey(i.item))).size).toBe(items.length);
+    expect(shownKey(items[0].item)).toBe(`…${items[0].item.key.slice(-6)}`);
   });
 
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {

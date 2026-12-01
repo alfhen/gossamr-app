@@ -65,6 +65,15 @@ describe("focus around the run sheet", () => {
   });
 });
 
+describe("the run sheet of a project item", () => {
+  it("titles itself and names its ticket by the id's end, with the whole id in a tooltip", () => {
+    const out = sheet(run("working", { item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } }), { ticketTitle: null });
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain("…abc123");
+    expect(out).not.toContain(">PVTI_");
+  });
+});
+
 describe("the run sheet, by state", () => {
   describe("a permission prompt", () => {
     const asking = (needs: string, role = "builder") => {

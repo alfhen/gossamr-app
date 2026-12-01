@@ -1,3 +1,4 @@
+import { shownKey, wholeKey } from "../lib/shownKey";
 import { archiveControl } from "../lib/archiveRuns";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend/useBackend";
@@ -308,8 +309,8 @@ function Facts({ run, now, ticketTitle, on }: { run: Run; now: number; ticketTit
       {run.item && (
         <span>
           Ticket{" "}
-          <button type="button" onClick={on.openTicket} title={ticketTitle ?? undefined} className="font-mono font-semibold text-ws-accent hover:underline">
-            {run.item.key}
+          <button type="button" onClick={on.openTicket} title={ticketTitle ?? wholeKey(run.item)} className="font-mono font-semibold text-ws-accent hover:underline">
+            {shownKey(run.item)}
           </button>
         </span>
       )}
@@ -329,7 +330,7 @@ export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide
   return (
     <SheetFrame
       label="Agent run"
-      title={run.item?.key ?? "Agent"}
+      title={run.item ? shownKey(run.item) : "Agent"}
       hint={
         <>
           agent run · <kbd className="font-sans">j</kbd> <kbd className="font-sans">k</kbd> browse · <kbd className="font-sans">esc</kbd> close{place ? ` · run ${place.index} of ${place.total}` : ""}

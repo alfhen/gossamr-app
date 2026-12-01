@@ -48,7 +48,7 @@ test("a project item shows the end of its node id, and the card, the List row an
   await expect(board.getByTitle(id, { exact: true })).toHaveText("…Rm1Ok8");
 
   await board.getByText("Import fails on large files").click();
-  await expect(peekSheet(page).getByTitle(`${id}. j and k browse, esc closes`, { exact: true })).toHaveText("…Rm1Ok8");
+  await expect(peekSheet(page).getByTitle(`${id}. Click to copy. j and k browse, esc closes`, { exact: true })).toHaveText("…Rm1Ok8");
   await page.keyboard.press("Escape");
   await expect(peekSheet(page)).toHaveCount(0);
 
@@ -98,4 +98,20 @@ test("a long owner/repo#n gives way on a card and in a List row on a narrow wind
   const longTag = await long.getByTitle("acme/storefront-platform#1342", { exact: true }).boundingBox();
   const cell = await long.locator("[data-row-title]").locator("..").boundingBox();
   expect(longTag!.width, "the title keeps most of the column").toBeLessThanOrEqual(cell!.width * 0.4 + 1);
+});
+
+test("the peek head's id of a project item is reached by keyboard, named whole, and copies the whole id", async ({ page, context }) => {
+  const id = "PVTI_lADOBx9kQs4AxYz7zgRm1Ok8";
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await openApp(page, "runs=empty");
+  await addProject(page, "acme/7");
+  await rail(page).getByRole("button", { name: "Roadmap" }).click();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  await page.locator('section[aria-label="Roadmap board"]').getByText("Import fails on large files").click();
+  const copy = peekSheet(page).getByRole("button", { name: `Copy the id ${id}`, exact: true });
+  await expect(copy).toHaveText("…Rm1Ok8");
+  await copy.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("status").filter({ hasText: `Copied ${id}.` })).toHaveCount(1);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(id);
 });
