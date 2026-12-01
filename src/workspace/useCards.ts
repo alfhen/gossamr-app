@@ -113,7 +113,7 @@ export function useCards(items: readonly WorkItem[], order: readonly string[]) {
       selected: selected === key,
       marked: marked.includes(key),
       menuOpen: menuFor === key,
-      moveTargets: wf && item.project?.content !== "redacted" ? targetsFor(wf, item, knownMoves({ moves }, item)) : [],
+      moveTargets: wf ? targetsFor(wf, item, knownMoves({ moves }, item)) : [],
       onSelect: (how) => (how === "one" ? useTabs.getState().select(key) : useTabs.getState().mark(key, how, order)),
       onMenu: (open) => {
         setMenuFor(open ? key : null);
