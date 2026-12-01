@@ -35,7 +35,7 @@ import { ButtonGroup } from "../components/ButtonGroup";
 import { focusPip, useItemWorkstream, useWorkstreams } from "./workstreamsStore";
 import { useToasts } from "./toasts";
 import { isTypingTarget } from "../lib/keys";
-import { isProjectRef, shownKey, wholeKey } from "../lib/shownKey";
+import { isProjectRef, keyTip, shownKey, wholeKey } from "../lib/shownKey";
 import { ProjectFacts, ProjectKey } from "./ProjectBits";
 
 /**
@@ -184,7 +184,7 @@ export function PeekView(p: PeekViewProps) {
             {p.banner}
             {p.crumb && (
               <p className="m-0 font-mono text-sm text-ws-ink3">
-                <button type="button" onClick={() => open(p.crumb!.ref)} title={p.crumb.title ?? wholeKey(p.crumb.ref)} className="font-semibold text-ws-accent hover:underline">
+                <button type="button" onClick={() => open(p.crumb!.ref)} title={keyTip(p.crumb.ref, p.crumb.title)} className="font-semibold text-ws-accent hover:underline">
                   {shownKey(p.crumb.ref)}
                 </button>
                 {" / "}
@@ -253,7 +253,7 @@ export function PeekView(p: PeekViewProps) {
                 {blockedBy.map((l, i) => (
                   <span key={itemKey(l.ref)}>
                     {i > 0 && ", "}
-                    <button type="button" onClick={() => p.onLink(l)} title={l.title ?? wholeKey(l.ref)} className="font-mono font-semibold hover:underline">
+                    <button type="button" onClick={() => p.onLink(l)} title={keyTip(l.ref, l.title)} className="font-mono font-semibold hover:underline">
                       {shownKey(l.ref)}
                     </button>
                   </span>

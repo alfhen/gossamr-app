@@ -163,6 +163,7 @@ function DraftPreviewCard({ proposal: p, statusName, targetTitle, onOpen, onAppr
   const head = now.status === "ready" ? now.diff.change.sha : null;
   const warning = !review || !armed ? null : p.error === REVIEW_OUTDATED_NOTE ? REVIEW_OUTDATED_NOTE : p.maybePosted ? "This review may already be on GitHub; posting looks for it there first and sends nothing while Gossamr can't be sure." : head && !sameCommit(head, review.commitSha) ? `The pull request has moved on since this review: reviewed ${review.commitSha.slice(0, 8)}, now at ${head.slice(0, 8)}. GitHub may mark these comments outdated.` : null;
   const go = pending ? (p.intent.type === "githubReview" ? (canPost ? "Review and post →" : "Review draft →") : target ? `Review on ${shownKey(target)} →` : "Review draft →") : (target ?? made) ? `Open ${shownKey((target ?? made)!)} →` : "";
+  const goTip = (target ?? made) ? wholeKey((target ?? made)!) : undefined;
   const create = isCreate(p) ? p : null;
   // A secret in a draft's text shows masked on the card; the card being edited keeps the real text.
   // A comment the person edited and has not posted shows its words as edited, with a note that it is.
@@ -263,11 +264,11 @@ function DraftPreviewCard({ proposal: p, statusName, targetTitle, onOpen, onAppr
           {targetTitle && <span className="min-w-0 truncate">{targetTitle}</span>}
           {go &&
             (pending ? (
-              <Button variant="pipSolid" size="sm" className="ml-auto shrink-0" onClick={onOpen}>
+              <Button variant="pipSolid" size="sm" className="ml-auto shrink-0" title={goTip} onClick={onOpen}>
                 {go}
               </Button>
             ) : (
-              <Button size="sm" className="ml-auto shrink-0" onClick={onOpen}>
+              <Button size="sm" className="ml-auto shrink-0" title={goTip} onClick={onOpen}>
                 {go}
               </Button>
             ))}

@@ -1,4 +1,4 @@
-import { shownKey, wholeKey } from "../lib/shownKey";
+import { keyTip, shownKey } from "../lib/shownKey";
 import { archiveControl } from "../lib/archiveRuns";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend/useBackend";
@@ -309,7 +309,7 @@ function Facts({ run, now, ticketTitle, on }: { run: Run; now: number; ticketTit
       {run.item && (
         <span>
           Ticket{" "}
-          <button type="button" onClick={on.openTicket} title={ticketTitle ?? wholeKey(run.item)} className="font-mono font-semibold text-ws-accent hover:underline">
+          <button type="button" onClick={on.openTicket} title={keyTip(run.item, ticketTitle)} className="font-mono font-semibold text-ws-accent hover:underline">
             {shownKey(run.item)}
           </button>
         </span>
@@ -322,7 +322,7 @@ function Facts({ run, now, ticketTitle, on }: { run: Run; now: number; ticketTit
 export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide, events, streamed = null, disk, confirmStop, outcome, answering, opened, trust, answerSent = false, cleanup = null, slotPlace = null, stoppedHere = false, on }: RunSheetViewProps) {
   const view = useStateView(run, now);
   const stop = stopControl(run);
-  const title = runTitle(run, ticketTitle);
+  const title = runTitle(run, ticketTitle, shownKey);
   // A request that closed under the pointer keeps its place until the pointer leaves, so the sheet below doesn't move up.
   const closing = useClosingIn(run, "sheet");
   const attention = openPermissions(run).length > 0 || closing || ["needsPermission", "needsAnswer", "systemBlocked", "unknown", "failed", "queued"].includes(run.state) || answerable(run) || (!!run.handedOver && !!run.harnessSession) || (!!run.resumedHere && !!run.harnessSession);

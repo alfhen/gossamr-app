@@ -9,3 +9,9 @@ export const shownKey = (ref: ItemRef) => (isProjectRef(ref) ? `…${ref.key.sli
 
 /** The whole key where `shownKey` cut it, for a tooltip; undefined where nothing was cut. */
 export const wholeKey = (ref: ItemRef) => (isProjectRef(ref) ? ref.key : undefined);
+
+/** A tooltip for a shown key: its title, with the whole key after it where `shownKey` cut it. */
+export const keyTip = (ref: ItemRef, title?: string | null) => {
+  const whole = wholeKey(ref);
+  return whole && title ? `${title} · ${whole}` : (whole ?? title ?? undefined);
+};
