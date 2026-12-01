@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { claudeSnapshot, githubSnapshot, jiraSnapshot } from "../backend/mockProbes";
 import type { ConnectionInfo, ModelDefaults, Run } from "../types";
-import { actingAs, addEntries, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, rowAfter, shownConnections, showsCode, statusLine, parseProject, pickLogin, projectOf } from "./connectionsLogic";
+import { actingAs, addEntries, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, removesLastSignIn, rowAfter, shownConnections, showsCode, statusLine, parseProject, pickLogin, projectOf } from "./connectionsLogic";
 
 const CHECKED = "2026-10-30T11:57:00Z";
 const base: ConnectionInfo = { id: "github:ada", instanceId: "github", displayName: "GitHub", enabled: true, kind: "github", workspace: "ada", url: null, account: "Ada Example", lastSyncAt: null, syncing: false, error: null, transient: false, reauth: false, status: null, rechecking: false };
@@ -219,6 +219,16 @@ describe("removing a Jira connection", () => {
 
   it("never goes back to Setup for a GitHub connection", () => {
     expect(removesLastJira([base], base)).toBe(false);
+  });
+
+  it("starts over when it removes the only sign-in of any kind, and not while GitHub or a project is left", () => {
+    const project = { ...base, kind: "githubProject" as const, instanceId: "ghproject" };
+    const claude = { ...base, kind: "provider" as const, instanceId: "claude" };
+    expect(removesLastSignIn([base, claude], base)).toBe(true);
+    expect(removesLastSignIn([project], project)).toBe(true);
+    expect(removesLastSignIn([base, project], base)).toBe(false);
+    expect(removesLastSignIn([jira(), base], jira())).toBe(false);
+    expect(removesLastSignIn([base, claude], claude)).toBe(false);
   });
 });
 

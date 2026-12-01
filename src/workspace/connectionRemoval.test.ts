@@ -22,6 +22,8 @@ describe("removing a connection", () => {
     const report = vi.fn();
     useWorkspace.setState({
       backend: { connectionRemove } as never,
+      // Jira stays, so removing GitHub doesn't start the app over.
+      connections: [jira, github] as never,
       refreshConnections: vi.fn().mockResolvedValue(undefined),
       refreshWatch: vi.fn().mockResolvedValue(undefined),
       refresh: vi.fn().mockRejectedValue(new Error("Jira is unreachable")),

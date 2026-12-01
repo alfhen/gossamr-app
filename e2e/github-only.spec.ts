@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { showWorkspace } from "./support/app";
+import { askPip, openPip, pipPane, showWorkspace } from "./support/app";
 
 const rail = (page: Page) => page.locator("aside", { has: page.getByRole("navigation", { name: "Workspace" }) });
 const rowOf = (page: Page, name: string) => page.getByRole("listitem", { name: `${name} connection` });
@@ -43,4 +43,15 @@ test("GitHub alone with no tracker yet says how to add one instead of waiting fo
   await expect(page.getByText("Fetching your tickets…")).toHaveCount(0);
   await empty.getByRole("button", { name: "Open Settings" }).click();
   await expect(page).toHaveTitle("Settings — Gossamr");
+});
+
+test("GitHub alone with no tracker yet, Pip answers and starts an agent in a workstream with no ticket", async ({ page }) => {
+  await page.goto("/?mockJira=none&runs=empty");
+  await watchSuggested(page);
+  await expect(page).toHaveTitle("Work — Gossamr");
+  await openPip(page);
+  await askPip(page, "Start an agent on acme/webshop to tidy the README");
+  await expect(page.locator("main")).toContainText("On acme/webshop to tidy the README");
+  await expect(page.locator("main")).toContainText("Investigator");
+  await expect(pipPane(page)).not.toContainText("Add a GitHub Project or a Jira account");
 });

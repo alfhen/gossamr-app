@@ -466,6 +466,8 @@ export class MockBackend implements Backend {
     this.runs.onPullRequest = (change) => this.github.code.addPullRequest(change);
     this.workstreams.prOf = (runId) => this.runs.pullRequestOf(runId);
     this.workstreams.ticketOf = (key) => this.connector.item(itemRef(key));
+    // GitHub alone keeps a workstream with no ticket in GitHub's scope until a project is added, as the desktop does.
+    this.workstreams.homeConnection = () => (this.githubOnly ? ([...this.projects.values()].find((p) => p.enabled)?.connectionId ?? GITHUB_CONNECTION) : MOCK_CONNECTION);
     // What the person just wrote is the workstream's basis now, so the supervisor doesn't take an approved write for a change.
     this.proposals.onWritten = (p) => {
       const ws = workstreamOf(p);

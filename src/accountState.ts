@@ -12,6 +12,9 @@ const KEY = "gossamr-account";
 /** The desktop backend runs whenever a Jira account or a GitHub Project is signed in, or GitHub alone. */
 export const isSignedIn = (status: AuthStatus | null) => !!((status?.site && status.me) || status?.github);
 
+/** Where the desktop app opens for what `auth_status` says: the workspace on the desktop backend, or the first-run screen. */
+export const landing = (status: AuthStatus | null): "workspace" | "setup" => (isSignedIn(status) ? "workspace" : "setup");
+
 /** One key for every sign-in, so adding or removing an account keeps the tabs and saved views. */
 export const accountKey = (status: AuthStatus | null) => (isSignedIn(status) ? "jira" : "mock");
 

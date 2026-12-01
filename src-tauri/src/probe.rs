@@ -118,7 +118,7 @@ pub fn jira(outcome: Option<crate::error::Result<crate::auth::Account>>, expires
                 None => Snapshot { account, ..Snapshot::new(State::Ready, format!("Signed in as {}", me.name)) },
             }
         }
-        Some(Err(Error::NotSignedIn)) => Snapshot::new(State::NotSignedIn, "Not signed in to Jira."),
+        Some(Err(Error::NotSignedIn | Error::NoJiraToken)) => Snapshot::new(State::NotSignedIn, "Not signed in to Jira."),
         Some(Err(e)) if e.needs_reauth() || matches!(e, Error::Api { status: 401, .. }) => Snapshot::new(State::NotSignedIn, "Jira turned down your token. Make a new one and paste it here."),
         Some(Err(e)) => Snapshot::new(State::Error, e.to_string()),
     }

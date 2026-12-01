@@ -8,7 +8,7 @@ import { JiraBackend } from "./backend/jira";
 import { MockBackend } from "./backend/mock";
 import { mockOptionsFromUrl } from "./backend/mockWatch";
 import { onSignedOut } from "./accountEvents";
-import { accountKey, isSignedIn, resetAccountState } from "./accountState";
+import { accountKey, landing, resetAccountState } from "./accountState";
 import type { Backend } from "./backend/types";
 import { Setup } from "./components/Setup";
 import { desktopFirstRun, type FirstRunApi } from "./backend/firstRun";
@@ -29,7 +29,7 @@ export function Root() {
   });
 
   const start = (status: AuthStatus | null) => {
-    const signedIn = isSignedIn(status);
+    const signedIn = landing(status) === "workspace";
     resetAccountState(accountKey(status));
     const backend: Backend = signedIn ? new JiraBackend() : firstRun?.sampleBackend?.() ?? new MockBackend(mockOptionsFromUrl());
     if (signedIn) void askForNotifications();
@@ -40,7 +40,7 @@ export function Root() {
     setPhase({ name: "loading" });
     auth
       .status()
-      .then((s) => (isSignedIn(s) ? start(s) : setPhase({ name: "setup" })))
+      .then((s) => (landing(s) === "workspace" ? start(s) : setPhase({ name: "setup" })))
       .catch((e) => setPhase({ name: "error", message: `Couldn't check your sign-ins: ${e}` }));
   };
 

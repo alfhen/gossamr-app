@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { accountKey, isSignedIn, resetAccountState } from "./accountState";
+import { accountKey, isSignedIn, landing, resetAccountState } from "./accountState";
 import type { AuthStatus } from "./backend/auth";
 import { MockBackend } from "./backend/mock";
 import { useClaude } from "./claudeStore";
@@ -86,6 +86,16 @@ describe("the account key with several Jira accounts", () => {
     expect(isSignedIn(none)).toBe(false);
     expect(isSignedIn(null)).toBe(false);
     expect(accountKey(none)).not.toBe(accountKey(signedIn("acme", "ann")));
+  });
+
+  it("opens the workspace for Jira, a GitHub Project or GitHub alone, and the first-run screen for none", () => {
+    const project: AuthStatus = { ...none, site: { cloudId: "acme/7", name: "Roadmap", url: "" }, me: { accountId: "ann", name: "ann", avatarUrl: null } };
+    expect(landing(signedIn("acme", "ann"))).toBe("workspace");
+    expect(landing(project)).toBe("workspace");
+    expect(landing({ ...none, github: "ann" })).toBe("workspace");
+    expect(landing(none)).toBe("setup");
+    expect(landing({ ...none, github: null })).toBe("setup");
+    expect(landing(null)).toBe("setup");
   });
 
   it("chooses the desktop backend for GitHub alone, with the same key as a Jira sign-in", () => {

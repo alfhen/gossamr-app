@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { isSignedIn } from "../accountState";
 import type { AuthStatus } from "../backend/auth";
 import type { FirstRunApi } from "../backend/firstRun";
 import type { ProbeSnapshot } from "../types";
@@ -84,7 +85,9 @@ function GithubRow({ api, onSignedIn }: { api: FirstRunApi; onSignedIn: (s: Auth
     setConnecting(true);
     try {
       const status = await api.githubConnect();
-      if (live.current) onSignedIn(status);
+      if (!live.current) return;
+      if (isSignedIn(status)) onSignedIn(status);
+      else setProblem("GitHub is connected, but gh isn't signed in. Run the command above, then check again.");
     } catch (e) {
       if (live.current) setProblem(`Couldn't connect GitHub: ${messageOf(e)}`);
     } finally {

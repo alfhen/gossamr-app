@@ -65,6 +65,12 @@ export function defaultsWith(defaults: ModelDefaults, which: "pip" | "agents", c
 export const removesLastJira = (connections: readonly Pick<ConnectionInfo, "kind" | "instanceId">[], c: Pick<ConnectionInfo, "kind" | "instanceId">) =>
   c.kind === "jira" && !connections.some((o) => o.kind === "jira" && o.instanceId !== c.instanceId);
 
+/** Whether removing `c` leaves no Jira, GitHub Project or GitHub account, so the app goes back to its first-run screen. */
+export const removesLastSignIn = (connections: readonly Pick<ConnectionInfo, "kind" | "instanceId">[], c: Pick<ConnectionInfo, "kind" | "instanceId">) => {
+  const signIn = (kind: string) => kind === "jira" || kind === "github" || kind === "githubProject";
+  return signIn(c.kind) && !connections.some((o) => signIn(o.kind) && o.instanceId !== c.instanceId);
+};
+
 /** Whether a GitHub or Jira connection exists. The sample data and providers don't count. */
 export const hasRealConnection = (connections: readonly Pick<ConnectionInfo, "kind">[]) => connections.some((c) => c.kind === "github" || c.kind === "jira");
 

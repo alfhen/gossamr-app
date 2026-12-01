@@ -28,6 +28,13 @@ describe("the mock's GitHub Projects", () => {
     expect(await b.cacheMe()).toEqual({ displayName: "Ada", accounts: [{ connectionId: ID, accountId: "ada" }] });
   });
 
+  it("with GitHub alone opens a workstream with no ticket in GitHub's scope, and in the project's once there is one", async () => {
+    const b = new MockBackend({ githubOnly: true });
+    expect((await b.workstreamsOpen(null, "Tidy the README")).connectionId).toBe("github:ada");
+    await b.githubProjectAdd("ada", "acme", 7);
+    expect((await b.workstreamsOpen(null, "Write the changelog")).connectionId).toBe(ID);
+  });
+
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {
     const b = new MockBackend();
     expect(await b.githubProjectAdd("Ada", "Acme", 7)).toBe(ID);

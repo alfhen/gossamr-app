@@ -163,6 +163,8 @@ export class MockWorkstreams {
   prOf: (runId: string) => number | null = () => null;
   /** A cached ticket as it is now, by key, which a workstream's basis is taken from; set by the backend that owns the tickets. */
   ticketOf: (key: string) => BasisTicket | null = () => null;
+  /** The connection a workstream with no ticket opens in, as `Core::scope` picks it; set by the backend that owns the connections. */
+  homeConnection: () => string = () => CONNECTION;
   /** The pending drafts there are, which Bring them here counts; set by the backend that owns the drafts. */
   pendingDrafts: () => readonly Proposal[] = () => [];
   /** Puts run `id` in workstream `workstream`, or back in General with null; set by the backend that owns the runs. */
@@ -242,7 +244,7 @@ export class MockWorkstreams {
     const at = this.now().toISOString();
     const ws: Workstream = {
       id: `ws-${++this.seq}`,
-      connectionId: CONNECTION,
+      connectionId: item ? CONNECTION : this.homeConnection(),
       itemKey,
       repo: null,
       title: [...made].slice(0, TITLE_LIMIT).join(""),

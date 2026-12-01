@@ -99,6 +99,7 @@ impl CodeService {
         connection
     }
 
+    /// The login of the account with the smallest connection id, so the same one is picked each time.
     pub(super) fn login(&self) -> Option<String> {
         let sessions = self.sessions.lock().expect("session lock poisoned");
         sessions.keys().min().and_then(|id| sessions.get(id)).map(|s| s.login.clone())
@@ -261,6 +262,32 @@ impl Core {
     /// The first GitHub account's login, for a person with no tracker yet.
     pub(super) fn code_login(&self) -> Option<String> {
         self.code.login()
+    }
+
+    /// The scope of registered GitHub account `connection_id`: where a person with no tracker keeps Pip's conversations,
+    /// workstreams and runs. The app database shows GitHub's drafts and runs to every scope, so they stay in view once a
+    /// tracker is added.
+    pub(super) fn code_scope_of(&self, connection_id: &str) -> Option<Scope> {
+        self.registry.connection(connection_id)?;
+        let session = self.code.session(connection_id).ok()?;
+        Some(Scope { connection_id: connection_id.into(), account_id: session.login.to_ascii_lowercase() })
+    }
+
+    /// The first GitHub account's scope, for work that starts while there is no tracker.
+    pub(super) fn code_scope(&self) -> Option<Scope> {
+        self.code.connection_ids().iter().find_map(|id| self.code_scope_of(id))
+    }
+
+    /// The login of a GitHub account that can open the workspace alone: on, and not found signed out or missing `gh`
+    /// when it was last checked. Otherwise the first-run screen shows, with `gh`'s fix.
+    pub(super) fn usable_code_login(&self) -> Option<String> {
+        let config = AppConfig::load(&self.data_dir);
+        let usable = |id: &String| {
+            let instance = config.connections.iter().find(|i| i.bound_to.as_deref() == Some(id.as_str()));
+            let state = instance.and_then(|i| self.probe_snapshot(i)).map(|s| s.state);
+            self.off_name(id).is_none() && !matches!(state, Some(crate::probe::State::NotSignedIn | crate::probe::State::NotFound))
+        };
+        self.code.connection_ids().iter().filter(|id| usable(id)).find_map(|id| self.code.session(id).ok().map(|s| s.login))
     }
 
     pub(super) fn code_connections(&self) -> Vec<super::ConnectionInfo> {
@@ -1268,8 +1295,46 @@ pub(crate) mod tests {
         assert!(fx.core.cache_search(&everything, false).await.unwrap().is_empty());
         let me = fx.core.cache_me().await.unwrap();
         assert_eq!((me.display_name.as_str(), me.accounts.len()), ("ann", 0));
-        let pip = fx.core.scope().await.unwrap_err().to_string();
-        assert_eq!(pip, "Add a GitHub Project or a Jira account in Settings first", "Pip says what it needs instead of naming Jira");
+        let scope = fx.core.scope().await.unwrap();
+        assert_eq!(scope.connection_id, "github:ann", "Pip and a workstream with no ticket work in GitHub's scope");
+        assert_eq!(fx.core.scopes().await, std::slice::from_ref(&scope));
+        let new = fx.core.scope_for_new_workstream(None).await.unwrap();
+        let ws = fx.core.open_workstream(&new, None, Some("Tidy the release notes".into())).await.unwrap();
+        assert_eq!(fx.core.workstream_scope(&ws.id).await.unwrap(), scope);
+        assert_eq!(fx.core.pip_scope(Some(&ws.id), None, None).await.unwrap(), scope);
+        let listed = fx.core.all_workstreams(false).await.unwrap();
+        assert_eq!(listed.iter().map(|w| w.workstream.id.as_str()).collect::<Vec<_>>(), [ws.id.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn a_jira_whose_token_is_gone_leaves_github_to_open_the_workspace() {
+        let fx = fixture(REPOS).await;
+        fx.core.adopt_instances().await;
+        fx.core.bind_instance(Binding::jira("jira:c1:a1", "Acme", "https://acme.atlassian.net"));
+        fx.core.github_connect(Some("ann")).await.unwrap();
+        let status = fx.core.jira_status().await.unwrap();
+        assert!(status.site.is_none());
+        assert_eq!(status.github.as_deref(), Some("ann"));
+        assert!(fx.core.cache_search(&crate::domain::Filter::And { filters: vec![] }, false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn github_alone_opens_the_workspace_only_while_it_is_on_and_gh_is_signed_in() {
+        let fx = fixture(REPOS).await;
+        fx.core.adopt_instances().await;
+        let connected = fx.core.github_connect(Some("ann")).await.unwrap();
+        assert_eq!(fx.core.jira_status().await.unwrap().github.as_deref(), Some("ann"));
+
+        fx.core.set_instance_enabled(&connected.instance_id, false).await.unwrap();
+        assert_eq!(fx.core.jira_status().await.unwrap().github, None, "an account that is off shows the first-run screen");
+        fx.core.set_instance_enabled(&connected.instance_id, true).await.unwrap();
+        assert_eq!(fx.core.jira_status().await.unwrap().github.as_deref(), Some("ann"));
+
+        let gh = fx.core.code.auth.gh_dirs()[0].join("gh");
+        let status = r#"{"hosts":{"github.com":[{"state":"error","host":"github.com","login":"ann","error":"HTTP 401: Bad credentials"}]}}"#;
+        std::fs::write(&gh, format!("#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] && echo ghp_x && exit 0\n[ \"$1\" = \"--version\" ] && exit 0\necho '{status}'\n")).unwrap();
+        fx.core.probe_connections(crate::inbox::probes::Probe::Refresh).await;
+        assert_eq!(fx.core.jira_status().await.unwrap().github, None, "gh signed out shows the first-run screen and its fix");
     }
 
     #[tokio::test]

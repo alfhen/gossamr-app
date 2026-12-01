@@ -449,7 +449,7 @@ impl Core {
         match self.primary().await {
             Ok(primary) if primary.connection.kind == tracker::ConnectionKind::GithubProject => Ok(AuthStatus { site: Some(primary.site), me: Some(primary.me), ..AuthStatus::default() }),
             Ok(primary) => self.auth.status(Some(&primary.connection.id)).await,
-            Err(_) => Ok(AuthStatus { github: self.code_login(), ..AuthStatus::default() }),
+            Err(_) => Ok(AuthStatus { github: self.usable_code_login(), ..AuthStatus::default() }),
         }
     }
 
@@ -533,6 +533,9 @@ impl Core {
 
     /// The scope of the registered connection `connection_id`, on or off: what a read that names its connection runs as.
     pub(super) async fn scope_of(&self, connection_id: &str) -> Result<Scope> {
+        if let Some(scope) = self.code_scope_of(connection_id) {
+            return Ok(scope);
+        }
         let accounts = self.accounts().await;
         if accounts.is_empty() {
             return Err(Error::NotSignedIn);
@@ -550,6 +553,10 @@ impl Core {
     /// Runs `f` against `scope`'s database, but only if that connection is still registered and signed in as that
     /// account. Work that fetched data before the connection was removed or replaced must not land in a reopened file.
     async fn with_db_for<T>(&self, scope: &Scope, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        if self.code_scope_of(&scope.connection_id).as_ref() == Some(scope) {
+            // GitHub has no tracker cache: the work of a person with no tracker lives in the app tables alone.
+            return self.with_app_db_for(scope, f).await;
+        }
         let (connection, _, _) = self.identity_for(scope).await?;
         let mut open = self.db.lock().expect("db lock poisoned");
         // Removal unregisters before `delete_cache` takes this lock, so a caller that waited on it must look again.
@@ -754,15 +761,19 @@ impl Core {
     }
 
     /// The scope of every registered, signed-in connection, in the order they were added. Off ones are included: their
-    /// runs and workstreams stay reachable.
+    /// runs and workstreams stay reachable. With no tracker, GitHub's, which holds that person's work.
     pub async fn scopes(&self) -> Vec<Scope> {
-        self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect()
+        let trackers: Vec<Scope> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect();
+        if trackers.is_empty() { self.code_scope().into_iter().collect() } else { trackers }
     }
 
     /// The signed-in scope, for work that starts now.
     pub async fn scope(&self) -> Result<Scope> {
-        let (scope, _, _) = self.identity().await?;
-        Ok(scope)
+        match self.identity().await {
+            Ok((scope, _, _)) => Ok(scope),
+            Err(Error::NotSignedIn) => self.code_scope().ok_or(Error::NotSignedIn),
+            Err(e) => Err(e),
+        }
     }
 
     /// The moves open to a ticket. A move's id is its target status.
@@ -1672,6 +1683,21 @@ mod tests {
 
         fx.core.set_instance_enabled("jira_2", false).await.unwrap();
         assert_eq!(fx.core.scope().await.unwrap(), fx.scope, "with every account off the first is still the primary");
+    }
+
+    #[tokio::test]
+    async fn with_every_jira_off_and_a_github_project_on_the_app_reads_as_signed_in_to_the_project() {
+        let fx = super::testing::fixture().await;
+        fx.core.adopt_instances().await;
+        let project = Connection::github_project("acme", 7, "Ann", "Roadmap");
+        AppConfig::update(&fx.core.data_dir, |c| connections::bind(c, Binding::github_project(&project)).unwrap()).unwrap();
+        fx.core.registry.register(project);
+        assert_ne!(fx.core.jira_status().await.unwrap().site.map(|s| s.name).as_deref(), Some("Roadmap"), "Jira comes first while it is on");
+
+        fx.core.set_instance_enabled("jira", false).await.unwrap();
+        let status = fx.core.jira_status().await.unwrap();
+        assert_eq!(status.site.map(|s| s.name).as_deref(), Some("Roadmap"));
+        assert_eq!(status.me.map(|m| m.account_id).as_deref(), Some("ann"));
     }
 
     #[tokio::test]

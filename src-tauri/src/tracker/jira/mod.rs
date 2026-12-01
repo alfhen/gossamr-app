@@ -408,10 +408,10 @@ mod tests {
     async fn reads_and_writes_need_a_signed_in_account() {
         let t = tracker();
         let opts = SearchOptions { limit: 10, ..Default::default() };
-        assert!(matches!(t.followed(30, &ContainerScope::Everything, &opts).await, Err(Error::NotSignedIn)));
-        assert!(matches!(t.transitions(&item()).await, Err(Error::NotSignedIn)));
+        assert!(matches!(t.followed(30, &ContainerScope::Everything, &opts).await, Err(Error::NoJiraToken)));
+        assert!(matches!(t.transitions(&item()).await, Err(Error::NoJiraToken)));
         let comment = Write::Comment { item: item(), body: Doc::paragraph("hi") };
-        assert!(matches!(t.apply(&comment).await, Err(Error::NotSignedIn)));
+        assert!(matches!(t.apply(&comment).await, Err(Error::NoJiraToken)));
     }
 
     fn watch(key: &str) -> Watch {

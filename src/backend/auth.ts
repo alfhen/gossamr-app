@@ -44,9 +44,10 @@ export const auth = {
 /** What the first-run screen asks of `gh`, before any connection exists. */
 export const firstRun = {
   github: () => invoke<ProbeSnapshot>("first_run_github"),
-  /** Connects the login gh is using, then reads what the app is signed in to. */
+  /** Connects the login gh is using, turns it back on if it was off, then reads what the app is signed in to. */
   githubConnect: async () => {
-    await invoke("github_connect", { login: null });
+    const connected = await invoke<{ instanceId: string; enabled: boolean }>("github_connect", { login: null });
+    if (!connected.enabled) await invoke("connection_set_enabled", { instanceId: connected.instanceId, enabled: true });
     return invoke<AuthStatus>("auth_status");
   },
   openTerminal: () => invoke<void>("first_run_open_terminal"),
