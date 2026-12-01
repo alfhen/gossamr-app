@@ -449,7 +449,7 @@ impl Core {
         match self.primary().await {
             Ok(primary) if primary.connection.kind == tracker::ConnectionKind::GithubProject => Ok(AuthStatus { site: Some(primary.site), me: Some(primary.me), ..AuthStatus::default() }),
             Ok(primary) => self.auth.status(Some(&primary.connection.id)).await,
-            Err(_) => Ok(AuthStatus { github: self.usable_code_login(), ..AuthStatus::default() }),
+            Err(_) => Ok(AuthStatus { github: self.usable_code_login().await, ..AuthStatus::default() }),
         }
     }
 
@@ -513,6 +513,9 @@ impl Core {
     /// The registered connection of `scope` and the site and account it is signed in as. A scope that is no longer
     /// registered, or whose account has changed, is refused: work started for it must not run as another account.
     async fn identity_for(&self, scope: &Scope) -> Result<(Connection, Site, Account)> {
+        if let Some(found) = self.code_identity(scope) {
+            return Ok(found);
+        }
         let Some(connection) = self.registry.connection(&scope.connection_id) else {
             return Err(if self.accounts().await.is_empty() { Error::NotSignedIn } else { Error::SiteChanged });
         };
@@ -761,10 +764,13 @@ impl Core {
     }
 
     /// The scope of every registered, signed-in connection, in the order they were added. Off ones are included: their
-    /// runs and workstreams stay reachable. With no tracker, GitHub's, which holds that person's work.
+    /// runs and workstreams stay reachable. Each GitHub account's comes after them: it holds the workstreams opened while
+    /// there was no tracker. Every caller reads a scope's workstreams and runs by its exact connection, so none is read
+    /// twice.
     pub async fn scopes(&self) -> Vec<Scope> {
-        let trackers: Vec<Scope> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect();
-        if trackers.is_empty() { self.code_scope().into_iter().collect() } else { trackers }
+        let mut scopes: Vec<Scope> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect();
+        scopes.extend(self.code.connection_ids().iter().filter_map(|id| self.code_scope_of(id)));
+        scopes
     }
 
     /// The signed-in scope, for work that starts now.
@@ -1019,11 +1025,22 @@ impl Core {
 
     /// The Needs you items already announced by a system notice, kept between launches; `None` before any were recorded.
     pub async fn announced_needs(&self, scope: &Scope) -> Result<Option<std::collections::BTreeSet<String>>> {
+        if let Some(key) = self.code_announced_key(scope) {
+            return self.with_app_db_for(scope, |db| Ok(db.app_meta(&key)?.and_then(|s| serde_json::from_str(&s).ok()))).await;
+        }
         self.with_db_for(scope, |db| Ok(db.meta(ANNOUNCED_NEEDS)?.and_then(|s| serde_json::from_str(&s).ok()))).await
     }
 
     pub async fn remember_announced_needs(&self, scope: &Scope, keys: &std::collections::BTreeSet<String>) -> Result<()> {
+        if let Some(key) = self.code_announced_key(scope) {
+            return self.with_app_db_for(scope, |db| db.set_app_meta(&key, &serde_json::to_string(keys)?)).await;
+        }
         self.with_db_for(scope, |db| db.set_meta(ANNOUNCED_NEEDS, &serde_json::to_string(keys)?)).await
+    }
+
+    /// Where a GitHub account's scope keeps what was announced: it has no tracker cache to keep it in.
+    fn code_announced_key(&self, scope: &Scope) -> Option<String> {
+        (self.code_scope_of(&scope.connection_id).as_ref() == Some(scope)).then(|| format!("{ANNOUNCED_NEEDS}:{}", scope.connection_id))
     }
 
     /// Records a session started in Pip's sandbox folder on `instance_id`, and as the one to continue for `key` when there
@@ -2022,6 +2039,13 @@ pub(crate) mod testing {
 
         pub fn item(&self, key: &str) -> ItemRef {
             Core::item(&self.scope, key)
+        }
+
+        /// Takes every Jira out of the registry, as if none had been added: GitHub is left alone.
+        pub async fn without_trackers(&self) {
+            for account in self.core.auth.accounts().await {
+                self.core.registry.remove(&account.connection.id);
+            }
         }
 
         /// Replaces the cached containers.

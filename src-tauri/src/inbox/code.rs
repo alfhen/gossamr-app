@@ -273,21 +273,45 @@ impl Core {
         Some(Scope { connection_id: connection_id.into(), account_id: session.login.to_ascii_lowercase() })
     }
 
+    /// A registered GitHub account's scope, with GitHub as its site and the login as you: work in it, such as a run
+    /// Pip starts in a workstream with no ticket, names those.
+    pub(super) fn code_identity(&self, scope: &Scope) -> Option<(Connection, crate::auth::Site, crate::auth::Account)> {
+        if self.code_scope_of(&scope.connection_id).as_ref() != Some(scope) {
+            return None;
+        }
+        let connection = self.registry.connection(&scope.connection_id)?;
+        let site = crate::auth::Site { cloud_id: connection.workspace.clone(), name: "GitHub".into(), url: "https://github.com".into() };
+        let me = crate::auth::Account { account_id: scope.account_id.clone(), name: connection.account.clone(), avatar_url: None };
+        Some((connection, site, me))
+    }
+
     /// The first GitHub account's scope, for work that starts while there is no tracker.
     pub(super) fn code_scope(&self) -> Option<Scope> {
         self.code.connection_ids().iter().find_map(|id| self.code_scope_of(id))
     }
 
-    /// The login of a GitHub account that can open the workspace alone: on, and not found signed out or missing `gh`
-    /// when it was last checked. Otherwise the first-run screen shows, with `gh`'s fix.
-    pub(super) fn usable_code_login(&self) -> Option<String> {
+    /// The last probe answer for GitHub account `connection_id`, if it was asked since launch.
+    fn code_snapshot(&self, connection_id: &str) -> Option<crate::probe::Snapshot> {
         let config = AppConfig::load(&self.data_dir);
-        let usable = |id: &String| {
-            let instance = config.connections.iter().find(|i| i.bound_to.as_deref() == Some(id.as_str()));
-            let state = instance.and_then(|i| self.probe_snapshot(i)).map(|s| s.state);
-            self.off_name(id).is_none() && !matches!(state, Some(crate::probe::State::NotSignedIn | crate::probe::State::NotFound))
-        };
-        self.code.connection_ids().iter().filter(|id| usable(id)).find_map(|id| self.code.session(id).ok().map(|s| s.login))
+        config.connections.iter().find(|i| i.bound_to.as_deref() == Some(connection_id)).and_then(|i| self.probe_snapshot(i))
+    }
+
+    /// On, and not found signed out or missing `gh` when it was last checked.
+    fn code_usable(&self, connection_id: &str) -> bool {
+        let state = self.code_snapshot(connection_id).map(|s| s.state);
+        self.off_name(connection_id).is_none() && !matches!(state, Some(crate::probe::State::NotSignedIn | crate::probe::State::NotFound))
+    }
+
+    /// The login of a GitHub account that can open the workspace alone; otherwise the first-run screen shows, with
+    /// `gh`'s fix. An account this launch hasn't checked yet is checked now, because the page asks before the launch's
+    /// own probe answers and a `gh` signed out since the last launch must not open the workspace.
+    pub(super) async fn usable_code_login(&self) -> Option<String> {
+        for id in self.code.connection_ids() {
+            if self.off_name(&id).is_none() && self.code_snapshot(&id).is_none() {
+                self.probe_bound_now(&id).await;
+            }
+        }
+        self.code.connection_ids().iter().filter(|id| self.code_usable(id)).find_map(|id| self.code.session(id).ok().map(|s| s.login))
     }
 
     pub(super) fn code_connections(&self) -> Vec<super::ConnectionInfo> {
@@ -1304,6 +1328,17 @@ pub(crate) mod tests {
         assert_eq!(fx.core.pip_scope(Some(&ws.id), None, None).await.unwrap(), scope);
         let listed = fx.core.all_workstreams(false).await.unwrap();
         assert_eq!(listed.iter().map(|w| w.workstream.id.as_str()).collect::<Vec<_>>(), [ws.id.as_str()]);
+        fx.core.pip_asks_person(&scope, &ws.id, "Which branch should it start from?").await.unwrap();
+
+        // A tracker added later leaves that workstream, and Pip's question in it, listed once.
+        let project = Connection::github_project("acme", 7, "ann", "Roadmap");
+        AppConfig::update(&fx.core.data_dir, |c| { let _ = connections::bind(c, Binding::github_project(&project)); }).unwrap();
+        fx.core.registry.register(project.clone());
+        assert_eq!(fx.core.scope().await.unwrap().connection_id, project.id, "new work goes to the tracker");
+        let listed = fx.core.all_workstreams(false).await.unwrap();
+        assert_eq!(listed.iter().map(|w| w.workstream.id.as_str()).collect::<Vec<_>>(), [ws.id.as_str()]);
+        assert_eq!(listed[0].pip_ask.as_ref().map(|a| a.question.as_str()), Some("Which branch should it start from?"));
+        assert!(fx.core.scopes().await.contains(&scope), "the supervisor's launch sweep reads it too");
     }
 
     #[tokio::test]
@@ -1335,6 +1370,10 @@ pub(crate) mod tests {
         std::fs::write(&gh, format!("#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] && echo ghp_x && exit 0\n[ \"$1\" = \"--version\" ] && exit 0\necho '{status}'\n")).unwrap();
         fx.core.probe_connections(crate::inbox::probes::Probe::Refresh).await;
         assert_eq!(fx.core.jira_status().await.unwrap().github, None, "gh signed out shows the first-run screen and its fix");
+
+        // At launch the page asks before the launch's probe answers: gh is asked then and there.
+        fx.core.forget_probe_answers();
+        assert_eq!(fx.core.jira_status().await.unwrap().github, None, "a gh signed out since the last launch shows the first-run screen");
     }
 
     #[tokio::test]

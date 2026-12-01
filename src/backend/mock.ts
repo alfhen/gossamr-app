@@ -542,8 +542,15 @@ export class MockBackend implements Backend {
     return this.workstreams.setModel(id, choice);
   }
 
+  /** The connections whose workstreams are listed, as `Core::scopes` reads them: the trackers, then each GitHub account. */
+  private get scopeIds(): Set<string> {
+    const trackers = [...(this.githubOnly ? [] : [MOCK_CONNECTION]), ...this.accounts.map((a) => a.connector.connectionId), ...this.projects.keys()];
+    return new Set([...trackers, ...(this.github.connected ? [GITHUB_CONNECTION] : [])]);
+  }
+
   async workstreamsList(includeClosed = false) {
-    return this.workstreams.list(includeClosed);
+    const ids = this.scopeIds;
+    return this.workstreams.list(includeClosed).filter((v) => ids.has(v.workstream.connectionId));
   }
 
   async workstreamsClose(id: string) {

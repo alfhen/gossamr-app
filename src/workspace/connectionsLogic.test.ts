@@ -229,6 +229,7 @@ describe("removing a Jira connection", () => {
     expect(removesLastSignIn([base, project], base)).toBe(false);
     expect(removesLastSignIn([jira(), base], jira())).toBe(false);
     expect(removesLastSignIn([base, claude], claude)).toBe(false);
+    expect(removesLastSignIn([{ ...base, enabled: false }, project], project)).toBe(true);
   });
 });
 

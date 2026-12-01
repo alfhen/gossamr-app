@@ -8,8 +8,8 @@ import { useToasts } from "./toasts";
 vi.mock("@tauri-apps/api/core", async (orig) => ({ ...(await orig<object>()), isTauri: vi.fn(() => true) }));
 
 const original = useWorkspace.getState();
-const github = { instanceId: "github", kind: "github" as const, displayName: "GitHub" };
-const jira = { instanceId: "jira", kind: "jira" as const, displayName: "Acme Jira" };
+const github = { instanceId: "github", kind: "github" as const, displayName: "GitHub", enabled: true };
+const jira = { instanceId: "jira", kind: "jira" as const, displayName: "Acme Jira", enabled: true };
 
 afterEach(() => {
   useWorkspace.setState(original, true);

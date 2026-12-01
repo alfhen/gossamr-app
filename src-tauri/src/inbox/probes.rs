@@ -89,6 +89,12 @@ impl Core {
         }
     }
 
+    /// What quitting and opening the app does to the probes' answers, which are kept in memory only.
+    #[cfg(test)]
+    pub(super) fn forget_probe_answers(&self) {
+        self.probes.snapshots.lock().expect("probe lock poisoned").clear();
+    }
+
     /// The last answer for `instance`, unless it was taken while the instance was bound to another connection.
     pub(super) fn probe_snapshot(&self, instance: &Instance) -> Option<Snapshot> {
         let snapshots = self.probes.snapshots.lock().expect("probe lock poisoned");

@@ -54,4 +54,20 @@ test("GitHub alone with no tracker yet, Pip answers and starts an agent in a wor
   await expect(page.locator("main")).toContainText("On acme/webshop to tidy the README");
   await expect(page.locator("main")).toContainText("Investigator");
   await expect(pipPane(page)).not.toContainText("Add a GitHub Project or a Jira account");
+
+  // A tracker added later leaves that workstream in Work, once.
+  await page.keyboard.press("ControlOrMeta+j");
+  await rail(page).getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "+ Add" }).click();
+  await page.getByRole("menuitem", { name: /^GitHub Project/ }).click();
+  const form = page.getByRole("form", { name: "Add a GitHub Project" });
+  await form.getByRole("textbox", { name: "Project" }).fill("acme/7");
+  await form.getByRole("button", { name: "Add project" }).click();
+  await expect(form).toHaveCount(0);
+  await rail(page).getByRole("button", { name: "Work" }).click();
+  // A second workstream has the list read again.
+  await openPip(page);
+  await askPip(page, "Start an agent on acme/webshop to fix the footer");
+  await expect(page.getByRole("button", { name: "Open workstream On acme/webshop to fix the footer" })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Open workstream On acme/webshop to tidy the README" })).toHaveCount(1);
 });
