@@ -5,7 +5,8 @@ import { heldNote } from "../lib/proposals";
 import type { Proposal, WorkFilter } from "../types";
 import { ProjectFacts, ProjectTag, shownKey } from "../workspace/ProjectBits";
 import { MockBackend } from "./mock";
-import { NO_COMMENTS, REDACTED_REFUSAL, waitingForWrite } from "./mockProject";
+import { bulkMoves, bulkTargets } from "../workspace/boardLogic";
+import { NO_COMMENTS, REDACTED_REFUSAL, UNSUPPORTED, waitingForWrite } from "./mockProject";
 
 const ID = "ghproject:acme/7:ada";
 const all: WorkFilter = { type: "and", filters: [] };
@@ -32,6 +33,23 @@ describe("the mock's GitHub Projects", () => {
     await expect(b.proposalsCreate({ type: "comment", item: draftIssue.item, body: docFromText("Hi") })).rejects.toThrow(NO_COMMENTS);
     await expect(b.proposalsCreate({ type: "transition", item: redacted.item, to: "opt_done" })).rejects.toThrow(REDACTED_REFUSAL);
     await expect(b.pipDraft({ type: "comment", item: draftIssue.item, body: docFromText("Hi") }, null, "r1")).rejects.toThrow(NO_COMMENTS);
+    await expect(b.pipDraft({ type: "update", item: issue.item, patch: { assignee: null, parent: null, priority: "high" } }, null, "r1")).rejects.toThrow(UNSUPPORTED);
+  });
+
+  it("leaves a redacted item out of a bulk move, which drafts the items after it", async () => {
+    const b = new MockBackend();
+    await b.githubProjectAdd("ada", "acme", 7);
+    const items = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
+    const [container] = (await b.cacheContainers()).filter((c) => c.ref.connectionId === ID);
+    const marked = [items[0], items[3], items[4]];
+    expect(marked.map((i) => i.project?.content)).toEqual(["draftIssue", "redacted", "issue"]);
+    const workflowOf = () => container.workflow;
+    expect(bulkTargets([items[3]], workflowOf)).toEqual([]);
+    expect(bulkTargets(marked, workflowOf).find((t) => t.name === "In Progress")?.count).toBe(2);
+    const { moves, skipped } = bulkMoves(marked, workflowOf, "In Progress");
+    expect(skipped).toEqual([items[3]]);
+    for (const m of moves) await b.proposalsCreate({ type: "transition", item: m.item.item, to: m.to.id });
+    expect(moves.map((m) => m.item.item.key)).toEqual([items[0].item.key, items[4].item.key]);
   });
 
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {

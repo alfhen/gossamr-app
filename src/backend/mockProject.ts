@@ -13,8 +13,9 @@ const OPTIONS: StatusDef[] = [
 ];
 
 /** What the desktop's project tracker says when it refuses a draft (`github_project::write`). */
-export const REDACTED_REFUSAL = "That item is in a repository this login can't see, so Gossamr writes nothing to it.";
-export const NO_COMMENTS = "A draft issue has no comments on GitHub.";
+export const REDACTED_REFUSAL = "That item is in a repository this login can't see, so nothing was written to it.";
+export const NO_COMMENTS = "A draft issue has no comments on GitHub, so nothing was written.";
+export const UNSUPPORTED = "Gossamr can't make that change to a GitHub Project yet, so nothing was written.";
 
 /** What `github_project`'s `waiting_for_write` says, for a project read with `read:project` alone. */
 export const waitingForWrite = (login: string) => `${login} can read this project but not change it. Run \`gh auth switch -u ${login}\`, then \`gh auth refresh -s project\`, in Terminal.`;
@@ -90,6 +91,7 @@ export class MockProject {
     const target = ref ? this.item(ref) : null;
     if (target?.project?.content === "redacted") return REDACTED_REFUSAL;
     if (intent.type === "comment" && target?.project?.content === "draftIssue") return NO_COMMENTS;
+    if (target?.project && intent.type !== "transition" && intent.type !== "comment") return UNSUPPORTED;
     return null;
   }
 
@@ -100,9 +102,9 @@ export class MockProject {
     if (intent.type === "transition") {
       const target = this.item(intent.item);
       const to = this.container.workflow.statuses.find((s) => s.id === intent.to);
-      if (!target || !to) throw new Error("The project has no such option now.");
+      if (!target || !to) throw new Error("Status has no such option now, so nothing was written.");
       target.status = to;
-    } else if (intent.type !== "comment") throw new Error("Gossamr can't make that change to a GitHub Project yet.");
+    } else if (intent.type !== "comment") throw new Error(UNSUPPORTED);
   }
 
   info(): ConnectionInfo {

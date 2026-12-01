@@ -4,7 +4,7 @@
 
 mod graphql;
 mod write;
-pub use write::{no_comments, redacted};
+pub use write::{no_comments, redacted, unsupported_write};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -217,6 +217,11 @@ impl GithubProjectTracker {
         Ok(followed)
     }
 
+    async fn write(&self, write: &Write, draft: Option<&crate::domain::Proposal>) -> Result<Applied> {
+        let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
+        write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write, draft).await
+    }
+
     async fn container(&self) -> Result<Container> {
         if let Some(seen) = self.seen.lock().expect("project lock poisoned").clone() {
             return Ok(seen);
@@ -302,8 +307,11 @@ impl WorkTracker for GithubProjectTracker {
         if !files.is_empty() {
             return Err(Error::Proposal("A GitHub Project takes no files.".into()));
         }
-        let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
-        write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write).await
+        self.write(write, None).await
+    }
+
+    async fn apply_draft(&self, write: &Write, draft: &crate::domain::Proposal) -> Result<Applied> {
+        self.write(write, Some(draft)).await
     }
 
     async fn attach(&self, _: &ItemRef, _: &str, _: &str, _: Vec<u8>) -> Result<Uploaded> {
