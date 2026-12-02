@@ -45,6 +45,16 @@ describe("removing a connection", () => {
     expect(useToasts.getState().toasts).toEqual([]);
   });
 
+  it("sends the app back to the first-run screen when GitHub was the last sign-in that is on", async () => {
+    const project = { instanceId: "project", kind: "githubProject" as const, displayName: "Roadmap", enabled: false };
+    useWorkspace.setState({ backend: { connectionRemove: vi.fn().mockResolvedValue(undefined) } as never, connections: [github, project] as never });
+    const heard = vi.fn();
+    const off = onSignedOut(heard);
+    await expect(removeConnection(github)).resolves.toBe(true);
+    off();
+    expect(heard).toHaveBeenCalledOnce();
+  });
+
   it("keeps the mock workspace in a browser when Jira was removed, and re-reads the connections", async () => {
     vi.mocked(isTauri).mockReturnValue(false);
     const refreshConnections = vi.fn().mockResolvedValue(undefined);

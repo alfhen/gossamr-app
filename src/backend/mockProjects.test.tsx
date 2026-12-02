@@ -37,6 +37,18 @@ describe("the mock's GitHub Projects", () => {
     expect((await b.workstreamsOpen(null, "Write the changelog")).connectionId).toBe(ID);
   });
 
+  it("lists only the workstreams of a tracker or GitHub account that is still there", async () => {
+    const b = new MockBackend({ githubOnly: true });
+    const alone = await b.workstreamsOpen(null, "Tidy the README");
+    await b.githubProjectAdd("ada", "acme", 7);
+    const inProject = await b.workstreamsOpen(null, "Write the changelog");
+    const listed = async () => (await b.workstreamsList()).map((v) => v.workstream.id);
+    expect(await listed()).toEqual(expect.arrayContaining([alone.id, inProject.id]));
+    const project = (await b.connectionsList()).find((c) => c.kind === "githubProject")!;
+    await b.connectionRemove(project.instanceId);
+    expect(await listed()).toEqual([alone.id]);
+  });
+
   it("moves an item only once its draft is approved, and refuses a comment on a draft issue and any draft on a redacted item", async () => {
     const b = new MockBackend();
     await b.githubProjectAdd("ada", "acme", 7);

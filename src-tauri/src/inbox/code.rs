@@ -308,7 +308,7 @@ impl Core {
     pub(super) async fn usable_code_login(&self) -> Option<String> {
         for id in self.code.connection_ids() {
             if self.off_name(&id).is_none() && self.code_snapshot(&id).is_none() {
-                self.probe_bound_now(&id).await;
+                self.probe_bound_unless_answered(&id).await;
             }
         }
         self.code.connection_ids().iter().filter(|id| self.code_usable(id)).find_map(|id| self.code.session(id).ok().map(|s| s.login))
@@ -1374,6 +1374,34 @@ pub(crate) mod tests {
         // At launch the page asks before the launch's probe answers: gh is asked then and there.
         fx.core.forget_probe_answers();
         assert_eq!(fx.core.jira_status().await.unwrap().github, None, "a gh signed out since the last launch shows the first-run screen");
+    }
+
+    #[tokio::test]
+    async fn a_page_that_asks_during_the_launch_probe_waits_for_its_answer_and_asks_gh_nothing_more() {
+        let fx = fixture(REPOS).await;
+        fx.core.adopt_instances().await;
+        fx.core.github_connect(Some("ann")).await.unwrap();
+        let gh = fx.core.code.auth.gh_dirs()[0].join("gh");
+        let asked = fx.dir.join("gh-asked");
+        let status = r#"{"hosts":{"github.com":[{"state":"error","host":"github.com","login":"ann","error":"HTTP 401: Bad credentials"}]}}"#;
+        let script = format!(
+            "#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] && echo ghp_x && exit 0\n[ \"$1\" = \"--version\" ] && exit 0\necho \"$*\" >> '{}'\nsleep 1\necho '{status}'\n",
+            asked.display()
+        );
+        std::fs::write(&gh, script).unwrap();
+        fx.core.probe_connections(crate::inbox::probes::Probe::Refresh).await;
+        let once = std::fs::read_to_string(&asked).unwrap().lines().count();
+        assert!(once > 0);
+
+        std::fs::remove_file(&asked).unwrap();
+        fx.core.forget_probe_answers();
+        let page = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            fx.core.jira_status().await.unwrap()
+        };
+        let (_, status) = tokio::join!(fx.core.probe_connections(crate::inbox::probes::Probe::Launch), page);
+        assert_eq!(status.github, None);
+        assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), once, "gh is asked by the launch's probe only");
     }
 
     #[tokio::test]

@@ -829,8 +829,12 @@ impl Core {
         Ok(found.into_iter().map(without_extra).collect())
     }
 
-    /// Like `cache_search`, for `scope` only, and with each item's tracker payload kept. Only watched containers.
+    /// Like `cache_search`, for `scope` only, and with each item's tracker payload kept. Only watched containers. A
+    /// GitHub account's scope has no tracker cache, so it finds nothing.
     pub async fn search_cached(&self, scope: &Scope, filter: &Filter) -> Result<Vec<WorkItem>> {
+        if code::is_code_connection(&scope.connection_id) {
+            return Ok(Vec::new());
+        }
         self.search_cached_with(scope, filter, false).await
     }
 

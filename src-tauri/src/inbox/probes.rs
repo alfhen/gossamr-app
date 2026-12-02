@@ -73,20 +73,30 @@ impl Core {
 
     /// Asks `instance_id` alone how it stands, because the person just turned it on or off.
     pub async fn probe_instance_now(&self, instance_id: &str) {
-        let _one_at_a_time = self.probes.last.lock().await;
-        let config = AppConfig::load(&self.data_dir);
-        let Some(instance) = config.connections.iter().find(|i| i.id == instance_id) else { return };
-        let previous = self.probe_snapshot(instance);
-        let snapshot = self.probe_instance(instance).await.keeping_account_of(previous.as_ref());
-        self.probes.snapshots.lock().expect("probe lock poisoned").insert(instance.id.clone(), Stored { bound_to: instance.bound_to.clone(), snapshot });
+        self.probe_one(|i| i.id == instance_id, false).await;
     }
 
     /// Asks the instance bound to `connection_id` how it stands, because the person just connected that account.
     pub(super) async fn probe_bound_now(&self, connection_id: &str) {
+        self.probe_one(|i| i.bound_to.as_deref() == Some(connection_id), false).await;
+    }
+
+    /// Asks the instance bound to `connection_id` how it stands, unless the probe it waited for, such as the launch's,
+    /// answered for it: a `gh` that hangs is waited for once, not twice.
+    pub(super) async fn probe_bound_unless_answered(&self, connection_id: &str) {
+        self.probe_one(|i| i.bound_to.as_deref() == Some(connection_id), true).await;
+    }
+
+    async fn probe_one(&self, which: impl Fn(&Instance) -> bool, unless_answered: bool) {
+        let _one_at_a_time = self.probes.last.lock().await;
         let config = AppConfig::load(&self.data_dir);
-        if let Some(instance) = config.connections.iter().find(|i| i.bound_to.as_deref() == Some(connection_id)) {
-            self.probe_instance_now(&instance.id.clone()).await;
+        let Some(instance) = config.connections.iter().find(|i| which(i)) else { return };
+        let previous = self.probe_snapshot(instance);
+        if unless_answered && previous.is_some() {
+            return;
         }
+        let snapshot = self.probe_instance(instance).await.keeping_account_of(previous.as_ref());
+        self.probes.snapshots.lock().expect("probe lock poisoned").insert(instance.id.clone(), Stored { bound_to: instance.bound_to.clone(), snapshot });
     }
 
     /// What quitting and opening the app does to the probes' answers, which are kept in memory only.

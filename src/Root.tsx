@@ -14,20 +14,14 @@ import { Setup } from "./components/Setup";
 import { desktopFirstRun, type FirstRunApi } from "./backend/firstRun";
 import { firstRunStateFromUrl, mockFirstRun } from "./backend/mockFirstRun";
 
-type Phase =
+export type Phase =
   | { name: "loading" }
   | { name: "setup" }
   | { name: "app"; backend: Backend }
   | { name: "error"; message: string };
 
-export function Root() {
-  const [phase, setPhase] = useState<Phase>({ name: "loading" });
-  const [firstRun] = useState<FirstRunApi | null>(() => {
-    if (isTauri()) return desktopFirstRun;
-    const state = firstRunStateFromUrl();
-    return state ? mockFirstRun(state) : null;
-  });
-
+/** How Root moves between phases, apart from React so a test can follow it. */
+export function rootFlow(setPhase: (phase: Phase) => void, firstRun: FirstRunApi | null) {
   const start = (status: AuthStatus | null) => {
     const signedIn = landing(status) === "workspace";
     resetAccountState(accountKey(status));
@@ -38,20 +32,32 @@ export function Root() {
 
   const checkAuth = () => {
     setPhase({ name: "loading" });
-    auth
+    return auth
       .status()
       .then((s) => (landing(s) === "workspace" ? start(s) : setPhase({ name: "setup" })))
       .catch((e) => setPhase({ name: "error", message: `Couldn't check your sign-ins: ${e}` }));
   };
 
+  return { start, checkAuth };
+}
+
+export function Root() {
+  const [phase, setPhase] = useState<Phase>({ name: "loading" });
+  const [firstRun] = useState<FirstRunApi | null>(() => {
+    if (isTauri()) return desktopFirstRun;
+    const state = firstRunStateFromUrl();
+    return state ? mockFirstRun(state) : null;
+  });
+  const { start, checkAuth } = rootFlow(setPhase, firstRun);
+
   const signedOut = () => {
     resetAccountState(null);
-    checkAuth();
+    void checkAuth();
   };
 
   useEffect(() => {
     if (!isTauri()) return firstRun ? setPhase({ name: "setup" }) : start(null);
-    checkAuth();
+    void checkAuth();
   }, []);
 
   useEffect(() => onSignedOut(signedOut), []);
@@ -65,7 +71,7 @@ export function Root() {
           <div className="grid max-w-[480px] gap-3 text-center">
             <p className="selectable text-blocked">{phase.message}</p>
             <div className="flex justify-center gap-3">
-              <Button variant="primary" onClick={checkAuth}>
+              <Button variant="primary" onClick={() => void checkAuth()}>
                 Try again
               </Button>
               <Button variant="quiet" onClick={() => start(null)}>
