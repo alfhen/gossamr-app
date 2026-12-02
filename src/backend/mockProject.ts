@@ -97,7 +97,9 @@ export class MockProject {
 
   /** Why a draft on one of the project's items, or a new item in it, can't be made, as the desktop refuses it, or null. */
   refusal(intent: Intent): string | null {
-    const unwatched = (repo: string | null | undefined) => (repo && !this.repos().some((r) => r.toLowerCase() === repo.toLowerCase()) ? unwatchedRepo(repo, this.login) : null);
+    // A new item may have no repository, which makes it a draft issue; a conversion always needs one.
+    const unwatched = (repo: string | null | undefined, needed = false) =>
+      (repo || needed) && !this.repos().some((r) => r.toLowerCase() === (repo ?? "").toLowerCase()) ? unwatchedRepo(repo ?? "", this.login) : null;
     if (intent.type === "create") {
       const { assignee, parent, priority, labels, repo } = intent.fields;
       return intent.link || assignee || parent || priority || labels.length ? UNSUPPORTED : unwatched(repo);
@@ -106,7 +108,7 @@ export class MockProject {
     const target = ref ? this.item(ref) : null;
     if (target?.project?.content === "redacted") return REDACTED_REFUSAL;
     if (intent.type === "comment" && target?.project?.content === "draftIssue") return NO_COMMENTS;
-    if (intent.type === "convert") return target?.project?.content === "draftIssue" ? unwatched(intent.repo) : ONLY_DRAFT_ISSUES;
+    if (intent.type === "convert") return target?.project?.content === "draftIssue" ? unwatched(intent.repo, true) : ONLY_DRAFT_ISSUES;
     if (target?.project && intent.type !== "transition" && intent.type !== "comment") return UNSUPPORTED;
     return null;
   }

@@ -252,4 +252,10 @@ describe("a GitHub Project's new item on the draft card", () => {
     expect(drafted).toContain("A draft issue");
     expect(draftPreviewBody(created("acme/shop"), null)).toContain("An issue in acme/shop");
   });
+
+  it("names the repository a draft issue is made an issue in, on the full card too", () => {
+    const item = { connectionId: "ghproject:acme/7:ann", externalId: "PVTI_lADOx9k", key: "PVTI_lADOx9k" };
+    const out = card({ ...commentDraft("cv1"), intent: { type: "convert", item, repo: "acme/shop" } });
+    expect(out).toMatch(/an issue in <b>acme\/shop<\/b>/);
+  });
 });

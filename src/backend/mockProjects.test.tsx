@@ -101,6 +101,7 @@ describe("the mock's GitHub Projects", () => {
     const items = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
     const issueItem = items.find((i) => i.project?.content === "issue")!;
     await expect(b.proposalsCreate({ type: "convert", item: issueItem.item, repo: repos[0] })).rejects.toThrow(ONLY_DRAFT_ISSUES);
+    await expect(b.proposalsCreate({ type: "convert", item: made, repo: "" })).rejects.toThrow(unwatchedRepo("", "ada"));
     const convert = await b.proposalsCreate({ type: "convert", item: made, repo: repos[0] });
     expect((await b.cacheItem(made))?.project?.content).toBe("draftIssue");
     await b.proposalsApprove(convert.id);

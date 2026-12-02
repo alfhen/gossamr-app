@@ -483,6 +483,11 @@ function DraftCardBody({ proposal: p, statusName, people, working, error, onAppr
             Move <b title={target ? wholeKey(target) : undefined} className="font-mono">{key}</b> to <b>{statusName ?? p.label ?? intent.to}</b>
           </p>
         )}
+        {intent.type === "convert" && (
+          <p className="m-0">
+            Make <b title={wholeKey(intent.item)} className="font-mono">{shownKey(intent.item)}</b> an issue in <b>{intent.repo}</b>
+          </p>
+        )}
         {intent.type === "create" && (
           <div className="grid gap-1">
             <b>{intent.fields.title}</b>
