@@ -14,6 +14,7 @@ use crate::sync::{self, Plan, Schedule, Trigger};
 
 pub(crate) const OWNER: &str = "acme";
 pub(crate) const LOGIN: &str = "ann";
+pub(crate) const NO_STATUS_ID: &str = NO_STATUS;
 pub(crate) const RESET: &str = "2026-11-30T13:00:00Z";
 
 fn status(option: &str, name: &str) -> Value {
@@ -57,7 +58,7 @@ fn pull(id: &str, number: u64, state: &str, is_draft: bool) -> Value {
     content_item("PULL_REQUEST", id, number, state, is_draft, Some(status("opt_done", "Done")))
 }
 
-fn redacted(id: &str) -> Value {
+pub(crate) fn redacted(id: &str) -> Value {
     json!({ "id": id, "type": "REDACTED", "isArchived": false, "createdAt": "2026-11-20T09:00:00Z", "updatedAt": "2026-11-20T09:00:00Z", "fieldValues": { "nodes": [] }, "content": null })
 }
 
@@ -279,14 +280,12 @@ async fn a_read_near_the_points_budget_slows_the_next_sync() {
 }
 
 #[tokio::test]
-async fn nothing_is_written_to_github() {
+async fn reading_the_project_writes_nothing() {
     let body = page(vec![draft("PVTI_a", "Sketch", todo())], None);
     let (server, tracker) = served(vec![answer(&body, "project")]).await;
     let db = Db::in_memory().unwrap();
     sync_into(&db, &tracker).await;
     let item = cached(&db).remove(0).item;
-    let write = Write::Transition { item: item.clone(), to: "opt_done".into() };
-    assert!(tracker.apply(&write).await.is_err());
     tracker.item(&item, "").await.unwrap();
     let seen = server.seen.lock().unwrap().clone();
     assert!(seen.len() >= 2);
@@ -588,4 +587,199 @@ fn a_project_connection_keeps_the_login_as_typed_and_its_id_and_people_lower_cas
     let c = Connection::github_project("Acme", 7, "Ann-Smith", "Roadmap");
     assert_eq!((c.id.as_str(), c.account.as_str()), ("ghproject:acme/7:ann-smith", "Ann-Smith"));
     assert_eq!(person(&c.id, "Ann-Smith").account_id, "ann-smith");
+}
+
+/// GitHub's answer about a project item before a write: its type, its content, and its project's fields.
+pub(crate) fn target_answer(kind: &str, content: Value) -> String {
+    target_in(kind, content, OWNER, 7)
+}
+
+fn target_in(kind: &str, content: Value, owner: &str, number: u64) -> String {
+    json!({ "data": { "node": { "type": kind, "content": content, "project": { "id": "PVT_roadmap", "number": number, "owner": { "login": owner }, "fields": { "nodes": [{}, status_field()] } } } } }).to_string()
+}
+
+pub(crate) fn mutated(name: &str) -> String {
+    json!({ "data": { name: { "projectV2Item": { "id": "PVTI_a" } } } }).to_string()
+}
+
+/// The mutations `server` was sent, each as its query and variables.
+pub(crate) fn mutations(server: &Server) -> Vec<Value> {
+    requests(server).into_iter().filter(|r| r["query"].as_str().unwrap().starts_with("mutation")).collect()
+}
+
+async fn applied(replies: Vec<Reply>, write: Write) -> (Server, crate::error::Result<crate::tracker::Applied>) {
+    let (server, tracker) = served(replies).await;
+    let result = tracker.apply(&write).await;
+    (server, result)
+}
+
+fn item_a() -> ItemRef {
+    Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_a")
+}
+
+/// A draft of `write` made at `at`, when the item was in the column `from`.
+fn draft_of(write: &Write, from: &str, at: &str) -> crate::domain::Proposal {
+    let at: chrono::DateTime<chrono::Utc> = at.parse().unwrap();
+    let basis = crate::domain::Basis { item: item_a(), status_id: from.into(), comment_count: 0, assignee: None, parent: None, priority: None };
+    crate::domain::Proposal {
+        id: "d1".into(),
+        created_at: at,
+        updated_at: at,
+        origin: crate::domain::Origin::Board,
+        created_by: crate::domain::CreatedBy::User,
+        intent: write.clone().into(),
+        label: None,
+        basis: Some(basis),
+        state: crate::domain::ProposalState::Applying,
+        revisions: vec![],
+        created: vec![],
+        error: None,
+        run: None,
+        superseded_by: None,
+        posted: None,
+        maybe_posted: None,
+    }
+}
+
+/// The item's answer with its column at `option`, or none.
+pub(crate) fn target_at(kind: &str, option: Option<&str>, content: Value) -> String {
+    let mut answer: Value = serde_json::from_str(&target_answer(kind, content)).unwrap();
+    let values = option.map(|o| vec![json!({}), json!({ "optionId": o, "field": { "id": "PVTSSF_status" } }), json!({ "optionId": "p1", "field": { "id": "PVTSSF_p" } })]).unwrap_or_default();
+    answer["data"]["node"]["fieldValues"] = json!({ "nodes": values });
+    answer.to_string()
+}
+
+async fn applied_from(replies: Vec<Reply>, write: Write, draft: &crate::domain::Proposal) -> (Server, crate::error::Result<crate::tracker::Applied>) {
+    let (server, tracker) = served(replies).await;
+    let result = tracker.apply_draft(&write, draft).await;
+    (server, result)
+}
+
+#[tokio::test]
+async fn an_approved_move_sends_one_mutation_setting_the_option_and_changes_no_issue() {
+    let issue = json!({ "__typename": "Issue", "id": "I_12" });
+    let replies = vec![answer(&target_answer("ISSUE", issue), "project"), answer(&mutated("updateProjectV2ItemFieldValue"), "project"), Reply::status(500, "{}")];
+    let (server, result) = applied(replies, Write::Transition { item: item_a(), to: "opt_done".into() }).await;
+    result.unwrap();
+    let sent = mutations(&server);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["query"].as_str().unwrap().contains("updateProjectV2ItemFieldValue(input: $input)"), "the field alone, never the issue's state");
+    assert_eq!(sent[0]["variables"]["input"], json!({ "projectId": "PVT_roadmap", "itemId": "PVTI_a", "fieldId": "PVTSSF_status", "value": { "singleSelectOptionId": "opt_done" } }));
+    assert_eq!(requests(&server)[0]["variables"], json!({ "item": "PVTI_a", "comments": false }));
+}
+
+#[tokio::test]
+async fn a_move_to_no_status_clears_the_field() {
+    let replies = vec![answer(&target_answer("DRAFT_ISSUE", json!({ "__typename": "DraftIssue" })), "project"), answer(&mutated("clearProjectV2ItemFieldValue"), "project")];
+    let (server, result) = applied(replies, Write::Transition { item: item_a(), to: NO_STATUS.into() }).await;
+    result.unwrap();
+    let sent = mutations(&server);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["query"].as_str().unwrap().contains("clearProjectV2ItemFieldValue(input: $input)"));
+    assert_eq!(sent[0]["variables"]["input"], json!({ "projectId": "PVT_roadmap", "itemId": "PVTI_a", "fieldId": "PVTSSF_status" }));
+}
+
+#[tokio::test]
+async fn an_approved_comment_goes_once_on_the_item_s_issue_or_pull_request() {
+    for (kind, typename, id) in [("ISSUE", "Issue", "I_12"), ("PULL_REQUEST", "PullRequest", "PR_13")] {
+        let replies = vec![answer(&target_answer(kind, json!({ "__typename": typename, "id": id })), "project"), answer(&json!({ "data": { "addComment": { "commentEdge": { "node": { "id": "IC_1" } } } } }).to_string(), "project")];
+        let (server, result) = applied(replies, Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Looks good") }).await;
+        result.unwrap();
+        let sent = mutations(&server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["variables"]["input"], json!({ "subjectId": id, "body": "Looks good" }));
+    }
+}
+
+#[tokio::test]
+async fn a_redacted_item_takes_no_write_and_a_draft_issue_no_comment_and_an_option_gone_none() {
+    let redacted_item = then_stop(answer(&target_answer("REDACTED", Value::Null), "project"));
+    let (server, result) = applied(redacted_item, Write::Transition { item: item_a(), to: "opt_done".into() }).await;
+    assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("can't see")), "{result:?}");
+    assert!(mutations(&server).is_empty());
+
+    let draft_issue = then_stop(answer(&target_answer("DRAFT_ISSUE", json!({ "__typename": "DraftIssue" })), "project"));
+    let (server, result) = applied(draft_issue.clone(), Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Hi") }).await;
+    assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("no comments")), "{result:?}");
+    assert!(mutations(&server).is_empty());
+
+    let (server, result) = applied(draft_issue, Write::Transition { item: item_a(), to: "opt_gone".into() }).await;
+    assert!(result.is_err());
+    assert!(mutations(&server).is_empty());
+}
+
+#[tokio::test]
+async fn an_item_of_another_project_takes_no_write_though_the_login_could_write_there() {
+    let issue = json!({ "id": "I_12" });
+    for (owner, number) in [("ACME", 8), ("elsewhere", 7)] {
+        let (server, result) = applied(then_stop(answer(&target_in("ISSUE", issue.clone(), owner, number), "project")), Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Hi") }).await;
+        assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("isn't in acme/7")), "{result:?}");
+        assert!(mutations(&server).is_empty());
+    }
+    let (_, result) = applied(vec![answer(&target_in("ISSUE", issue, "ACME", 7), "project"), answer(&json!({ "data": { "addComment": { "commentEdge": null } } }).to_string(), "project")], Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Hi") }).await;
+    result.expect("the owner's login matches whatever its case");
+}
+
+#[tokio::test]
+async fn a_move_from_a_column_the_item_left_on_github_since_the_draft_sends_nothing() {
+    let issue = json!({ "id": "I_12" });
+    let to_done = Write::Transition { item: item_a(), to: "opt_done".into() };
+    let draft = draft_of(&to_done, "opt_todo", "2026-11-20T09:00:00Z");
+    let (server, result) = applied_from(then_stop(answer(&target_at("ISSUE", Some("opt_doing"), issue.clone()), "project")), to_done.clone(), &draft).await;
+    assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("moved on GitHub") && m.contains("nothing was written")), "{result:?}");
+    assert!(mutations(&server).is_empty());
+
+    let (server, result) = applied_from(vec![answer(&target_at("ISSUE", Some("opt_todo"), issue.clone()), "project"), answer(&mutated("updateProjectV2ItemFieldValue"), "project")], to_done.clone(), &draft).await;
+    result.expect("still where it was drafted");
+    assert_eq!(mutations(&server).len(), 1);
+
+    let from_none = draft_of(&to_done, NO_STATUS, "2026-11-20T09:00:00Z");
+    let (server, result) = applied_from(vec![answer(&target_at("ISSUE", None, issue.clone()), "project"), answer(&mutated("updateProjectV2ItemFieldValue"), "project")], to_done.clone(), &from_none).await;
+    result.expect("no value is No Status");
+    assert_eq!(mutations(&server).len(), 1);
+    let (server, result) = applied_from(then_stop(answer(&target_at("ISSUE", Some("opt_todo"), issue), "project")), to_done, &from_none).await;
+    assert!(result.is_err(), "a value set since No Status was drafted");
+    assert!(mutations(&server).is_empty());
+}
+
+#[tokio::test]
+async fn a_comment_this_login_already_posted_since_the_draft_is_not_posted_again() {
+    let comment = Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Looks good") };
+    let draft = draft_of(&comment, "opt_todo", "2026-11-20T09:00:00Z");
+    let posted = |body: &str, at: &str, mine: bool| json!({ "body": body, "createdAt": at, "viewerDidAuthor": mine });
+    let with = |comments: Vec<Value>| target_answer("ISSUE", json!({ "id": "I_12", "comments": { "nodes": comments } }));
+    let added = || answer(&json!({ "data": { "addComment": { "commentEdge": { "node": { "id": "IC_2" } } } } }).to_string(), "project");
+
+    let (server, result) = applied_from(then_stop(answer(&with(vec![posted("Looks good\r\n", "2026-11-20T09:05:00Z", true)]), "project")), comment.clone(), &draft).await;
+    result.expect("what an earlier attempt posted counts as posted");
+    assert!(mutations(&server).is_empty());
+    assert_eq!(requests(&server)[0]["variables"], json!({ "item": "PVTI_a", "comments": true }));
+
+    for other in [posted("Looks good", "2026-11-20T08:00:00Z", true), posted("Looks good", "2026-11-20T09:05:00Z", false), posted("Looks fine", "2026-11-20T09:05:00Z", true)] {
+        let (server, result) = applied_from(vec![answer(&with(vec![other.clone()]), "project"), added()], comment.clone(), &draft).await;
+        result.unwrap();
+        assert_eq!(mutations(&server).len(), 1, "{other} is not this draft's post");
+    }
+}
+
+#[tokio::test]
+async fn every_refusal_at_approval_says_nothing_was_written_and_a_hidden_issue_is_not_called_a_draft_issue() {
+    let hi = || Write::Comment { item: item_a(), body: crate::domain::Doc::paragraph("Hi") };
+    let cases = [
+        (target_answer("REDACTED", Value::Null), hi()),
+        (target_answer("DRAFT_ISSUE", json!({})), hi()),
+        (target_answer("ISSUE", Value::Null), hi()),
+        (target_in("ISSUE", json!({ "id": "I_12" }), OWNER, 8), hi()),
+        (target_answer("ISSUE", json!({ "id": "I_12" })), Write::Transition { item: item_a(), to: "opt_gone".into() }),
+        (json!({ "data": { "node": null } }).to_string(), hi()),
+        (target_answer("ISSUE", json!({ "id": "I_12" })), Write::Update { item: item_a(), patch: Default::default() }),
+    ];
+    for (answered, write) in cases {
+        let (server, result) = applied(then_stop(answer(&answered, "project")), write).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("nothing was written"), "{message}");
+        assert!(mutations(&server).is_empty());
+    }
+    let (_, hidden) = applied(then_stop(answer(&target_answer("ISSUE", Value::Null), "project")), hi()).await;
+    assert!(hidden.unwrap_err().to_string().contains("doesn't show this login"));
 }

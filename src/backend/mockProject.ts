@@ -1,6 +1,7 @@
 import { docFromText } from "../lib/docs";
 import { compileFilter } from "../lib/filter";
-import type { ConnectionInfo, ItemRef, ProjectItem, StatusDef, WorkContainer, WorkFilter, WorkItem } from "../types";
+import { targetOf } from "../lib/proposals";
+import type { ConnectionInfo, Intent, ItemRef, ProjectItem, StatusDef, WorkContainer, WorkFilter, WorkItem } from "../types";
 
 /** Node ids as GitHub makes them: every item of a project shares the start. */
 const ID = "PVTI_lADOBx9kQs4AxYz7zgRm1";
@@ -10,6 +11,11 @@ const OPTIONS: StatusDef[] = [
   { id: "opt_doing", name: "In Progress", category: "active" },
   { id: "opt_done", name: "Done", category: "done" },
 ];
+
+/** What the desktop's project tracker says when it refuses a draft (`github_project::write`). */
+export const REDACTED_REFUSAL = "That item is in a repository this login can't see, so nothing was written to it.";
+export const NO_COMMENTS = "A draft issue has no comments on GitHub, so nothing was written.";
+export const UNSUPPORTED = "Gossamr can't make that change to a GitHub Project yet, so nothing was written.";
 
 /** What `github_project`'s `waiting_for_write` says, for a project read with `read:project` alone. */
 export const waitingForWrite = (login: string) => `${login} can read this project but not change it. Run \`gh auth switch -u ${login}\`, then \`gh auth refresh -s project\`, in Terminal.`;
@@ -21,6 +27,8 @@ export class MockProject {
   /** The single-select field you picked for the columns. */
   field: string | null = null;
   enabled = true;
+  /** The token has `read:project` alone, so drafts wait for the `project` scope. */
+  readOnly = false;
   private readonly items: WorkItem[];
 
   constructor(
@@ -77,6 +85,28 @@ export class MockProject {
     return ref.connectionId === this.connectionId ? (this.items.find((i) => i.item.externalId === ref.externalId) ?? null) : null;
   }
 
+  /** Why a draft on one of the project's items can't be made, as the desktop refuses it, or null. */
+  refusal(intent: Intent): string | null {
+    const ref = targetOf(intent);
+    const target = ref ? this.item(ref) : null;
+    if (target?.project?.content === "redacted") return REDACTED_REFUSAL;
+    if (intent.type === "comment" && target?.project?.content === "draftIssue") return NO_COMMENTS;
+    if (target?.project && intent.type !== "transition" && intent.type !== "comment") return UNSUPPORTED;
+    return null;
+  }
+
+  /** An approved move sets the item's column, and a comment goes on its issue or pull request. Nothing else is written. */
+  apply(intent: Intent) {
+    const refused = this.refusal(intent);
+    if (refused) throw new Error(refused);
+    if (intent.type === "transition") {
+      const target = this.item(intent.item);
+      const to = this.container.workflow.statuses.find((s) => s.id === intent.to);
+      if (!target || !to) throw new Error("Status has no such option now, so nothing was written.");
+      target.status = to;
+    } else if (intent.type !== "comment") throw new Error(UNSUPPORTED);
+  }
+
   info(): ConnectionInfo {
     const [owner, number] = [this.owner.toLowerCase(), this.number];
     return {
@@ -95,7 +125,7 @@ export class MockProject {
       reauth: false,
       status: null,
       rechecking: false,
-      held: waitingForWrite(this.login),
+      ...(this.readOnly ? { held: waitingForWrite(this.login) } : {}),
       ...(this.field ? { field: this.field } : {}),
     };
   }
