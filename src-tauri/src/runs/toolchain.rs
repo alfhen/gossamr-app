@@ -1,4 +1,4 @@
-//! The `claude` command and the shell environment it runs in, found once and reused.
+//! The provider CLI of a login and the shell environment it runs in, found once and reused.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,18 +6,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::binary::CliPlaces;
-use super::agent_config::config_dir;
-use super::backend::claude::ClaudeBackend;
-use super::backend::RunBackend;
 use super::cli::{ClaudeCli, SystemCli};
-use super::codex::{runs_root, CodexBackend};
 use super::env::RunEnv;
+use super::failure::Failure;
 use super::provider_env::{ProviderEnv, ProviderState, Unavailable};
 use super::repo::Git;
 use crate::config::AppConfig;
 use crate::connections::{self, Driver};
 use crate::inbox::{Core, Lookup};
 use crate::model_choice::Reason;
+use crate::probe::{Snapshot, State};
+use harness::provider_probe::{codex_account, ACCOUNT_TIMEOUT};
 
 /// Where a CLI is looked for besides the shell's PATH: this Mac's install and app folders in the app, and none in a
 /// test build, so the CLIs installed on the machine never answer a test.
@@ -42,9 +41,19 @@ pub fn git(env: Arc<RunEnv>) -> Git {
     Git::new(env)
 }
 
+/// The provider's own CLI for one login, for what the app still asks of it outside the harness: whether it is signed
+/// in, which program a Terminal script opens, and the one-time stop of an agent an earlier release started.
+#[derive(Clone)]
+pub enum Program {
+    Claude(Arc<dyn ClaudeCli>),
+    /// `login_env` is the shell's environment with the login variables of the instance's folder.
+    Codex { binary: PathBuf, login_env: Arc<RunEnv> },
+    Gemini { binary: PathBuf },
+}
+
 #[derive(Clone)]
 pub struct Toolchain {
-    pub backend: Arc<dyn RunBackend>,
+    pub program: Program,
     /// The captured shell environment, without any instance's login: `git` and `gh` run in it.
     pub env: Arc<RunEnv>,
     pub instance_id: String,
@@ -55,47 +64,79 @@ pub struct Toolchain {
 }
 
 impl Toolchain {
-    /// A toolchain whose backend knows the instance's name and whether it has a folder of its own, so a failure
-    /// names the right login. `files` is where the backend keeps each run's MCP file.
-    pub fn for_login(cli: Arc<dyn ClaudeCli>, env: Arc<RunEnv>, id: &str, name: &str, login: Option<ProviderEnv>, files: PathBuf) -> Self {
-        let own_folder = login.as_ref().is_some_and(ProviderEnv::uses_own_folder);
-        let backend = Arc::new(ClaudeBackend::new(cli.clone(), env.clone(), files, id.into(), name.into(), own_folder));
-        Self { backend, env, instance_id: id.into(), instance_name: name.into(), driver: Driver::Claude, login }
+    /// A Claude instance's toolchain, which knows the instance's name and whether it has a folder of its own, so a
+    /// failure names the right login.
+    pub fn for_login(cli: Arc<dyn ClaudeCli>, env: Arc<RunEnv>, id: &str, name: &str, login: Option<ProviderEnv>) -> Self {
+        Self { program: Program::Claude(cli), env, instance_id: id.into(), instance_name: name.into(), driver: Driver::Claude, login }
     }
 
-    /// The default instance, with the login the shell has, writing MCP files in a folder of its own.
+    /// The default instance, with the login the shell has.
     #[cfg(test)]
     pub fn new(cli: Arc<dyn ClaudeCli>, env: Arc<RunEnv>) -> Self {
-        Self::for_login(cli, env, connections::DEFAULT_CLAUDE, "Claude", None, scratch_files())
+        Self::for_login(cli, env, connections::DEFAULT_CLAUDE, "Claude", None)
     }
 
-    /// This toolchain as another instance, with the backend that instance's name and login give.
+    /// This toolchain as another instance, with the name and login that instance gives.
     #[cfg(test)]
     pub fn into_instance(self, id: &str, name: &str, login: Option<ProviderEnv>) -> Self {
-        Self::for_login(self.claude_cli(), self.env, id, name, login, scratch_files())
+        Self { instance_id: id.into(), instance_name: name.into(), login, ..self }
     }
 
-    /// This toolchain with its backend keeping MCP files in `files`.
-    #[cfg(test)]
-    pub fn with_files(self, files: PathBuf) -> Self {
-        Self::for_login(self.claude_cli(), self.env, &self.instance_id, &self.instance_name, self.login, files)
-    }
-
-    #[cfg(test)]
-    fn claude_cli(&self) -> Arc<dyn ClaudeCli> {
-        self.backend.as_any().and_then(|any| any.downcast_ref::<ClaudeBackend>()).expect("a Claude backend").cli()
+    /// The `claude` this toolchain runs, for a Claude instance.
+    pub fn claude(&self) -> Option<&Arc<dyn ClaudeCli>> {
+        match &self.program {
+            Program::Claude(cli) => Some(cli),
+            _ => None,
+        }
     }
 
     /// Whether the instance has a folder of its own, which a plain `claude` in the person's Terminal doesn't use.
     pub fn has_own_folder(&self) -> bool {
         self.login.as_ref().is_some_and(ProviderEnv::uses_own_folder)
     }
-}
 
-#[cfg(test)]
-fn scratch_files() -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    std::env::temp_dir().join(format!("gossamr-agents-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+    /// The program this runs, for a command that has to start the same one in a terminal.
+    pub fn binary(&self) -> Option<PathBuf> {
+        match &self.program {
+            Program::Claude(cli) => cli.binary(),
+            Program::Codex { binary, .. } | Program::Gemini { binary } => Some(binary.clone()),
+        }
+    }
+
+    /// What is checked of the login before a session opens on the harness: that it is signed in. The harness's driver
+    /// checks the version. Gemini's `agy` has no status command, and the driver says when it is signed out.
+    pub async fn preflight(&self) -> Result<(), Failure> {
+        let signed_out = || Failure::NotSignedIn { instance: self.instance_name.clone(), own_folder: self.has_own_folder() };
+        let missing = || Failure::ClaudeMissing { instance: self.instance_name.clone(), driver: self.driver };
+        match &self.program {
+            Program::Claude(cli) => match cli.auth_status().await {
+                Ok(auth) if auth.logged_in => Ok(()),
+                Ok(_) => Err(signed_out()),
+                Err(e) => Err(Failure::from_cli(e, &self.instance_name)),
+            },
+            Program::Codex { binary, login_env } => {
+                if !binary.is_file() {
+                    return Err(missing());
+                }
+                let seen: Snapshot = codex_account(binary, None, login_env, ACCOUNT_TIMEOUT).await.into();
+                match seen.state {
+                    State::Ready | State::ExpiresSoon => Ok(()),
+                    State::NotSignedIn => Err(signed_out()),
+                    _ => Err(Failure::Invalid(seen.message)),
+                }
+            }
+            Program::Gemini { .. } => Ok(()),
+        }
+    }
+
+    /// The words after the program that sign the person in, in a Terminal opened in the run's clone: `claude` and
+    /// `agy` with none sign in when no one is. None for a CLI whose sign-in is a command of its own.
+    pub fn sign_in_words(&self) -> Option<Vec<String>> {
+        match self.program {
+            Program::Claude(_) | Program::Gemini { .. } => Some(Vec::new()),
+            Program::Codex { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,16 +201,9 @@ impl SystemToolchain {
         };
         let run_env = login.as_ref().map_or_else(|| env.clone(), |login| Arc::new(login.over(&env)));
         match driver {
-            Driver::Claude => {
-                let cli = Arc::new(SystemCli::new(binary, run_env));
-                Ok(Toolchain::for_login(cli, env, id, name, login, config_dir(&self.core.data_dir())))
-            }
-            Driver::Codex => {
-                let own_folder = login.as_ref().is_some_and(ProviderEnv::uses_own_folder);
-                let backend = Arc::new(CodexBackend::new(binary, run_env, env.clone(), runs_root(&self.core.data_dir()), name.into(), own_folder).with_home(dirs::home_dir()));
-                Ok(Toolchain { backend, env, instance_id: id.into(), instance_name: name.into(), driver, login })
-            }
-            Driver::Gemini => Ok(Toolchain { backend: Arc::new(super::gemini::GeminiBackend::new(binary)), env, instance_id: id.into(), instance_name: name.into(), driver, login }),
+            Driver::Claude => Ok(Toolchain::for_login(Arc::new(SystemCli::new(binary, run_env)), env, id, name, login)),
+            Driver::Codex => Ok(Toolchain { program: Program::Codex { binary, login_env: run_env }, env, instance_id: id.into(), instance_name: name.into(), driver, login }),
+            Driver::Gemini => Ok(Toolchain { program: Program::Gemini { binary }, env, instance_id: id.into(), instance_name: name.into(), driver, login }),
         }
     }
 }
@@ -300,7 +334,7 @@ mod tests {
     async fn the_default_instance_runs_claude_with_the_login_the_shell_has() {
         let (_fx, tools) = rig("default").await;
         for tc in [tools.get().await.unwrap(), tools.for_instance(connections::DEFAULT_CLAUDE).await.unwrap()] {
-            assert_eq!(tc.backend.as_any().and_then(|any| any.downcast_ref::<ClaudeBackend>()).unwrap().cli().version().await.unwrap(), "/shell/folder|sk-shell");
+            assert_eq!(tc.claude().unwrap().version().await.unwrap(), "/shell/folder|sk-shell");
             assert_eq!((tc.instance_id.as_str(), tc.instance_name.as_str()), ("claude", "Claude"));
         }
     }
@@ -314,9 +348,9 @@ mod tests {
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(the_fake);
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
         let own = tools.for_instance("claude_2").await.unwrap();
-        assert_eq!(own.backend.preflight(&dir).await.err(), Some(Failure::NotSignedIn { instance: "claude_2 name".into(), own_folder: true }));
+        assert_eq!(own.preflight().await.err(), Some(Failure::NotSignedIn { instance: "claude_2 name".into(), own_folder: true }));
         let default = tools.for_instance(connections::DEFAULT_CLAUDE).await.unwrap();
-        assert_eq!(default.backend.preflight(&dir).await.err(), Some(Failure::NotSignedIn { instance: "Claude".into(), own_folder: false }));
+        assert_eq!(default.preflight().await.err(), Some(Failure::NotSignedIn { instance: "Claude".into(), own_folder: false }));
     }
 
     #[tokio::test]
@@ -324,7 +358,7 @@ mod tests {
         let (fx, tools) = rig("folder").await;
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
         let tc = tools.for_instance("claude_2").await.unwrap();
-        assert_eq!(tc.backend.as_any().and_then(|any| any.downcast_ref::<ClaudeBackend>()).unwrap().cli().version().await.unwrap(), format!("{}|unset", fx.home.join(".claude-work").display()));
+        assert_eq!(tc.claude().unwrap().version().await.unwrap(), format!("{}|unset", fx.home.join(".claude-work").display()));
         assert_eq!((tc.instance_id.as_str(), tc.instance_name.as_str()), ("claude_2", "claude_2 name"));
         assert!(tc.login.is_some());
     }
@@ -366,7 +400,7 @@ mod tests {
         add(&fx, "bad_off", Driver::Claude, Some("/tmp/outside-home-2"), false);
         assert!(matches!(tools.for_instance("off").await.err(), Some(ToolchainError::Unusable { reason: Reason::Off, .. })));
         let tc = tools.observe_instance("off").await.unwrap();
-        assert_eq!(tc.backend.as_any().and_then(|any| any.downcast_ref::<ClaudeBackend>()).unwrap().cli().version().await.unwrap(), format!("{}|unset", fx.home.join(".claude-off").display()));
+        assert_eq!(tc.claude().unwrap().version().await.unwrap(), format!("{}|unset", fx.home.join(".claude-off").display()));
         for id in ["bad", "bad_off"] {
             assert!(matches!(tools.observe_instance(id).await.err(), Some(ToolchainError::BadFolder { .. })), "{id}");
         }
@@ -421,23 +455,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn for_instance_gives_a_codex_instance_the_codex_backend() {
+    async fn for_instance_gives_a_codex_instance_its_codex() {
         let (fx, tools) = rig("codex").await;
         add(&fx, "codex", Driver::Codex, Some("~/.codex-work"), true);
         let tc = tools.for_instance("codex").await.unwrap();
-        assert!(tc.backend.as_any().and_then(|any| any.downcast_ref::<CodexBackend>()).is_some());
+        assert!(matches!(tc.program, Program::Codex { .. }));
         assert_eq!((tc.driver, tc.instance_id.as_str(), tc.instance_name.as_str()), (Driver::Codex, "codex", "codex name"));
         assert!(tc.login.is_some());
     }
 
     #[tokio::test]
-    async fn for_instance_gives_a_gemini_instance_a_backend_that_only_names_agy() {
+    async fn for_instance_gives_a_gemini_instance_agy_and_no_status_check() {
         let (fx, tools) = rig("gemini").await;
         add(&fx, "gemini", Driver::Gemini, None, true);
         let tools = tools.with_finder(|driver, _| Some(std::path::PathBuf::from(format!("/opt/fake/bin/{}", driver.binary()))));
         let tc = tools.for_instance("gemini").await.unwrap();
-        assert_eq!((tc.driver, tc.backend.binary()), (Driver::Gemini, Some(std::path::PathBuf::from("/opt/fake/bin/agy"))));
-        assert!(tc.backend.preflight_on_harness(std::path::Path::new("/w")).await.is_ok(), "the harness's driver checks agy");
-        assert!(tc.backend.preflight(std::path::Path::new("/w")).await.is_err(), "and there is no old path");
+        assert_eq!((tc.driver, tc.binary()), (Driver::Gemini, Some(std::path::PathBuf::from("/opt/fake/bin/agy"))));
+        assert!(tc.preflight().await.is_ok(), "the harness's driver checks agy");
     }
 }

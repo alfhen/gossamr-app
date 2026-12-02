@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useBackend } from "../backend/useBackend";
 import { agentId } from "./AgentCard";
 import { AgentsSettingsView } from "./AgentsSettings";
@@ -8,7 +8,7 @@ import { RunSheet } from "./RunSheet";
 import { stoppable } from "./agentsLogic";
 import { sheetKey } from "./runSheetLogic";
 import { useRuns } from "./runsStore";
-import { bulkCleanup, cleanable, cleanupReport } from "./cleanupLogic";
+import { bulkCleanup, cleanupReport } from "./cleanupLogic";
 import { messageOf, useToasts } from "./toasts";
 import type { AgentSettings, WorkFolderGit } from "../types";
 import { isTypingTarget } from "../lib/keys";
@@ -62,20 +62,7 @@ function Settings() {
     backend?.runsRevealWorkFolder().catch((e) => useToasts.getState().push(`Couldn't show the folder. ${messageOf(e)}`));
   };
 
-  const finished = useMemo(() => runs.filter(cleanable), [runs]);
-  const [sizes, setSizes] = useState<Record<string, number>>({});
-  const ids = finished.map((r) => r.id).join();
-  useEffect(() => {
-    let live = true;
-    for (const id of ids ? ids.split(",") : []) {
-      backend?.runsDisk(id).then((n) => live && setSizes((s) => ({ ...s, [id]: n })), () => {});
-    }
-    return () => {
-      live = false;
-    };
-  }, [backend, ids]);
-  const known = finished.filter((r) => r.id in sizes);
-  const offer = bulkCleanup(runs, Date.now(), known.length === finished.length ? known.reduce((sum, r) => sum + sizes[r.id], 0) : null);
+  const offer = bulkCleanup(runs, Date.now());
   const [cleaning, setCleaning] = useState(false);
   const [report, setReport] = useState<string | null>(null);
   const cleanAll = async () => {

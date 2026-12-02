@@ -21,8 +21,8 @@ const byKey = (backend: MockBackend, key: string) => backend.runs.list().find((r
 const settle = () => new Promise((r) => setTimeout(r, 0));
 const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]+>/g, "").trim());
 
-const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), adoptSession: vi.fn(() => Promise.resolve()), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
-const sheet = (run: Run) => renderToStaticMarkup(<RunSheetView run={run} now={NOW} ticketTitle={null} place={null} wide={false} onWide={vi.fn()} events={[]} disk={null} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} />);
+const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
+const sheet = (run: Run) => renderToStaticMarkup(<RunSheetView run={run} now={NOW} ticketTitle={null} place={null} wide={false} onWide={vi.fn()} events={[]} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} />);
 const answerBox = (run: Run, answer = vi.fn()) => renderToStaticMarkup(<RunAnswer run={run} answering={false} on={{ answer, attach: vi.fn() }} />);
 
 beforeEach(() => {
@@ -68,7 +68,7 @@ describe("an agent the move to the harness interrupted", () => {
   it("is removed with git, and its sheet doesn't offer a second Clean up below the failure", () => {
     const run = byKey(harness(), "WEB-106");
     expect(removerOf(run, [], true).remover).toBe("git");
-    expect(cleanupReason({ ...run, endedAt: new Date(NOW - 30 * 86_400_000).toISOString() }, NOW, { disk: null, change: null })).toBeNull();
+    expect(cleanupReason({ ...run, endedAt: new Date(NOW - 30 * 86_400_000).toISOString() }, NOW, { change: null })).toBeNull();
     expect(buttons(sheet(run)).filter((b) => b === "Clean up")).toHaveLength(1);
   });
 
@@ -109,7 +109,7 @@ describe("cleaning up a run on the harness", () => {
     const run = { ...byKey(harness(), "CA-407"), state: "done" as const, endedAt: new Date(NOW - 30 * 86_400_000).toISOString() };
     expect(run.shortId).toBeNull();
     expect(cleanable(run)).toBe(true);
-    expect(cleanupReason(run, NOW, { disk: null, change: null })).toMatch(/more than 14 days ago/);
+    expect(cleanupReason(run, NOW, { change: null })).toMatch(/more than 14 days ago/);
     expect(cleanable({ ...run, worktreeRemovedAt: new Date(NOW).toISOString() })).toBe(false);
   });
 
@@ -124,7 +124,7 @@ describe("cleaning up a run on the harness", () => {
   it("shows a refusal in the words it was given, and removes nothing", async () => {
     const backend = harness();
     const run = byKey(backend, "DEVOPS-490");
-    expect(cleanupReason(run, NOW, { disk: null, change: null })).toMatch(/more than 14 days ago/);
+    expect(cleanupReason(run, NOW, { change: null })).toMatch(/more than 14 days ago/);
     expect(await backend.runsCleanup(run.id)).toMatchObject({ type: "refused", message: expect.stringContaining("unpushed commits") });
     expect(byKey(backend, "DEVOPS-490").worktreeRemovedAt ?? null).toBeNull();
     const html = renderToStaticMarkup(<RunCleanupView run={run} reason="It ended more than 14 days ago." login="Claude" asking={false} busy={false} refused="The worktree has unpushed commits." onAsk={vi.fn()} onCancel={vi.fn()} onConfirm={vi.fn()} />);
@@ -171,7 +171,7 @@ describe("a run handed over to Terminal", () => {
   });
 
   it("reads Handed over to Terminal once it stopped", () => {
-    expect(stoppedText({ error: null, lastDetail: "Opened in Terminal", possibleContinuations: [], handedOver: true })).toBe("Handed over to Terminal");
+    expect(stoppedText({ error: null, lastDetail: "Opened in Terminal", handedOver: true })).toBe("Handed over to Terminal");
   });
 });
 

@@ -322,10 +322,10 @@ describe("needs: failures persist until they are dealt with", () => {
     expect(n.why).not.toContain("Claude");
   });
 
-  it("keeps a clone to trust as a failure, offering to review it and Dismiss", () => {
-    const trust = run("r1", "build", "failed", { shortId: null, failure: { type: "untrustedFolder", path: "/Users/sample/Gossamr/agents/acme/storefront" } });
-    const [n] = needs(input({ workstreams: [ws], runs: [trust] }));
-    expect(n).toMatchObject({ kind: "failure", title: "R1 needs its clone trusted", primary: { id: "open", label: "Review and trust" }, secondary: [{ id: "dismiss", label: "Dismiss" }] });
+  it("shows a run an earlier release stored as untrusted as a plain failure, offering Retry and Dismiss", () => {
+    const old = run("r1", "build", "failed", { shortId: null, failure: { type: "untrustedFolder", path: "/Users/sample/Gossamr/agents/acme/storefront" } });
+    const [n] = needs(input({ workstreams: [ws], runs: [old] }));
+    expect(n).toMatchObject({ kind: "failure", title: "R1 failed", primary: { id: "retry", label: "Retry" }, secondary: [{ id: "dismiss", label: "Dismiss" }] });
   });
 
   it("offers Retry for a launch that failed with no step to take, and Dismiss", () => {
@@ -351,10 +351,9 @@ describe("needs: the runs that are never a need", () => {
     expect(only(run("r1", "build", "launching"))).toEqual([]);
   });
 
-  it("leaves out a run that has been quiet, one whose session is not listed until the backend calls it failed, and one that may have carried on elsewhere", () => {
+  it("leaves out a run that has been quiet, and one whose session is not listed until the backend calls it failed", () => {
     expect(only(run("r1", "build", "working", { lastProgressAt: iso(300) }))).toEqual([]);
     expect(only(run("r1", "build", "unknown", { error: "This session isn't listed any more" }))).toEqual([]);
-    expect(only(run("r1", "build", "stopped", { possibleContinuations: [{ shortId: "abc12345" }] }))).toEqual([]);
   });
 });
 
@@ -362,12 +361,12 @@ describe("needs: a failure is a need only while it is the latest of its kind on 
   const ws = view("ws-1", "CA-401", { runs: ["r1", "r2", "r3"] });
   const only = (runs: Run[], extra: Partial<NeedsInput> = {}) => needs(input({ workstreams: [ws], runs, ...extra }));
   const failedAt = (id: string, minutesAgo: number, over: Partial<Run> = {}) => run(id, "plan", "failed", { queuedAt: iso(minutesAgo), error: "boom", ...over });
-  const trust = { shortId: null, failure: { type: "untrustedFolder", path: "/work/shop" } } as const;
+  const signedOut = { shortId: null, failure: { type: "notSignedIn" } } as const;
 
-  it("collapses several plan runs that failed for the same untrusted folder into one need, on the latest run", () => {
-    const list = only([failedAt("r1", 90, trust), failedAt("r2", 60, trust), failedAt("r3", 30, trust)]);
+  it("collapses several plan runs that failed because Claude isn't signed in into one need, on the latest run", () => {
+    const list = only([failedAt("r1", 90, signedOut), failedAt("r2", 60, signedOut), failedAt("r3", 30, signedOut)]);
     expect(list.map((n) => [n.kind, n.runId])).toEqual([["failure", "r3"]]);
-    expect(list[0].title).toBe("R3 needs its clone trusted");
+    expect(list[0].title).toBe("R3 failed");
   });
 
   it("drops a failure once a newer run of the same kind on the ticket is running or finished", () => {
@@ -394,7 +393,7 @@ describe("needs: a failure is a need only while it is the latest of its kind on 
   });
 
   it("keeps an older run's failure only while no newer run exists, so a retry that succeeds clears it", () => {
-    const failed = failedAt("r1", 60, trust);
+    const failed = failedAt("r1", 60, signedOut);
     expect(only([failed])).toHaveLength(1);
     expect(only([failed, run("r2", "plan", "done", { queuedAt: iso(5) })])).toEqual([]);
   });

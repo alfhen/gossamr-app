@@ -75,7 +75,7 @@ async fn an_approved_run_opens_a_harness_session_sends_its_brief_and_reads_done_
     let run = rig.launched(1).await;
     let done = until_state(&rig, &run, RunState::Done).await;
     let session = done.harness_session.clone().expect("the run is its session");
-    assert!(rig.cli.0.lock().unwrap().calls.is_empty(), "no claude --bg");
+    assert!(rig.cli.0.lock().unwrap().calls.is_empty(), "nothing of Claude's own CLI");
     assert_eq!(done.last_detail.as_deref(), Some("Looking at the cart."));
     let rows = rig.fx.core.run_events(&run.id).await.unwrap();
     assert_eq!(rows.first().map(|row| row.text.as_str()), Some(ON_THE_MOCK), "the run sheet says it is the mock first");
@@ -470,10 +470,9 @@ async fn a_run_on_the_harness_records_the_branch_and_worktree_the_harness_made_s
 }
 
 #[tokio::test]
-async fn a_harness_run_needs_its_login_signed_in_and_not_a_claude_that_has_bg() {
+async fn a_harness_run_needs_its_login_signed_in() {
     let served = Served::new(FINISHES, 4);
     let rig = on_harness(&served).await;
-    rig.cli.with(|s| s.bg = false);
     let run = rig.launched(1).await;
     let opened = rig.get(&run).await;
     assert!(opened.harness_session.is_some(), "opened: {:?}", opened.error);
@@ -1040,7 +1039,6 @@ async fn a_harness_run_is_not_held_back_by_claudes_trust_question_which_its_prin
     std::fs::write(home.join(".claude.json"), projects.to_string()).unwrap();
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     rig.cli.with(|s| s.config_dir = home.join(".claude"));
-    assert_eq!(crate::runs::trust::trusted(&home.join(".claude.json"), &rig.clone), Some(false), "the settings read as untrusted");
     let run = rig.launched(1).await;
     let opened = rig.get(&run).await;
     assert!(opened.harness_session.is_some() && opened.failure.is_none(), "{:?}", opened.error);
@@ -2970,3 +2968,59 @@ async fn hand_over_resume_here_after_a_take_back_the_app_missed_follows_the_sess
 
 mod codex;
 mod gemini;
+
+#[tokio::test]
+async fn once_both_moves_are_done_what_the_old_path_kept_for_its_agents_goes() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let old = rig.fx.core.data_dir().join("agents");
+    std::fs::create_dir_all(old.join("runs/r1")).unwrap();
+    std::fs::write(old.join("r1.json"), "{\"token\":\"old\"}").unwrap();
+    std::fs::write(old.join("port"), "4242").unwrap();
+    rig.fx.core.mark_harness_moved("claude").await.unwrap();
+    // Codex's move waits on a run with no session yet, so the files stay until it is done.
+    let waiting = rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap();
+    let waiting = rig.set(&waiting, |r| (r.state, r.runs_on) = (RunState::Launching, None)).await;
+    let codex = crate::runs::rig::driven(crate::connections::Driver::Codex);
+    let rig = Rig { svc: Arc::new(codex(RunService::new(rig.fx.core.clone(), rig.svc.tools.clone(), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &served)))), ..rig };
+    rig.svc.move_to_harness().await;
+    assert!(old.join("r1.json").exists(), "the move isn't done");
+    rig.set(&waiting, |r| r.state = RunState::Failed).await;
+    rig.svc.move_to_harness().await;
+    assert!(rig.fx.core.harness_moved("codex").await.unwrap());
+    assert!(!old.exists(), "the old path's files are gone once both moves are done");
+    rig.svc.move_to_harness().await;
+}
+
+#[tokio::test]
+async fn stop_all_stops_every_run_on_the_harness_and_keep_running_counts_them() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let (first, second) = (rig.launched(1).await, rig.launched(2).await);
+    for run in [&first, &second] {
+        until_state(&rig, run, RunState::Working).await;
+    }
+    assert_eq!(rig.svc.keep_running().await, 2);
+    let tally = rig.svc.stop_all().await.unwrap();
+    assert_eq!((tally.stopped, tally.failed), (2, 0), "{tally:?}");
+    for run in [&first, &second] {
+        until_state(&rig, run, RunState::Stopped).await;
+    }
+    assert_eq!(rig.svc.keep_running().await, 0);
+}
+
+#[tokio::test]
+async fn a_workstream_run_that_finishes_asks_for_a_code_sync_so_its_pull_request_is_found() {
+    let served = Served::new(FINISHES, 4);
+    let rig = on_harness(&served).await;
+    let synced = || tokio::time::timeout(std::time::Duration::from_millis(200), rig.fx.core.wake.notified());
+    // What setting up the watched repositories asked for is taken first.
+    while synced().await.is_ok() {}
+    let (run, _) = rig.launched_in_workstream(1).await;
+    until_state(&rig, &run, RunState::Done).await;
+    assert!(synced().await.is_ok(), "finishing asked for a sync");
+    while synced().await.is_ok() {}
+    let loose = rig.launched(2).await;
+    until_state(&rig, &loose, RunState::Done).await;
+    assert!(synced().await.is_err(), "a run in no workstream asks for none");
+}

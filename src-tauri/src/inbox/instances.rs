@@ -1254,6 +1254,7 @@ mod tests {
         assert!(core.auth.accounts().await.iter().any(|s| s.connection.id == second.connection_id), "the account is still signed in");
 
         rig.svc.stop(&run.id).await.unwrap();
+        rig.until(&run, "stopped", |r| r.state == crate::domain::RunState::Stopped).await;
         let removed = core.remove_instance("jira_2").await.unwrap();
         assert_eq!(removed.connection_id, second.connection_id);
     }

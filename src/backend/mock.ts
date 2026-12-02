@@ -650,10 +650,6 @@ export class MockBackend implements Backend {
     return this.runs.answerPermission(id, request, decision);
   }
 
-  async runsAdoptSession(id: string, session: string) {
-    return this.runs.adoptSession(id, session);
-  }
-
   async runsStopAll() {
     return this.runs.stopAll();
   }
@@ -672,14 +668,6 @@ export class MockBackend implements Backend {
 
   async runsTakeBack(id: string) {
     return this.runs.takeBack(id);
-  }
-
-  async runsTrustFolder(id: string) {
-    this.runs.trustFolder(id);
-  }
-
-  async runsAcceptMode(id: string, mode: "auto" | "bypass") {
-    this.runs.acceptMode(id, mode);
   }
 
   async runsSignIn(id: string) {
@@ -708,10 +696,6 @@ export class MockBackend implements Backend {
 
   async runsRevealWorkFolder() {
     this.runs.workFolderReveals += 1;
-  }
-
-  async runsDisk(id: string) {
-    return this.runs.disk(id);
   }
 
   async runsSettings() {
@@ -769,8 +753,8 @@ export class MockBackend implements Backend {
     return this.runs.deleteArchived(id, removeWorktree);
   }
 
-  async runsRetryLaunch(id: string, options?: { trust?: boolean }) {
-    return this.runs.retryLaunch(id, options);
+  async runsRetryLaunch(id: string) {
+    return this.runs.retryLaunch(id);
   }
 
   onRunsChanged(listener: (c: RunsChanged) => void) {

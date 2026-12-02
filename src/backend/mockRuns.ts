@@ -289,11 +289,11 @@ const FAILED_TEXT = {
   noClone: "Cloning failed: fatal: unable to access 'https://github.com/acme/storefront.git/': Could not resolve host: github.com",
   outsideWorkFolder: `This agent was set up in ~/Code/storefront, before Gossamr kept its own clones. Ask Pip to start it again, and it will use Gossamr's clone.`,
   cloneOccupied: "~/Gossamr/agents/acme/payments already exists and isn't a clone of acme/payments. Move it away, then retry.",
-  modeRefused: "--bg with auto mode requires opting in first. Run `claude --permission-mode auto` once in Terminal and accept the prompt, then retry.",
   capReached: "3 agents are already running. Stop one or wait for one to finish, then retry.",
   other: "Claude couldn't start the agent: the session service didn't answer",
 } as const;
 
+/** A launch an earlier release stored as refused because Claude didn't trust the clone; a retry starts it on the harness. */
 function untrusted(path: string): Partial<Run> {
   return { error: `Claude doesn't trust ${path} yet. Open Terminal in that folder, run \`claude\`, accept the trust prompt, then retry.`, failure: { type: "untrustedFolder", path } };
 }
@@ -304,27 +304,14 @@ const FAILURE_SEEDS: Seed[] = [
   { key: "WEB-120", name: "web-120-login-redirect-1a2b", state: "failed", minutesAgo: 41, over: { error: FAILED_TEXT.notSignedIn, failure: { type: "notSignedIn" } } },
   { key: "CA-415", name: "ca-415-vat-rounding-3c4d", state: "failed", minutesAgo: 52, over: { error: FAILED_TEXT.claudeMissing, failure: { type: "claudeMissing" } } },
   { key: "DEVOPS-480", name: "devops-480-cert-expiry-5e6f", state: "failed", minutesAgo: 63, over: { error: FAILED_TEXT.noClone, failure: { type: "noClone" } } },
-  { key: "WEB-122", name: "web-122-sale-badge-2b3c", state: "failed", minutesAgo: 47, over: { error: FAILED_TEXT.modeRefused, failure: { type: "modeRefused", mode: "auto" } } },
   { key: "WEB-121", name: "web-121-banner-flicker-7a8b", state: "failed", minutesAgo: 74, over: { error: FAILED_TEXT.capReached, failure: { type: "capReached" } } },
   { key: "CA-416", name: "ca-416-export-csv-9c0d", state: "failed", minutesAgo: 85, over: { error: FAILED_TEXT.other, failure: { type: "other" } } },
 ];
 
-/** Two stopped runs whose conversation may have gone on in another session. */
+/** Two runs stopped before they finished. */
 const STUCK_SEEDS: Seed[] = [
-  { key: "CA-278", name: "ca-278-cart-merge-1f2e", state: "stopped", minutesAgo: 200, over: { lastDetail: "Stopped before it finished", possibleContinuations: [{ shortId: "bbb748a7", sessionId: "bbb748a7-dca2-4f33-9da1-caa7f80584b8", startedAt: null }] } },
-  {
-    key: "CA-279",
-    name: "ca-279-vat-labels-3a4b",
-    state: "stopped",
-    minutesAgo: 240,
-    over: {
-      lastDetail: "Stopped before it finished",
-      possibleContinuations: [
-        { shortId: "c0de0001", sessionId: null, startedAt: null },
-        { shortId: "c0de0002", sessionId: null, startedAt: null },
-      ],
-    },
-  },
+  { key: "CA-278", name: "ca-278-cart-merge-1f2e", state: "stopped", minutesAgo: 200, over: { lastDetail: "Stopped before it finished" } },
+  { key: "CA-279", name: "ca-279-vat-labels-3a4b", state: "stopped", minutesAgo: 240, over: { lastDetail: "Stopped before it finished" } },
 ];
 
 /** The pull request or branch a sample run produced, by the run's worktree name. */
@@ -560,7 +547,7 @@ const CLONE_SEEDS: Seed[] = [
 ];
 
 export interface MockRunsOptions {
-  /** `busy` is the eight scripted runs and `kinds` adds one of each other role; `many` is twenty-four; `failures` is one failed launch of each kind; `stuck` adds two stopped runs that may have carried on elsewhere; `harness` adds runs on the harness in each state the page shows for them. */
+  /** `busy` is the eight scripted runs and `kinds` adds one of each other role; `many` is twenty-four; `failures` is one failed launch of each kind; `stuck` adds two runs stopped before they finished; `harness` adds runs on the harness in each state the page shows for them. */
   seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex" | "gemini";
   /** The moment the scripted ages count back from. Fixed by default so tests stay deterministic. */
   epoch?: number;
@@ -568,10 +555,6 @@ export interface MockRunsOptions {
   cap?: number;
   /** Starts with the description update each finished plan run would have left on its ticket. */
   planDescription?: boolean;
-  /** Claude refuses every clone until it is trusted: the pre-flight offers Trust this folder, and a started run fails a moment later. */
-  untrusted?: boolean;
-  /** Trust this clone is refused, as when Claude has made no settings file yet; Terminal comes first. */
-  trustRefused?: boolean;
   /** The sample's `~/.gitconfig` has `includeIf "gitdir:…"` rules, so Settings warns that they don't reach the work folder. */
   gitRules?: boolean;
   /** How long after a pushing build finishes its draft pull request turns up on the code host; null waits for `surfacePullRequests`. */
@@ -583,8 +566,6 @@ export const PR_SURFACE_MS = 1_500;
 
 /** The repositories the sample watches; Gossamr clones each into the work folder the first time an agent needs it. */
 const WATCHED = ["acme/storefront", "acme/payments", "acme/ops", "acme/webshop", "acme/gateway"];
-
-const REFUSAL_DELAY_MS = 600;
 
 /** The address the sample's git commits with in the work folder. */
 const COMMIT_EMAIL = "alf@acme.example";
@@ -644,8 +625,6 @@ export class MockRuns {
   private reports = new Map<string, MockReportRow>();
 
   private readonly epoch: number;
-  private readonly untrustedClones: boolean;
-  private readonly trustRefused: boolean;
   private readonly gitRules: boolean;
   /** How many times the work folder was shown in Finder. */
   workFolderReveals = 0;
@@ -663,12 +642,8 @@ export class MockRuns {
   /** The pull requests this backend's own builds opened, by external id; GitHub's mock doesn't know their repositories. */
   private opened = new Map<string, CodeChange>();
   private readonly prSurfaceMs: number | null;
-  /** Clone folders the person has trusted through `trustFolder`; a retry in one of them goes through. */
-  private trusted = new Set<string>();
   private signedIn = false;
-  /** Permission modes the person accepted in Terminal through `acceptMode`. */
-  private accepted = new Set<string>();
-  /** Run ids Terminal was opened for, by `trustFolder` or `signIn`, for tests. */
+  /** Run ids Terminal was opened for by `signIn`, for tests. */
   readonly terminals: string[] = [];
   /** The ticket text a draft is snapshotted from; set by the backend that owns the tickets. */
   ticketText: (item: ItemRef) => string | null = () => null;
@@ -700,8 +675,6 @@ export class MockRuns {
     const o = typeof options === "boolean" ? { seed: options ? ("busy" as const) : ("empty" as const) } : options;
     this.epoch = o.epoch ?? EPOCH;
     this.limits = { ...this.limits, maxRuns: o.cap ?? 6 };
-    this.untrustedClones = !!o.untrusted;
-    this.trustRefused = !!o.trustRefused;
     this.gitRules = !!o.gitRules;
     this.prSurfaceMs = o.prSurfaceMs === undefined ? PR_SURFACE_MS : o.prSurfaceMs;
     const seeds = o.seed === "empty" ? [] : o.seed === "many" ? manySeeds() : o.seed === "failures" ? FAILURE_SEEDS : o.seed === "stuck" ? [...SEEDS, ...STUCK_SEEDS] : o.seed === "kinds" ? [...SEEDS, ...KIND_SEEDS] : o.seed === "reports" ? [...SEEDS, ...REPORT_SEEDS] : o.seed === "clones" ? [...SEEDS, ...CLONE_SEEDS] : o.seed === "harness" ? [...SEEDS, ...HARNESS_SEEDS] : o.seed === "permissions" ? [...SEEDS, ...PERMISSION_SEEDS] : o.seed === "codex" ? [...SEEDS, ...CODEX_SEEDS] : o.seed === "gemini" ? [...SEEDS, ...GEMINI_SEEDS] : SEEDS;
@@ -832,7 +805,6 @@ export class MockRuns {
     if (this.full(run.id) || this.waitsBehind(run)) run = this.update(run.id, { slotWaitSince: this.now() });
     if (!this.full(run.id) && this.launchWaiting()) run = this.get(run.id) ?? run;
     this.changed();
-    if (this.untrustedClones && !this.trusted.has(made.clonePath)) setTimeout(() => this.refuse(run.id, made.clonePath), REFUSAL_DELAY_MS);
     return run;
   }
 
@@ -1306,18 +1278,6 @@ export class MockRuns {
     return this.queued.get(id) ?? null;
   }
 
-  adoptSession(id: string, session: string): Run {
-    const run = this.get(id);
-    if (!run) throw new Error("that run no longer exists");
-    if (run.state !== "stopped" && run.state !== "done") throw new Error(`This run is ${run.state}, so it has no other session to carry on in.`);
-    const offer = run.possibleContinuations?.find((c) => c.shortId === session);
-    if (!offer) throw new Error("That session doesn't look like this run's any more. Look again in a moment.");
-    const earlier = [...(run.earlierSessions ?? []), ...(run.shortId ? [{ shortId: run.shortId, sessionId: run.sessionId }] : [])];
-    const next = this.update(id, { shortId: session, sessionId: offer.sessionId ?? null, earlierSessions: earlier, possibleContinuations: [], state: "working", needs: null, suggestedReply: null, error: null, endedAt: null, continuedAt: this.now(), lastProgressAt: this.now() });
-    this.changed();
-    return next;
-  }
-
   /** Stops every live run and the runs waiting for a slot, as `stop_all`: nothing starts in the slots it frees. */
   stopAll(): { stopped: number; failed: number; waiting: number } {
     const active = this.runs.filter((r) => STOPPABLE.includes(r.state));
@@ -1406,30 +1366,6 @@ export class MockRuns {
     return run;
   }
 
-  /** Stands in for opening Terminal to accept Claude's trust question: the folder counts as trusted from here. */
-  trustFolder(id: string) {
-    const run = this.failed(id, "untrustedFolder", "Terminal can be opened to trust a folder only for a run that failed because Claude doesn't trust it.");
-    this.trusted.add(run.spec.clonePath);
-    this.terminals.push(id);
-  }
-
-  /** Stands in for opening Terminal to accept the permission mode `--bg` refused: it counts as accepted from here. */
-  acceptMode(id: string, mode: "auto" | "bypass") {
-    const run = this.failed(id, "modeRefused", "Terminal can be opened to accept a mode only for a run that failed because `--bg` refused it.");
-    if (run.failure?.type === "modeRefused" && run.failure.mode !== mode) throw new Error(`The run was refused ${run.failure.mode} mode, not ${mode}.`);
-    this.accepted.add(mode);
-    this.terminals.push(id);
-  }
-
-  /** Stands in for the launch Claude refuses in a folder it hasn't asked about yet. */
-  private refuse(id: string, path: string) {
-    const run = this.get(id);
-    if (run?.state !== "queued") return;
-    const at = this.now();
-    this.update(id, { state: "failed", endedAt: at, lastProgressAt: at, ...untrusted(path) });
-    this.changed();
-  }
-
   signIn(id: string) {
     this.failed(id, "notSignedIn", "Terminal can be opened to sign in only for a run that failed because Claude isn't signed in.");
     this.signedIn = true;
@@ -1439,12 +1375,8 @@ export class MockRuns {
   /** Whether launching `run` would fail the way it did before. */
   private stillBlocked(run: Run): boolean {
     switch (run.failure?.type) {
-      case "untrustedFolder":
-        return !this.trusted.has(run.spec.clonePath);
       case "notSignedIn":
         return !this.signedIn;
-      case "modeRefused":
-        return !this.accepted.has(run.failure.mode);
       case "outsideWorkFolder":
         return true;
       default:
@@ -1452,19 +1384,10 @@ export class MockRuns {
     }
   }
 
-  /** What Trust this clone does: the clone counts as trusted from here, or is refused as the real backend words it. */
-  private trustClone(run: Run) {
-    if (run.failure?.type !== "untrustedFolder") throw new Error("Trusting is only for a run that failed because Claude doesn't trust its clone.");
-    if (!inWork(run.spec.clonePath)) throw new Error("Gossamr trusts only its own clones in ~/Gossamr/agents.");
-    if (this.trustRefused) throw new Error("Claude hasn't made its settings for Claude yet. Trust it in Terminal.");
-    this.trusted.add(run.spec.clonePath);
-  }
-
-  retryLaunch(id: string, options?: { trust?: boolean }): Run {
+  retryLaunch(id: string): Run {
     const run = this.get(id);
     if (!run) throw new Error("that run no longer exists");
     if (run.state !== "failed" || run.shortId || run.harnessSession) throw new Error(`This run is ${run.state} and has nothing to retry.`);
-    if (options?.trust) this.trustClone(run);
     const at = this.now();
     const next = this.stillBlocked(run)
       ? this.update(id, { lastProgressAt: at, endedAt: at })
@@ -1712,11 +1635,5 @@ export class MockRuns {
     this.runs = this.runs.filter((r) => r.id !== id);
     this.changed();
     return { type: "deleted" };
-  }
-
-  disk(id: string): number {
-    const run = this.get(id);
-    if (!run) throw new Error("that run no longer exists");
-    return (run.tokens ?? 0) * 4096;
   }
 }

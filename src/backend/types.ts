@@ -179,11 +179,9 @@ export interface Backend {
    * that is stopped or handed over, and an allow of a request that is `denyOnly`.
    */
   runsAnswerPermission(id: string, request: string, decision: "allow" | "deny"): Promise<Run>;
-  /** Takes a listed session over as the continuation of a stopped or finished run. */
-  runsAdoptSession(id: string, session: string): Promise<Run>;
   /** Stops every active run, across accounts, and the runs waiting for a slot (`waiting`); nothing starts in the slots it frees. */
   runsStopAll(): Promise<{ stopped: number; failed: number; waiting: number }>;
-  /** Opens Terminal attached to the run's session. A run on the harness is handed over to it. */
+  /** Opens Terminal on the run's session, handed over to it. */
   runsAttach(id: string): Promise<void>;
   /** Take over in Terminal, from a permission request Gossamr can only deny: hands the run over, cutting the turn that waits on it. */
   runsTakeOver(id: string): Promise<void>;
@@ -191,11 +189,7 @@ export interface Backend {
   runsResumeCommand(id: string): Promise<string>;
   /** Resume here: you took a run handed over to Terminal back, so the harness takes its session back and starts it again. */
   runsTakeBack(id: string): Promise<Run>;
-  /** Opens Terminal in the run's clone running `claude`, so the person can accept Claude's trust question. Rejects unless the run failed because its folder isn't trusted. */
-  runsTrustFolder(id: string): Promise<void>;
-  /** Opens Terminal in the run's clone running claude in the refused permission mode, so the person can accept it once. Rejects unless the run failed because `--bg` refused that mode. */
-  runsAcceptMode(id: string, mode: "auto" | "bypass"): Promise<void>;
-  /** Opens Terminal in the run's clone running `claude`, so the person can sign in. Rejects unless the run failed because Claude isn't signed in. */
+  /** Opens Terminal in the run's clone running its CLI, so the person can sign in. Rejects unless the run failed because its login isn't signed in. */
   runsSignIn(id: string): Promise<void>;
   runsEvents(id: string): Promise<RunEvent[]>;
   /** The part of the result meant for Jira, the tickets it names, and the pull request or branch the run produced. */
@@ -229,7 +223,7 @@ export interface Backend {
   onConnectionsChanged(listener: () => void): () => void;
   /** Saves the limits, clamped by the backend, and returns what was saved. */
   runsSetSettings(settings: AgentSettings): Promise<AgentSettings>;
-  /** Removes a finished run's worktree with `claude rm`. Never forces: Claude refuses unpushed work and says so. */
+  /** Removes a finished run's worktree. Never forces: unpushed work is refused, in the harness's or git's words. */
   runsCleanup(id: string): Promise<CleanupResult>;
   /** Archives runs that are over; returns the ids archived. A run still going is refused. */
   runsArchive(ids: string[]): Promise<string[]>;
@@ -242,14 +236,8 @@ export interface Backend {
   runsWorktreeInfo(id: string): Promise<WorktreeInfo>;
   /** Deletes an archived run's records, and its worktree inside ~/Gossamr/agents when asked. */
   runsDelete(id: string, removeWorktree: boolean): Promise<DeleteResult>;
-  /** Bytes the run's session files take up. */
-  runsDisk(id: string): Promise<number>;
-  /**
-   * Launches a run whose launch failed, after checking that no session for it exists. With `trust`, first writes Claude's
-   * trust entry for the run's own clone in the work folder, for the login the run uses, and rejects with the reason when
-   * it won't.
-   */
-  runsRetryLaunch(id: string, options?: { trust?: boolean }): Promise<Run>;
+  /** Launches again a run whose launch failed before it got a session. */
+  runsRetryLaunch(id: string): Promise<Run>;
   /** Called when a run was created or changed. Returns an unsubscribe function. */
   onRunsChanged(listener: (change: RunsChanged) => void): () => void;
   /** Called with a working run's streamed text as it arrives, and with an empty text when its block ended. Returns an unsubscribe function. */

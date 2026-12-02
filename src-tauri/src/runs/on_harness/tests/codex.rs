@@ -1,5 +1,5 @@
 //! Codex runs on the harness: H10's list with the mock standing in for Codex, served under the `codex` driver's name
-//! so the app opens it as it opens Codex; the move of the old `codex exec` path; the protocol check; and Codex's
+//! so the app opens it as it opens Codex; the one-time stop of the old `codex exec` path; the protocol check; and Codex's
 //! approvals.
 
 use std::time::Duration;
@@ -37,7 +37,6 @@ fn setup_of(git: &Git) -> harness::work::Setup {
 fn a_codex_run_opens_on_the_harnesss_codex_driver_and_the_mock_stands_in_for_it_in_a_debug_build() {
     assert_eq!((provider_for("claude", Driver::Codex), provider_for("claude", Driver::Claude)), ("codex".to_owned(), "claude".to_owned()));
     assert_eq!(provider_for(MOCK, Driver::Codex), MOCK);
-    assert!(runs_on_harness(Driver::Codex) && runs_on_harness(Driver::Claude));
 }
 
 #[test]
@@ -58,7 +57,7 @@ async fn a_codex_run_opens_a_session_on_codex_in_a_worktree_sends_its_brief_and_
     assert_eq!(listed["provider"], "codex");
     assert!(git.worktree(&done.spec.name).is_dir(), "in the worktree the harness made");
     assert!(prompted(&served, &session, &first_prompt(&done)).await, "the brief alone: the harness adds the guard");
-    assert!(rig.cli.0.lock().unwrap().calls.is_empty(), "no codex exec, no claude --bg");
+    assert!(rig.cli.0.lock().unwrap().calls.is_empty(), "nothing of Claude's own CLI");
     assert_eq!(done.last_detail.as_deref(), Some("First."));
     // Codex's own sandbox setting decides what it may do: the run shows no mode of Gossamr's, now or after a change.
     assert_eq!(done.agent_permissions, None);
@@ -373,12 +372,7 @@ fn gone(child: &mut std::process::Child) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_move_stops_each_codex_agent_the_old_path_has_going_by_its_stored_pid_and_start_time_once_and_marks_it_interrupted() {
     let served = Served::new(WORKS_LONG, 4);
-    let fx_dir = tempfile::tempdir().unwrap();
-    let env = || Arc::new(crate::runs::env::RunEnv::from_pairs([("PATH", "/usr/bin:/bin")]));
-    let codex = crate::runs::codex::CodexBackend::new("/nonexistent/codex".into(), env(), env(), fx_dir.path().join("runs"), "Codex".into(), false).with_stop_wait(Duration::from_millis(500));
-    let backend: Arc<dyn crate::runs::backend::RunBackend> = Arc::new(codex);
-    let tune = move |svc| crate::runs::rig::backed_by(backend)(crate::runs::rig::driven(Driver::Codex)(svc));
-    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, tune).await;
+    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, crate::runs::rig::driven(Driver::Codex)).await;
     // Claude's runs moved a release before, which leaves Codex's to move.
     rig.fx.core.mark_harness_moved("claude").await.unwrap();
     let (mut live, process) = old_codex();
@@ -440,14 +434,14 @@ async fn the_move_stops_a_live_codex_run_whose_instance_was_removed_by_its_store
     let codex = rig.set(&old_path(&rig, 1, RunState::Working).await, |r| r.process = Some(process.clone())).await;
     let stale = rig.set(&old_path(&rig, 2, RunState::Working).await, |r| r.process = Some(crate::domain::RunProcess { started: theirs.started - 1, ..theirs.clone() })).await;
     let claude = old_path(&rig, 3, RunState::Working).await;
-    // A later turn recorded its process in the run's folder and not in its row, as the backend's own stop reads it.
+    // A later turn recorded its process in the run's folder and not in its row, as the old path's own stop read it.
     let (later, later_process) = old_codex();
     let later_reaped = std::thread::spawn(move || {
         let mut later = later;
         later.wait()
     });
     let in_folder = old_path(&rig, 4, RunState::Working).await;
-    let folder = crate::runs::codex::runs_root(&rig.fx.core.data_dir()).join(&in_folder.id);
+    let folder = rig.fx.core.data_dir().join("agents/runs").join(&in_folder.id);
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("events-2.jsonl"), "").unwrap();
     std::fs::write(folder.join("process-2.json"), serde_json::json!({ "pid": later_process.pid, "started": later_process.started }).to_string()).unwrap();
@@ -533,12 +527,7 @@ fn expected() -> Vec<(RunState, Read)> {
 #[tokio::test]
 async fn an_app_sqlite_with_a_codex_run_of_the_old_path_in_every_state_reads_each_sensibly_after_the_move() {
     let served = Served::new(WORKS_LONG, 4);
-    let dir = tempfile::tempdir().unwrap();
-    let env = || Arc::new(crate::runs::env::RunEnv::from_pairs([("PATH", "/usr/bin:/bin")]));
-    let codex = crate::runs::codex::CodexBackend::new("/nonexistent/codex".into(), env(), env(), dir.path().join("runs"), "Codex".into(), false).with_stop_wait(Duration::from_millis(200));
-    let backend: Arc<dyn crate::runs::backend::RunBackend> = Arc::new(codex);
-    let tune = move |svc| crate::runs::rig::backed_by(backend)(crate::runs::rig::driven(Driver::Codex)(svc));
-    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, tune).await;
+    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, crate::runs::rig::driven(Driver::Codex)).await;
     // A process the old path recorded that has gone since: its pid's start time is not this one.
     let gone = crate::domain::RunProcess { pid: std::process::id(), started: 1 };
     assert_eq!(every_state_after_the_move(&rig, Some(gone)).await, expected());

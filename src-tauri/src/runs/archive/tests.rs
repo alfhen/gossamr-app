@@ -6,7 +6,6 @@ use crate::domain::{CreatedBy, Doc, Intent, Origin};
 use crate::proposals::Draft;
 use crate::runs::rig::{ready, Rig};
 
-const UNPUSHED: &str = "worktree has 1 unpushed commit; push it or pass --discard-unpushed";
 const OVER: [RunState; 4] = [RunState::Done, RunState::Failed, RunState::Stopped, RunState::Unknown];
 
 struct Scratch(PathBuf);
@@ -86,11 +85,20 @@ fn one(run: &Run) -> Vec<String> {
     vec![run.id.clone()]
 }
 
+/// A run an earlier release started and that was stopped since, cleaned up with git.
 async fn stopped(rig: &Rig, n: u32) -> Run {
-    let run = rig.launched(n).await;
-    rig.poll().await;
-    rig.svc.stop(&run.id).await.unwrap();
-    rig.get(&run).await
+    let run = rig.queued(n).await;
+    std::fs::write(rig.clone.join(".fake-branches"), format!("worktree-{}\n", run.spec.name)).unwrap();
+    rig.set(&run, |r| {
+        (r.state, r.ended_at) = (RunState::Stopped, Some(Utc::now()));
+        r.short_id = crate::runs::cli::ShortId::parse(&format!("{n:08x}"));
+        r.branch = Some(format!("worktree-{}", r.spec.name));
+    })
+    .await
+}
+
+fn git_removals(rig: &Rig) -> usize {
+    std::fs::read_to_string(rig.fx.dir.join("git.log")).unwrap_or_default().lines().filter(|l| l.contains("worktree remove")).count()
 }
 
 /// Moves a run's worktree to a real folder under `~/Gossamr/agents` and puts a file in it.
@@ -157,11 +165,11 @@ async fn deleting_removes_the_row_and_its_events_and_leaves_the_worktree_and_cla
     assert!(rig.fx.core.run(&run.id).await.unwrap().is_none());
     assert!(rig.fx.core.run_events(&run.id).await.unwrap().is_empty());
     assert!(folder.exists() && claude_file.exists());
-    assert!(rig.cli.0.lock().unwrap().rms.is_empty(), "no claude rm without the person's say-so");
+    assert_eq!(git_removals(&rig), 0, "no worktree is removed without the person's say-so");
 }
 
 #[tokio::test]
-async fn deleting_with_the_worktree_removes_it_through_claude_inside_the_gossamr_folder() {
+async fn deleting_with_the_worktree_removes_it_inside_the_gossamr_folder() {
     let rig = ready().await;
     let run = stopped(&rig, 1).await;
     in_gossamr_folder(&rig, &run).await;
@@ -171,7 +179,7 @@ async fn deleting_with_the_worktree_removes_it_through_claude_inside_the_gossamr
     assert_eq!((info.removable, info.bytes), (true, Some(1234)));
 
     assert_eq!(rig.svc.delete(&run.id, true).await.unwrap(), Deleted::Deleted);
-    assert_eq!(rig.cli.0.lock().unwrap().rms, [run.short_id.as_ref().unwrap().to_string()]);
+    assert_eq!(git_removals(&rig), 1);
     assert!(rig.fx.core.run(&run.id).await.unwrap().is_none());
 }
 
@@ -188,20 +196,21 @@ async fn a_worktree_outside_the_gossamr_folder_is_never_offered_or_removed() {
     assert_eq!((info.removable, info.bytes), (false, None));
     assert!(info.reason.unwrap().contains("~/Gossamr/agents"));
     assert!(rig.svc.delete(&run.id, true).await.is_err());
-    assert!(rig.cli.0.lock().unwrap().rms.is_empty());
+    assert_eq!(git_removals(&rig), 0);
     assert!(outside.exists());
     assert!(rig.fx.core.run(&run.id).await.unwrap().is_some(), "the row stays when the worktree can't be removed");
 }
 
 #[tokio::test]
-async fn when_claude_refuses_to_remove_the_worktree_nothing_is_deleted() {
+async fn when_git_refuses_to_remove_the_worktree_nothing_is_deleted() {
     let rig = ready().await;
     let run = stopped(&rig, 1).await;
     in_gossamr_folder(&rig, &run).await;
     rig.svc.archive(&one(&run)).await.unwrap();
-    rig.cli.with(|s| s.rm_refusals = vec![UNPUSHED.into()]);
+    std::fs::write(rig.clone.join(".fake-worktree-dirty"), "").unwrap();
 
-    assert_eq!(rig.svc.delete(&run.id, true).await.unwrap(), Deleted::Refused { message: UNPUSHED.into() });
+    let Deleted::Refused { message } = rig.svc.delete(&run.id, true).await.unwrap() else { panic!("expected a refusal") };
+    assert!(message.contains("untracked files"), "{message}");
     assert!(rig.get(&run).await.archived_at.is_some());
 }
 

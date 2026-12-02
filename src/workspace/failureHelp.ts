@@ -9,19 +9,17 @@ export const INSTALL_URL = "https://code.claude.com/docs/en/setup";
 export const installUrl = (instance: Pick<RunInstance, "driver"> | null) => providerKind(instance?.driver ?? "claude")?.installUrl ?? INSTALL_URL;
 
 /** `pip` asks Pip to start the agent again; `cleanup` removes the run's worktree once you confirm. */
-export type FailureAct = "terminal" | "install" | "trust" | "pip" | "cleanup";
+export type FailureAct = "terminal" | "install" | "pip" | "cleanup";
 
 export interface FailureHelp {
-  kind: "untrustedFolder" | "notSignedIn" | "modeRefused" | "claudeMissing" | "noClone" | "outsideWorkFolder" | "cloneOccupied" | "capReached" | "signingNeedsYou" | "interrupted" | "versionNotSupported";
+  kind: "notSignedIn" | "claudeMissing" | "noClone" | "outsideWorkFolder" | "cloneOccupied" | "capReached" | "signingNeedsYou" | "interrupted" | "versionNotSupported";
   /** One line for a card or row. */
   summary: string;
   /** The sheet's explanation. */
   detail: string;
   primary: { label: string; act: FailureAct } | null;
-  /** The button after the primary one: Terminal, when the primary one is Trust. */
+  /** The button after the primary one. */
   secondary?: { label: string; act: FailureAct } | null;
-  /** Why Gossamr didn't trust the clone, in the words it gave, when the person tried. */
-  refusal?: string | null;
   /** The exact text for someone who would rather use their own terminal. */
   command: { text: string; note: string | null } | null;
   /** Retry waits for the person to have used Terminal (or copied the command) when there is something to do there first. */
@@ -39,47 +37,6 @@ const OUTSIDE_WORK_FOLDER = {
   retryNeedsTerminal: false,
   retry: false,
 } as const satisfies FailureHelp;
-
-/** What the card says when Claude still refuses after the trust was saved. */
-export const STILL_UNTRUSTED = "Claude still doesn't trust it. Its settings may have changed in a new version. Trust it in Terminal.";
-
-const trustDetail = (name: string) =>
-  `Trusting a folder lets the repository's own Claude settings run with the agent: the hooks, MCP servers and permission rules in its .claude folder and .mcp.json. They run on your Mac as you. Trust it only if you'd run this repository's code yourself. Gossamr trusts this one folder, for ${name} only, and then starts the agent.`;
-
-function untrusted(run: Run, path: string, refusal: string | null, name: string): FailureHelp {
-  const command = { text: `cd ${shellQuote(path)} && claude`, note: null };
-  if (run.inWorkFolder !== true) {
-    return {
-      kind: "untrustedFolder",
-      summary: `${name} asks you once per folder before it will work there.`,
-      detail: `${name} hasn't been trusted in ${path} yet, so it won't start an agent there. Terminal opens in that folder with Claude: accept its trust question, then close it and retry. Claude asks because a cloned repository's own hooks, tools and settings run with the agent.`,
-      primary: { label: "Trust this folder in Terminal", act: "terminal" },
-      command,
-      retryNeedsTerminal: true,
-      retry: true,
-    };
-  }
-  const trust = { label: `Trust this clone for ${name}`, act: "trust" } as const;
-  const [primary, secondary] = refusal
-    ? [{ label: "Trust in Terminal", act: "terminal" } as const, refusal === STILL_UNTRUSTED ? null : trust]
-    : [trust, { label: "Trust in Terminal instead", act: "terminal" } as const];
-  return {
-    kind: "untrustedFolder",
-    summary: `${name} hasn't trusted Gossamr's clone of ${run.spec.repo} yet.`,
-    detail: trustDetail(name),
-    primary,
-    secondary,
-    refusal,
-    command,
-    retryNeedsTerminal: true,
-    retry: true,
-  };
-}
-
-/** `path` as one shell word, so the copied command works for a folder with spaces or quotes in its name. */
-export function shellQuote(path: string): string {
-  return `'${path.replace(/'/g, "'\\''")}'`;
-}
 
 const sentence = (text: string | null | undefined, fallback: string) => (text?.trim() || fallback).replace(/\.?$/, ".");
 
@@ -136,26 +93,24 @@ function endedHelp(run: Run): FailureHelp | null {
  * What to offer for a failed run that never got a session, or one that ended in a failure you can act on. Null for anything
  * else. A run on the harness is never retried, since Retry would open a second session for it: Pip starts it again.
  */
-export function failureHelp(run: Run, refusal: string | null = null, instance: RunInstance | null = null): FailureHelp | null {
+export function failureHelp(run: Run, instance: RunInstance | null = null): FailureHelp | null {
   if (run.state !== "failed") return null;
   const ended = endedHelp(run);
   if (ended || run.shortId) return ended;
   if (run.harnessSession) {
-    const help = run.failure?.type === "notSignedIn" ? launchHelp(run, refusal, instance) : null;
+    const help = run.failure?.type === "notSignedIn" ? launchHelp(run, instance) : null;
     const name = instance?.name ?? "Claude";
     return help && { ...help, detail: `${name} was signed out while the agent worked. Sign in again in Terminal, then ask Pip to start it again.`, secondary: START_AGAIN, retry: false, retryNeedsTerminal: false };
   }
-  return launchHelp(run, refusal, instance);
+  return launchHelp(run, instance);
 }
 
-function launchHelp(run: Run, refusal: string | null, instance: RunInstance | null): FailureHelp | null {
+function launchHelp(run: Run, instance: RunInstance | null): FailureHelp | null {
   const failure = run.failure;
   // Every start in a folder outside the work folder is refused, so no retry or step in Terminal would help.
   if (run.inWorkFolder === false) return { ...OUTSIDE_WORK_FOLDER };
   const name = instance?.name ?? "Claude";
   switch (failure?.type) {
-    case "untrustedFolder":
-      return untrusted(run, failure.path, refusal, name);
     case "notSignedIn": {
       const kind = providerKind(instance?.driver ?? "claude");
       if (instance && kind && !kind.signInInSession) {
@@ -175,18 +130,6 @@ function launchHelp(run: Run, refusal: string | null, instance: RunInstance | nu
         detail: `Terminal opens with ${name} in this run's folder. Type ${kind?.signInInSession ?? "/login"}, finish signing in, then close it and retry.`,
         primary: { label: "Open Terminal to sign in", act: "terminal" },
         command: instance?.signIn ? { text: instance.signIn, note: null } : { text: kind?.binary ?? "claude", note: `Then type ${kind?.signInInSession ?? "/login"}.` },
-        retryNeedsTerminal: true,
-        retry: true,
-      };
-    }
-    case "modeRefused": {
-      const flag = failure.mode === "auto" ? "--permission-mode auto" : "--dangerously-skip-permissions";
-      return {
-        kind: "modeRefused",
-        summary: `Claude hasn't accepted ${failure.mode} mode yet.`,
-        detail: `${sentence(run.error, "Claude refused to run in the background in your permission mode.")} Terminal opens an interactive Claude in ${failure.mode} mode: accept its prompt, then close it and retry.`,
-        primary: { label: `Open Terminal to accept ${failure.mode} mode`, act: "terminal" },
-        command: { text: `claude ${flag}`, note: "Accept the prompt, then exit." },
         retryNeedsTerminal: true,
         retry: true,
       };

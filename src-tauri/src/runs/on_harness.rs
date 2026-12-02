@@ -1,5 +1,5 @@
-//! A Claude run opens a harness session in place of `claude --bg`: the session works in a new worktree of the clone,
-//! the first prompt is the brief, and the run is what the session's events say from then on (`consumer`).
+//! A run opens a harness session: the session works in a new worktree of the clone, the first prompt is the brief, and
+//! the run is what the session's events say from then on (`consumer`).
 
 use std::sync::Arc;
 
@@ -33,11 +33,6 @@ pub fn provider_for(provider: &str, driver: Driver) -> String {
     }
 }
 
-/// Whether runs on a `driver` instance open harness sessions: every provider of the table does.
-pub fn runs_on_harness(_driver: Driver) -> bool {
-    true
-}
-
 /// The provider's own words to resume `id` in Terminal, from the provider table; refused where its CLI has none.
 fn resume_words(driver: Driver, id: &str) -> Result<Vec<String>> {
     driver.resume_in_terminal(id).ok_or_else(|| Error::Proposal(no_resume_in_terminal(driver)))
@@ -47,9 +42,30 @@ fn no_resume_in_terminal(driver: Driver) -> String {
     format!("{} has no command to resume a session in Terminal, so this run stays in Gossamr.", driver.binary())
 }
 
-/// How long an old-path agent with no backend to stop it has after SIGINT before its group gets SIGKILL, as the old
+/// How long an old-path agent stopped by its recorded process has after SIGINT before its group gets SIGKILL, as the old
 /// Codex path gave it.
 const OLD_AGENT_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Under the data folder, what the old path kept for its agents: each one's MCP config file and token, the app's MCP
+/// server's port file, and each Codex run's folder. Removed once every old agent is stopped.
+const OLD_AGENT_FILES: &str = "agents";
+
+/// The process the newest turn of an old-path Codex run recorded in its folder, `<data dir>/agents/runs/<run id>`:
+/// `process-<turn>.json` beside `events-<turn>.jsonl`. It needs no login, so the move stops a run whose instance was removed.
+fn old_codex_process(data_dir: &std::path::Path, run_id: &str) -> Option<crate::domain::RunProcess> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !(1..=64).contains(&run_id.len()) || !run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    let folder = data_dir.join(OLD_AGENT_FILES).join("runs").join(run_id);
+    let turn = std::fs::read_dir(&folder).ok()?.filter_map(|e| e.ok()?.file_name().to_str()?.strip_prefix("events-")?.strip_suffix(".jsonl")?.parse::<u32>().ok()).max()?;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(folder.join(format!("process-{turn}.json"))).ok()?;
+    let mut text = String::new();
+    file.take(4096).read_to_string(&mut text).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(crate::domain::RunProcess { pid: u32::try_from(value["pid"].as_u64()?).ok()?, started: value["started"].as_u64()? })
+}
 
 /// Stops an old-path agent by the pid and start time its run stored: SIGINT to its group, then SIGKILL once it went or
 /// `within` passed. A pid that is no longer the run's process is sent nothing.
@@ -449,12 +465,23 @@ impl RunService {
     }
 
     /// Once, when Claude's runs first go to the harness: stops each agent the old `claude --bg` path still has going,
-    /// found as the old tracker found it, from the session the app's own database names for its run, and marks the run
-    /// interrupted. Its worktree stays; Clean up removes it with git. A run that is over, or queued, is left alone: a
-    /// queued one starts on the harness. A stop that fails leaves the move to be tried again at the next start.
+    /// by the session the app's own database names for its run, and marks the run interrupted. Its worktree stays;
+    /// Clean up removes it with git. A run that is over, or queued, is left alone: a queued one starts on the harness. A
+    /// stop that fails leaves the move to be tried again at the next start. Once both moves are done, the files the old
+    /// path kept for its agents go.
     pub async fn move_to_harness(&self) {
         for driver in [Driver::Claude, Driver::Codex] {
             self.move_runs_of(driver).await;
+        }
+        let mut moved = true;
+        for driver in [Driver::Claude, Driver::Codex] {
+            moved &= matches!(self.core.harness_moved(driver.name()).await, Ok(true));
+        }
+        let old = self.core.data_dir().join(OLD_AGENT_FILES);
+        if moved && old.symlink_metadata().is_ok() {
+            if let Err(e) = std::fs::remove_dir_all(&old) {
+                eprintln!("couldn't remove what the old path kept for its agents: {e}");
+            }
         }
     }
 
@@ -473,12 +500,12 @@ impl RunService {
         let mut all_stopped = true;
         let left = |run: &Run, why: &str| eprintln!("the move to the harness left run {} for the next start: {why}", run.id);
         for run in runs.iter().filter(|run| run.harness_session.is_none()) {
-            let Some(session) = super::backend::Session::of(run) else {
+            let Some(short_id) = run.short_id.clone() else {
                 left(run, "it has no session on the old path yet");
                 all_stopped = false;
                 continue;
             };
-            // A login that can't be read, as when its instance was removed, gives no backend: the run is still marked
+            // A login that can't be read, as when its instance was removed, gives no toolchain: the run is still marked
             // interrupted, so the move can finish, and its clean-up goes by git alone. Its driver is then what the run
             // recorded: only the old Codex path stored its agent's process.
             let tc = match self.observing_toolchain(run).await {
@@ -488,14 +515,15 @@ impl RunService {
                     None
                 }
             };
-            // As the backend's own stop reads it: the newest turn's record in the run's folder, else the run's row.
-            let recorded = super::codex::newest_recorded(&self.core.data_dir(), &run.id).or_else(|| run.process.clone());
+            // As the old Codex path's own stop read it: the newest turn's record in the run's folder, else the run's row.
+            let recorded = old_codex_process(&self.core.data_dir(), &run.id).or_else(|| run.process.clone());
             let of = tc.as_ref().map_or(if recorded.is_some() { Driver::Codex } else { Driver::Claude }, |tc| tc.driver);
             if of != driver {
                 continue;
             }
-            let stopped = match (&tc, &recorded) {
-                (Some(tc), _) => match tc.backend.stop(&session).await {
+            let claude = tc.as_ref().and_then(super::toolchain::Toolchain::claude).filter(|_| driver == Driver::Claude);
+            let stopped = match (claude, &recorded) {
+                (Some(claude), _) => match claude.stop(&short_id).await {
                     // `claude stop` of a job it no longer has: the agent is gone already.
                     Err(e) if e.to_string().contains("No job matching") => Ok(()),
                     other => other.map_err(|e| e.to_string()),
@@ -521,10 +549,7 @@ impl RunService {
             }
             // A question it waited on goes with it, as at a Stop: nothing can answer it now.
             let asked = run.needs.is_some() && run.state == RunState::NeedsAnswer;
-            match &tc {
-                Some(tc) => self.end_ask_on(tc.backend.as_ref(), &run),
-                None => self.core.asks().cancel(&run.id),
-            }
+            self.core.asks().cancel(&run.id);
             run.needs = None;
             run.asking = false;
             let said = if asked { INTERRUPTED_ASKING } else { INTERRUPTED_ROW };
@@ -540,9 +565,6 @@ impl RunService {
                 eprintln!("couldn't mark run {} interrupted: {e}", run.id);
                 all_stopped = false;
             }
-            if let Err(e) = self.index.mark_terminal(&run.id) {
-                eprintln!("couldn't update the run index: {e}");
-            }
             // It waited on you: Pip hears that it can't be answered now.
             if asked {
                 self.notifier.notify(&run, super::tracker::Attention::Failed);
@@ -557,8 +579,9 @@ impl RunService {
 
     /// At start, under the launch lock, so no open runs meanwhile. It closes a session the harness runs for an open
     /// the app quit in the middle of: on the repo and branch of a run still Launching with no session, created just
-    /// after that run launched, and bound to no run. And it closes the session of a run whose brief the harness never
-    /// took, failing the run if it still launches. Either would be an agent no run can stop or clean up.
+    /// after that run launched, and bound to no run; that run is interrupted. And it closes the session of a run whose
+    /// brief the harness never took, failing the run if it still launches. Either would be an agent no run can stop or
+    /// clean up.
     pub async fn sweep_harness(&self) {
         let Some(on) = &self.harness else { return };
         let _turn = self.launching.lock().await;
@@ -575,6 +598,16 @@ impl RunService {
             };
             if runs.iter().any(|run| opened_for(&run)) && matches!(self.core.session_run(id).await, Ok(None)) {
                 let _ = on.link.call(Op::Close { session: id.to_owned() }).await;
+            }
+        }
+        // An open the app quit in the middle of never binds its run now. A run of the old path is the move's.
+        for run in runs.iter().filter(|run| run.state == RunState::Launching && run.harness_session.is_none() && run.short_id.is_none()) {
+            if let Ok(mut run) = self.load(&run.id).await {
+                if run.state == RunState::Launching && run.harness_session.is_none() {
+                    if let Err(e) = self.fail(&mut run, &Failure::Interrupted).await {
+                        eprintln!("couldn't fail run {} that a restart left launching: {e}", run.id);
+                    }
+                }
             }
         }
         for run in runs.iter().filter(|run| matches!(run.state, RunState::Launching | RunState::Failed)) {
@@ -846,7 +879,10 @@ impl RunService {
         let follow = self.core.session_run(session).await?.map(|(_, follow)| follow).unwrap_or_default();
         let Some(resumed_by) = follow.provider_session else { return Ok(()) };
         let listed = match self.observing_toolchain(run).await {
-            Ok(tc) => tc.backend.listed_sessions().await.map_err(|e| e.to_string()),
+            Ok(tc) => match tc.claude() {
+                Some(claude) => claude.agents(true).await.map_err(|e| e.to_string()),
+                None => Ok(Vec::new()),
+            },
             Err(e) => Err(e.to_string()),
         };
         match listed {
@@ -971,7 +1007,7 @@ impl RunService {
                 return Err(Error::Proposal(already_in_terminal(pid)));
             }
             let tc = self.observing_toolchain(run).await?;
-            let program = tc.backend.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
+            let program = tc.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
             let dir = self.core.data_dir().join(super::control::ATTACH_DIR);
             let words = resume_words(tc.driver, &resumed_by)?;
             // Only while it is still handed over: the run's lock keeps a take back out, and this checks it held.
@@ -1024,7 +1060,7 @@ impl RunService {
             return Err(Error::Proposal(format!("{HANDED_OVER_MAY_RUN} {}", plain_refusal(&why, session))));
         }
         let tc = self.observing_toolchain(&run).await?;
-        let program = tc.backend.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
+        let program = tc.binary().ok_or_else(|| Error::Claude("Gossamr can't tell which program to open.".into()))?;
         super::control::resume_line(tc.login.as_ref(), &program, &session_folder(&run), &resume_words(tc.driver, &resumed_by)?)
     }
 

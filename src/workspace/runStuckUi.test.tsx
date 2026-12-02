@@ -11,10 +11,10 @@ const seeded = () => new MockBackend().runs.list();
 
 const run = (state: RunState, over: Partial<Run> = {}): Run => ({ ...seeded()[0], id: `r-${state}`, state, needs: null, lastDetail: null, tokens: 2_772, result: null, error: null, shortId: "2afa0a22", lastProgressAt: iso(1), queuedAt: iso(150), endedAt: iso(90), suggestedReply: null, unsentAnswer: null, ...over });
 
-const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), adoptSession: vi.fn(() => Promise.resolve()), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
+const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
 
 const sheet = (r: Run, over: Partial<RunSheetViewProps> = {}) =>
-  renderToStaticMarkup(<RunSheetView run={r} now={NOW} ticketTitle="Hobbii MCP gateway" place={null} wide={false} onWide={vi.fn()} events={[]} disk={null} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} {...over} />);
+  renderToStaticMarkup(<RunSheetView run={r} now={NOW} ticketTitle="Hobbii MCP gateway" place={null} wide={false} onWide={vi.fn()} events={[]} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} {...over} />);
 
 const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]+>/g, "").trim());
 
@@ -36,35 +36,6 @@ describe("a stopped run", () => {
     expect(html).toContain("Your answer didn&#x27;t get through");
     expect(buttons(html)).toContain("Start it again with your answer");
     expect(buttons(html)).not.toContain("Resume");
-  });
-});
-
-describe("a run that may have continued in another session", () => {
-  const offered = (ids: string[], state: RunState = "stopped") => run(state, { possibleContinuations: ids.map((shortId) => ({ shortId, sessionId: null, startedAt: null })) });
-
-  it("offers one click to adopt each session and never adopts on its own", () => {
-    const html = sheet(offered(["bbb748a7"]));
-    expect(html).toContain("This run may have continued in another session");
-    expect(buttons(html)).toContain("Adopt session bbb748a7");
-    expect(html).toContain("couldn&#x27;t be sure it is the same conversation");
-  });
-
-  it("lists every candidate when there is more than one", () => {
-    const html = sheet(offered(["c0de0001", "c0de0002"]));
-    expect(buttons(html).filter((b) => b.startsWith("Adopt session"))).toEqual(["Adopt session c0de0001", "Adopt session c0de0002"]);
-    expect(html).toContain("couldn&#x27;t be sure which is the same conversation");
-  });
-
-  it("is not offered while the run holds an answer to send: that goes to its own session first", () => {
-    const html = sheet(run("stopped", { unsentAnswer: "Use staging.", error: "Couldn't wake the agent: boom.", possibleContinuations: [{ shortId: "bbb748a7", sessionId: null, startedAt: null }] }));
-    expect(buttons(html).some((b) => b.startsWith("Adopt session"))).toBe(false);
-    expect(buttons(html)).toContain("Start it again with your answer");
-  });
-
-  it("is shown for a finished run too, and not for one that is working or has nothing to offer", () => {
-    expect(buttons(sheet(offered(["bbb748a7"], "done")))).toContain("Adopt session bbb748a7");
-    expect(buttons(sheet(offered(["bbb748a7"], "working"))).some((b) => b.startsWith("Adopt session"))).toBe(false);
-    expect(buttons(sheet(run("stopped"))).some((b) => b.startsWith("Adopt session"))).toBe(false);
   });
 });
 
@@ -97,11 +68,11 @@ describe("answering from the sheet", () => {
 });
 
 describe("a failed launch's own-terminal command", () => {
-  const trust = () => run("failed", { shortId: null, error: "Claude hasn't been opened in this folder", failure: { type: "untrustedFolder", path: "/Users/sample/Gossamr/agents/acme/storefront" } as Run["failure"] });
+  const signedOut = () => run("failed", { shortId: null, error: "Claude isn't signed in.", failure: { type: "notSignedIn" } });
 
   it("enables Retry once the command was copied, as the Terminal button does", () => {
-    const before = sheet(trust());
-    const after = sheet(trust(), { opened: true });
+    const before = sheet(signedOut());
+    const after = sheet(signedOut(), { opened: true });
     const retryOff = (html: string) => /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*Retry<\/button>/.test(html);
     expect(before).toContain("Or run this in your own terminal");
     expect(retryOff(before)).toBe(true);
