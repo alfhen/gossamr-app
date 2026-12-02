@@ -473,6 +473,13 @@ pub(super) async fn call_tool(st: &McpState, request_id: &str, params: &Value) -
     }
 }
 
+/// The tools that read or draft on a tracker's tickets, which a workstream in a GitHub account's scope doesn't have.
+const TRACKER_TOOLS: &[&str] = &[
+    "get_item", "find_containers", "list_containers", "get_workflow", "list_next_statuses", "draft_update", "draft_link",
+    "propose_comment", "propose_subtasks", "propose_transition", "propose_description_edit", "propose_create",
+];
+const NO_TRACKER: &str = "This workstream has no tracker, so it has no tickets to read or draft on. If the person wants a ticket's work, they can add a GitHub Project or a Jira account in Settings and open that ticket's workstream.";
+
 fn refuse_off(core: &Core, scope: &Scope) -> std::result::Result<(), String> {
     match core.off_name(&scope.connection_id) {
         Some(name) => Err(format!("{name} is off, so its tickets are hidden from you. The person can turn it on in Settings.")),
@@ -532,6 +539,9 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
     } else {
         (name, args)
     };
+    if crate::inbox::code::is_code_connection(&scope.connection_id) && TRACKER_TOOLS.contains(&name) {
+        return Err(NO_TRACKER.into());
+    }
     match name {
         "draft_update" => {
             let key = required(args, "key")?;
@@ -576,6 +586,9 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
             };
             let limit = args["limit"].as_u64().map_or(SEARCH_DEFAULT, |n| (n as usize).clamp(1, SEARCH_LIMIT));
             let found = core.search_cached(scope, &filter).await.map_err(|e| format!("Search failed: {e}"))?;
+            if found.is_empty() && crate::inbox::code::is_code_connection(&scope.connection_id) {
+                return Ok(format!("0 items match. {NO_TRACKER}"));
+            }
             let mut out = format!("{} items match", found.len());
             if found.len() > limit {
                 out.push_str(&format!(", showing {limit}"));
@@ -1110,6 +1123,25 @@ mod tests {
             .ok("search_code", json!({ "query": "x" }))
             .await
             .contains("No matches"));
+    }
+
+    #[tokio::test]
+    async fn in_a_workstream_with_github_alone_the_ticket_tools_say_there_is_no_tracker() {
+        let r = rig_on(crate::inbox::testing::fixture_watching(&["acme/webshop"]).await).await;
+        r.fx.without_trackers().await;
+        let scope = r.fx.core.scope().await.unwrap();
+        assert!(scope.connection_id.starts_with("github:"), "{scope:?}");
+        r.st.runs.lock().unwrap().insert("run-1".into(), PipRun::new(scope));
+        let found = r.ok("search_items", json!({ "text": "ticket" })).await;
+        assert!(found.starts_with("0 items match. This workstream has no tracker"), "{found}");
+        for (tool, args) in [
+            ("get_item", json!({ "key": "CA-1" })),
+            ("list_containers", json!({})),
+            ("draft", json!({ "kind": "comment", "key": "CA-1", "body": "Hi" })),
+            ("draft", json!({ "kind": "create", "container": "CA", "title": "New" })),
+        ] {
+            assert!(r.err(tool, args.clone()).await.starts_with("This workstream has no tracker"), "{tool} {args}");
+        }
     }
 
     #[tokio::test]

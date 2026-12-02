@@ -2,7 +2,6 @@ import { isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { announceSignedOut } from "../accountEvents";
-import { isSignedInToJira } from "../accountState";
 import { auth, type AuthStatus, type TokenSignIn } from "../backend/auth";
 import { MockBackend } from "../backend/mock";
 import type { Backend } from "../backend/types";
@@ -393,8 +392,8 @@ export function ConnectJiraDialog() {
   );
 }
 
-/** On the desktop, the first account added from the sample workspace has to switch the window to the real backend. */
-export const addStartsOver = (before: AuthStatus | null) => isTauri() && !isSignedInToJira(before);
+/** On the desktop, the first tracker added from the sample workspace, or from GitHub alone, starts the window over on it. */
+export const addStartsOver = (before: AuthStatus | null) => isTauri() && !(before?.site && before.me);
 
 /** The browser build has no sign-in to start over from, so there the mock workspace stays and only re-reads its connections. */
 export const keepsWorkspace = (before: AuthStatus | null, after: AuthStatus) => !isTauri() || sameAccount(before, after);

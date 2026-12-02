@@ -324,6 +324,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_github_project_with_no_jira_is_the_account_the_app_reads_as_signed_in() {
+        let core = core_reading(HashMap::new());
+        assert!(core.jira_status().await.unwrap().site.is_none());
+        listed(&core, OWNER, 7, LOGIN);
+        let status = core.jira_status().await.unwrap();
+        assert_eq!(status.site.map(|s| s.name).as_deref(), Some("Roadmap"));
+        assert_eq!(status.me.map(|m| m.account_id), Some(LOGIN.to_ascii_lowercase()));
+    }
+
+    #[tokio::test]
     async fn adding_a_project_reads_it_once_before_its_first_sync() {
         let server = served(&page(vec![draft("PVTI_a", "Sketch", todo())], None), "read:project").await;
         let id = Connection::github_project(OWNER, 7, LOGIN, "").id;

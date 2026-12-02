@@ -401,6 +401,8 @@ export class MockBackend implements Backend {
   private jiraToken: MockOptions["jiraToken"];
   private jiraAccount: AuthStatus;
   private jiraEnabled = true;
+  /** GitHub alone: the sample Jira site is gone, so only GitHub and the projects added show. */
+  private githubOnly = false;
   /** The Jira accounts after the first, in the order they were added; `?jira=2` starts with one. */
   private readonly accounts: SampleJiraAccount[] = [];
   private nextJira = 2;
@@ -418,6 +420,7 @@ export class MockBackend implements Backend {
     const several = options.jira === 2;
     this.jiraAccount = options.jiraToken || several ? mockJiraStatus("acme.atlassian.net", "alf@acme.com", "2027-10-30") : { site: null, me: null, email: null, expiresOn: null };
     if (several) this.addAccount(mockJiraStatus("beta.atlassian.net", "alf@beta.example", "2027-10-30"), true);
+    if (options.githubOnly) this.useGithubOnly();
     if (options.githubProbe) this.github.setProbe(options.githubProbe);
     if (options.claudeProbe) this.providers.setDefaultProbe(options.claudeProbe);
     this.github.holdRecheck = options.githubRecheck === "hold";
@@ -463,6 +466,8 @@ export class MockBackend implements Backend {
     this.runs.onPullRequest = (change) => this.github.code.addPullRequest(change);
     this.workstreams.prOf = (runId) => this.runs.pullRequestOf(runId);
     this.workstreams.ticketOf = (key) => this.connector.item(itemRef(key));
+    // GitHub alone keeps a workstream with no ticket in GitHub's scope until a project is added, as the desktop does.
+    this.workstreams.homeConnection = () => (this.githubOnly ? ([...this.projects.values()].find((p) => p.enabled)?.connectionId ?? GITHUB_CONNECTION) : MOCK_CONNECTION);
     // What the person just wrote is the workstream's basis now, so the supervisor doesn't take an approved write for a change.
     this.proposals.onWritten = (p) => {
       const ws = workstreamOf(p);
@@ -543,8 +548,15 @@ export class MockBackend implements Backend {
     return this.workstreams.setModel(id, choice);
   }
 
+  /** The connections whose workstreams are listed, as `Core::scopes` reads them: the trackers, then each GitHub account. */
+  private get scopeIds(): Set<string> {
+    const trackers = [...(this.githubOnly ? [] : [MOCK_CONNECTION]), ...this.accounts.map((a) => a.connector.connectionId), ...this.projects.keys()];
+    return new Set([...trackers, ...(this.github.connected ? [GITHUB_CONNECTION] : [])]);
+  }
+
   async workstreamsList(includeClosed = false) {
-    return this.workstreams.list(includeClosed);
+    const ids = this.scopeIds;
+    return this.workstreams.list(includeClosed).filter((v) => ids.has(v.workstream.connectionId));
   }
 
   async workstreamsClose(id: string) {
@@ -1234,8 +1246,12 @@ export class MockBackend implements Backend {
   }
 
   async cacheMe() {
+    // As Core::cache_me: you on each tracker that is on, the projects' logins after the Jira accounts.
     const [first, ...rest] = this.onConnectors.map((c) => c.identity());
-    return first ? { ...first, accounts: [first, ...rest].flatMap((i) => i.accounts) } : this.connector.identity();
+    const projects = [...this.projects.values()].filter((p) => p.enabled).map((p) => ({ displayName: p.login, accounts: [{ connectionId: p.connectionId, accountId: p.login.toLowerCase() }] }));
+    const lead = first ?? projects[0];
+    if (lead) return { ...lead, accounts: [...(first ? [first, ...rest] : []), ...projects].flatMap((i) => i.accounts) };
+    return this.githubOnly ? { displayName: this.github.info().workspace, accounts: [] } : this.connector.identity();
   }
 
   async cacheComments(ref: ItemRef) {
@@ -1418,7 +1434,7 @@ export class MockBackend implements Backend {
     const claude = this.providers.rows();
     const unreadable: ConnectionInfo[] = this.providersProblem ? [{ ...sample, id: "providers", instanceId: "providers", displayName: "Models", enabled: false, kind: "provider", workspace: "", url: "", account: "", error: this.providersProblem, reauth: false, status: null }] : [];
     const projects = [...this.projects.values()].map((p) => p.info());
-    const all = [sample, ...accounts, ...projects, ...(this.github.connected ? [this.github.info()] : []), ...claude, ...unreadable];
+    const all = [...(this.githubOnly ? [] : [sample]), ...accounts, ...projects, ...(this.github.connected ? [this.github.info()] : []), ...claude, ...unreadable];
     return all.map((c) => ({ ...c, displayName: this.names.get(c.instanceId) ?? c.displayName }));
   }
 
@@ -1456,6 +1472,15 @@ export class MockBackend implements Backend {
   private requireWatched(repo: string) {
     if (this.github.offName) throw new Error(`${this.github.offName} is off, so ${repo} isn't read.`);
     if (!this.github.isWatched(repo)) throw new Error(`${repo} isn't one of the repositories you watch, so it isn't read.`);
+  }
+
+  /** As a first run on GitHub alone: connects gh's login and drops the sample Jira site. */
+  useGithubOnly() {
+    this.github.connect();
+    this.githubOnly = true;
+    this.jiraEnabled = false;
+    this.connectionsListeners.forEach((l) => l());
+    this.cacheListeners.forEach((l) => l({ connectionId: MOCK_CONNECTION }));
   }
 
   async githubConnect(login?: string) {

@@ -623,3 +623,18 @@ async fn a_message_that_starts_a_turn_in_a_finished_runs_open_session_counts_aga
     let over = d.err("in-ws", "message_agent", json!({ "id": finished[3].id, "text": "Again." })).await;
     assert!(over.contains("You have started 3 agents in this turn already"), "a woken session's start is kept: {over}");
 }
+
+#[tokio::test]
+async fn with_github_alone_pip_starts_an_agent_in_a_workstream_with_no_ticket() {
+    let d = drive().await;
+    let fx = &d.rig.fx;
+    fx.without_trackers().await;
+    let scope = fx.core.scope().await.unwrap();
+    assert!(scope.connection_id.starts_with("github:"), "{scope:?}");
+    let ws = fx.core.open_workstream(&scope, None, Some("Tidy the README".into())).await.unwrap().id;
+    d.st.runs.lock().unwrap().insert("github-alone".into(), PipRun::in_workstream(scope.clone(), &ws));
+    let args = json!({ "workstream": ws, "role": "investigator", "brief": "Look at the README.", "repo": "acme/webshop" });
+    let reply = d.ok("github-alone", "start_agent", args).await;
+    let run = d.run_named(&reply).await;
+    assert_eq!((run.connection_id.as_str(), run.spec.workstream.as_deref(), run.spec.ticket.as_deref()), (scope.connection_id.as_str(), Some(ws.as_str()), None));
+}

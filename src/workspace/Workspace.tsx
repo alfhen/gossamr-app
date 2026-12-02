@@ -57,9 +57,20 @@ function Canvas() {
   }, [wantsCode, candidates]);
   const anything = useWorkspace((s) => Object.keys(s.items).length > 0);
   const connection = useWorkspace((s) => primaryConnectionInfo(s.connections));
+  const loaded = useWorkspace((s) => s.connectionsLoaded);
   const View = CANVASES[tab.view];
   const filterOrder = useMemo(() => items.map((i) => itemKey(i.item)), [items]);
   useStepKeys(filterOrder);
+  if (!anything && !connection && loaded) {
+    return (
+      <div role="status" className="grid h-full place-content-center justify-items-center gap-3 p-10 text-center text-ws-ink3">
+        <p className="m-0">No tickets yet. Add a GitHub Project or a Jira account in Settings to see them here.</p>
+        <Button size="sm" onClick={() => useTabs.getState().setRoute("settings")}>
+          Open Settings
+        </Button>
+      </div>
+    );
+  }
   if (!anything) {
     const waiting = !connection || connection.syncing || (!connection.lastSyncAt && !connection.error);
     return (

@@ -75,6 +75,8 @@ interface WorkspaceState {
   refreshNeedsMe(): Promise<void>;
   refreshProposals(): Promise<void>;
   refreshWatch(): Promise<void>;
+  /** Re-reads who you are on each tracker, as when one is added. */
+  refreshMe(): Promise<void>;
   /** Changes what is watched, then re-reads everything the watch set scopes. */
   watchContainers(connectionId: string, changes: WatchChange[]): Promise<void>;
   /** Re-reads the strays of every connection; `announce` also raises a notice for them, as when the app starts. */
@@ -243,6 +245,15 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     const mine = ++proposalSeq;
     const list = await backend.proposalsList();
     if (backend === get().backend && mine === proposalSeq) set({ proposals: byKey(list, (p) => p.id) });
+  },
+
+  async refreshMe() {
+    const backend = get().backend;
+    if (!backend) return;
+    const identity = await backend.cacheMe();
+    if (backend !== get().backend) return;
+    const names = Object.fromEntries(identity.accounts.map((a) => [a.accountId, identity.displayName]));
+    set((s) => ({ me: identity.accounts, names: { ...s.names, ...names } }));
   },
 
   async refreshWatch() {

@@ -99,6 +99,12 @@ impl CodeService {
         connection
     }
 
+    /// The login of the account with the smallest connection id, so the same one is picked each time.
+    pub(super) fn login(&self) -> Option<String> {
+        let sessions = self.sessions.lock().expect("session lock poisoned");
+        sessions.keys().min().and_then(|id| sessions.get(id)).map(|s| s.login.clone())
+    }
+
     pub(super) fn session(&self, id: &str) -> Result<GithubSession> {
         self.sessions.lock().expect("session lock poisoned").get(id).cloned().ok_or(Error::NotSignedIn)
     }
@@ -251,6 +257,61 @@ impl Core {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
         Ok(())
+    }
+
+    /// The first GitHub account's login, for a person with no tracker yet.
+    pub(super) fn code_login(&self) -> Option<String> {
+        self.code.login()
+    }
+
+    /// The scope of registered GitHub account `connection_id`: where a person with no tracker keeps Pip's conversations,
+    /// workstreams and runs. The app database shows GitHub's drafts and runs to every scope, so they stay in view once a
+    /// tracker is added.
+    pub(super) fn code_scope_of(&self, connection_id: &str) -> Option<Scope> {
+        self.registry.connection(connection_id)?;
+        let session = self.code.session(connection_id).ok()?;
+        Some(Scope { connection_id: connection_id.into(), account_id: session.login.to_ascii_lowercase() })
+    }
+
+    /// A registered GitHub account's scope, with GitHub as its site and the login as you: work in it, such as a run
+    /// Pip starts in a workstream with no ticket, names those.
+    pub(super) fn code_identity(&self, scope: &Scope) -> Option<(Connection, crate::auth::Site, crate::auth::Account)> {
+        if self.code_scope_of(&scope.connection_id).as_ref() != Some(scope) {
+            return None;
+        }
+        let connection = self.registry.connection(&scope.connection_id)?;
+        let site = crate::auth::Site { cloud_id: connection.workspace.clone(), name: "GitHub".into(), url: "https://github.com".into() };
+        let me = crate::auth::Account { account_id: scope.account_id.clone(), name: connection.account.clone(), avatar_url: None };
+        Some((connection, site, me))
+    }
+
+    /// The first GitHub account's scope, for work that starts while there is no tracker.
+    pub(super) fn code_scope(&self) -> Option<Scope> {
+        self.code.connection_ids().iter().find_map(|id| self.code_scope_of(id))
+    }
+
+    /// The last probe answer for GitHub account `connection_id`, if it was asked since launch.
+    fn code_snapshot(&self, connection_id: &str) -> Option<crate::probe::Snapshot> {
+        let config = AppConfig::load(&self.data_dir);
+        config.connections.iter().find(|i| i.bound_to.as_deref() == Some(connection_id)).and_then(|i| self.probe_snapshot(i))
+    }
+
+    /// On, and not found signed out or missing `gh` when it was last checked.
+    fn code_usable(&self, connection_id: &str) -> bool {
+        let state = self.code_snapshot(connection_id).map(|s| s.state);
+        self.off_name(connection_id).is_none() && !matches!(state, Some(crate::probe::State::NotSignedIn | crate::probe::State::NotFound))
+    }
+
+    /// The login of a GitHub account that can open the workspace alone; otherwise the first-run screen shows, with
+    /// `gh`'s fix. An account this launch hasn't checked yet is checked now, because the page asks before the launch's
+    /// own probe answers and a `gh` signed out since the last launch must not open the workspace.
+    pub(super) async fn usable_code_login(&self) -> Option<String> {
+        for id in self.code.connection_ids() {
+            if self.off_name(&id).is_none() && self.code_snapshot(&id).is_none() {
+                self.probe_bound_unless_answered(&id).await;
+            }
+        }
+        self.code.connection_ids().iter().filter(|id| self.code_usable(id)).find_map(|id| self.code.session(id).ok().map(|s| s.login))
     }
 
     pub(super) fn code_connections(&self) -> Vec<super::ConnectionInfo> {
@@ -1241,6 +1302,106 @@ pub(crate) mod tests {
         let registry = Registry::new(|_| unreachable!("no tracker for GitHub"));
         let core = Core::new(Arc::new(Auth::signed_out(http)), registry, dir.clone()).with_code(code);
         Fx { core, server, dir }
+    }
+
+    #[tokio::test]
+    async fn github_alone_opens_the_workspace_with_no_tickets_and_nothing_connected_still_reads_as_signed_out() {
+        let fx = fixture(REPOS).await;
+        let everything = crate::domain::Filter::And { filters: vec![] };
+        let before = fx.core.jira_status().await.unwrap();
+        assert!(before.site.is_none() && before.github.is_none(), "with nothing connected the first-run screen shows");
+        assert!(matches!(fx.core.cache_search(&everything, false).await, Err(Error::NotSignedIn)));
+
+        fx.core.github_connect(Some("ann")).await.unwrap();
+        let status = fx.core.jira_status().await.unwrap();
+        assert!(status.site.is_none() && status.me.is_none());
+        assert_eq!(status.github.as_deref(), Some("ann"));
+        assert!(fx.core.cache_search(&everything, false).await.unwrap().is_empty());
+        let me = fx.core.cache_me().await.unwrap();
+        assert_eq!((me.display_name.as_str(), me.accounts.len()), ("ann", 0));
+        let scope = fx.core.scope().await.unwrap();
+        assert_eq!(scope.connection_id, "github:ann", "Pip and a workstream with no ticket work in GitHub's scope");
+        assert_eq!(fx.core.scopes().await, std::slice::from_ref(&scope));
+        let new = fx.core.scope_for_new_workstream(None).await.unwrap();
+        let ws = fx.core.open_workstream(&new, None, Some("Tidy the release notes".into())).await.unwrap();
+        assert_eq!(fx.core.workstream_scope(&ws.id).await.unwrap(), scope);
+        assert_eq!(fx.core.pip_scope(Some(&ws.id), None, None).await.unwrap(), scope);
+        let listed = fx.core.all_workstreams(false).await.unwrap();
+        assert_eq!(listed.iter().map(|w| w.workstream.id.as_str()).collect::<Vec<_>>(), [ws.id.as_str()]);
+        fx.core.pip_asks_person(&scope, &ws.id, "Which branch should it start from?").await.unwrap();
+
+        // A tracker added later leaves that workstream, and Pip's question in it, listed once.
+        let project = Connection::github_project("acme", 7, "ann", "Roadmap");
+        AppConfig::update(&fx.core.data_dir, |c| { let _ = connections::bind(c, Binding::github_project(&project)); }).unwrap();
+        fx.core.registry.register(project.clone());
+        assert_eq!(fx.core.scope().await.unwrap().connection_id, project.id, "new work goes to the tracker");
+        let listed = fx.core.all_workstreams(false).await.unwrap();
+        assert_eq!(listed.iter().map(|w| w.workstream.id.as_str()).collect::<Vec<_>>(), [ws.id.as_str()]);
+        assert_eq!(listed[0].pip_ask.as_ref().map(|a| a.question.as_str()), Some("Which branch should it start from?"));
+        assert!(fx.core.scopes().await.contains(&scope), "the supervisor's launch sweep reads it too");
+    }
+
+    #[tokio::test]
+    async fn a_jira_whose_token_is_gone_leaves_github_to_open_the_workspace() {
+        let fx = fixture(REPOS).await;
+        fx.core.adopt_instances().await;
+        fx.core.bind_instance(Binding::jira("jira:c1:a1", "Acme", "https://acme.atlassian.net"));
+        fx.core.github_connect(Some("ann")).await.unwrap();
+        let status = fx.core.jira_status().await.unwrap();
+        assert!(status.site.is_none());
+        assert_eq!(status.github.as_deref(), Some("ann"));
+        assert!(fx.core.cache_search(&crate::domain::Filter::And { filters: vec![] }, false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn github_alone_opens_the_workspace_only_while_it_is_on_and_gh_is_signed_in() {
+        let fx = fixture(REPOS).await;
+        fx.core.adopt_instances().await;
+        let connected = fx.core.github_connect(Some("ann")).await.unwrap();
+        assert_eq!(fx.core.jira_status().await.unwrap().github.as_deref(), Some("ann"));
+
+        fx.core.set_instance_enabled(&connected.instance_id, false).await.unwrap();
+        assert_eq!(fx.core.jira_status().await.unwrap().github, None, "an account that is off shows the first-run screen");
+        fx.core.set_instance_enabled(&connected.instance_id, true).await.unwrap();
+        assert_eq!(fx.core.jira_status().await.unwrap().github.as_deref(), Some("ann"));
+
+        let gh = fx.core.code.auth.gh_dirs()[0].join("gh");
+        let status = r#"{"hosts":{"github.com":[{"state":"error","host":"github.com","login":"ann","error":"HTTP 401: Bad credentials"}]}}"#;
+        std::fs::write(&gh, format!("#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] && echo ghp_x && exit 0\n[ \"$1\" = \"--version\" ] && exit 0\necho '{status}'\n")).unwrap();
+        fx.core.probe_connections(crate::inbox::probes::Probe::Refresh).await;
+        assert_eq!(fx.core.jira_status().await.unwrap().github, None, "gh signed out shows the first-run screen and its fix");
+
+        // At launch the page asks before the launch's probe answers: gh is asked then and there.
+        fx.core.forget_probe_answers();
+        assert_eq!(fx.core.jira_status().await.unwrap().github, None, "a gh signed out since the last launch shows the first-run screen");
+    }
+
+    #[tokio::test]
+    async fn a_page_that_asks_during_the_launch_probe_waits_for_its_answer_and_asks_gh_nothing_more() {
+        let fx = fixture(REPOS).await;
+        fx.core.adopt_instances().await;
+        fx.core.github_connect(Some("ann")).await.unwrap();
+        let gh = fx.core.code.auth.gh_dirs()[0].join("gh");
+        let asked = fx.dir.join("gh-asked");
+        let status = r#"{"hosts":{"github.com":[{"state":"error","host":"github.com","login":"ann","error":"HTTP 401: Bad credentials"}]}}"#;
+        let script = format!(
+            "#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] && echo ghp_x && exit 0\n[ \"$1\" = \"--version\" ] && exit 0\necho \"$*\" >> '{}'\nsleep 1\necho '{status}'\n",
+            asked.display()
+        );
+        std::fs::write(&gh, script).unwrap();
+        fx.core.probe_connections(crate::inbox::probes::Probe::Refresh).await;
+        let once = std::fs::read_to_string(&asked).unwrap().lines().count();
+        assert!(once > 0);
+
+        std::fs::remove_file(&asked).unwrap();
+        fx.core.forget_probe_answers();
+        let page = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            fx.core.jira_status().await.unwrap()
+        };
+        let (_, status) = tokio::join!(fx.core.probe_connections(crate::inbox::probes::Probe::Launch), page);
+        assert_eq!(status.github, None);
+        assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), once, "gh is asked by the launch's probe only");
     }
 
     #[tokio::test]

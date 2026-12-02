@@ -22,6 +22,34 @@ describe("the mock's GitHub Projects", () => {
     expect(shownKey(items[0].item)).toBe(`…${items[0].item.key.slice(-6)}`);
   });
 
+  it("with GitHub alone has no tracker and no sample, and a project added makes you its login there", async () => {
+    const b = new MockBackend({ githubOnly: true });
+    expect((await b.connectionsList()).map((c) => c.kind)).not.toContain("mock");
+    expect(await b.cacheSearch(all)).toEqual([]);
+    expect(await b.cacheMe()).toEqual({ displayName: "ada", accounts: [] });
+    await b.githubProjectAdd("Ada", "acme", 7);
+    expect(await b.cacheMe()).toEqual({ displayName: "Ada", accounts: [{ connectionId: ID, accountId: "ada" }] });
+  });
+
+  it("with GitHub alone opens a workstream with no ticket in GitHub's scope, and in the project's once there is one", async () => {
+    const b = new MockBackend({ githubOnly: true });
+    expect((await b.workstreamsOpen(null, "Tidy the README")).connectionId).toBe("github:ada");
+    await b.githubProjectAdd("ada", "acme", 7);
+    expect((await b.workstreamsOpen(null, "Write the changelog")).connectionId).toBe(ID);
+  });
+
+  it("lists only the workstreams of a tracker or GitHub account that is still there", async () => {
+    const b = new MockBackend({ githubOnly: true });
+    const alone = await b.workstreamsOpen(null, "Tidy the README");
+    await b.githubProjectAdd("ada", "acme", 7);
+    const inProject = await b.workstreamsOpen(null, "Write the changelog");
+    const listed = async () => (await b.workstreamsList()).map((v) => v.workstream.id);
+    expect(await listed()).toEqual(expect.arrayContaining([alone.id, inProject.id]));
+    const project = (await b.connectionsList()).find((c) => c.kind === "githubProject")!;
+    await b.connectionRemove(project.instanceId);
+    expect(await listed()).toEqual([alone.id]);
+  });
+
   it("moves an item only once its draft is approved, and refuses a comment on a draft issue and any draft on a redacted item", async () => {
     const b = new MockBackend();
     await b.githubProjectAdd("ada", "acme", 7);
