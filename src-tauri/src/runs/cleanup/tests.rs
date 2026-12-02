@@ -32,7 +32,7 @@ async fn a_run_an_earlier_release_started_is_cleaned_up_with_git_alone_and_keeps
     };
     let before = asked(&rig);
     assert_eq!(rig.svc.cleanup(&run.id).await.unwrap(), Cleanup::Removed);
-    assert_eq!(asked(&rig), before, "claude is never asked");
+    assert_eq!(asked(&rig), (before.0, before.1 + 1), "claude is only asked whether its session is still open");
     let after = rig.get(&run).await;
     assert!(after.worktree_removed_at.is_some() && after.sessions_left);
     assert_eq!((after.state, after.last_detail.as_deref()), (RunState::Stopped, Some("Worktree removed")));
@@ -148,4 +148,37 @@ async fn a_run_the_move_to_the_harness_interrupted_is_cleaned_up_with_git_alone(
     assert!(rig.cli.0.lock().unwrap().stops.is_empty());
     let log = std::fs::read_to_string(rig.fx.dir.join("git.log")).unwrap_or_default();
     assert!(log.lines().any(|l| l.contains("worktree remove")), "{log}");
+}
+
+#[tokio::test]
+async fn a_finished_run_whose_session_is_still_open_is_stopped_before_its_worktree_is_removed() {
+    let (rig, run) = stopped().await;
+    let run = rig.set(&run, |r| r.state = RunState::Done).await;
+    let mut own = crate::runs::testing::FakeCli::session("0123abcd", &rig.fx.home);
+    own.state = Some("done".into());
+    // A session that works in its worktree under an id the run never stored, and one of yours there.
+    let in_worktree = crate::runs::testing::FakeCli::session("d0d0d0d0", &run.expected_worktree);
+    let mut yours = crate::runs::testing::FakeCli::session("1e1e1e1e", &run.expected_worktree);
+    yours.kind = Some("interactive".into());
+    let mut over = crate::runs::testing::FakeCli::session("0f0f0f0f", &run.expected_worktree);
+    (over.state, over.pid) = (Some("done".into()), None);
+    rig.cli.with(|s| s.sessions = vec![own, in_worktree, yours, over]);
+    assert_eq!(rig.svc.cleanup(&run.id).await.unwrap(), Cleanup::Removed);
+    assert_eq!(rig.cli.0.lock().unwrap().stops, vec!["0123abcd".to_owned(), "d0d0d0d0".to_owned()]);
+    assert!(!run.expected_worktree.exists());
+}
+
+#[tokio::test]
+async fn a_session_that_cant_be_stopped_keeps_the_worktree_and_says_why() {
+    let (rig, run) = stopped().await;
+    rig.cli.with(|s| {
+        s.sessions = vec![crate::runs::testing::FakeCli::session("0123abcd", &run.expected_worktree)];
+        s.stop_fails = true;
+    });
+    let refused = rig.svc.cleanup(&run.id).await.unwrap_err().to_string();
+    assert!(refused.contains("couldn't stop this run's agent"), "{refused}");
+    assert!(run.expected_worktree.exists() && git_calls(&rig).is_empty());
+    assert_eq!(rig.get(&run).await.worktree_removed_at, None);
+    rig.cli.with(|s| s.stop_says = Some("No job matching 0123abcd".into()));
+    assert_eq!(rig.svc.cleanup(&run.id).await.unwrap(), Cleanup::Removed, "a job claude no longer has is stopped");
 }

@@ -344,8 +344,7 @@ impl RunService {
     pub async fn stop_all(&self) -> Result<StopAll> {
         let _turn = self.launching.lock().await;
         let mut tally = StopAll::default();
-        let live = self.core.runs_list(&RunQuery { states: Some(vec![RunState::Working, RunState::NeedsAnswer, RunState::NeedsPermission, RunState::SystemBlocked]), ..RunQuery::default() }).await?;
-        for run in live.iter().filter(|r| r.harness_session.is_some()) {
+        for run in &self.live_on_harness().await? {
             match self.stop_on_harness(run).await {
                 Some(Ok(run)) => {
                     tally.stopped += 1;
@@ -426,9 +425,15 @@ impl RunService {
         self.terminal.open(&file, self.settings().terminal).map_err(|e| Error::Claude(format!("Couldn't open Terminal: {e}")))
     }
 
-    /// How many agents are still running, in any account, for the sign-out and quit messages.
+    /// How many agents are still running, in any account, for the sign-out and quit messages: the ones Stop all stops.
     pub async fn keep_running(&self) -> usize {
-        self.going().await.len()
+        self.live_on_harness().await.map_or(0, |runs| runs.len())
+    }
+
+    /// The runs whose sessions on the harness are open, in every account: one launching has its session once it opened.
+    async fn live_on_harness(&self) -> Result<Vec<Run>> {
+        let live = RunQuery { states: Some(vec![RunState::Launching, RunState::Working, RunState::NeedsAnswer, RunState::NeedsPermission, RunState::SystemBlocked]), ..RunQuery::default() };
+        Ok(self.core.runs_list(&live).await?.into_iter().filter(|r| r.harness_session.is_some()).collect())
     }
 
     /// Removes attach scripts left from earlier days.

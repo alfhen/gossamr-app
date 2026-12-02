@@ -50,6 +50,92 @@ const OLD_AGENT_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_se
 /// server's port file, and each Codex run's folder. Removed once every old agent is stopped.
 const OLD_AGENT_FILES: &str = "agents";
 
+/// Under the data folder, where the report server before that kept each agent's config file and token.
+const OLDER_REPORT_FILES: &str = "report";
+
+/// A run id the old path named a file or folder by.
+fn plain_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A file the old Codex path wrote in a run's folder.
+fn old_codex_file(name: &str) -> bool {
+    let turn = |rest: &str, suffix: &str| rest.strip_suffix(suffix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    matches!(name, "final.txt" | "short-id" | "terminal" | "terminal-seen")
+        || name.strip_prefix("events-").is_some_and(|r| turn(r, ".jsonl"))
+        || name.strip_prefix("process-").is_some_and(|r| turn(r, ".json"))
+        || name.strip_prefix("stderr-").is_some_and(|r| turn(r, ".log"))
+        || name.strip_prefix("exit-").is_some_and(|r| turn(r, ""))
+        || name.strip_prefix("asked-").is_some_and(|r| turn(r, ""))
+}
+
+/// Removes the files the old paths wrote under the data folder, by name, and then each folder that is left empty.
+/// Nothing else in those folders is touched, so a data folder that shares a name with the work folder loses nothing.
+fn remove_old_agent_files(data_dir: &std::path::Path) {
+    let regular = |path: &std::path::Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
+    let names = |dir: &std::path::Path| -> Vec<String> { std::fs::read_dir(dir).map(|it| it.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default() };
+    let remove = |path: std::path::PathBuf| {
+        if regular(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    let agents = data_dir.join(OLD_AGENT_FILES);
+    let runs = agents.join("runs");
+    for id in names(&runs).into_iter().filter(|id| plain_id(id)) {
+        let folder = runs.join(&id);
+        if folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            names(&folder).into_iter().filter(|name| old_codex_file(name)).for_each(|name| remove(folder.join(name)));
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+    let _ = std::fs::remove_dir(&runs);
+    remove(agents.join("port"));
+    let report = data_dir.join(OLDER_REPORT_FILES);
+    for dir in [&agents, &report] {
+        let configs = names(dir).into_iter().filter(|name| name.strip_suffix(".json").is_some_and(plain_id));
+        configs.for_each(|name| remove(dir.join(name)));
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// The sessions Claude's listing still has going for an old-path run: its own, an earlier one, or one that works in
+/// its worktree. An interactive session is never a run's.
+fn old_sessions_of(listed: &[super::cli::AgentEntry], run: &Run) -> Vec<super::cli::ShortId> {
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let worktree = real(&run.expected_worktree);
+    let ids = run.session_ids();
+    let live = |e: &super::cli::AgentEntry| match e.state.as_deref() {
+        Some("stopped") => false,
+        Some("done") => e.pid.is_some(),
+        _ => true,
+    };
+    listed
+        .iter()
+        .filter(|e| e.kind.as_deref() != Some("interactive") && live(e))
+        .filter_map(|e| {
+            let id = e.id.as_deref().and_then(super::cli::ShortId::parse)?;
+            (ids.contains(&id) || e.cwd.as_deref().is_some_and(|cwd| real(std::path::Path::new(cwd)) == worktree)).then_some(id)
+        })
+        .collect()
+}
+
+/// Stops each session Claude's listing on the run's login still has going for an old-path run. Whether it found any.
+pub(super) async fn stop_old_sessions(claude: &dyn super::cli::ClaudeCli, run: &Run) -> std::result::Result<bool, String> {
+    let found = old_sessions_of(&claude.agents(true).await.map_err(|e| e.to_string())?, run);
+    for id in &found {
+        stop_old_session(claude, id).await?;
+    }
+    Ok(!found.is_empty())
+}
+
+/// `claude stop` of an old-path session. One it no longer has is gone already.
+async fn stop_old_session(claude: &dyn super::cli::ClaudeCli, id: &super::cli::ShortId) -> std::result::Result<(), String> {
+    match claude.stop(id).await {
+        Err(e) if e.to_string().contains("No job matching") => Ok(()),
+        other => other.map_err(|e| e.to_string()),
+    }
+}
+
 /// The process the newest turn of an old-path Codex run recorded in its folder, `<data dir>/agents/runs/<run id>`:
 /// `process-<turn>.json` beside `events-<turn>.jsonl`. It needs no login, so the move stops a run whose instance was removed.
 fn old_codex_process(data_dir: &std::path::Path, run_id: &str) -> Option<crate::domain::RunProcess> {
@@ -465,10 +551,11 @@ impl RunService {
     }
 
     /// Once, when Claude's runs first go to the harness: stops each agent the old `claude --bg` path still has going,
-    /// by the session the app's own database names for its run, and marks the run interrupted. Its worktree stays;
-    /// Clean up removes it with git. A run that is over, or queued, is left alone: a queued one starts on the harness. A
-    /// stop that fails leaves the move to be tried again at the next start. Once both moves are done, the files the old
-    /// path kept for its agents go.
+    /// by the session the app's own database names for its run (or, for a launch a quit cut before it named one, the
+    /// session working in its worktree), and marks the run interrupted. Its worktree stays; Clean up removes it with
+    /// git. A run that is over, or queued, is left alone: a queued one starts on the harness. A stop that fails, or a
+    /// login that can't be read, leaves the move to be tried again at the next start. Once both moves are done, the
+    /// files the old paths kept for their agents go.
     pub async fn move_to_harness(&self) {
         for driver in [Driver::Claude, Driver::Codex] {
             self.move_runs_of(driver).await;
@@ -477,11 +564,8 @@ impl RunService {
         for driver in [Driver::Claude, Driver::Codex] {
             moved &= matches!(self.core.harness_moved(driver.name()).await, Ok(true));
         }
-        let old = self.core.data_dir().join(OLD_AGENT_FILES);
-        if moved && old.symlink_metadata().is_ok() {
-            if let Err(e) = std::fs::remove_dir_all(&old) {
-                eprintln!("couldn't remove what the old path kept for its agents: {e}");
-            }
+        if moved {
+            remove_old_agent_files(&self.core.data_dir());
         }
     }
 
@@ -500,19 +584,16 @@ impl RunService {
         let mut all_stopped = true;
         let left = |run: &Run, why: &str| eprintln!("the move to the harness left run {} for the next start: {why}", run.id);
         for run in runs.iter().filter(|run| run.harness_session.is_none()) {
-            let Some(short_id) = run.short_id.clone() else {
-                left(run, "it has no session on the old path yet");
-                all_stopped = false;
-                continue;
-            };
-            // A login that can't be read, as when its instance was removed, gives no toolchain: the run is still marked
-            // interrupted, so the move can finish, and its clean-up goes by git alone. Its driver is then what the run
-            // recorded: only the old Codex path stored its agent's process.
-            let tc = match self.observing_toolchain(run).await {
+            // Only a removed instance gives no toolchain: its run is still marked interrupted, so the move can finish,
+            // and its clean-up goes by git alone. Its driver is then what the run recorded: only the old Codex path
+            // stored its agent's process. A login that can't be read now may be read at the next start.
+            let tc = match self.observing_toolchain_of(run).await {
                 Ok(tc) => Some(tc),
+                Err(super::toolchain::ToolchainError::UnknownInstance(_)) => None,
                 Err(e) => {
-                    eprintln!("the move to the harness can't read the login of run {}: {e}", run.id);
-                    None
+                    left(run, &format!("its login can't be read: {}", Failure::from(e)));
+                    all_stopped = false;
+                    continue;
                 }
             };
             // As the old Codex path's own stop read it: the newest turn's record in the run's folder, else the run's row.
@@ -522,19 +603,24 @@ impl RunService {
                 continue;
             }
             let claude = tc.as_ref().and_then(super::toolchain::Toolchain::claude).filter(|_| driver == Driver::Claude);
-            let stopped = match (claude, &recorded) {
-                (Some(claude), _) => match claude.stop(&short_id).await {
-                    // `claude stop` of a job it no longer has: the agent is gone already.
-                    Err(e) if e.to_string().contains("No job matching") => Ok(()),
-                    other => other.map_err(|e| e.to_string()),
-                },
-                (None, Some(process)) => stop_recorded(process, OLD_AGENT_STOPS_WITHIN).await.map_err(|e| e.to_string()),
-                (None, None) => Ok(()),
+            // Whether an agent of the old path was there to stop. A launch a quit cut before it stored its session is
+            // found by its worktree in Claude's listing, or by the process its Codex run folder recorded.
+            let stopped = match (claude, &recorded, &run.short_id) {
+                (Some(claude), _, Some(short_id)) => stop_old_session(claude.as_ref(), short_id).await.map(|()| true),
+                (Some(claude), _, None) => stop_old_sessions(claude.as_ref(), run).await,
+                (None, Some(process), _) => stop_recorded(process, OLD_AGENT_STOPS_WITHIN).await.map(|()| true).map_err(|e| e.to_string()),
+                (None, None, short_id) => Ok(short_id.is_some()),
             };
-            if let Err(e) = stopped {
-                left(run, &format!("its agent couldn't be stopped: {e}"));
-                all_stopped = false;
-                continue;
+            match stopped {
+                Ok(true) => {}
+                // No old agent ever started for it, or this is an open on the harness a quit cut: the sweep fails it,
+                // and closes the session the harness may have opened for it.
+                Ok(false) => continue,
+                Err(e) => {
+                    left(run, &format!("its agent couldn't be stopped: {e}"));
+                    all_stopped = false;
+                    continue;
+                }
             }
             let mut run = match self.load(&run.id).await {
                 Ok(run) => run,
@@ -600,8 +686,14 @@ impl RunService {
                 let _ = on.link.call(Op::Close { session: id.to_owned() }).await;
             }
         }
-        // An open the app quit in the middle of never binds its run now. A run of the old path is the move's.
-        for run in runs.iter().filter(|run| run.state == RunState::Launching && run.harness_session.is_none() && run.short_id.is_none()) {
+        // An open the app quit in the middle of never binds its run now. A run of the old path is the move's, and one
+        // whose launch a quit cut looks the same, so none is failed here until both moves are done.
+        let mut moved = true;
+        for driver in [Driver::Claude, Driver::Codex] {
+            moved &= matches!(self.core.harness_moved(driver.name()).await, Ok(true));
+        }
+        let cut = |run: &&Run| moved && run.state == RunState::Launching && run.harness_session.is_none() && run.short_id.is_none();
+        for run in runs.iter().filter(cut) {
             if let Ok(mut run) = self.load(&run.id).await {
                 if run.state == RunState::Launching && run.harness_session.is_none() {
                     if let Err(e) = self.fail(&mut run, &Failure::Interrupted).await {

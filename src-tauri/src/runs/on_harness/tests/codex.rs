@@ -398,6 +398,26 @@ async fn the_move_stops_each_codex_agent_the_old_path_has_going_by_its_stored_pi
     let _ = reused.wait();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_move_stops_a_codex_launch_a_quit_cut_before_it_stored_its_thread_by_the_process_its_folder_recorded() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, crate::runs::rig::driven(Driver::Codex)).await;
+    rig.fx.core.mark_harness_moved("claude").await.unwrap();
+    let (mut live, process) = old_codex();
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    // The old launch recorded its process and then waited for the thread id, which a quit cut.
+    let folder = rig.fx.core.data_dir().join("agents/runs").join(&cut.id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("events-1.jsonl"), "").unwrap();
+    std::fs::write(folder.join("process-1.json"), serde_json::json!({ "pid": process.pid, "started": process.started }).to_string()).unwrap();
+    rig.svc.move_to_harness().await;
+    assert!(gone(&mut live), "its codex exec was stopped");
+    let after = rig.get(&cut).await;
+    assert_eq!((after.state, after.failure), (RunState::Failed, Some(RunFailure::Interrupted)));
+    assert!(rig.fx.core.harness_moved("codex").await.unwrap());
+    assert!(!folder.exists(), "its folder goes once both moves are done");
+}
+
 /// A toolchain source that knows no instance, as after the run's instance was removed.
 struct Removed;
 

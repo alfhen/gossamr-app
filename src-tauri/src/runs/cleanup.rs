@@ -1,6 +1,6 @@
 //! Removing the worktree of a finished run. The harness removes a session's, and refuses work that was never pushed.
-//! A run an earlier release started has no session there, so git removes its worktree and branch, just as unwilling to
-//! lose work.
+//! A run an earlier release started has no session there: its agent is stopped if Claude still runs it, and git removes
+//! its worktree and branch, just as unwilling to lose work.
 
 use chrono::Utc;
 use serde::Serialize;
@@ -67,6 +67,19 @@ impl RunService {
         remove_run_with_git(&git, self.home.as_deref(), run).await.map_err(refuse)
     }
 
+    /// Stops what Claude still runs of a run an earlier release started: a `--bg` session stays open after its run
+    /// finished, and nothing else in the app reaches it now. A run whose instance was removed has no login to reach it
+    /// through; a Codex run's `codex exec` ended with its turn.
+    async fn stop_old_agent(&self, run: &Run) -> Result<()> {
+        let tc = match self.observing_toolchain_of(run).await {
+            Ok(tc) => tc,
+            Err(super::toolchain::ToolchainError::UnknownInstance(_)) => return Ok(()),
+            Err(e) => return Err(refuse(format!("Gossamr couldn't check that this run's agent stopped: {}", super::failure::Failure::from(e)))),
+        };
+        let Some(claude) = tc.claude() else { return Ok(()) };
+        super::on_harness::stop_old_sessions(claude.as_ref(), run).await.map(drop).map_err(|e| refuse(format!("Gossamr couldn't stop this run's agent, so its worktree stays: {e}")))
+    }
+
     /// Removes the run's worktree and branch. Never forces: unpushed work stays, and the harness or git says so. A run
     /// an earlier release started is cleaned up with git alone, and its sessions stay in its login's folder.
     pub async fn cleanup(&self, run_id: &str) -> Result<Cleanup> {
@@ -94,6 +107,7 @@ impl RunService {
                 None => self.settle_cleanup(&run, true, false).await,
             };
         }
+        self.stop_old_agent(&run).await?;
         if worktree_pending {
             if let Some(message) = self.remove_with_git(&run).await? {
                 return Ok(Cleanup::Refused { message });

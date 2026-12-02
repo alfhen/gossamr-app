@@ -1192,13 +1192,67 @@ async fn the_move_is_done_only_once_every_agent_is_stopped_and_a_job_claude_no_l
 }
 
 #[tokio::test]
-async fn a_launch_with_no_session_yet_keeps_the_move_for_the_next_start() {
+async fn the_move_stops_an_old_launch_a_quit_cut_before_it_stored_its_session_by_the_session_in_its_worktree() {
     let served = Served::new(WORKS_LONG, 4);
     let rig = on_harness(&served).await;
-    let run = rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap();
-    rig.set(&run, |r| r.state = RunState::Launching).await;
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    let never_started = rig.set(&rig.fx.core.queue_test_run(rig.spec(2), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    let mut yours = crate::runs::testing::FakeCli::session("1e1e1e1e", &never_started.expected_worktree);
+    yours.kind = Some("interactive".into());
+    rig.cli.with(|s| s.sessions.extend([crate::runs::testing::FakeCli::session("0c0c0c0c", &cut.expected_worktree), yours]));
+    rig.svc.move_to_harness().await;
+    assert_eq!(rig.cli.0.lock().unwrap().stops, vec!["0c0c0c0c".to_owned()], "the session in its worktree, never your own");
+    let after = rig.get(&cut).await;
+    assert_eq!((after.state, after.failure), (RunState::Failed, Some(crate::domain::RunFailure::Interrupted)));
+    assert_eq!(rig.get(&never_started).await.state, RunState::Launching, "with no old agent to stop, it is the sweep's");
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
+    rig.svc.sweep_harness().await;
+    assert_eq!(rig.get(&never_started).await.state, RunState::Failed);
+}
+
+#[tokio::test]
+async fn a_cut_launch_claude_cant_list_keeps_the_move_and_the_sweep_leaves_it_for_the_next_start() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    rig.cli.with(|s| s.list_fails = true);
     rig.svc.move_to_harness().await;
     assert!(!rig.fx.core.harness_moved("claude").await.unwrap(), "passed over, so not done");
+    rig.svc.sweep_harness().await;
+    assert_eq!(rig.get(&cut).await.state, RunState::Launching, "not failed while its old agent may still be going");
+}
+
+/// A toolchain source whose logins can't be read now, as when the shell's environment couldn't be captured at start.
+struct Unreadable;
+
+#[async_trait::async_trait]
+impl crate::runs::toolchain::ToolchainSource for Unreadable {
+    async fn get(&self) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        Err(crate::runs::toolchain::ToolchainError::NoEnvironment("the shell took too long".into()))
+    }
+
+    async fn for_instance(&self, _id: &str) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        self.get().await
+    }
+
+    async fn observe_instance(&self, _id: &str) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        self.get().await
+    }
+}
+
+#[tokio::test]
+async fn the_move_leaves_a_run_whose_login_cant_be_read_now_going_for_the_next_start() {
+    let served = Served::new(WORKS_LONG, 4);
+    let tune = |mut svc: RunService| {
+        svc.tools = Arc::new(Unreadable);
+        svc
+    };
+    let rig = on_harness_tuned(&served, "mock", 6, CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, tune).await;
+    let going = old_path(&rig, 1, RunState::Working).await;
+    rig.svc.move_to_harness().await;
+    let after = rig.get(&going).await;
+    assert_eq!((after.state, after.failure), (RunState::Working, None), "its agent may still be going");
+    assert!(!rig.fx.core.harness_moved("claude").await.unwrap());
 }
 
 #[tokio::test]
@@ -2970,36 +3024,47 @@ mod codex;
 mod gemini;
 
 #[tokio::test]
-async fn once_both_moves_are_done_what_the_old_path_kept_for_its_agents_goes() {
+async fn once_both_moves_are_done_the_files_the_old_paths_wrote_go_and_nothing_else() {
     let served = Served::new(WORKS_LONG, 4);
     let rig = on_harness(&served).await;
-    let old = rig.fx.core.data_dir().join("agents");
-    std::fs::create_dir_all(old.join("runs/r1")).unwrap();
-    std::fs::write(old.join("r1.json"), "{\"token\":\"old\"}").unwrap();
-    std::fs::write(old.join("port"), "4242").unwrap();
-    rig.fx.core.mark_harness_moved("claude").await.unwrap();
-    // Codex's move waits on a run with no session yet, so the files stay until it is done.
-    let waiting = rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap();
-    let waiting = rig.set(&waiting, |r| (r.state, r.runs_on) = (RunState::Launching, None)).await;
-    let codex = crate::runs::rig::driven(crate::connections::Driver::Codex);
-    let rig = Rig { svc: Arc::new(codex(RunService::new(rig.fx.core.clone(), rig.svc.tools.clone(), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &served)))), ..rig };
+    let data = rig.fx.core.data_dir();
+    let old = data.join("agents");
+    for dir in ["runs/r1", "runs/r2", "acme/webshop/.git"] {
+        std::fs::create_dir_all(old.join(dir)).unwrap();
+    }
+    std::fs::create_dir_all(data.join("report")).unwrap();
+    for file in ["runs/r1/events-1.jsonl", "runs/r1/process-1.json", "runs/r1/final.txt", "r1.json", "port"] {
+        std::fs::write(old.join(file), "{}").unwrap();
+    }
+    std::fs::write(data.join("report/r0.json"), "{\"token\":\"older\"}").unwrap();
+    // What the old paths never wrote, as when a debug build's data folder is the work folder.
+    std::fs::write(old.join("runs/r2/notes.md"), "mine").unwrap();
+    rig.fx.core.mark_harness_moved("codex").await.unwrap();
+    // Claude's move waits on a launch it can't yet tell has no agent going, so the files stay until it is done.
+    rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    rig.cli.with(|s| s.list_fails = true);
     rig.svc.move_to_harness().await;
-    assert!(old.join("r1.json").exists(), "the move isn't done");
-    rig.set(&waiting, |r| r.state = RunState::Failed).await;
+    assert!(old.join("r1.json").exists() && data.join("report/r0.json").exists(), "the move isn't done");
+    rig.cli.with(|s| s.list_fails = false);
     rig.svc.move_to_harness().await;
-    assert!(rig.fx.core.harness_moved("codex").await.unwrap());
-    assert!(!old.exists(), "the old path's files are gone once both moves are done");
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
+    for gone in [old.join("runs/r1"), old.join("r1.json"), old.join("port"), data.join("report")] {
+        assert!(!gone.exists(), "{} is gone once both moves are done", gone.display());
+    }
+    assert!(old.join("acme/webshop/.git").is_dir() && old.join("runs/r2/notes.md").exists(), "nothing else is touched");
     rig.svc.move_to_harness().await;
 }
 
 #[tokio::test]
-async fn stop_all_stops_every_run_on_the_harness_and_keep_running_counts_them() {
+async fn stop_all_stops_every_run_on_the_harness_and_keep_running_counts_the_same_runs() {
     let served = Served::new(WORKS_LONG, 4);
     let rig = on_harness(&served).await;
     let (first, second) = (rig.launched(1).await, rig.launched(2).await);
     for run in [&first, &second] {
         until_state(&rig, run, RunState::Working).await;
     }
+    // Signed out mid-turn: its session is still open.
+    rig.set(&second, |r| r.state = RunState::SystemBlocked).await;
     assert_eq!(rig.svc.keep_running().await, 2);
     let tally = rig.svc.stop_all().await.unwrap();
     assert_eq!((tally.stopped, tally.failed), (2, 0), "{tally:?}");

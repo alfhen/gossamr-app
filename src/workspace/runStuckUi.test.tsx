@@ -14,7 +14,7 @@ const run = (state: RunState, over: Partial<Run> = {}): Run => ({ ...seeded()[0]
 const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
 
 const sheet = (r: Run, over: Partial<RunSheetViewProps> = {}) =>
-  renderToStaticMarkup(<RunSheetView run={r} now={NOW} ticketTitle="Hobbii MCP gateway" place={null} wide={false} onWide={vi.fn()} events={[]} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} {...over} />);
+  renderToStaticMarkup(<RunSheetView run={r} now={NOW} ticketTitle="Acme checkout gateway" place={null} wide={false} onWide={vi.fn()} events={[]} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} {...over} />);
 
 const buttons = (html: string) => [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]+>/g, "").trim());
 
