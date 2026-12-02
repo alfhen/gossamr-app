@@ -1,11 +1,10 @@
-import type { ProjectItem, WorkItem } from "../types";
+import { shownKey } from "../lib/shownKey";
+import type { ItemRef, ProjectItem } from "../types";
+import { copyText } from "./AgentSheet";
 import { openOnGithub } from "./githubUi";
+import { useToasts } from "./toasts";
 
 const KIND: Record<ProjectItem["content"], string> = { draftIssue: "Draft issue", issue: "Issue", pullRequest: "Pull request", redacted: "Hidden" };
-
-/** The key as shown. A project item's key is its node id, whose start is the same for every item of a project, so
- * the end of it is shown and the whole id goes in the tooltip. */
-export const shownKey = (item: WorkItem) => (item.project ? `…${item.item.key.slice(-6)}` : item.item.key);
 
 /** What a project item is beside its key: `owner/repo#n` once it has an issue or pull request, then whether it is archived.
  * Where it may shrink, it truncates and names itself in a tooltip. */
@@ -33,5 +32,19 @@ export function ProjectFacts({ project }: { project: ProjectItem | undefined }) 
       ))}
       {project.content === "redacted" && <span>It's in a repository this login can't see.</span>}
     </div>
+  );
+}
+
+/** The peek head's key for a project item: its end, as everywhere, in a button that copies the whole id, so it can be
+ * reached by keyboard and is read out whole, not only in a tooltip. */
+export function ProjectKey({ item, hint }: { item: ItemRef; hint: string }) {
+  const copy = async () => {
+    const copied = await copyText(item.key);
+    useToasts.getState().push(copied ? `Copied ${item.key}.` : "Couldn't copy the id.", copied ? "info" : "error", undefined, { lifetime: 2500 });
+  };
+  return (
+    <button type="button" onClick={() => void copy()} aria-label={`Copy the id ${item.key}`} title={`${item.key}. Click to copy. ${hint}`} className="min-w-0 shrink truncate rounded font-mono text-sm font-semibold text-ws-ink2 hover:text-ws-ink">
+      {shownKey(item)}
+    </button>
   );
 }

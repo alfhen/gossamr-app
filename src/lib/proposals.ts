@@ -1,5 +1,6 @@
 import { docText } from "./docs";
 import { maskSecrets } from "./riskyText";
+import { shownKey } from "./shownKey";
 import { relativeTime } from "./views";
 import type { BasisField, ConnectionInfo, Intent, ItemRef, Proposal, ReviewComment } from "../types";
 
@@ -84,15 +85,15 @@ export function draftSaid(intent: Intent, edited?: { body?: { text: string } }):
   if (said) return said;
   switch (intent.type) {
     case "rewrite":
-      return `Update the ${intent.title && intent.body ? "title and description" : intent.body ? "description" : "title"} of ${intent.item.key}`;
+      return `Update the ${intent.title && intent.body ? "title and description" : intent.body ? "description" : "title"} of ${shownKey(intent.item)}`;
     case "transition":
-      return `Move ${intent.item.key}`;
+      return `Move ${shownKey(intent.item)}`;
     case "subtasks":
-      return `Subtasks under ${intent.parent.key}`;
+      return `Subtasks under ${shownKey(intent.parent)}`;
     case "update":
-      return `Update ${intent.item.key}`;
+      return `Update ${shownKey(intent.item)}`;
     case "link":
-      return `Link ${intent.from.key}`;
+      return `Link ${shownKey(intent.from)}`;
     default:
       return null;
   }

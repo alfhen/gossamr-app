@@ -35,7 +35,8 @@ import { ButtonGroup } from "../components/ButtonGroup";
 import { focusPip, useItemWorkstream, useWorkstreams } from "./workstreamsStore";
 import { useToasts } from "./toasts";
 import { isTypingTarget } from "../lib/keys";
-import { ProjectFacts, shownKey } from "./ProjectBits";
+import { isProjectRef, keyTip, shownKey, wholeKey } from "../lib/shownKey";
+import { ProjectFacts, ProjectKey } from "./ProjectBits";
 
 /**
  * The peek's "Start a workstream": the workstream opens as `start` shows it, which over Agents is its detail, so closing the
@@ -157,7 +158,11 @@ export function PeekView(p: PeekViewProps) {
       )}
       <div className={`ws-sheet pointer-events-auto flex h-full min-h-0 flex-col ${draft ? "outline-2 -outline-offset-[5px] outline-dashed outline-ws-pip" : ""}`}>
         <div data-peek-head data-under={under || undefined} className="ws-sheet-head z-10 flex shrink-0 items-center gap-2 px-3 py-2.5">
-          <span title={draft ? undefined : `${item.project ? `${item.item.key}. ` : ""}j and k browse, esc closes`} className={`min-w-0 shrink truncate font-mono text-sm font-semibold ${draft ? "text-ws-pip" : "text-ws-ink2"}`}>{shownKey(item)}</span>
+          {!draft && isProjectRef(item.item) ? (
+            <ProjectKey item={item.item} hint="j and k browse, esc closes" />
+          ) : (
+            <span title={draft ? undefined : "j and k browse, esc closes"} className={`min-w-0 shrink truncate font-mono text-sm font-semibold ${draft ? "text-ws-pip" : "text-ws-ink2"}`}>{shownKey(item.item)}</span>
+          )}
           <SiteChip site={p.site} />
           {draft?.nav}
           <span className="min-w-0 flex-1" />
@@ -179,11 +184,11 @@ export function PeekView(p: PeekViewProps) {
             {p.banner}
             {p.crumb && (
               <p className="m-0 font-mono text-sm text-ws-ink3">
-                <button type="button" onClick={() => open(p.crumb!.ref)} title={p.crumb.title ?? undefined} className="font-semibold text-ws-accent hover:underline">
-                  {p.crumb.ref.key}
+                <button type="button" onClick={() => open(p.crumb!.ref)} title={keyTip(p.crumb.ref, p.crumb.title)} className="font-semibold text-ws-accent hover:underline">
+                  {shownKey(p.crumb.ref)}
                 </button>
                 {" / "}
-                {item.item.key}
+                {isProjectRef(item.item) ? <span title={item.item.key}>{shownKey(item.item)}</span> : item.item.key}
               </p>
             )}
             {draft ? draft.title : <h2 className="font-display m-0 text-[20px] leading-tight font-semibold [overflow-wrap:anywhere]">{item.title}</h2>}
@@ -248,8 +253,8 @@ export function PeekView(p: PeekViewProps) {
                 {blockedBy.map((l, i) => (
                   <span key={itemKey(l.ref)}>
                     {i > 0 && ", "}
-                    <button type="button" onClick={() => p.onLink(l)} title={l.title ?? undefined} className="font-mono font-semibold hover:underline">
-                      {l.ref.key}
+                    <button type="button" onClick={() => p.onLink(l)} title={keyTip(l.ref, l.title)} className="font-mono font-semibold hover:underline">
+                      {shownKey(l.ref)}
                     </button>
                   </span>
                 ))}
@@ -287,7 +292,7 @@ export function PeekView(p: PeekViewProps) {
                   <li key={itemKey(r.ref)} className="border-b border-ws-sep">
                     <button type="button" onClick={() => open(r.ref)} className="flex w-full items-center gap-2 py-1.5 text-left hover:bg-ws-hover">
                       <input type="checkbox" checked={r.done} disabled readOnly aria-label={r.done ? "Done" : "Not done"} className="shrink-0" />
-                      <span className="shrink-0 font-mono text-sm font-semibold text-ws-ink2">{r.ref.key}</span>
+                      <span title={wholeKey(r.ref)} className="shrink-0 font-mono text-sm font-semibold text-ws-ink2">{shownKey(r.ref)}</span>
                       <span className={`min-w-0 flex-1 truncate ${r.done ? "text-ws-ink3 line-through" : ""}`}>{r.title}</span>
                       <span className={`${chip} shrink-0 py-0 text-xs ${CATEGORY_TONE[r.status.category]}`}>{r.status.name}</span>
                     </button>
@@ -304,7 +309,7 @@ export function PeekView(p: PeekViewProps) {
                   <li key={`${l.kind}:${itemKey(l.ref)}`} className="flex items-baseline gap-2">
                     <span className="w-24 shrink-0 text-sm text-ws-ink3">{l.label}</span>
                     <button type="button" onClick={() => p.onLink(l)} className="min-w-0 text-left hover:underline">
-                      <span className="font-mono text-sm font-semibold">{l.ref.key}</span>
+                      <span title={wholeKey(l.ref)} className="font-mono text-sm font-semibold">{shownKey(l.ref)}</span>
                       {l.title && <span className="ml-1.5 text-ws-ink2">{l.title}</span>}
                     </button>
                   </li>

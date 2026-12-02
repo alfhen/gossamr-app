@@ -107,3 +107,12 @@ describe("Commits as on a run", () => {
     expect(runs.find((r) => r.inWorkFolder === false)?.commitEmail).toBeUndefined();
   });
 });
+
+describe("the running agents in Settings", () => {
+  it("shows a project item's id by its end, with the whole id in a tooltip", () => {
+    const r: Run = { ...new MockBackend().runs.list().find((x) => x.state === "working")!, item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } };
+    const out = renderToStaticMarkup(<AgentsSettingsView runs={[r]} stopping={false} keepRunning={0} settings={SETTINGS} cleanup={null} onSettings={vi.fn()} onRevealWorkFolder={vi.fn()} onCleanup={vi.fn()} onStopAll={vi.fn()} onClose={vi.fn()} />);
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain(">…abc123<");
+  });
+});

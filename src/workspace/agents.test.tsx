@@ -631,3 +631,13 @@ describe("clearance for the floating Pip launcher", () => {
     expect(source).toContain("`${launcherShown ? LAUNCHER_GUTTER : 0}px`");
   });
 });
+
+describe("an agent card on a project item", () => {
+  it("shows the id's end, with the whole id in a tooltip", () => {
+    const out = card(run("working", { item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } }));
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain(">…abc123<");
+    expect(out).not.toMatch(/>[^<]*PVTI_/);
+    expect(out).toMatch(/<article[^>]*aria-label="[^"]*…abc123 \(PVTI_lADOBx9kQs4AxYz7zgRm1abc123\), /);
+  });
+});

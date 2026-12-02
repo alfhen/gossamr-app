@@ -1,3 +1,4 @@
+import { shownKey, wholeKey } from "../lib/shownKey";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { docText } from "../lib/docs";
 import { itemKey } from "../lib/filter";
@@ -46,7 +47,7 @@ export function draftPreviewBody(p: Proposal, statusName: string | null): string
     case "comment":
       return docText(i.body);
     case "transition":
-      return `Move ${i.item.key} to ${statusName ?? p.label ?? i.to}`;
+      return `Move ${shownKey(i.item)} to ${statusName ?? p.label ?? i.to}`;
     case "subtasks":
       return i.summaries.map((s) => `• ${s}`).join("\n");
     case "create":
@@ -161,7 +162,8 @@ function DraftPreviewCard({ proposal: p, statusName, targetTitle, onOpen, onAppr
   const now = usePullDiff(review && canApprove && armed ? review.connectionId : null, review?.repo ?? null, review?.number ?? null);
   const head = now.status === "ready" ? now.diff.change.sha : null;
   const warning = !review || !armed ? null : p.error === REVIEW_OUTDATED_NOTE ? REVIEW_OUTDATED_NOTE : p.maybePosted ? "This review may already be on GitHub; posting looks for it there first and sends nothing while Gossamr can't be sure." : head && !sameCommit(head, review.commitSha) ? `The pull request has moved on since this review: reviewed ${review.commitSha.slice(0, 8)}, now at ${head.slice(0, 8)}. GitHub may mark these comments outdated.` : null;
-  const go = pending ? (p.intent.type === "githubReview" ? (canPost ? "Review and post →" : "Review draft →") : target ? `Review on ${target.key} →` : "Review draft →") : (target ?? made) ? `Open ${(target ?? made)!.key} →` : "";
+  const go = pending ? (p.intent.type === "githubReview" ? (canPost ? "Review and post →" : "Review draft →") : target ? `Review on ${shownKey(target)} →` : "Review draft →") : (target ?? made) ? `Open ${shownKey((target ?? made)!)} →` : "";
+  const goTip = (target ?? made) ? wholeKey((target ?? made)!) : undefined;
   const create = isCreate(p) ? p : null;
   // A secret in a draft's text shows masked on the card; the card being edited keeps the real text.
   // A comment the person edited and has not posted shows its words as edited, with a note that it is.
@@ -258,15 +260,15 @@ function DraftPreviewCard({ proposal: p, statusName, targetTitle, onOpen, onAppr
           pending && revision && <span className="mx-2.5 mb-1.5 block text-xs font-semibold text-ws-pip">↻ {revision.note}</span>
         )}
         <div className="flex items-center gap-1.5 border-t border-ws-sep px-2.5 py-1.5 text-xs text-ws-ink3">
-          <span className="shrink-0 font-mono font-semibold whitespace-nowrap">{target?.key ?? "new ticket"}</span>
+          <span title={target ? wholeKey(target) : undefined} className="shrink-0 font-mono font-semibold whitespace-nowrap">{target ? shownKey(target) : "new ticket"}</span>
           {targetTitle && <span className="min-w-0 truncate">{targetTitle}</span>}
           {go &&
             (pending ? (
-              <Button variant="pipSolid" size="sm" className="ml-auto shrink-0" onClick={onOpen}>
+              <Button variant="pipSolid" size="sm" className="ml-auto shrink-0" title={goTip} onClick={onOpen}>
                 {go}
               </Button>
             ) : (
-              <Button size="sm" className="ml-auto shrink-0" onClick={onOpen}>
+              <Button size="sm" className="ml-auto shrink-0" title={goTip} onClick={onOpen}>
                 {go}
               </Button>
             ))}

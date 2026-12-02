@@ -134,6 +134,12 @@ describe("the Archived section", () => {
   const view = (over: Partial<ArchivedSectionViewProps> = {}) =>
     renderToStaticMarkup(<ArchivedSectionView runs={[run({ id: "a1" })]} open now={NOW} ticketTitle={() => "Retry webhooks"} asking={null} onToggle={vi.fn()} onRestore={vi.fn()} onAskDelete={vi.fn()} onCancelDelete={vi.fn()} onRemoveWorktree={vi.fn()} onConfirmDelete={vi.fn()} {...over} />);
 
+  it("shows a project item's id by its end, with the whole id in a tooltip", () => {
+    const out = view({ runs: [run({ id: "a1", item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } })] });
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain(">…abc123<");
+  });
+
   it("names the tool that removes the folder, by the run's login", () => {
     const folder = { path: "/p", removable: true, reason: null, bytes: 1 };
     const ask = (over: object) => view({ asking: { id: "a1", info: folder, removeWorktree: false, busy: false, refused: null, ...over } });

@@ -1,4 +1,5 @@
 import { humanDuration } from "../lib/runNames";
+import { shownKey } from "../lib/shownKey";
 import { relativeTime } from "../lib/views";
 import { roleLabel, stepOf } from "../lib/roles";
 import { runLabels } from "../lib/workstreamStage";
@@ -113,7 +114,7 @@ export function runTitle(run: Pick<Run, "item" | "spec">, ticketTitle: string | 
   const brief = !run.item ? run.spec.brief.trim().replace(/\s+/g, " ") : "";
   if (brief) return brief.length > 90 ? `${brief.slice(0, 89).trimEnd()}…` : brief;
   const role = roleLabel(run.spec.role);
-  return run.item ? `${role} ${run.item.key}` : `${role} ${repoName(run.spec.repo)}`;
+  return run.item ? `${role} ${shownKey(run.item)}` : `${role} ${repoName(run.spec.repo)}`;
 }
 
 /** `approve Bash: git push` as `{ tool: "Bash", command: "git push" }`; anything else is shown whole. */
