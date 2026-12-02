@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod github_project;
+pub use github_project::{no_comments as project_no_comments, redacted as project_redacted, unsupported_write as project_unsupported};
 mod jira;
 
 use std::collections::HashMap;
@@ -200,6 +201,12 @@ pub trait WorkTracker: Send + Sync {
 
     async fn apply(&self, write: &Write) -> Result<Applied> {
         self.apply_with_files(write, &[]).await
+    }
+
+    /// `write` as the person approved it in `draft`. A tracker that can check the item against the draft just before
+    /// writing does so here.
+    async fn apply_draft(&self, write: &Write, _draft: &crate::domain::Proposal) -> Result<Applied> {
+        self.apply(write).await
     }
 
     async fn attach(&self, item: &ItemRef, filename: &str, mime_type: &str, bytes: Vec<u8>) -> Result<Uploaded>;

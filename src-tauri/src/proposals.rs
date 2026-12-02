@@ -606,7 +606,7 @@ pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
         let reason = untracked_reason(&p.intent).unwrap_or("this draft has nothing for a tracker to apply");
         return Outcome { created: vec![], error: Some(Error::Proposal(reason.into())) };
     };
-    match tracker.apply(&write).await {
+    match tracker.apply_draft(&write, p).await {
         Ok(applied) => Outcome { created: applied.created, error: applied.error },
         Err(error) => Outcome { created: vec![], error: Some(error) },
     }

@@ -154,6 +154,7 @@ export function BoardView({ tab, items }: CanvasProps) {
                           key={itemKey(item.item)}
                           {...cards.cardProps(item)}
                           showStatus={byCategory}
+                          draggable={item.project?.content !== "redacted"}
                           onDragStart={(ev) => {
                             ev.dataTransfer.setData("text/plain", itemKey(item.item));
                             ev.dataTransfer.effectAllowed = "move";

@@ -24,6 +24,8 @@ export interface MockOptions {
   pipPace?: number;
   /** "none" is a GitHub token that can't write to pull requests anywhere, so no review draft can be posted. */
   reviewAccess?: "none";
+  /** "read" is a gh token with `read:project` alone, so a project's drafts wait for the `project` scope (`?mockProjectScope=read`). */
+  projectScope?: "read";
   /** 2 adds a second Jira account with its own site, which shares the project key CA and the ticket key CA-402 with the first (`?jira=2`). */
   jira?: 2;
   /** No Jira and no sample data: GitHub alone, as a person who starts without Jira (`?mockJira=none`). */
@@ -346,6 +348,7 @@ export function mockOptionsFromUrl(): MockOptions {
   const pace = count("pipPace");
   if (pace) options.pipPace = pace;
   if (params.get("mockReviewAccess") === "none") options.reviewAccess = "none";
+  if (params.get("mockProjectScope") === "read") options.projectScope = "read";
   const harness = params.get("mockHarness");
   if (harness === "older" || harness === "failed" || harness === "unreachable" || harness === "refuses") options.harness = harness;
   const seed = params.get("runs");

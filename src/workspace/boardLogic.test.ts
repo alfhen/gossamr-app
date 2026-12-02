@@ -211,6 +211,16 @@ describe("bulk actions", () => {
     expect(bulkTargets([], workflowOf)).toEqual([]);
   });
 
+  it("skips a redacted project item, offers it nothing, and still moves the ones after it", () => {
+    const redacted = { ...item("DEVOPS-471"), project: { content: "redacted" as const, reference: null, url: null, state: null, archived: false, fields: [] } };
+    const both = [redacted, item("DEVOPS-473")];
+    expect(bulkTargets([redacted], workflowOf)).toEqual([]);
+    expect(targetsFor(workflowOf(redacted)!, redacted)).toEqual([]);
+    const { moves, skipped } = bulkMoves(both, workflowOf, "In Progress");
+    expect(skipped.map((i) => i.item.key)).toEqual(["DEVOPS-471"]);
+    expect(moves.map((m) => m.item.item.key)).toEqual(["DEVOPS-473"]);
+  });
+
   it("approves only transition drafts on the ticked items", async () => {
     const backend = s().backend as MockBackend;
     backend.proposals.draft({ type: "comment", item: itemRef("CA-402"), body: { blocks: [] } });
