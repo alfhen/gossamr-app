@@ -192,6 +192,15 @@ async fn harness_status(sidecar: State<'_, SidecarState>, action: Option<sidecar
     Ok(status)
 }
 
+/// Moves agents to the harness on your server, reached over SSH, with its token when it is new; or back to this Mac.
+#[tauri::command]
+async fn harness_home(sidecar: State<'_, SidecarState>, server: Option<sidecar::server::Server>, token: Option<String>) -> Result<sidecar::Status> {
+    let Some(sidecar) = sidecar.as_ref().as_ref() else { return Ok(sidecar::Status::no_folder()) };
+    let mut status = sidecar.choose(server.map(|server| (server, token))).await.map_err(error::Error::Input)?;
+    status.mock = sidecar::mock_script().is_some() && sidecar.serves(runs::on_harness::MOCK).await;
+    Ok(status)
+}
+
 #[tauri::command]
 async fn auth_status(core: State<'_, CoreState>) -> Result<AuthStatus> {
     core.jira_status().await
@@ -1284,8 +1293,19 @@ pub fn run() {
             ask_claude,
             cancel_claude,
             pip_turns,
-            harness_status
+            harness_status,
+            harness_home
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // The `ssh` of a forward to your server is the app's child, and would outlive it.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(sidecar) = app.try_state::<SidecarState>() {
+                    if let Some(sidecar) = sidecar.inner().as_ref().as_ref() {
+                        sidecar.let_go();
+                    }
+                }
+            }
+        });
 }

@@ -10,6 +10,8 @@ publish = false
 
 [dependencies]
 aho-corasick = "1.1.5"
+# Only to make the harness's TLS key at each start (`tls`); rustls already builds on it.
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 bytes = "1.12.1"
 dirs = "7.0.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
@@ -29,6 +31,7 @@ serde_json = "1"
 sha2 = "0.10.9"
 subtle = "2.6.1"
 tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [features]

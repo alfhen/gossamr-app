@@ -29,6 +29,10 @@ use crate::model_choice::AgentPermissions;
 #[async_trait]
 pub trait Connect: Send + Sync {
     async fn connect(&self) -> Result<Client, String>;
+    /// Changes when connections go to another harness, so the watching one lets go of the last.
+    fn moved(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
 }
 
 /// Answers a run's call of a tool the app declared: the output, and whether it is an error.
@@ -580,8 +584,13 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
     let mut lost_at = LostAt::new();
     // No strong hold on the link while waiting, so the task ends once the last `Link` is dropped.
     let connect = |inner: &std::sync::Weak<Inner>| inner.upgrade().map(|link| link.connect.clone());
+    let mut moved = connect(&inner).and_then(|connector| connector.moved());
     loop {
         let Some(connector) = connect(&inner) else { return };
+        // A move from now on is one this connection may not have gone to.
+        if let Some(moved) = moved.as_mut() {
+            moved.mark_unchanged();
+        }
         let mut client = match connector.connect().await {
             Ok(client) => client,
             Err(e) => {
@@ -629,6 +638,8 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
                         }
                     }
                 },
+                // Watched again on the harness agents moved to: a session of the one before is not there, and waits.
+                _ = changed(&mut moved) => break,
                 // `push` keeps what it has read, so a command that wins the race loses no event.
                 push = client.push() => {
                     let Some(link) = inner.upgrade() else { return };
@@ -671,6 +682,15 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
             }
         }
     }
+}
+
+async fn changed(moved: &mut Option<watch::Receiver<u64>>) {
+    if let Some(moved) = moved {
+        if moved.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Watches every session the app still follows, from after the last event it applied, and answers the calls of its

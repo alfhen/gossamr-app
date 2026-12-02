@@ -1,5 +1,7 @@
 //! The client API: JSON text messages on a WebSocket, over a Unix socket in the data folder. The harness speaks
-//! first with a [`Hello`]; the client answers it ([`Proof`]) and then sends [`Call`]s. The harness answers each call
+//! first with a [`Hello`]; the client answers it ([`Proof`]) and then sends [`Call`]s. A client on another machine
+//! starts TLS first (`tls`): its proof is then bound to the channel, and the answer to it is `{"harness": <proof>}`,
+//! the harness's own proof back (`auth`), in place of `true`. The harness answers each call
 //! by its id, and pushes the events of the sessions the client opened or watches.
 //!
 //! Limits: a message is at most [`MAX_MESSAGE`] each way, and at most [`BEFORE_PROOF_MAX`] until the proof holds. The

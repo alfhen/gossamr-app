@@ -84,6 +84,10 @@ impl Connect for ViaSidecar {
             None => Err("Gossamr has no folder for the harness.".into()),
         }
     }
+
+    fn moved(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.0.as_ref().as_ref().map(|sidecar| sidecar.moved())
+    }
 }
 
 /// The provider of a debug build's mock switch.
