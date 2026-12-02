@@ -654,7 +654,7 @@ async fn review_access_follows_a_classic_tokens_scopes_and_a_fine_grained_tokens
 }
 
 #[test]
-fn the_one_write_to_github_is_the_comment_review_in_write_rs() {
+fn the_writes_to_github_are_the_comment_review_in_write_rs_and_the_merge_in_landing_rs() {
     let elsewhere = [
         ("github/mod.rs", include_str!("mod.rs")),
         ("github/read.rs", include_str!("read.rs")),
@@ -672,8 +672,12 @@ fn the_one_write_to_github_is_the_comment_review_in_write_rs() {
     assert_eq!(write.matches("post_json(").count(), 1, "one request");
     assert_eq!(write.matches("/reviews").count(), 1, "to one endpoint");
     assert!(write.contains("const EVENT: &str = \"COMMENT\";") && !write.contains("APPROVE") && !write.contains("REQUEST_CHANGES"), "as a comment only");
+    let landing = include_str!("landing.rs");
+    assert_eq!((landing.matches("write_json(").count(), landing.matches("post_json(").count()), (1, 0), "one request");
+    assert_eq!(landing.matches("/merge").count(), 1, "to one endpoint");
+    assert!(landing.contains("async fn landing_merge(&self, cleared: &Cleared)"), "only for a pull request landing cleared");
     let http = include_str!("http.rs");
-    assert_eq!(http.matches(".post(").count(), 1, "the transport has one way to post, post_json");
+    assert_eq!((http.matches(".request(").count(), http.matches(".post(").count()), (1, 0), "the transport has one way to write, write_json");
 }
 
 #[tokio::test]

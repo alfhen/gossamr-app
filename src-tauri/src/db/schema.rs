@@ -551,7 +551,19 @@ const HARNESS_MOVE: &str = "CREATE TABLE harness_move (done_at TEXT NOT NULL);";
 /// Claude's.
 const HARNESS_MOVE_PROVIDER: &str = "ALTER TABLE harness_move ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude';";
 
-const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER];
+/// Each repo's landing settings, per GitHub connection. `repo` is kept in lower case. `mode` is `person` ("I merge") or
+/// `allFive`; anything else reads as `person`.
+const LANDING_REPOS: &str = "
+CREATE TABLE landing_repos (
+  connection_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'person',
+  review_bot TEXT,
+  person_landed_at TEXT,
+  PRIMARY KEY (connection_id, repo)
+) WITHOUT ROWID;";
+
+const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS];
 
 const APP_TABLES: &[&str] = &["proposals", "runs", "run_events", "run_messages", "run_reports", "run_report_tokens", "pip_turns", "workstreams", "workstream_events"];
 

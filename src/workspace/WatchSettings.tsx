@@ -6,6 +6,7 @@ import type { CatalogEntry, ConnectionInfo, Footprint, WatchChange, WatchState }
 import { useWorkspace } from "../workspaceStore";
 import { ArchivedBadge, Badge, CatalogError, ChooseWatch, OfflineNote, PermissionBadge, RepoName, ScrollSentinel, SearchBox } from "./WatchPicker";
 import { unwatchWithUndo } from "./unwatch";
+import { RepoLandingPanel } from "./LandingSettings";
 import { useCatalog, type Catalog } from "./useCatalog";
 import { codeWatch, workWatch } from "./domains";
 import { activityHint, agoText, count, matchesQuery, nounFor, repoParts, settingsRows, suggestionChips, type Noun, type SettingsRow } from "./watchLogic";
@@ -21,6 +22,7 @@ export interface SettingsRowViewProps {
 
 export function SettingsRowView({ row, noun, pinOnly, onPin, onUnwatch }: SettingsRowViewProps) {
   const code = noun.domain === "code";
+  const [landing, setLanding] = useState(false);
   const synced = code ? `${row.cachedItems} ${row.cachedItems === 1 ? "change" : "changes"} synced` : `${row.cachedItems} ${row.cachedItems === 1 ? "ticket" : "tickets"} synced`;
   return (
     <li className={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-b border-ws-sep px-1 py-2 last:border-b-0 `}>
@@ -61,12 +63,18 @@ export function SettingsRowView({ row, noun, pinOnly, onPin, onUnwatch }: Settin
             <span aria-hidden>{row.pinned ? "★" : "☆"}</span>
           </Button>
         )}
+        {code && (
+          <Button variant="plain" size="sm" aria-label={`Landing in ${row.key}`} aria-expanded={landing} onClick={() => setLanding((v) => !v)}>
+            Landing
+          </Button>
+        )}
         {!pinOnly && (
           <Button variant="plain" size="sm" aria-label={`Unwatch ${row.name}`} onClick={onUnwatch}>
             Unwatch
           </Button>
         )}
       </div>
+      {code && landing && <RepoLandingPanel connectionId={row.container.connectionId} repo={row.key} onClose={() => setLanding(false)} />}
     </li>
   );
 }

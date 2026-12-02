@@ -1,7 +1,8 @@
-//! GitHub as a `CodeHost`, over its REST API. Reads are in `read.rs`; `write.rs` holds the one write, a comment review
-//! posted when the person approves a review draft.
+//! GitHub as a `CodeHost`, over its REST API. Reads are in `read.rs`; `write.rs` holds a comment review posted when the
+//! person approves a review draft, and `landing.rs` what landing reads and the merge it alone can ask for.
 
 pub(crate) mod http;
+mod landing;
 mod read;
 #[cfg(test)]
 pub(crate) mod testserver;
@@ -17,7 +18,7 @@ use url::form_urlencoded;
 
 use self::http::Api;
 use self::wire::{IssueSearch, Owner, Pull, Repo, RepoSearch, User, UserEvent};
-use super::{CodeAccount, CodeHost, Notices, PullList, Refreshed, ReviewAccess, ReviewComments};
+use super::{ChangedPaths, Checks, CodeAccount, CodeHost, DefaultBranchFile, Notices, PullHead, PullList, Refreshed, ReviewAccess, ReviewComments, SubmittedReview};
 use crate::auth::CredentialSource;
 use crate::db::Db;
 use crate::domain::{
@@ -25,6 +26,7 @@ use crate::domain::{
     ReviewComment, TreeEntry,
 };
 use crate::error::Result;
+use crate::inbox::landing::Cleared;
 
 pub use self::http::error_message;
 
@@ -287,6 +289,30 @@ impl CodeHost for GithubHost {
 
     async fn post_review(&self, repo: &str, number: u64, commit_sha: &str, summary: &str, comments: &[ReviewComment]) -> Result<PostedReview> {
         write::post_review(&self.api, repo, number, commit_sha, summary, comments).await
+    }
+
+    async fn pull_head(&self, repo: &str, number: u64) -> Result<PullHead> {
+        self.landing_pull(repo, number).await
+    }
+
+    async fn changed_paths(&self, repo: &str, number: u64) -> Result<ChangedPaths> {
+        self.landing_paths(repo, number).await
+    }
+
+    async fn checks_at(&self, repo: &str, sha: &str) -> Result<Checks> {
+        self.landing_checks(repo, sha).await
+    }
+
+    async fn submitted_reviews(&self, repo: &str, number: u64) -> Result<Vec<SubmittedReview>> {
+        self.landing_reviews(repo, number).await
+    }
+
+    async fn default_branch_file(&self, repo: &str, path: &str) -> Result<DefaultBranchFile> {
+        self.landing_default_file(repo, path).await
+    }
+
+    async fn merge(&self, cleared: &Cleared) -> Result<String> {
+        self.landing_merge(cleared).await
     }
 }
 

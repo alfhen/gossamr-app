@@ -1,6 +1,6 @@
 import { reviewText, SAMPLE_REVIEW_COMMENTS, SAMPLE_REVIEW_SUMMARY } from "./mockReviewDraft";
 import PROVIDER_KINDS from "./providerKinds.json";
-import type { ClearFilter } from "../types";
+import type { ClearFilter, LandingMode, RepoLanding } from "../types";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
@@ -48,6 +48,7 @@ import { stepOf } from "../lib/roles";
 import { fold } from "../lib/mentions";
 import { nameProblem } from "../lib/connectionName";
 import { GH_LOGIN_COMMAND } from "../lib/githubUrl";
+import { loginOf, reviewBotProblem } from "../lib/landing";
 import { docFromText, docText } from "../lib/docs";
 import { ticketBlockText } from "./mockTicket";
 import { bodyChange, docFromMarkdown, markdownOf } from "./mockMarkdown";
@@ -1503,6 +1504,23 @@ export class MockBackend implements Backend {
     if (!project) throw new Error("That isn't a GitHub Project.");
     project.field = field?.trim() || null;
     this.connectionsListeners.forEach((l) => l());
+  }
+
+  private landing = new Map<string, RepoLanding[]>();
+
+  async landingSettings(connectionId: string) {
+    return (this.landing.get(connectionId) ?? []).map((r) => ({ ...r }));
+  }
+
+  async setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null) {
+    const bot = reviewBot?.trim() || null;
+    const problem = bot ? reviewBotProblem(bot, loginOf(connectionId)) : null;
+    if (problem) throw new Error(problem);
+    if (mode === "allFive" && !bot) throw new Error("Name the review bot first. Without its approval nothing merges by itself.");
+    const key = repo.trim().toLowerCase();
+    const rows = (this.landing.get(connectionId) ?? []).filter((r) => r.repo !== key);
+    const was = this.landing.get(connectionId)?.find((r) => r.repo === key);
+    this.landing.set(connectionId, [...rows, { repo: key, mode, reviewBot: bot, personLandedAt: was?.personLandedAt ?? null }]);
   }
 
   async githubAccounts() {
