@@ -6,10 +6,11 @@ on:
     branches: [main, harness]
   workflow_dispatch:
 
-# A new push to a pull request cancels its older run; pushes to main and harness each run to the end.
+# A new push to a pull request cancels its older run. Every other run has a group of its own, so none waits for or
+# replaces another: each merge gets its macOS run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,7 +34,8 @@ jobs:
   # The whole workspace, app and harness, on Linux. The macOS-only code (AppKit and Foundation calls, a few process
   # tests) is under cfg(target_os = "macos") and is built and tested by the `macos` job.
   rust:
-    runs-on: ubuntu-latest
+    # A named image, as the apt package names below belong to it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -56,12 +58,14 @@ jobs:
       # generate_context! embeds the frontend dist, so it has to exist for the app crate to compile.
       - run: mkdir -p dist
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The harness alone, with only the features it asks for itself: in the workspace the app's turn on more.
+      - run: cargo clippy -p harness --all-targets -- -D warnings
       # nextest runs the test binaries side by side. The workspace has no doctests; the `macos` job's `cargo test` runs any.
       - run: cargo nextest run --workspace --no-fail-fast
 
   # The release builds, beside the tests, since the optimised link takes minutes.
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

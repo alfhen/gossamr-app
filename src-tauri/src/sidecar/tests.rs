@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use harness::api::{Hello, Proof, DESCRIPTOR, SOCKET, SOCKET_PATH_MAX};
+use harness::api::{Hello, Proof, DESCRIPTOR, SOCKET};
 use harness::auth::{decode, encode, verify};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
@@ -539,7 +539,8 @@ async fn a_data_folder_too_long_for_the_socket_is_refused_before_anything_starts
     let status = sidecar.ensure().await;
     assert_eq!(status.state, State::Failed);
     let message = status.message.unwrap();
-    assert!(message.contains("too long") && message.contains(&format!("at most {}", SOCKET_PATH_MAX - 1)), "{message}");
+    let most = if cfg!(target_os = "macos") { 103 } else { 107 };
+    assert!(message.contains("too long") && message.contains(&format!("at most {most}")), "{message}");
     assert!(!dir.exists(), "no folder made");
     assert!(bed.pids("serving").is_empty());
 }
