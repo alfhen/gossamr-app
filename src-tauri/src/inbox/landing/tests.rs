@@ -124,6 +124,7 @@ fn print(outcome: &Outcome) {
         Outcome::WaitsForYou(why) => println!("waits for you: {why}"),
         Outcome::Merged { sha } => println!("merged as {sha}"),
         Outcome::Refused(why) => println!("refused by GitHub: {why}"),
+        Outcome::Unsure(why) => println!("may have merged: {why}"),
     }
 }
 
@@ -202,6 +203,28 @@ async fn landing_is_blocked_by_a_head_that_moves_between_the_checks_and_the_merg
     let (outcome, server) = run(&f, &landed_before(), &candidate()).await;
     assert!(matches!(&outcome, Outcome::Blocked { condition: Condition::Head, why } if why.contains("head moved")), "{outcome:?}");
     assert_eq!(merges_sent(&server), 1, "the one merge, refused by GitHub because it named the verified commit");
+}
+
+#[tokio::test]
+async fn landing_is_blocked_by_a_pull_request_retargeted_between_the_checks_and_the_merge() {
+    let retargeted = routes(&Fake { base: "release", ..Fake::default() }).remove(0).1.remove(0);
+    let mut table = routes(&Fake::default());
+    table[0].1.push(retargeted);
+    let server = serve(table.iter().map(|(t, r)| (t.as_str(), r.clone())).collect()).await;
+    let outcome = land(&host(&server), OWNER, &landed_before(), &candidate()).await;
+    print(&outcome);
+    assert!(matches!(&outcome, Outcome::Blocked { condition: Condition::Head, why } if why.contains("now merges into release")), "{outcome:?}");
+    assert_eq!(merges_sent(&server), 0, "nothing is merged");
+}
+
+#[tokio::test]
+async fn landing_says_a_merge_whose_answer_was_lost_may_have_merged_and_never_sends_it_again() {
+    let answers = [Reply::hang_up(), Reply::status(502, "Bad Gateway"), Reply::ok(r#"{"message": "accepted"}"#)];
+    for merge in answers {
+        let (outcome, server) = run(&Fake { merge, ..Fake::default() }, &landed_before(), &candidate()).await;
+        assert!(matches!(&outcome, Outcome::Unsure(why) if why.contains("may have merged") && why.contains("acme/webshop#7")), "{outcome:?}");
+        assert_eq!(merges_sent(&server), 1, "sent once");
+    }
 }
 
 #[tokio::test]

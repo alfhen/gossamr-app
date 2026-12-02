@@ -311,7 +311,7 @@ impl CodeHost for GithubHost {
         self.landing_default_file(repo, path).await
     }
 
-    async fn merge(&self, cleared: &Cleared) -> Result<String> {
+    async fn merge(&self, cleared: &Cleared) -> Result<crate::codehost::Merge> {
         self.landing_merge(cleared).await
     }
 }

@@ -8,7 +8,7 @@ use serde_json::json;
 use super::http::{error_for, Api};
 use super::wire::{CheckRun, Pull, PullFile, Review};
 use super::GithubHost;
-use crate::codehost::{ChangedPaths, Checks, DefaultBranchFile, PullHead, StatusResult, SubmittedReview};
+use crate::codehost::{ChangedPaths, Checks, DefaultBranchFile, Merge, PullHead, StatusResult, SubmittedReview};
 use crate::error::{Error, Result};
 use crate::inbox::landing::Cleared;
 
@@ -129,19 +129,26 @@ impl GithubHost {
     }
 
     /// Squash-merges the pull request `cleared` names, only while its head is still the commit that was cleared:
-    /// GitHub refuses with a 409 when it moved. Sent once.
-    pub(super) async fn landing_merge(&self, cleared: &Cleared) -> Result<String> {
+    /// GitHub refuses with a 409 when it moved. Sent once: an answer lost in transit, a 5xx or a success that doesn't
+    /// say it merged is `Merge::Unknown`, since the merge may have gone through.
+    pub(super) async fn landing_merge(&self, cleared: &Cleared) -> Result<Merge> {
         let target = format!("/repos/{}/pulls/{}/merge", cleared.repo(), cleared.number());
         let body = json!({ "sha": cleared.sha(), "merge_method": "squash" });
-        let (status, h, text) = self.api.write_json(reqwest::Method::PUT, &target, &body).await?;
+        let unknown = |why: String| Ok(Merge::Unknown(format!("{why}, so it may have merged. Check {}#{} on GitHub.", cleared.repo(), cleared.number())));
+        let (status, h, text) = match self.api.write_json(reqwest::Method::PUT, &target, &body).await {
+            Ok(answer) => answer,
+            Err(Error::Http(e)) => return unknown(format!("GitHub's answer to the merge was lost ({e})")),
+            Err(e) => return Err(e),
+        };
         let refused = |message: String| Err(Error::CodeHost { status, message });
         match status {
             200..=299 => match serde_json::from_str::<MergeAnswer>(&text) {
-                Ok(MergeAnswer { merged: true, sha }) => Ok(sha.unwrap_or_default()),
-                _ => refused("GitHub didn't say the pull request was merged.".into()),
+                Ok(MergeAnswer { merged: true, sha }) => Ok(Merge::Merged(sha.unwrap_or_default())),
+                _ => unknown("GitHub answered the merge with a success that doesn't say it merged".into()),
             },
             409 => refused("The pull request's head moved after it was checked, so it wasn't merged.".into()),
             405 => refused("GitHub says the pull request can't be merged as it is.".into()),
+            500..=599 => unknown(format!("GitHub answered the merge with a {status}")),
             _ => Err(error_for(status, &h, &text, chrono::Utc::now().timestamp())),
         }
     }

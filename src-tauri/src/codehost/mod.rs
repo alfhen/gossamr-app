@@ -125,6 +125,15 @@ pub struct PullHead {
     pub changed_files: Option<u64>,
 }
 
+/// What came of a merge request that GitHub didn't refuse.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Merge {
+    /// Merged, as this commit.
+    Merged(String),
+    /// The answer was lost or unclear, so the pull request may have merged. Nothing sends it again.
+    Unknown(String),
+}
+
 /// Every path a pull request touches: each file's path and, for a rename, the one it had. `listed` counts files.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChangedPaths {
@@ -250,5 +259,5 @@ pub trait CodeHost: Send + Sync {
 
     /// Merges the pull request at the commit `cleared` names. Only `inbox::landing` can make a `Cleared`, so nothing
     /// else, Pip and agent tools included, can reach this.
-    async fn merge(&self, cleared: &Cleared) -> Result<String>;
+    async fn merge(&self, cleared: &Cleared) -> Result<Merge>;
 }

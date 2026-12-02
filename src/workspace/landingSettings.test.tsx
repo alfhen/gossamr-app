@@ -6,7 +6,7 @@ import type { RepoLanding } from "../types";
 import { LandingForm, type SaveProblem } from "./LandingSettings";
 
 const SAVED: RepoLanding = { repo: "acme/webshop", mode: "person", reviewBot: null, personLandedAt: null };
-const form = (saved: RepoLanding, problem: SaveProblem | null = null) =>
+const form = (saved: RepoLanding | null, problem: SaveProblem | null = null) =>
   renderToStaticMarkup(<LandingForm repo="acme/webshop" saved={saved} busy={false} problem={problem} onSave={vi.fn()} onClose={vi.fn()} />);
 const saveDisabled = (html: string) => /<button type="submit"[^>]*disabled=""/.test(html);
 
@@ -18,6 +18,16 @@ describe("a repo's landing settings", () => {
     expect(html).toContain("the merge-safety verdict is safe");
     expect(html).toContain("Until you have merged a wave here yourself, every wave waits for you.");
     expect(html).toContain("Branch protection that applies to admins");
+  });
+
+  it("can't be edited until the saved settings have loaded, so loading them overwrites nothing you typed", () => {
+    const loading = form(null);
+    expect(loading.match(/<button type="button"[^>]*role="radio"[^>]*disabled=""|<button type="button"[^>]*disabled=""[^>]*role="radio"/g)?.length ?? 0).toBe(2);
+    expect(loading).toMatch(/<input aria-label="Review bot"[^>]*disabled=""/);
+    expect(saveDisabled(loading)).toBe(true);
+    const loaded = form(SAVED);
+    expect(loaded).not.toMatch(/<input aria-label="Review bot"[^>]*disabled=""/);
+    expect(loaded).not.toMatch(/role="radio"[^>]*disabled=""/);
   });
 
   it("take only an app's login as the review bot, and never github-actions[bot]", () => {

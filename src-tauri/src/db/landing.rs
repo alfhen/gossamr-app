@@ -41,7 +41,8 @@ impl Db {
         Ok(())
     }
 
-    /// Records that the person landed a wave in `repo` themself. The first time is kept.
+    /// Records that the person landed a wave in `repo` themself. The first time is kept. Test-only on purpose: until the
+    /// wave view (H20) records your own merge of a wave, nothing in the app writes this, so every wave waits for you.
     #[cfg(test)]
     pub fn record_person_landing(&self, connection_id: &str, repo: &str, at: &str) -> Result<()> {
         self.conn.execute(

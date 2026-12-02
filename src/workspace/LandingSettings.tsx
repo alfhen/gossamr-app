@@ -70,6 +70,8 @@ export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onS
   const local = landingFormProblem(mode, typed);
   const failed = problem && problem.mode === mode && problem.bot === typed ? problem.text : null;
   const shown = local ?? failed ?? loadFailed;
+  // Until the saved settings arrive, loading them would overwrite whatever you typed.
+  const locked = busy || !saved;
   return (
     <form
       aria-label={`Who merges in ${repo}`}
@@ -85,14 +87,14 @@ export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onS
         value={mode}
         onChange={(m: LandingMode) => setMode(m)}
         options={[
-          { value: "person", label: "I merge", disabled: busy },
-          { value: "allFive", label: "Merge when all five hold", disabled: busy },
+          { value: "person", label: "I merge", disabled: locked },
+          { value: "allFive", label: "Merge when all five hold", disabled: locked },
         ]}
       />
       <p className="m-0 text-ws-ink3">
         All five: the head is the commit that was verified, the changed paths pass the gates on the default branch, CI is green, the review bot approved that commit, and the merge-safety verdict is safe. Until you have merged a wave here yourself, every wave waits for you.
       </p>
-      <input aria-label="Review bot" placeholder="Review bot, like coderabbitai[bot]" value={bot} autoComplete="off" spellCheck={false} disabled={busy} onChange={(e) => setBot(e.target.value)} className={FIELD} />
+      <input aria-label="Review bot" placeholder="Review bot, like coderabbitai[bot]" value={bot} autoComplete="off" spellCheck={false} disabled={locked} onChange={(e) => setBot(e.target.value)} className={FIELD} />
       {shown && (
         <p className="m-0 text-ws-blocked" role="alert">
           {shown}
@@ -100,7 +102,7 @@ export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onS
       )}
       <p className="m-0 text-ws-ink3">Agents use gh as you, so one could still merge by itself. Branch protection that applies to admins, and a separate GitHub account for agents, close that.</p>
       <div className="flex gap-2">
-        <Button type="submit" variant="primary" size="sm" disabled={busy || !saved || !!local}>
+        <Button type="submit" variant="primary" size="sm" disabled={locked || !!local}>
           Save
         </Button>
         <Button variant="plain" size="sm" onClick={onClose}>

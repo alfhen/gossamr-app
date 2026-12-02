@@ -14,7 +14,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::Core;
-use crate::codehost::{CodeHost, PullHead};
+use crate::codehost::{CodeHost, Merge, PullHead};
 use crate::error::{Error, Result};
 
 /// The gates on a repo's default branch: the paths only the person may merge.
@@ -96,6 +96,8 @@ pub enum Outcome {
     WaitsForYou(String),
     /// All five held and GitHub refused the merge.
     Refused(String),
+    /// The merge was sent and its answer lost or unclear, so it may have merged. The person checks; nothing resends it.
+    Unsure(String),
 }
 
 /// Leave to merge one pull request at one commit. Only this module makes one, so `CodeHost::merge` is reachable from
@@ -256,37 +258,54 @@ fn safety_holds(c: &Candidate) -> Check {
     Ok(())
 }
 
-/// All five conditions, in order; the first that fails is the answer.
-async fn five_hold(host: &dyn CodeHost, owner: &str, settings: &RepoLanding, c: &Candidate) -> Check {
+/// All five conditions, in order; the first that fails is the answer. Gives the default branch they were checked against.
+async fn five_hold(host: &dyn CodeHost, owner: &str, settings: &RepoLanding, c: &Candidate) -> std::result::Result<String, (Condition, String)> {
     let pull = host.pull_head(&c.repo, c.number).await.map_err(|e| (Condition::Head, format!("the pull request couldn't be read: {e}")))?;
     head_holds(&pull, &c.verified_sha)?;
     let (default_branch, gates) = read_gates(host, &c.repo).await?;
     // The gates are the default branch's, so they say nothing of a merge into any other branch.
     if pull.base != default_branch {
-        return fail(Condition::Head, format!("the pull request merges into {}, not the default branch {default_branch}", pull.base));
+        return Err((Condition::Head, format!("the pull request merges into {}, not the default branch {default_branch}", pull.base)));
     }
     gates_hold(host, c, &pull, &gates).await?;
     ci_holds(host, c, &gates.ci_checks).await?;
     review_holds(host, c, owner, settings.review_bot.as_deref()).await?;
-    safety_holds(c)
+    safety_holds(c)?;
+    Ok(default_branch)
+}
+
+/// The merge request names the head but not the base, so a pull request retargeted during the checks would merge into
+/// another branch. Read both again last, one request before the merge.
+async fn still_holds(host: &dyn CodeHost, c: &Candidate, default_branch: &str) -> Check {
+    let pull = host.pull_head(&c.repo, c.number).await.map_err(|e| (Condition::Head, format!("the pull request couldn't be read again before the merge: {e}")))?;
+    head_holds(&pull, &c.verified_sha)?;
+    if pull.base != default_branch {
+        return fail(Condition::Head, format!("the pull request now merges into {}, not the default branch {default_branch}", pull.base));
+    }
+    Ok(())
 }
 
 /// Merges `c` when all five conditions hold, the repo is set to "merge when all five hold" and the person has landed a
 /// wave there before; otherwise says why not. `owner` is the login of the person's GitHub account. Private, so that
 /// only `Core::land`, which reads every argument itself, reaches it.
 async fn land(host: &dyn CodeHost, owner: &str, settings: &RepoLanding, c: &Candidate) -> Outcome {
-    if let Err((condition, why)) = five_hold(host, owner, settings, c).await {
-        return Outcome::Blocked { condition, why };
-    }
+    let default_branch = match five_hold(host, owner, settings, c).await {
+        Ok(branch) => branch,
+        Err((condition, why)) => return Outcome::Blocked { condition, why },
+    };
     if settings.mode != LandingMode::AllFive {
         return Outcome::WaitsForYou(format!("You merge in {}.", c.repo));
     }
     if settings.person_landed_at.is_none() {
         return Outcome::WaitsForYou(format!("You haven't landed a wave in {} yourself yet.", c.repo));
     }
+    if let Err((condition, why)) = still_holds(host, c, &default_branch).await {
+        return Outcome::Blocked { condition, why };
+    }
     let cleared = Cleared { repo: c.repo.clone(), number: c.number, sha: c.verified_sha.clone() };
     match host.merge(&cleared).await {
-        Ok(sha) => Outcome::Merged { sha },
+        Ok(Merge::Merged(sha)) => Outcome::Merged { sha },
+        Ok(Merge::Unknown(why)) => Outcome::Unsure(why),
         Err(Error::CodeHost { status: 409, message }) => Outcome::Blocked { condition: Condition::Head, why: message },
         Err(e) => Outcome::Refused(e.to_string()),
     }
