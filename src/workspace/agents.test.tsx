@@ -638,5 +638,6 @@ describe("an agent card on a project item", () => {
     expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
     expect(out).toContain(">…abc123<");
     expect(out).not.toMatch(/>[^<]*PVTI_/);
+    expect(out).toMatch(/<article[^>]*aria-label="[^"]*…abc123 \(PVTI_lADOBx9kQs4AxYz7zgRm1abc123\), /);
   });
 });

@@ -139,7 +139,7 @@ export function AgentCard({ run, now, selected, position, total, ticketTitle, la
       data-run-id={run.id}
       data-state={run.state}
       tabIndex={0}
-      aria-label={`${title}, ${view.label}`}
+      aria-label={`${title}${run.item && !ticketTitle?.trim() && wholeKey(run.item) ? ` (${wholeKey(run.item)})` : ""}, ${view.label}`}
       aria-posinset={position}
       aria-setsize={total}
       aria-current={selected ? "true" : undefined}
