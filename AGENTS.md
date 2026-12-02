@@ -58,7 +58,7 @@ To stop the Keychain prompt after every rebuild, run `./scripts/dev-signing/setu
 
 ## Checks
 
-CI runs these on every pull request. Run them before you push:
+CI runs these on every pull request, on Linux. Run them before you push:
 
 ```bash
 pnpm typecheck && pnpm test && pnpm build
@@ -68,6 +68,8 @@ pnpm e2e
 ```
 
 - `cargo` needs `dist/` to exist, because `generate_context!` embeds the front end.
+- CI runs the Rust tests with `cargo nextest run --workspace`, which runs the test binaries side by side; `cargo test` checks the same tests. On Linux the app needs `libwebkit2gtk-4.1-dev` and `libdbus-1-dev`.
+- The code under `cfg(target_os = "macos")` and its tests build only on a Mac. CI runs the whole list on macOS after a merge to `main` or `harness`, not on pull requests, so run `cargo clippy` and `cargo test` here when you change that code. `scripts/ci-release-strings.sh` checks that the release builds hold no debug-only switch.
 - `cargo check -p gossamr --release` builds the app without its dev-dependencies, so app code that calls a test helper of the harness's `testing` feature fails there and nowhere else.
 - `pnpm e2e` starts its own Vite server and runs one worker on purpose, because the mock paces its answers on timers. A full run takes about 11 minutes. Set `E2E_PORT` to run beside another server, and pass `--shard=1/4` for a quarter of it.
 - The tests marked `#[ignore]` start the real `claude` CLI and need Claude Code installed and signed in: `cargo test -p gossamr -- --ignored`. They start real background sessions, so check that none are left afterwards.
