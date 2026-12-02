@@ -89,8 +89,10 @@ export const movesAreOpaque = (wf: Workflow) => wf.transitions.kind === "graph" 
 /**
  * The statuses an item may be dropped on. Where moves are opaque, `known` (what the tracker said for this item) is
  * the answer; until it arrives every other status is offered and the tracker refuses a move it can't make.
+ * A redacted project item goes nowhere: Gossamr writes nothing to it.
  */
 export function targetsFor(wf: Workflow, item: WorkItem, known: readonly StatusDef[] | null = null): StatusDef[] {
+  if (item.project?.content === "redacted") return [];
   if (!movesAreOpaque(wf)) return nextStatuses(wf, item.status.id);
   return known ? [...known] : wf.statuses.filter((s) => s.id !== item.status.id);
 }

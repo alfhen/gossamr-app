@@ -694,7 +694,10 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
   const pendingMove = drafts.find((d) => d.intent.type === "transition");
   const proposedMove = pendingMove ? (draftStatus(pendingMove, wf)?.name ?? pendingMove.label) : null;
   const checking = opaque && known === null && !movesFailed;
-  const moves = known && opaque ? known : wf && !checking ? targetsFor(wf, item) : [];
+  // No write reaches a redacted project item, and a draft issue has no comments.
+  const redacted = item.project?.content === "redacted";
+  const commentable = !readOnly && !redacted && item.project?.content !== "draftIssue";
+  const moves = redacted ? [] : known && opaque ? known : wf && !checking ? targetsFor(wf, item) : [];
 
   const comments: Note[] = useMemo(
     () => shownComments(loadedComments, events, (id) => displayName(names, id), isMine),
@@ -742,7 +745,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
       collapsed={collapsed}
       onToggleSection={(id) => usePrefs.getState().setPeekSection(id, !collapsed[id])}
       onJump={jump}
-      onReply={readOnly ? undefined : startReply}
+      onReply={commentable ? startReply : undefined}
       development={<Development item={item} collapsed={isCollapsed(collapsed, "development")} onToggle={() => usePrefs.getState().setPeekSection("development", !collapsed.development)} onCount={setDevCount} />}
       developmentCount={devCount}
       description={description}
@@ -785,7 +788,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
           </SectionCard>
         ) : undefined
       }
-      composer={readOnly ? null : <Composer item={item} disabled={!backend} reply={replyTo} onCancelReply={() => setReplyTo(null)} />}
+      composer={!commentable ? null : <Composer item={item} disabled={!backend} reply={replyTo} onCancelReply={() => setReplyTo(null)} />}
       notice={notice}
       onMenu={setMenuOpen}
       onMove={(s) => void move(s)}

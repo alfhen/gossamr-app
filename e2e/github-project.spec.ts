@@ -20,7 +20,7 @@ test("a GitHub Project added in Settings lists under Tickets with its columns, a
   const detail = page.getByRole("region", { name: "Roadmap details" });
   await expect(detail).toContainText("acme/7");
   await expect(detail).toContainText("From Status, plus No Status");
-  await expect(detail).toContainText("Gossamr reads this project as ada and changes nothing on GitHub yet.");
+  await expect(detail).toContainText("Drafts post as ada via GitHub. Gossamr changes the project only when you approve one.");
 
   await rail(page).getByRole("button", { name: "Roadmap" }).click();
   await page.getByRole("button", { name: "Board", exact: true }).click();
@@ -114,4 +114,34 @@ test("the peek head's id of a project item is reached by keyboard, named whole, 
   await page.keyboard.press("Enter");
   await expect(page.getByRole("status").filter({ hasText: `Copied ${id}.` })).toHaveCount(1);
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(id);
+});
+
+test("a project item's move waits as a draft until you approve it, and a draft issue has no comment box", async ({ page }) => {
+  await openApp(page, "runs=empty");
+  await addProject(page, "acme/7");
+  await rail(page).getByRole("button", { name: "Roadmap" }).click();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  const board = page.locator('section[aria-label="Roadmap board"]');
+  const peek = peekSheet(page);
+  await board.getByText("Sketch the import screen").click();
+  await expect(peek.getByRole("heading", { name: "Sketch the import screen" })).toBeVisible();
+  await expect(peek.locator("#peek-composer")).toHaveCount(0);
+
+  const hidden = board.locator("article").filter({ hasText: "You can't see this item" });
+  await expect(hidden).toHaveAttribute("draggable", "false");
+  const actions = hidden.getByRole("button", { name: /^Actions for / });
+  await actions.click();
+  await expect(hidden.getByText("No moves from No Status")).toBeVisible();
+  await actions.click();
+  await hidden.getByText("You can't see this item").click();
+  await expect(peek.getByRole("button", { name: "No Status", exact: true })).toBeDisabled();
+  await expect(peek.locator("#peek-composer")).toHaveCount(0);
+
+  await board.getByText("Import fails on large files").click();
+  await expect(peek.locator("#peek-composer")).toBeVisible();
+  await peek.getByRole("button", { name: "In Progress", exact: true }).click();
+  await peek.getByRole("menuitem", { name: "Done" }).click();
+  await expect(board.getByLabel("Done, 2")).toBeVisible();
+  await peek.getByRole("button", { name: "Approve" }).click();
+  await expect(board.getByLabel("Done, 3")).toBeVisible();
 });
