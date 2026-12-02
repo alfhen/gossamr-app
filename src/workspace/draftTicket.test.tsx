@@ -300,4 +300,16 @@ describe("a new-ticket draft in the Pip pane", () => {
   it("has no Show more for a short description", () => {
     expect(card(create())).not.toContain("Show more");
   });
+
+  it("says where a GitHub Project's new item goes, a repository's issue or a draft issue", () => {
+    const project = { connectionId: "ghproject:acme/7:ann", externalId: "acme/7" };
+    const issue = create({ intent: { ...create().intent, container: project, fields: { ...create().intent.fields, repo: "acme/shop" } } });
+    const out = card(issue);
+    expect(out).toContain("New issue");
+    expect(out).toContain("An issue in acme/shop · in acme/7");
+    expect(out).not.toContain("New task");
+    const drafted = card(create({ intent: { ...create().intent, container: project } }));
+    expect(drafted).toContain("New draft issue");
+    expect(drafted).toContain("A draft issue · in acme/7");
+  });
 });

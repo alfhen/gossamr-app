@@ -208,6 +208,7 @@ impl Core {
     /// anything already decided, and a draft of another workstream than the conversation's (`workstream`) is refused
     /// here whatever the caller checked.
     pub async fn revise_as_pip(&self, scope: &Scope, workstream: Option<&str>, id: &str, intent: Intent) -> Result<Proposal> {
+        self.refuse_for_project(&intent)?;
         self.with_db_for(scope, |db| {
             let current = db.proposal(id)?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
             proposals::require_pip_may_revise(&current, workstream)?;
@@ -491,6 +492,12 @@ impl Core {
             Ok(done)
         })
         .await?;
+        // A project's new item is cached from a read of it alone, so the board shows it before the list does.
+        if self.is_project(&scope.connection_id) {
+            for made in &done.created {
+                self.after_write(&scope, &made.key).await;
+            }
+        }
         match done.target() {
             Some(item) if wrote => self.after_write(&scope, &item.key).await,
             Some(item) if refused && self.refresh(&scope, &item.key).await.is_err() => self.wake.notify_one(),

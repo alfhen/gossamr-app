@@ -11,6 +11,7 @@ pub(crate) mod tests;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
 use super::{Applied, Connection, ConnectionKind, Followed, Grouping, Move, SearchOptions, TrackerCaps, TransitionModel, WorkTracker};
 use crate::auth::CredentialSource;
 use crate::domain::{
@@ -28,6 +29,9 @@ use graphql::waiting_for_write;
 pub const STATUS_FIELD: &str = "Status";
 /// The column of an item with no value in that field.
 pub const NO_STATUS: &str = "no-status";
+/// How long an item Gossamr made or made an issue is read by itself, not from the paged list, which can lag behind
+/// the write.
+const SETTLING: Duration = Duration::minutes(2);
 
 impl Connection {
     /// `ghproject:<owner>/<number>:<login>`, with its own cache file apart from the code host's `github:<login>`. The
@@ -210,11 +214,13 @@ pub struct GithubProjectTracker {
     field: Option<String>,
     /// The container the last read saw.
     seen: Mutex<Option<Container>>,
+    /// Items this tracker made, or made issues, and when.
+    written: Mutex<Vec<(String, DateTime<Utc>)>>,
 }
 
 impl GithubProjectTracker {
     pub fn new(http: reqwest::Client, base: &str, credentials: Arc<dyn CredentialSource>, connection: &Connection, field: Option<String>) -> Self {
-        Self { client: Client::new(http, base, credentials, &connection.account), connection: connection.clone(), field, seen: Mutex::new(None) }
+        Self { client: Client::new(http, base, credentials, &connection.account), connection: connection.clone(), field, seen: Mutex::new(None), written: Mutex::new(Vec::new()) }
     }
 
     async fn read(&self) -> Result<Followed> {
@@ -227,7 +233,23 @@ impl GithubProjectTracker {
 
     async fn write(&self, write: &Write, draft: Option<&crate::domain::Proposal>) -> Result<Applied> {
         let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
-        write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write, draft).await
+        let applied = write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write, draft).await?;
+        let made = applied.created.iter().map(|i| i.external_id.clone());
+        let converted = match write {
+            Write::Convert { item, .. } => Some(item.external_id.clone()),
+            _ => None,
+        };
+        let now = Utc::now();
+        self.written.lock().expect("project lock poisoned").extend(made.chain(converted).map(|id| (id, now)));
+        Ok(applied)
+    }
+
+    /// The items written less than `SETTLING` ago.
+    fn settling(&self) -> Vec<String> {
+        let mut written = self.written.lock().expect("project lock poisoned");
+        let since = Utc::now() - SETTLING;
+        written.retain(|(_, at)| *at > since);
+        written.iter().map(|(id, _)| id.clone()).collect()
     }
 
     async fn container(&self) -> Result<Container> {
@@ -262,7 +284,16 @@ impl WorkTracker for GithubProjectTracker {
 
     /// Every item of the project, whatever the window: Projects can't say what changed since a time.
     async fn followed(&self, _: u32, _: &ContainerScope, _: &SearchOptions) -> Result<Followed> {
-        self.read().await
+        let mut read = self.read().await?;
+        // The list may not show a settling item yet, or show it as it was: the cache keeps what its own read gave.
+        let settling = self.settling();
+        read.items.retain(|i| !settling.contains(&i.item.external_id));
+        for id in settling {
+            if !read.kept.contains(&id) {
+                read.kept.push(id);
+            }
+        }
+        Ok(read)
     }
 
     async fn children(&self, _: &[ItemRef], _: &SearchOptions) -> Result<Vec<WorkItem>> {
@@ -270,6 +301,14 @@ impl WorkTracker for GithubProjectTracker {
     }
 
     async fn item(&self, item: &ItemRef, _: &str) -> Result<WorkItem> {
+        if self.settling().contains(&item.external_id) {
+            let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
+            let Some((found, fields)) = self.client.item(project, &item.external_id, self.field.as_deref().unwrap_or(STATUS_FIELD)).await? else {
+                return Err(Error::Api { status: 404, message: format!("{} is no longer in the project", item.key) });
+            };
+            let container = ContainerRef { connection_id: self.connection.id.clone(), external_id: container_id(&self.connection.id) };
+            return Ok(work_item(&self.connection.id, &container, status_field(&fields, self.field.as_deref()), found));
+        }
         let read = self.read().await?;
         let complete = read.complete && !read.kept.contains(&item.external_id);
         match read.items.into_iter().find(|i| i.item == *item) {

@@ -8,7 +8,7 @@ import { useWorkspace, workflowOfItem } from "../workspaceStore";
 import { DraftAccount, useHeldNote } from "./draftHold";
 import { draftStatus } from "./boardLogic";
 import { draftSummary, draftTitle, linkSentence, useEditedDraft } from "./DraftCard";
-import { collapsible, draftFacts, isCreate, showDraft } from "./draftTicket";
+import { collapsible, draftFacts, isCreate, projectPlace, showDraft } from "./draftTicket";
 import { showMe } from "./jump";
 import { useRepoReviewAccess, useReviewAccess } from "./reviewAccess";
 import { sameCommit, usePullDiff } from "./reviewDiff";
@@ -51,7 +51,7 @@ export function draftPreviewBody(p: Proposal, statusName: string | null): string
     case "subtasks":
       return i.summaries.map((s) => `• ${s}`).join("\n");
     case "create":
-      return [i.fields.title, docText(i.fields.body), i.fields.repo ? `An issue in ${i.fields.repo}` : null].filter(Boolean).join("\n");
+      return [i.fields.title, docText(i.fields.body), projectPlace(i)].filter(Boolean).join("\n");
     case "convert":
       return `Make ${shownKey(i.item)} an issue in ${i.repo}`;
     case "update":

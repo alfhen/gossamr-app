@@ -518,10 +518,17 @@ pub fn reconcile(proposal: &Proposal, items: &[WorkItem], ctx: &ReconcileContext
     let Some(current) = items.iter().find(|i| i.item == *target) else {
         return retire("the item is no longer available");
     };
-    let Some(basis) = &proposal.basis else {
-        return Verdict::Keep;
-    };
     let fresh = Basis::of(current);
+    let Some(basis) = &proposal.basis else {
+        // A move drafted before the item was read has nothing to check against at approval, which a project refuses.
+        return match &proposal.intent {
+            Intent::Transition { to, .. } => match reconcile_transition(to, current, &fresh, fresh.clone(), ctx) {
+                Verdict::Keep => Verdict::Revise(Box::new(Revised { note: format!("The item is in {}.", current.status.name), intent: None, basis: fresh })),
+                other => other,
+            },
+            _ => Verdict::Keep,
+        };
+    };
     match &proposal.intent {
         Intent::Transition { to, .. } => reconcile_transition(to, current, basis, fresh, ctx),
         Intent::Comment { .. } => reconcile_comment(current, basis, fresh, ctx),
@@ -680,6 +687,22 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_move_drafted_before_its_item_was_read_takes_the_item_s_column_as_its_basis() {
+        let item = work_item("1", "doing");
+        let mut p = transition_to("review", &item);
+        p.basis = None;
+        match run(&p, std::slice::from_ref(&item)) {
+            Verdict::Revise(r) => assert_eq!((r.basis.status_id.as_str(), r.intent), ("doing", None)),
+            other => panic!("{other:?}"),
+        }
+        p.absorb(run(&p, std::slice::from_ref(&item)), now());
+        assert_eq!(run(&p, std::slice::from_ref(&item)), Verdict::Keep, "once it has one, it is kept as any other");
+        let mut there = transition_to("doing", &item);
+        there.basis = None;
+        assert!(matches!(run(&there, &[item]), Verdict::Retire { .. }), "one already in that column still retires");
     }
 
     #[test]

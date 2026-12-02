@@ -1,4 +1,4 @@
-import { shownKey, wholeKey } from "../lib/shownKey";
+import { isProjectRef, shownKey, wholeKey } from "../lib/shownKey";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
@@ -28,6 +28,7 @@ import { newRiskQuote, newRisks, type Risk, type RiskQuotes } from "../lib/risky
 import { PostingPause } from "./PostingPause";
 import { liveDraft, setLiveDraft, touchDrafts, useDraftsRev } from "./draftLive";
 import { focusWhenDrawn } from "./focusDrawn";
+import { projectPlace } from "./draftTicket";
 import { DraftAccount, useDraftSite, useHeldNote } from "./draftHold";
 import { SiteChip } from "./CanvasBits";
 
@@ -60,7 +61,7 @@ export function draftTitle(p: Proposal): string {
     case "subtasks":
       return `Subtasks under ${shownKey(i.parent)}`;
     case "create":
-      return `New ${i.fields.kind}`;
+      return !isProjectRef(i.container) ? `New ${i.fields.kind}` : i.fields.repo ? "New issue" : "New draft issue";
     case "update":
       return `Update ${shownKey(i.item)}`;
     case "convert":
@@ -485,6 +486,7 @@ function DraftCardBody({ proposal: p, statusName, people, working, error, onAppr
         {intent.type === "create" && (
           <div className="grid gap-1">
             <b>{intent.fields.title}</b>
+            {projectPlace(intent) && <div data-place>{projectPlace(intent)}</div>}
             {docText(intent.fields.body) && <div className="whitespace-pre-wrap text-ws-ink2">{docText(intent.fields.body)}</div>}
           </div>
         )}

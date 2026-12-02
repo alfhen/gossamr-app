@@ -793,11 +793,11 @@ async fn every_refusal_at_approval_says_nothing_was_written_and_a_hidden_issue_i
 }
 
 /// GitHub's answer about where a new issue goes: the project's id and, when asked, the repository.
-fn place_answer(repo: Option<Value>) -> String {
+pub(crate) fn place_answer(repo: Option<Value>) -> String {
     json!({ "data": { "repositoryOwner": { "projectV2": { "id": "PVT_roadmap" } }, "repository": repo } }).to_string()
 }
 
-fn repo(permission: &str, issues: bool) -> Value {
+pub(crate) fn repo(permission: &str, issues: bool) -> Value {
     json!({ "id": "R_shop", "nameWithOwner": "acme/shop", "viewerPermission": permission, "hasIssuesEnabled": issues })
 }
 
@@ -834,7 +834,91 @@ async fn a_new_item_with_no_repository_is_a_draft_issue_and_with_one_an_issue_in
     assert_eq!(sent.len(), 1);
     assert!(sent[0]["query"].as_str().unwrap().contains("createIssue(input: $input)"));
     assert_eq!(sent[0]["variables"]["input"], json!({ "repositoryId": "R_shop", "title": "Sketch the import", "body": "First pass", "projectV2Ids": ["PVT_roadmap"] }));
-    assert_eq!(requests(&server)[0]["variables"], json!({ "owner": OWNER, "number": 7, "repoOwner": "acme", "repoName": "shop", "withRepo": true }));
+    assert_eq!(requests(&server)[0]["variables"], json!({ "owner": OWNER, "number": 7, "repoOwner": "acme", "repoName": "shop", "withRepo": true, "made": false, "since": null }));
+}
+
+/// GitHub's answer to the read of `item` by its id alone, in project `acme/7`.
+pub(crate) fn one_answer(mut item: Value) -> String {
+    item["project"] = json!({ "number": 7, "owner": { "login": OWNER }, "fields": { "nodes": [{}, status_field()] } });
+    json!({ "data": { "node": item } }).to_string()
+}
+
+#[tokio::test]
+async fn a_new_item_is_read_by_its_own_id_and_the_list_cant_drop_or_overwrite_it_while_it_settles() {
+    // Only `projectItem.id` is the item; the draft issue inside it has an id of its own.
+    let drafted = json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_new", "content": { "id": "DI_new" } } } } }).to_string();
+    let lagging = page(vec![draft("PVTI_a", "Sketch", todo())], None);
+    let stale = page(vec![draft("PVTI_a", "Sketch", todo()), draft("PVTI_new", "An old title", todo())], None);
+    let replies = [place_answer(None), drafted, one_answer(draft("PVTI_new", "Sketch the import", None)), lagging, stale];
+    let (server, tracker) = served(replies.iter().map(|r| answer(r, "project")).collect()).await;
+    let made = tracker.apply(&new_item(None)).await.unwrap().created;
+    assert_eq!(made, vec![Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_new")]);
+
+    let item = tracker.item(&made[0], "").await.unwrap();
+    assert_eq!((item.title.as_str(), item.status.id.as_str()), ("Sketch the import", NO_STATUS));
+    assert_eq!(item.project.unwrap().content, ProjectContent::DraftIssue);
+    assert_eq!(requests(&server)[2]["variables"], json!({ "id": "PVTI_new", "field": "Status" }), "read by the project item's id");
+
+    let options = SearchOptions::default();
+    for (list, why) in [("left out", "a list that doesn't show it yet"), ("stale", "a list that shows it as it was")] {
+        let followed = tracker.followed(0, &ContainerScope::Everything, &options).await.unwrap();
+        assert!(followed.complete, "{list}");
+        assert!(followed.items.iter().all(|i| i.item.external_id != "PVTI_new"), "{why}");
+        assert_eq!(followed.kept, vec!["PVTI_new".to_string()], "the cache keeps its own read over {why}");
+    }
+}
+
+/// The read before a create, with what this login (`ann`) made since: `items` in the project, `issues` in `acme/shop`.
+fn made_answer(items: Vec<Value>, issues: Option<Vec<Value>>) -> String {
+    let repository = issues.map(|nodes| {
+        let mut r = repo("WRITE", true);
+        r["issues"] = json!({ "nodes": nodes });
+        r
+    });
+    json!({ "data": { "viewer": { "login": "Ann" }, "repositoryOwner": { "projectV2": { "id": "PVT_roadmap", "items": { "nodes": items } } }, "repository": repository } }).to_string()
+}
+
+fn made_draft(id: &str, title: &str, by: &str, at: &str) -> Value {
+    json!({ "id": id, "type": "DRAFT_ISSUE", "content": { "title": title, "createdAt": at, "creator": { "login": by } } })
+}
+
+fn opened(title: &str, at: &str, mine: bool, items: Vec<Value>) -> Value {
+    json!({ "number": 31, "title": title, "createdAt": at, "viewerDidAuthor": mine, "projectItems": { "nodes": items } })
+}
+
+#[tokio::test]
+async fn a_create_whose_last_answer_was_lost_takes_the_item_it_made_instead_of_making_a_second() {
+    let drafted_at = "2026-11-25T09:00:00Z";
+    let made = json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_second" } } } }).to_string();
+    let write = new_item(None);
+    let draft = draft_of(&write, NO_STATUS, drafted_at);
+
+    let mine = made_draft("PVTI_first", "Sketch the import", "ann", "2026-11-25T09:05:00Z");
+    let (server, result) = applied_from(then_stop(answer(&made_answer(vec![mine], None), "project")), write.clone(), &draft).await;
+    assert_eq!(result.unwrap().created, vec![Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_first")]);
+    assert!(mutations(&server).is_empty(), "nothing is sent again");
+    assert_eq!(requests(&server)[0]["variables"]["since"], json!(drafted_at));
+
+    let others = vec![
+        made_draft("PVTI_old", "Sketch the import", "ann", "2026-11-25T08:00:00Z"),
+        made_draft("PVTI_sam", "Sketch the import", "sam", "2026-11-25T09:05:00Z"),
+        made_draft("PVTI_other", "Something else", "ann", "2026-11-25T09:05:00Z"),
+    ];
+    let (server, result) = applied_from(vec![answer(&made_answer(others, None), "project"), answer(&made, "project")], write, &draft).await;
+    assert_eq!(result.unwrap().created[0].key, "PVTI_second", "one made before the draft, by someone else or titled otherwise isn't this one");
+    assert_eq!(mutations(&server).len(), 1);
+
+    let write = new_item(Some("acme/shop"));
+    let in_project = opened("Sketch the import", "2026-11-25T09:05:00Z", true, vec![json!({ "id": "PVTI_issue", "project": { "id": "PVT_roadmap" } })]);
+    let (server, result) = applied_from(then_stop(answer(&made_answer(vec![], Some(vec![in_project])), "project")), write.clone(), &draft).await;
+    assert_eq!(result.unwrap().created[0].key, "PVTI_issue");
+    assert!(mutations(&server).is_empty());
+
+    let outside = opened("Sketch the import", "2026-11-25T09:05:00Z", true, vec![]);
+    let (server, result) = applied_from(then_stop(answer(&made_answer(vec![], Some(vec![outside])), "project")), write, &draft).await;
+    let e = result.unwrap_err().to_string();
+    assert!(e.contains("opened acme/shop#31 with this title") && e.contains("nothing was written"), "{e}");
+    assert!(mutations(&server).is_empty(), "no second issue");
 }
 
 #[tokio::test]

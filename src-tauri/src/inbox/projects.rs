@@ -365,6 +365,63 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_approved_new_item_is_on_the_board_at_once_and_a_converted_one_an_issue_while_the_project_list_lags() {
+        use crate::tracker::testing::project::{one_answer, place_answer, repo, target_answer};
+        let (core, scope, item, server) = with_watched(&["acme/shop"]).await;
+        let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
+        let made = serde_json::json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_new" } } } }).to_string();
+        let converted = serde_json::json!({ "data": { "convertProjectV2DraftIssueItemToIssue": { "item": { "id": "PVTI_lADOmixedCase" } } } }).to_string();
+        // The list doesn't show the new item yet, and later still shows the older one as a draft issue once it is an issue.
+        let lagging = page(vec![draft(&item.external_id, "Sketch", todo())], None);
+        let stale = page(vec![draft(&item.external_id, "Sketch", todo()), draft("PVTI_new", "Sketch the import", None)], None);
+        let older: &'static str = "PVTI_lADOmixedCase";
+        assert_eq!(item.external_id, older);
+        let replies = [place_answer(None), made, one_answer(draft("PVTI_new", "Sketch the import", None)), lagging.clone()];
+        add_route(&server.routes, "POST /graphql", replies.iter().map(|r| answer(r, "project")).collect());
+        let kind_of = |key: &'static str| {
+            let (core, scope) = (core.clone(), scope.clone());
+            async move {
+                let items = core.search_cached(&scope, &Filter::And { filters: vec![] }).await.unwrap();
+                items.into_iter().find(|i| i.item.key == key).map(|i| i.project.unwrap().content)
+            }
+        };
+
+        let fields = crate::domain::NewItem { title: "Sketch the import".into(), body: Doc::paragraph("First pass"), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
+        let drafted = core.draft_as_user(Intent::Create { container, fields, link: None }, None).await.unwrap();
+        let done = core.approve_proposal(&drafted.id).await.unwrap();
+        assert_eq!(done.created[0].key, "PVTI_new");
+        assert_eq!(kind_of("PVTI_new").await, Some(ProjectContent::DraftIssue), "on the board before the list shows it");
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        assert_eq!(kind_of("PVTI_new").await, Some(ProjectContent::DraftIssue), "a sync whose list lags keeps it");
+
+        let replies = [target_answer("DRAFT_ISSUE", serde_json::json!({})), place_answer(Some(repo("WRITE", true))), converted, one_answer(issue(older, 12, None)), stale];
+        add_route(&server.routes, "POST /graphql", replies.iter().map(|r| answer(r, "project")).collect());
+        let convert = core.draft_as_user(Intent::Convert { item, repo: "acme/shop".into() }, None).await.unwrap();
+        assert_eq!(core.approve_proposal(&convert.id).await.unwrap().state, ProposalState::Applied);
+        assert_eq!(kind_of(older).await, Some(ProjectContent::Issue));
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        assert_eq!(kind_of(older).await, Some(ProjectContent::Issue), "a sync whose list still shows the draft issue doesn't undo it");
+    }
+
+    #[tokio::test]
+    async fn pip_s_revision_of_a_project_s_new_item_is_checked_as_a_new_draft_is() {
+        let (core, scope, _, server) = with_watched(&["acme/shop"]).await;
+        let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
+        let fields = crate::domain::NewItem { title: "Sketch".into(), body: Doc::paragraph("First pass"), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
+        let intent = |fields: crate::domain::NewItem| Intent::Create { container: container.clone(), fields, link: None };
+        let draft = crate::proposals::Draft { origin: Origin::chat("r"), created_by: CreatedBy::Pip, intent: intent(fields.clone()), label: None, basis: None };
+        let proposal = core.propose(&scope, draft).await.unwrap();
+        let labelled = crate::domain::NewItem { labels: vec!["bug".into()], ..fields.clone() };
+        let e = core.revise_as_pip(&scope, None, &proposal.id, intent(labelled)).await.unwrap_err();
+        assert_eq!(e.to_string(), crate::tracker::project_unsupported().to_string());
+        let elsewhere = crate::domain::NewItem { repo: Some("acme/web".into()), ..fields.clone() };
+        let e = core.revise_as_pip(&scope, None, &proposal.id, intent(elsewhere)).await.unwrap_err();
+        assert!(e.to_string().contains("acme/web isn't a repository ann watches"), "{e}");
+        assert!(core.revise_as_pip(&scope, None, &proposal.id, intent(crate::domain::NewItem { repo: Some("acme/shop".into()), ..fields })).await.is_ok());
+        assert!(mutations(&server).is_empty());
+    }
+
+    #[tokio::test]
     async fn only_a_project_s_draft_issue_can_be_made_an_issue() {
         let (core, _, item, server) = with_watched(&["acme/shop"]).await;
         add_route(&server.routes, "POST /graphql", vec![answer(&page(vec![issue("PVTI_lADOmixedCase", 12, todo())], None), "project")]);
@@ -535,6 +592,34 @@ pub(crate) mod tests {
         (core, connection, dir, token)
     }
 
+    /// Closes the issue the real write test's item became, if it is one in `repo`, then takes the item out of
+    /// `project`, both outside Gossamr. It touches nothing in another project or repository.
+    async fn remove_test_item(token: &str, project: &str, repo: &str, item: &str) -> std::result::Result<(), String> {
+        let http = crate::net::client();
+        let graphql = |query: &str, variables: serde_json::Value| {
+            let request = http.post(format!("{}/graphql", crate::codehost::github::API_BASE)).bearer_auth(token).json(&serde_json::json!({ "query": query, "variables": variables }));
+            async move { request.send().await.map_err(|e| e.to_string())?.json::<serde_json::Value>().await.map_err(|e| e.to_string()) }
+        };
+        let found = graphql("query($i: ID!) { node(id: $i) { ... on ProjectV2Item { project { id number owner { ... on User { login } ... on Organization { login } } } content { ... on Issue { id repository { nameWithOwner } } } } } }", serde_json::json!({ "i": item })).await?;
+        let node = &found["data"]["node"];
+        let (owner, number) = project.split_once('/').unwrap();
+        let ours = node["project"]["owner"]["login"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(owner)) && node["project"]["number"].as_u64().map(|n| n.to_string()).as_deref() == Some(number);
+        if !ours {
+            return Err(format!("{item} isn't an item of {project}, so the test left it alone: {found}"));
+        }
+        if node["content"]["repository"]["nameWithOwner"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo)) {
+            let closed = graphql("mutation($i: ID!) { closeIssue(input: { issueId: $i }) { issue { state } } }", serde_json::json!({ "i": node["content"]["id"] })).await?;
+            if closed["data"]["closeIssue"]["issue"]["state"] != "CLOSED" {
+                return Err(format!("the test's issue wasn't closed: {closed}"));
+            }
+        }
+        let removed = graphql("mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: { projectId: $p, itemId: $i }) { deletedItemId } }", serde_json::json!({ "p": node["project"]["id"], "i": item })).await?;
+        if removed["data"]["deleteProjectV2Item"]["deletedItemId"] != item {
+            return Err(format!("the test's item wasn't taken out of the project: {removed}"));
+        }
+        Ok(())
+    }
+
     /// Writes to a real scratch GitHub Project, only through drafts it approves itself. It moves the project's first
     /// draft issue to another column, clears its column, then puts it back where it was. With
     /// `GOSSAMR_PROJECT_COMMENT=1` it also comments once on the issue `GOSSAMR_PROJECT_ISSUE` names, and checks on
@@ -550,11 +635,15 @@ pub(crate) mod tests {
         let (core, connection, dir, token) = real_core(&["project"]).await;
         let started = Utc::now();
         let scope = scope(&connection);
-        let now = |core: Arc<Core>, key: String| {
+        let now = {
             let scope = scope.clone();
-            async move {
-                let items = core.search_cached(&scope, &Filter::And { filters: vec![] }).await.unwrap();
-                items.into_iter().find(|i| i.item.key == key).expect("the item is still in the project")
+            move |core: Arc<Core>, key: String| {
+                let scope = scope.clone();
+                async move {
+                    let items = core.search_cached(&scope, &Filter::And { filters: vec![] }).await.unwrap();
+                    let keys: Vec<String> = items.iter().map(|i| i.item.key.clone()).collect();
+                    items.into_iter().find(|i| i.item.key == key).unwrap_or_else(|| panic!("{key} is in the cache: {keys:?}"))
+                }
             }
         };
         let approve = |core: Arc<Core>, intent: Intent| async move {
@@ -600,28 +689,46 @@ pub(crate) mod tests {
             let change = crate::domain::WatchChange { container_id: repo.clone(), watched: Some(true), ..Default::default() };
             core.code_watch_set_containers(&crate::tracker::Connection::github_id(&connection.account), &[change]).await.unwrap();
             let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
-            let title = format!("A test draft issue from Gossamr's real write test, {}", Utc::now().to_rfc3339());
-            let fields = crate::domain::NewItem { title, body: Doc::paragraph("Made an issue by the same test."), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
-            let made = approve(core.clone(), Intent::Create { container, fields, link: None }).await.created[0].clone();
-            assert_eq!(now(core.clone(), made.key.clone()).await.project.unwrap().content, ProjectContent::DraftIssue);
-            approve(core.clone(), Intent::Convert { item: made.clone(), repo: repo.clone() }).await;
-            let issue = now(core.clone(), made.key.clone()).await.project.unwrap();
-            assert_eq!(issue.content, ProjectContent::Issue, "the same key is an issue now");
-            let reference = issue.reference.expect("the issue's owner/repo#n");
-            assert!(reference.to_lowercase().starts_with(&format!("{}#", repo.to_lowercase())), "{reference}");
-
-            let http = crate::net::client();
-            let number = reference.rsplit_once('#').unwrap().1;
-            let url = format!("{}/repos/{repo}/issues/{number}", crate::codehost::github::API_BASE);
-            let closed = http.patch(url).bearer_auth(&token).header("User-Agent", "gossamr-test").json(&serde_json::json!({ "state": "closed" })).send().await.unwrap();
-            closed.error_for_status().expect("the test's issue is closed");
-            let project_id = core.containers_in(&scope).await.unwrap()[0].container_ref.external_id.clone();
-            let (owner, number) = project_id.split_once('/').unwrap();
-            let find = serde_json::json!({ "query": "query($o: String!, $n: Int!) { repositoryOwner(login: $o) { ... on User { projectV2(number: $n) { id } } ... on Organization { projectV2(number: $n) { id } } } }", "variables": { "o": owner, "n": number.parse::<u64>().unwrap() } });
-            let found: serde_json::Value = http.post(format!("{}/graphql", crate::codehost::github::API_BASE)).bearer_auth(&token).json(&find).send().await.unwrap().json().await.unwrap();
-            let remove = serde_json::json!({ "query": "mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: { projectId: $p, itemId: $i }) { deletedItemId } }", "variables": { "p": found["data"]["repositoryOwner"]["projectV2"]["id"], "i": made.external_id } });
-            let removed: serde_json::Value = http.post(format!("{}/graphql", crate::codehost::github::API_BASE)).bearer_auth(&token).json(&remove).send().await.unwrap().json().await.unwrap();
-            assert_eq!(removed["data"]["deleteProjectV2Item"]["deletedItemId"], made.external_id.as_str(), "{removed}");
+            // The item is cleaned up below even when an assert in here fails.
+            let made: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+            let checks = tokio::spawn({
+                let (core, repo, made, now) = (core.clone(), repo.clone(), made.clone(), now.clone());
+                async move {
+                    let title = format!("A test draft issue from Gossamr's real write test, {}", Utc::now().to_rfc3339());
+                    let fields = crate::domain::NewItem { title, body: Doc::paragraph("Made an issue by the same test."), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
+                    let drafted = core.draft_as_user(Intent::Create { container, fields, link: None }, None).await.unwrap();
+                    let done = core.approve_proposal(&drafted.id).await.unwrap();
+                    if let Some(item) = done.created.first() {
+                        *made.lock().unwrap() = Some(item.external_id.clone());
+                    }
+                    assert_eq!(done.state, ProposalState::Applied, "{:?}", done.error);
+                    let made = done.created[0].clone();
+                    assert!(made.external_id.starts_with("PVTI_"), "the project item's id, not its draft issue's: {}", made.external_id);
+                    assert_eq!(now(core.clone(), made.key.clone()).await.project.unwrap().content, ProjectContent::DraftIssue, "cached from the write");
+                    for (_, result) in core.sync_if_due(Trigger::Now).await {
+                        result.expect("the project syncs");
+                    }
+                    assert_eq!(now(core.clone(), made.key.clone()).await.project.unwrap().content, ProjectContent::DraftIssue, "still there after a sync");
+                    approve(core.clone(), Intent::Convert { item: made.clone(), repo: repo.clone() }).await;
+                    let issue = now(core.clone(), made.key.clone()).await.project.unwrap();
+                    assert_eq!(issue.content, ProjectContent::Issue, "the same key is an issue now");
+                    let reference = issue.reference.expect("the issue's owner/repo#n");
+                    assert!(reference.to_lowercase().starts_with(&format!("{}#", repo.to_lowercase())), "{reference}");
+                }
+            })
+            .await;
+            let left = made.lock().unwrap().take();
+            let cleaned = match left {
+                Some(item) => remove_test_item(&token, &project, &repo, &item).await,
+                None => Ok(()),
+            };
+            if let Err(panicked) = checks {
+                if let Err(e) = cleaned {
+                    eprintln!("{e}");
+                }
+                std::panic::resume_unwind(panicked.into_panic());
+            }
+            cleaned.unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
