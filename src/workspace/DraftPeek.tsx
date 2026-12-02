@@ -102,7 +102,7 @@ export function DraftPeekView({ proposal: p, fields, containers, repos, people, 
   const parent = p.intent.fields.parent;
   const priority = p.intent.fields.priority;
   const held = useHeldNote(p);
-  // An edit clears what the last attempt said, and with it the look for what that attempt may have made.
+  // The next approval looks for what the last attempt may have made, by the title and place it was sent with.
   const maybeMade = open && isProjectRef(p.intent.container) && attemptUnconfirmed(p);
 
   const slots: DraftSlots = {
@@ -121,13 +121,13 @@ export function DraftPeekView({ proposal: p, fields, containers, repos, people, 
         </div>
         {maybeMade && (
           <p data-draft-maybe-made role="note" className="m-0 text-sm font-semibold text-ws-blocked">
-            This may already be on GitHub. Check before you change it.
+            This may already be on GitHub, so its title and where it goes stay as they were sent. Check GitHub, then approve it again or skip it.
           </p>
         )}
       </div>
     ),
     title: (
-      <TitleField value={fields.title} disabled={!open} onChange={(title) => onChange({ title })} onBlur={onCommit} />
+      <TitleField value={fields.title} disabled={!open || maybeMade} onChange={(title) => onChange({ title })} onBlur={onCommit} />
     ),
     meta: (
       <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-ws-ink2">
@@ -136,7 +136,7 @@ export function DraftPeekView({ proposal: p, fields, containers, repos, people, 
           <select
             aria-label="Project"
             value={containerKey(fields.container)}
-            disabled={!open || inProject.length < 2}
+            disabled={!open || maybeMade || inProject.length < 2}
             onChange={(e) => {
               const next = inProject.find((c) => containerKey(c.ref) === e.target.value);
               if (next) onChange({ container: next.ref });
@@ -155,7 +155,7 @@ export function DraftPeekView({ proposal: p, fields, containers, repos, people, 
         {repos ? (
           <label className="flex items-center gap-1.5">
             Repository
-            <select aria-label="Repository" value={fields.repo} disabled={!open} onChange={(e) => onChange({ repo: e.target.value })} onBlur={onCommit} className={CHIP_SELECT}>
+            <select aria-label="Repository" value={fields.repo} disabled={!open || maybeMade} onChange={(e) => onChange({ repo: e.target.value })} onBlur={onCommit} className={CHIP_SELECT}>
               <option value="">None, a draft issue</option>
               {[...new Set([...repos, fields.repo].filter(Boolean))].map((r) => (
                 <option key={r} value={r}>

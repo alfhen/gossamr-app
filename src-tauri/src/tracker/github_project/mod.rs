@@ -250,9 +250,9 @@ impl GithubProjectTracker {
         Ok(followed)
     }
 
-    async fn write(&self, write: &Write, draft: Option<&crate::domain::Proposal>) -> Result<Applied> {
+    async fn write(&self, write: &Write, draft: Option<&crate::domain::Proposal>, taken: &[String]) -> Result<Applied> {
         let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
-        let applied = write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write, draft).await?;
+        let applied = write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write, draft, taken).await?;
         let made = applied.created.iter().map(|i| i.external_id.clone());
         let converted = match write {
             Write::Convert { item, .. } => Some(item.external_id.clone()),
@@ -381,11 +381,11 @@ impl WorkTracker for GithubProjectTracker {
         if !files.is_empty() {
             return Err(Error::Proposal("A GitHub Project takes no files.".into()));
         }
-        self.write(write, None).await
+        self.write(write, None, &[]).await
     }
 
-    async fn apply_draft(&self, write: &Write, draft: &crate::domain::Proposal) -> Result<Applied> {
-        self.write(write, Some(draft)).await
+    async fn apply_draft(&self, write: &Write, draft: &crate::domain::Proposal, taken: &[String]) -> Result<Applied> {
+        self.write(write, Some(draft), taken).await
     }
 
     async fn attach(&self, _: &ItemRef, _: &str, _: &str, _: Vec<u8>) -> Result<Uploaded> {

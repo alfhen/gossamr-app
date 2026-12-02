@@ -651,7 +651,7 @@ pub(crate) fn target_at(kind: &str, option: Option<&str>, content: Value) -> Str
 
 async fn applied_from(replies: Vec<Reply>, write: Write, draft: &crate::domain::Proposal) -> (Server, crate::error::Result<crate::tracker::Applied>) {
     let (server, tracker) = served(replies).await;
-    let result = tracker.apply_draft(&write, draft).await;
+    let result = tracker.apply_draft(&write, draft, &[]).await;
     (server, result)
 }
 
@@ -924,6 +924,35 @@ async fn a_create_whose_last_answer_was_lost_takes_the_item_it_made_instead_of_m
     let e = result.unwrap_err().to_string();
     assert!(e.contains("opened acme/shop#31 with this title") && e.contains("nothing was written"), "{e}");
     assert!(mutations(&server).is_empty(), "no second issue");
+}
+
+#[tokio::test]
+async fn a_lost_create_s_look_leaves_out_an_issue_another_draft_made() {
+    let write = new_item(Some("acme/shop"));
+    let draft = crate::domain::Proposal { error: Some("GitHub didn't answer in time.".into()), ..draft_of(&write, NO_STATUS, "2026-11-25T09:00:00Z") };
+    let in_project = |id: &str| opened("Sketch the import", "2026-11-25T09:05:00Z", true, vec![json!({ "id": id, "project": { "id": "PVT_roadmap" } })]);
+    let taken = ["PVTI_theirs".to_string()];
+
+    let (server, tracker) = served(then_stop(answer(&made_answer(vec![], Some(vec![in_project("PVTI_theirs")])), "project"))).await;
+    let e = tracker.apply_draft(&write, &draft, &taken).await.unwrap_err().to_string();
+    assert!(e.contains("made by another draft"), "{e}");
+    assert!(mutations(&server).is_empty());
+
+    let (server, tracker) = served(then_stop(answer(&made_answer(vec![], Some(vec![in_project("PVTI_theirs"), in_project("PVTI_mine")])), "project"))).await;
+    assert_eq!(tracker.apply_draft(&write, &draft, &taken).await.unwrap().created[0].key, "PVTI_mine");
+    assert!(mutations(&server).is_empty());
+}
+
+#[tokio::test]
+async fn a_new_item_whose_own_read_failed_is_taken_from_the_list_while_it_settles() {
+    let drafted = json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_new" } } } }).to_string();
+    let listed = page(vec![draft("PVTI_a", "Sketch", todo()), draft("PVTI_new", "Sketch the import", None)], None);
+    let (_server, tracker) = served([place_answer(None), drafted, listed].iter().map(|r| answer(r, "project")).collect()).await;
+    let db = Db::in_memory().unwrap();
+    tracker.apply(&new_item(None)).await.unwrap();
+    assert_eq!(tracker.settling(), ["PVTI_new"]);
+    sync_into(&db, &tracker).await;
+    assert!(cached(&db).iter().any(|i| i.item.external_id == "PVTI_new"), "no copy of its own yet, so the list's is taken");
 }
 
 #[tokio::test]

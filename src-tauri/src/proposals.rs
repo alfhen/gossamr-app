@@ -436,7 +436,9 @@ pub fn edit_noted(db: &Db, id: &str, intent: Intent, note: &str, at: DateTime<Ut
     p.revisions.push(Revision { at, note: note.into(), intent: intent.clone() });
     p.intent = intent;
     p.updated_at = at;
-    if p.error.as_deref() != Some(crate::inbox::code::REVIEW_HEAD_MOVED_NOTE) {
+    // A new item that may already exist stays one that may: the next approval looks for it first.
+    let unsure_create = matches!(p.intent, Intent::Create { .. }) && attempt_unconfirmed(&p);
+    if p.error.as_deref() != Some(crate::inbox::code::REVIEW_HEAD_MOVED_NOTE) && !unsure_create {
         p.error = None;
     }
     db.save_proposal(&p)?;
@@ -588,10 +590,16 @@ async fn guard_rewrite(tracker: &dyn WorkTracker, item: &ItemRef, title: Option<
     Ok(())
 }
 
+/// The external ids of the items every draft but `id` made, whatever state it is in now.
+pub fn made_by_others(db: &Db, id: &str) -> Result<Vec<String>> {
+    let all = db.proposals(&ProposalQuery::default())?;
+    Ok(all.into_iter().filter(|p| p.id != id).flat_map(|p| p.created).map(|i| i.external_id).collect())
+}
+
 /// Hands the proposal's intent to the tracker. Subtasks a previous attempt created are left out. A draft whose last
 /// attempt may have written stays one that may have, whatever this attempt says, so a retry still looks first.
-pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
-    let mut outcome = attempt(tracker, p).await;
+pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal, taken: &[String]) -> Outcome {
+    let mut outcome = attempt(tracker, p, taken).await;
     if attempt_unconfirmed(p) && outcome.created.is_empty() {
         if let Some(Error::Proposal(e)) = &outcome.error {
             if !e.contains(EARLIER_MAY_HAVE_WRITTEN) {
@@ -602,7 +610,7 @@ pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
     outcome
 }
 
-async fn attempt(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
+async fn attempt(tracker: &dyn WorkTracker, p: &Proposal, taken: &[String]) -> Outcome {
     if let Intent::Rewrite { item, title, body, .. } = &p.intent {
         if let Err(error) = guard_rewrite(tracker, item, title.as_ref(), body.as_ref()).await {
             return Outcome { created: vec![], error: Some(error) };
@@ -622,7 +630,7 @@ async fn attempt(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
         let reason = untracked_reason(&p.intent).unwrap_or("this draft has nothing for a tracker to apply");
         return Outcome { created: vec![], error: Some(Error::Proposal(reason.into())) };
     };
-    match tracker.apply_draft(&write, p).await {
+    match tracker.apply_draft(&write, p, taken).await {
         Ok(applied) => Outcome { created: applied.created, error: applied.error },
         Err(error) => Outcome { created: vec![], error: Some(error) },
     }
@@ -740,7 +748,7 @@ mod tests {
 
     async fn approve(db: &Db, tracker: &Recorder, id: &str) -> Result<Proposal> {
         let claimed = begin(db, id, now())?;
-        let outcome = execute(tracker, &claimed).await;
+        let outcome = execute(tracker, &claimed, &[]).await;
         finish(db, id, outcome, now())
     }
 
@@ -1108,7 +1116,7 @@ mod tests {
         ] {
             assert!(intent.write().is_none());
             stored.intent = intent;
-            let outcome = execute(&tracker, &stored).await;
+            let outcome = execute(&tracker, &stored, &[]).await;
             assert!(outcome.error.unwrap().to_string().contains(reason));
         }
         assert!(tracker.intents().is_empty());

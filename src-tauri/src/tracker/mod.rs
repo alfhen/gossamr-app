@@ -210,8 +210,9 @@ pub trait WorkTracker: Send + Sync {
     }
 
     /// `write` as the person approved it in `draft`. A tracker that can check the item against the draft just before
-    /// writing does so here.
-    async fn apply_draft(&self, write: &Write, _draft: &crate::domain::Proposal) -> Result<Applied> {
+    /// writing does so here. `taken` are the external ids of the items other drafts made, which a look for what this
+    /// draft made earlier leaves out.
+    async fn apply_draft(&self, write: &Write, _draft: &crate::domain::Proposal, _taken: &[String]) -> Result<Applied> {
         self.apply(write).await
     }
 

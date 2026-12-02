@@ -173,26 +173,42 @@ async fn read(client: &Client, query: &str, variables: serde_json::Value) -> Res
     client.post(query, variables).await.map_err(|e| Error::Proposal(format!("{e} Gossamr didn't get that far, so nothing was written.")))
 }
 
+/// What a create whose answer was lost looks for: the item this login made with `title` since `since`, which no other
+/// draft made (`taken`).
+struct Lost<'a> {
+    title: &'a str,
+    since: DateTime<Utc>,
+    taken: &'a [String],
+}
+
+fn made_by_another_draft() -> Error {
+    Error::Proposal("An item with this title was made by another draft. Check GitHub, then skip or edit this one.".into())
+}
+
 /// The project's id, and the id of `repo` when it is a repository this login can write and open issues in. With
-/// `made`, a title and a time, also the item this login made with that title since then: a create whose answer was
-/// lost made it, and sending the create again would make a second one.
-async fn place(client: &Client, (owner, number): (&str, u64), repo: Option<&str>, made: Option<(&str, DateTime<Utc>)>) -> Result<Placed> {
+/// `made`, also the item this login made with that title since then: a create whose answer was lost made it, and
+/// sending the create again would make a second one.
+async fn place(client: &Client, (owner, number): (&str, u64), repo: Option<&str>, made: Option<Lost<'_>>) -> Result<Placed> {
     let (repo_owner, repo_name) = match repo {
         Some(name) => name.split_once('/').ok_or_else(|| Error::Proposal(format!("{name} isn't a repository as owner/name, so nothing was written.")))?,
         None => ("", ""),
     };
-    let vars = json!({ "owner": owner, "number": number, "repoOwner": repo_owner, "repoName": repo_name, "withRepo": repo.is_some(), "made": made.is_some(), "since": made.map(|(_, since)| since) });
+    let vars = json!({ "owner": owner, "number": number, "repoOwner": repo_owner, "repoName": repo_name, "withRepo": repo.is_some(), "made": made.is_some(), "since": made.as_ref().map(|m| m.since) });
     let place: Place = serde_json::from_value(read(client, PLACE, vars).await?)?;
     let project = place.repository_owner.and_then(|o| o.project_v2).ok_or_else(|| Error::Proposal(format!("This login can't see {owner}/{number} now, so nothing was written.")))?;
     let me = place.viewer.map(|v| v.login);
     let Some(name) = repo else {
         let mine = |c: &MadeDraft| c.creator.as_ref().zip(me.as_ref()).is_some_and(|(c, me)| c.login.eq_ignore_ascii_case(me));
-        let found = made.and_then(|(title, since)| {
-            let items = project.items.as_ref().map(|i| i.nodes.as_slice()).unwrap_or_default();
-            let same = |c: &MadeDraft| mine(c) && c.title.as_deref().map(str::trim) == Some(title) && c.created_at.is_some_and(|at| at >= since);
-            items.iter().rev().find(|i| i.kind == "DRAFT_ISSUE" && i.content.as_ref().is_some_and(same)).map(|i| i.id.clone())
-        });
-        return Ok(Placed { project: project.id, repo: None, made: found });
+        let Some(made) = made else { return Ok(Placed { project: project.id, repo: None, made: None }) };
+        let items = project.items.as_ref().map(|i| i.nodes.as_slice()).unwrap_or_default();
+        let same = |c: &MadeDraft| mine(c) && c.title.as_deref().map(str::trim) == Some(made.title) && c.created_at.is_some_and(|at| at >= made.since);
+        let mut found = items.iter().rev().filter(|i| i.kind == "DRAFT_ISSUE" && i.content.as_ref().is_some_and(same)).peekable();
+        let another = found.peek().is_some();
+        return match found.find(|i| !made.taken.contains(&i.id)) {
+            Some(item) => Ok(Placed { project: project.id, repo: None, made: Some(item.id.clone()) }),
+            None if another => Err(made_by_another_draft()),
+            None => Ok(Placed { project: project.id, repo: None, made: None }),
+        };
     };
     let found = place.repository.filter(|r| r.name_with_owner.eq_ignore_ascii_case(name));
     let Some(found) = found else { return Err(Error::Proposal(format!("This login can't see {name}, so nothing was written."))) };
@@ -202,18 +218,23 @@ async fn place(client: &Client, (owner, number): (&str, u64), repo: Option<&str>
     if !found.has_issues_enabled {
         return Err(Error::Proposal(format!("{name} has issues turned off, so nothing was written.")));
     }
-    let opened = made.and_then(|(title, since)| found.issues.as_ref()?.nodes.iter().find(|i| i.viewer_did_author && i.title.trim() == title && i.created_at >= since));
-    let made = match opened {
-        Some(issue) => match issue.project_items.nodes.iter().find(|i| i.project.id == project.id) {
-            Some(item) => Some(item.id.clone()),
+    let Some(made) = made else { return Ok(Placed { project: project.id, repo: Some(found.id), made: None }) };
+    let issues = found.issues.as_ref().map(|i| i.nodes.as_slice()).unwrap_or_default();
+    let mut another = false;
+    for issue in issues.iter().filter(|i| i.viewer_did_author && i.title.trim() == made.title && i.created_at >= made.since) {
+        match issue.project_items.nodes.iter().find(|i| i.project.id == project.id) {
+            Some(item) if made.taken.contains(&item.id) => another = true,
+            Some(item) => return Ok(Placed { project: project.id, repo: Some(found.id), made: Some(item.id.clone()) }),
             None => {
                 let what = format!("{name}#{}", issue.number);
                 return Err(Error::Proposal(format!("This login opened {what} with this title since this was drafted, and it isn't in the project, so nothing was written. Add {what} to the project on GitHub, or skip this draft.")));
             }
-        },
-        None => None,
-    };
-    Ok(Placed { project: project.id, repo: Some(found.id), made })
+        }
+    }
+    if another {
+        return Err(made_by_another_draft());
+    }
+    Ok(Placed { project: project.id, repo: Some(found.id), made: None })
 }
 
 /// The item behind `item`, refused when it is redacted or in a project other than `owner`'s `number`.
@@ -258,7 +279,7 @@ fn same_text(a: &str, b: &str) -> bool {
 /// `write` on `owner`'s project `number`, as the person approved it in `draft`. `field` is the single-select field the
 /// columns come from. A move goes only from the column the draft was made in, and a comment that an earlier attempt
 /// already posted isn't posted again.
-pub async fn apply(client: &Client, project: (&str, u64), field: &str, write: &Write, draft: Option<&Proposal>) -> Result<Applied> {
+pub async fn apply(client: &Client, project: (&str, u64), field: &str, write: &Write, draft: Option<&Proposal>, taken: &[String]) -> Result<Applied> {
     match write {
         Write::Transition { item, to } => {
             let (target, project) = target(client, project, item, false).await?;
@@ -313,7 +334,7 @@ pub async fn apply(client: &Client, project: (&str, u64), field: &str, write: &W
             let title = fields.title.trim();
             // Only a retry whose last answer was lost looks: another draft with the same title is an item of its own.
             let unsure = draft.filter(|d| crate::proposals::attempt_unconfirmed(d));
-            let placed = place(client, project, fields.repo.as_deref(), unsure.map(|d| (title, d.created_at))).await?;
+            let placed = place(client, project, fields.repo.as_deref(), unsure.map(|d| Lost { title, since: d.created_at, taken })).await?;
             if let Some(id) = placed.made {
                 return Ok(Applied { created: vec![ItemRef { connection_id: container.connection_id.clone(), key: id.clone(), external_id: id }], error: None });
             }

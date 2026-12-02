@@ -152,7 +152,8 @@ pub struct Stored {
 
 /// Writes a pull to the cache and advances the connection's cursor. `settling` are the items the tracker wrote too
 /// recently for its reads to be sure of (`WorkTracker::settling`), asked for as this is stored: the cache keeps its own
-/// copy of each, since a pull read before the write, or a list that lags, would drop it or overwrite it.
+/// copy of each, since a pull read before the write, or a list that lags, would drop it or overwrite it. One with no
+/// copy yet, because its own read failed, is taken from the pull.
 #[allow(clippy::too_many_arguments)]
 pub fn store(
     db: &Db,
@@ -165,6 +166,14 @@ pub fn store(
     unread_after: &str,
 ) -> Result<Stored> {
     let at = stamp(started);
+    let mut own = Vec::new();
+    for id in settling {
+        let item = ItemRef { connection_id: connection_id.into(), external_id: id.clone(), key: id.clone() };
+        if db.item(&item)?.is_some() {
+            own.push(id.clone());
+        }
+    }
+    let settling = own.as_slice();
     let fresh = |i: &&WorkItem| !settling.contains(&i.item.external_id);
     let tracked: Vec<WorkItem> = pulled.tracked.iter().filter(fresh).cloned().collect();
     let tickets = tickets_of(&tracked)?;

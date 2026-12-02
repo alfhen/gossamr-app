@@ -21,7 +21,23 @@ pub(super) fn refuse_for_project_item(intent: &Intent, item: Option<&WorkItem>) 
     }
 }
 
+pub const SENT_AS_IT_WAS: &str = "This may already be on GitHub, so its title and where it goes stay as they were sent. Check GitHub, then approve it again or skip it.";
+
 impl Core {
+    /// A project's new item whose last approval may have made it is looked for by the title and place it was sent
+    /// with, so those stay as they were, and Pip, which can't see GitHub, leaves it alone (`next` is `None`).
+    pub(super) fn refuse_unsure_change(&self, current: &crate::domain::Proposal, next: Option<&Intent>) -> Result<()> {
+        let Intent::Create { container, fields, .. } = &current.intent else { return Ok(()) };
+        if !self.is_project(&container.connection_id) || !crate::proposals::attempt_unconfirmed(current) {
+            return Ok(());
+        }
+        match next {
+            None => Err(Error::Proposal("This new item may already be on GitHub, so Pip can't change it. The user can check GitHub, then approve it again or skip it.".into())),
+            Some(Intent::Create { container: c, fields: f, .. }) if c == container && f.title.trim() == fields.title.trim() && f.repo == fields.repo => Ok(()),
+            Some(_) => Err(Error::Proposal(SENT_AS_IT_WAS.into())),
+        }
+    }
+
     pub(super) fn is_project(&self, connection_id: &str) -> bool {
         self.registry.connection(connection_id).is_some_and(|c| c.kind == ConnectionKind::GithubProject)
     }
@@ -498,6 +514,61 @@ pub(crate) mod tests {
         let done = core.approve_proposal(&drafted.id).await.unwrap();
         assert_eq!((done.state, done.created[0].key.as_str()), (ProposalState::Applied, "PVTI_first"));
         assert!(mutations(&server).is_empty(), "the item it made is taken, not made again");
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_lost_answer_never_takes_the_item_another_draft_made() {
+        use crate::tracker::testing::project::{made_answer, made_draft, one_answer, place_answer};
+        let (core, scope, _, server) = with_watched(&["acme/shop"]).await;
+        let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
+        let a = core.draft_as_user(sketch(&container), None).await.unwrap();
+        let b = core.draft_as_user(sketch(&container), None).await.unwrap();
+        lost_answer(&core, &scope, &a.id, Some("GitHub didn't answer in time."), Duration::minutes(3)).await;
+        let replies = [place_answer(None), drafted_as("PVTI_b"), one_answer(draft("PVTI_b", "Sketch the import", None))];
+        add_route(&server.routes, "POST /graphql", replies.iter().map(|r| answer(r, "project")).collect());
+        assert_eq!(core.approve_proposal(&b.id).await.unwrap().created[0].key, "PVTI_b");
+
+        let only_b = made_answer(vec![made_draft("PVTI_b", "Sketch the import", "ann", "2099-01-01T00:00:00Z")], None);
+        add_route(&server.routes, "POST /graphql", vec![answer(&only_b, "project")]);
+        let refused = core.approve_proposal(&a.id).await.unwrap();
+        assert!(refused.error.as_deref().unwrap().starts_with("An item with this title was made by another draft."), "{:?}", refused.error);
+        assert_eq!((refused.state, refused.created.len()), (ProposalState::Pending, 0));
+        assert_eq!(mutations(&server).len(), 1, "B's alone");
+
+        lost_answer(&core, &scope, &a.id, None, Duration::minutes(3)).await;
+        let both = made_answer(vec![made_draft("PVTI_a", "Sketch the import", "ann", "2099-01-01T00:00:00Z"), made_draft("PVTI_b", "Sketch the import", "ann", "2099-01-02T00:00:00Z")], None);
+        add_route(&server.routes, "POST /graphql", vec![answer(&both, "project"), answer(&one_answer(draft("PVTI_a", "Sketch the import", None)), "project")]);
+        let done = core.approve_proposal(&a.id).await.unwrap();
+        assert_eq!(done.created[0].key, "PVTI_a", "its own item, though B's is newer");
+        assert_eq!(mutations(&server).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_item_that_may_already_be_on_github_keeps_its_title_and_place_and_pip_leaves_it_alone() {
+        use super::super::drafts::Edit;
+        use crate::tracker::testing::project::{made_answer, made_draft, one_answer};
+        let (core, scope, _, server) = with_watched(&["acme/shop"]).await;
+        let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
+        let pips = crate::proposals::Draft { origin: Origin::chat("r"), created_by: CreatedBy::Pip, intent: sketch(&container), label: None, basis: None };
+        let drafted = core.propose(&scope, pips).await.unwrap();
+        lost_answer(&core, &scope, &drafted.id, Some("GitHub didn't answer in time."), Duration::minutes(3)).await;
+
+        let e = core.revise_as_pip(&scope, None, &drafted.id, sketch(&container)).await.unwrap_err().to_string();
+        assert!(e.contains("Pip can't change it"), "{e}");
+        let edit = |title: Option<&str>, body: Option<&str>, repo: Option<&str>| Edit::Create { title: title.map(String::from), body: body.map(String::from), mentions: vec![], kind: None, container: None, repo: repo.map(String::from) };
+        for refused in [edit(Some("Sketch the export"), None, None), edit(None, None, Some("acme/shop"))] {
+            let e = core.edit_proposal(&drafted.id, &refused).await.unwrap_err().to_string();
+            assert_eq!(e, Error::Proposal(super::SENT_AS_IT_WAS.into()).to_string());
+        }
+        let edited = core.edit_proposal(&drafted.id, &edit(None, Some("Second pass"), None)).await.unwrap();
+        assert_eq!(edited.error.as_deref(), Some("GitHub didn't answer in time."), "still one that may be on GitHub");
+
+        lost_answer(&core, &scope, &drafted.id, None, Duration::minutes(3)).await;
+        let listed = made_answer(vec![made_draft("PVTI_first", "Sketch the import", "ann", "2099-01-01T00:00:00Z")], None);
+        add_route(&server.routes, "POST /graphql", vec![answer(&listed, "project"), answer(&one_answer(draft("PVTI_first", "Sketch the import", None)), "project")]);
+        let done = core.approve_proposal(&drafted.id).await.unwrap();
+        assert_eq!(done.created[0].key, "PVTI_first", "the approval after the edit still looks");
+        assert!(mutations(&server).is_empty());
     }
 
     #[tokio::test]

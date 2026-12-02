@@ -159,11 +159,18 @@ describe("the draft ticket in the peek sheet", () => {
     expect(view()).not.toContain('aria-label="Repository"');
   });
 
-  it("says a project's new item may already be on GitHub when its last approval may have made it, before you change it", () => {
+  it("says a project's new item may already be on GitHub when its last approval may have made it, and keeps its title and place as sent", () => {
     const project = { connectionId: "ghproject:acme/7:ann", externalId: "acme/7" };
     const inProject = (error: string | null) => create({ error, intent: { ...create().intent, container: project } });
-    const note = "This may already be on GitHub. Check before you change it.";
-    expect(view(inProject("GitHub didn't answer in time."))).toContain(note);
+    const note = "This may already be on GitHub, so its title and where it goes stay as they were sent. Check GitHub, then approve it again or skip it.";
+    const projects = [7, 8].map((n) => ({ ref: { connectionId: project.connectionId, externalId: `acme/${n}` }, key: `acme/${n}`, name: `Roadmap ${n}`, workflow: { statuses: [], transitions: [] } as never }));
+    const unsure = view(inProject("GitHub didn't answer in time."), { repos: ["acme/shop"], containers: projects });
+    expect(unsure).toContain(note);
+    expect(unsure).toMatch(/<select[^>]*aria-label="Project"[^>]*disabled=""/);
+    expect(view(inProject(null), { repos: ["acme/shop"], containers: projects })).not.toMatch(/<select[^>]*aria-label="Project"[^>]*disabled=""/);
+    expect(unsure).toMatch(/<textarea[^>]*aria-label="Title"[^>]*disabled=""/);
+    expect(unsure).toMatch(/<select[^>]*aria-label="Repository"[^>]*disabled=""/);
+    expect(view(inProject(null), { repos: ["acme/shop"] })).not.toMatch(/<select[^>]*aria-label="Repository"[^>]*disabled=""/);
     expect(view(inProject(`This login can't see acme/7 now, so nothing was written. ${EARLIER_MAY_HAVE_WRITTEN}`))).toContain(note);
     expect(view(inProject("This login can't see acme/7 now, so nothing was written."))).not.toContain(note);
     expect(view(inProject(null))).not.toContain(note);
@@ -213,7 +220,7 @@ describe("the draft ticket in the peek sheet", () => {
   it("locks the fields and drops the buttons once it is created", () => {
     const out = view(create({ state: { type: "applied" }, created: [{ connectionId: "mock", externalId: "DEVOPS-9", key: "DEVOPS-9" }] }));
     expect(out).toContain("Created DEVOPS-9");
-    expect(out).toMatch(/aria-label="Title"[^>]*disabled/);
+    expect(out).toMatch(/aria-label="Title"[^>]*disabled=""/);
     expect(out).not.toContain("Create task");
   });
 });

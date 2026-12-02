@@ -209,6 +209,9 @@ impl Core {
     /// here whatever the caller checked.
     pub async fn revise_as_pip(&self, scope: &Scope, workstream: Option<&str>, id: &str, intent: Intent) -> Result<Proposal> {
         self.refuse_for_project(&intent)?;
+        if let Some(current) = self.with_db_for(scope, |db| db.proposal(id)).await? {
+            self.refuse_unsure_change(&current, None)?;
+        }
         self.with_db_for(scope, |db| {
             let current = db.proposal(id)?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
             proposals::require_pip_may_revise(&current, workstream)?;
@@ -239,7 +242,9 @@ impl Core {
 
     pub async fn edit_proposal(&self, id: &str, edit: &Edit) -> Result<Proposal> {
         let current = self.with_proposals(|db| db.proposal(id)).await?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
-        self.refuse_for_project(&edit.apply_to(&current.intent)?)?;
+        let next = edit.apply_to(&current.intent)?;
+        self.refuse_for_project(&next)?;
+        self.refuse_unsure_change(&current, Some(&next))?;
         self.with_proposals(|db| {
             let current = db.proposal(id)?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
             let intent = edit.apply_to(&current.intent)?;
@@ -481,7 +486,12 @@ impl Core {
             self.refuse_while_held(&scope.connection_id)?;
             self.with_db_for(&scope, |db| proposals::begin(db, id, Utc::now())).await?
         };
-        let outcome = proposals::execute(tracker.as_ref(), &claimed).await;
+        // A look for what this draft made after a lost answer must not take an item another draft made.
+        let taken = match self.is_project(&scope.connection_id) {
+            true => self.with_db_for(&scope, |db| proposals::made_by_others(db, id)).await?,
+            false => Vec::new(),
+        };
+        let outcome = proposals::execute(tracker.as_ref(), &claimed, &taken).await;
         let wrote = outcome.error.is_none() || !outcome.created.is_empty();
         // A project refuses a write the cache was behind on (a move made on GitHub, an item gone), and only a read
         // ends that: drafting again from the same cache would be refused again.
