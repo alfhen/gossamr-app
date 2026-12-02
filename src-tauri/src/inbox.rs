@@ -187,6 +187,9 @@ pub struct ConnectionInfo {
     /// The field a GitHub Project's columns come from, when you picked one instead of Status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
+    /// The repositories a GitHub Project's new issue can go in: those its login's GitHub connection watches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
 }
 
 #[derive(Default)]
@@ -955,6 +958,7 @@ impl Core {
             let last_sync_at = self.with_db_for(&scope, |db| db.meta(LAST_SYNC)).await?;
             let sync = self.sync_state(&connection.id);
             let field = connections::project_field(&config, &connection.id);
+            let repos = self.project_repos(&connection);
             out.push(ConnectionInfo {
                 instance_id: connection.id.clone(),
                 display_name: site.name.clone(),
@@ -975,6 +979,7 @@ impl Core {
                 rechecking: false,
                 held: sync.held,
                 field,
+                repos,
             });
         }
         out.extend(self.code_connections());

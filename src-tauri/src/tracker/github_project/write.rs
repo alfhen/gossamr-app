@@ -28,6 +28,14 @@ const TARGET: &str = r#"query($item: ID!, $comments: Boolean!) {
 const SET: &str = "mutation($input: UpdateProjectV2ItemFieldValueInput!) { updateProjectV2ItemFieldValue(input: $input) { projectV2Item { id } } }";
 const CLEAR: &str = "mutation($input: ClearProjectV2ItemFieldValueInput!) { clearProjectV2ItemFieldValue(input: $input) { projectV2Item { id } } }";
 const COMMENT: &str = "mutation($input: AddCommentInput!) { addComment(input: $input) { commentEdge { node { id } } } }";
+/// The project's id and, with `$withRepo`, the repository a new issue goes in.
+const PLACE: &str = r#"query($owner: String!, $number: Int!, $repoOwner: String!, $repoName: String!, $withRepo: Boolean!) {
+  repositoryOwner(login: $owner) { ... on User { projectV2(number: $number) { id } } ... on Organization { projectV2(number: $number) { id } } }
+  repository(owner: $repoOwner, name: $repoName) @include(if: $withRepo) { id nameWithOwner viewerPermission hasIssuesEnabled }
+}"#;
+const DRAFT: &str = "mutation($input: AddProjectV2DraftIssueInput!) { addProjectV2DraftIssue(input: $input) { projectItem { id } } }";
+const ISSUE: &str = "mutation($input: CreateIssueInput!) { createIssue(input: $input) { issue { projectItems(first: 20) { nodes { id project { id } } } } } }";
+const CONVERT: &str = "mutation($input: ConvertProjectV2DraftIssueItemToIssueInput!) { convertProjectV2DraftIssueItemToIssue(input: $input) { item { id } } }";
 
 #[derive(Deserialize)]
 struct Found {
@@ -78,9 +86,62 @@ struct Project {
     fields: Nodes<Field>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Place {
+    repository_owner: Option<Owner>,
+    repository: Option<Repo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Owner {
+    project_v2: Option<NodeId>,
+}
+
+#[derive(Deserialize)]
+struct NodeId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Repo {
+    id: String,
+    name_with_owner: String,
+    viewer_permission: Option<String>,
+    has_issues_enabled: bool,
+}
+
+/// A read before any mutation: when it fails, the draft can say for sure that nothing was written.
+async fn read(client: &Client, query: &str, variables: serde_json::Value) -> Result<serde_json::Value> {
+    client.post(query, variables).await.map_err(|e| Error::Proposal(format!("{e} Gossamr didn't get that far, so nothing was written.")))
+}
+
+/// The project's id, and the id of `repo` when it is a repository this login can write and open issues in.
+async fn place(client: &Client, (owner, number): (&str, u64), repo: Option<&str>) -> Result<(String, Option<String>)> {
+    let (repo_owner, repo_name) = match repo {
+        Some(name) => name.split_once('/').ok_or_else(|| Error::Proposal(format!("{name} isn't a repository as owner/name, so nothing was written.")))?,
+        None => ("", ""),
+    };
+    let vars = json!({ "owner": owner, "number": number, "repoOwner": repo_owner, "repoName": repo_name, "withRepo": repo.is_some() });
+    let place: Place = serde_json::from_value(read(client, PLACE, vars).await?)?;
+    let project = place.repository_owner.and_then(|o| o.project_v2).ok_or_else(|| Error::Proposal(format!("This login can't see {owner}/{number} now, so nothing was written.")))?;
+    let Some(name) = repo else { return Ok((project.id, None)) };
+    let found = place.repository.filter(|r| r.name_with_owner.eq_ignore_ascii_case(name));
+    let Some(found) = found else { return Err(Error::Proposal(format!("This login can't see {name}, so nothing was written."))) };
+    if !matches!(found.viewer_permission.as_deref(), Some("WRITE" | "MAINTAIN" | "ADMIN")) {
+        return Err(Error::Proposal(format!("This login can't write to {name}, so nothing was written.")));
+    }
+    if !found.has_issues_enabled {
+        return Err(Error::Proposal(format!("{name} has issues turned off, so nothing was written.")));
+    }
+    Ok((project.id, Some(found.id)))
+}
+
 /// The item behind `item`, refused when it is redacted or in a project other than `owner`'s `number`.
 async fn target(client: &Client, (owner, number): (&str, u64), item: &ItemRef, comments: bool) -> Result<(Target, Project)> {
-    let found: Found = serde_json::from_value(client.post(TARGET, json!({ "item": item.external_id, "comments": comments })).await?)?;
+    let found: Found = serde_json::from_value(read(client, TARGET, json!({ "item": item.external_id, "comments": comments })).await?)?;
     let gone = || Error::Proposal(format!("{} is no longer in the project, so nothing was written.", item.key));
     let mut target = found.node.ok_or_else(gone)?;
     if target.kind.as_deref() == Some("REDACTED") {
@@ -101,6 +162,11 @@ pub fn redacted() -> Error {
 
 pub fn no_comments() -> Error {
     Error::Proposal("A draft issue has no comments on GitHub, so nothing was written.".into())
+}
+
+/// Core re-reads the item after this refusal, so the board shows the column GitHub has.
+pub fn moved(key: &str) -> Error {
+    Error::Proposal(format!("{key} is in another column on GitHub than this draft was made from, so nothing was written. Wait for the board to show where it is now, then approve again or skip this draft."))
 }
 
 pub fn unsupported_write() -> Error {
@@ -124,14 +190,12 @@ pub async fn apply(client: &Client, project: (&str, u64), field: &str, write: &W
                 return Err(Error::Proposal(format!("The project has no {field} field now, so nothing was written.")));
             };
             // A project takes a move from any column, so one made on GitHub since the draft would be undone unseen.
-            if let Some(basis) = draft.and_then(|d| d.basis.as_ref()) {
+            // A draft made before the item was cached has no column to compare, so it is refused the same way.
+            if let Some(draft) = draft {
                 let value = target.field_values.iter().flat_map(|v| &v.nodes).find(|v| v.field.as_ref().and_then(|f| f.id.as_deref()) == Some(field_id.as_str()));
                 let now = value.and_then(|v| v.option_id.as_deref()).unwrap_or(NO_STATUS);
-                if now != basis.status_id {
-                    return Err(Error::Proposal(format!(
-                        "{} moved on GitHub since this was drafted, so nothing was written. Skip this draft and draft the move again.",
-                        item.key
-                    )));
+                if draft.basis.as_ref().is_none_or(|b| now != b.status_id) {
+                    return Err(moved(&item.key));
                 }
             }
             let mut input = json!({ "projectId": project.id, "itemId": item.external_id, "fieldId": field_id });
@@ -161,6 +225,35 @@ pub async fn apply(client: &Client, project: (&str, u64), field: &str, write: &W
                 }
             }
             client.post(COMMENT, json!({ "input": { "subjectId": content.id, "body": body } })).await?;
+        }
+        Write::Create { container, fields, link } => {
+            if container.external_id != format!("{}/{}", project.0.to_ascii_lowercase(), project.1) {
+                return Err(Error::Proposal(format!("That isn't {}/{}, so nothing was written.", project.0, project.1)));
+            }
+            if link.is_some() || fields.assignee.is_some() || fields.parent.is_some() || fields.priority.is_some() || !fields.labels.is_empty() {
+                return Err(unsupported_write());
+            }
+            let (project_id, repo_id) = place(client, project, fields.repo.as_deref()).await?;
+            let (title, body) = (fields.title.trim(), fields.body.to_markdown());
+            let made = match repo_id {
+                None => client.post(DRAFT, json!({ "input": { "projectId": project_id, "title": title, "body": body } })).await?["addProjectV2DraftIssue"]["projectItem"]["id"].as_str().map(String::from),
+                Some(repo_id) => {
+                    let data = client.post(ISSUE, json!({ "input": { "repositoryId": repo_id, "title": title, "body": body, "projectV2Ids": [project_id] } })).await?;
+                    let items = data["createIssue"]["issue"]["projectItems"]["nodes"].as_array().cloned().unwrap_or_default();
+                    items.iter().find(|i| i["project"]["id"] == project_id.as_str()).and_then(|i| i["id"].as_str()).map(String::from)
+                }
+            };
+            let created = made.map(|id| ItemRef { connection_id: container.connection_id.clone(), key: id.clone(), external_id: id });
+            return Ok(Applied { created: created.into_iter().collect(), error: None });
+        }
+        Write::Convert { item, repo } => {
+            let (target, _) = target(client, project, item, false).await?;
+            if target.kind.as_deref() != Some("DRAFT_ISSUE") {
+                return Err(Error::Proposal(format!("{} is already an issue or pull request, so nothing was written.", item.key)));
+            }
+            let (_, repo_id) = place(client, project, Some(repo)).await?;
+            // The item stays the same project item, so it keeps its key, its workstream and its drafts.
+            client.post(CONVERT, json!({ "input": { "itemId": item.external_id, "repositoryId": repo_id } })).await?;
         }
         _ => return Err(unsupported_write()),
     }

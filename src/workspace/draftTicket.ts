@@ -64,6 +64,8 @@ export interface DraftFields {
   mentions: Mention[];
   kind: WorkItemKind;
   container: ContainerRef;
+  /** A GitHub Project's new item's repository; "" makes a draft issue. */
+  repo: string;
 }
 
 /** The people a description mentions, so editing the text keeps them as mentions. */
@@ -81,7 +83,7 @@ export function docMentions(doc: WorkDoc): Mention[] {
 
 export function fieldsOf(p: Proposal & { intent: Created }): DraftFields {
   const { fields, container } = p.intent;
-  return { title: fields.title, body: docText(fields.body), mentions: docMentions(fields.body), kind: fields.kind, container };
+  return { title: fields.title, body: docText(fields.body), mentions: docMentions(fields.body), kind: fields.kind, container, repo: fields.repo ?? "" };
 }
 
 /** The edit that turns the draft into `next`, naming only what changed; null when nothing did. */
@@ -96,6 +98,7 @@ export function editFor(p: Proposal & { intent: Created }, next: DraftFields): P
   }
   if (next.kind !== was.kind) edit.kind = next.kind;
   if (containerKey(next.container) !== containerKey(was.container)) edit.container = next.container;
+  if (next.repo !== was.repo) edit.repo = next.repo;
   return Object.keys(edit).length > 1 ? edit : null;
 }
 

@@ -63,6 +63,8 @@ export function draftTitle(p: Proposal): string {
       return `New ${i.fields.kind}`;
     case "update":
       return `Update ${shownKey(i.item)}`;
+    case "convert":
+      return `Make ${shownKey(i.item)} an issue`;
     case "rewrite":
       return `Update the ${rewriteWhat(i)} of ${shownKey(i.item)}`;
     case "link":
@@ -94,6 +96,8 @@ export function draftSummary(p: Proposal, statusName: string | null): string {
       return i.fields.title;
     case "update":
       return "Change fields";
+    case "convert":
+      return `in ${i.repo}`;
     case "rewrite": {
       const size = i.body ? bodyChangeSize(i.body.fromText, i.body.toText) : null;
       return [i.title ? `Title: ${i.title.from} → ${i.title.to}` : null, size ? `Description: ${size.added} ${size.added === 1 ? "line" : "lines"} added, ${size.removed} removed` : null].filter(Boolean).join("; ");

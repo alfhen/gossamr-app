@@ -91,6 +91,7 @@ describe("the edit a change becomes", () => {
     expect(editFor(p, { ...same, title: "Rotate the API keys" })).toEqual({ type: "create", title: "Rotate the API keys" });
     expect(editFor(p, { ...same, kind: "bug" })).toEqual({ type: "create", kind: "bug" });
     expect(editFor(p, { ...same, container: container("WEB") })).toEqual({ type: "create", container: container("WEB") });
+    expect(editFor(p, { ...same, repo: "acme/shop" })).toEqual({ type: "create", repo: "acme/shop" });
   });
 
   it("sends the description with the mentions still in it", () => {
@@ -147,6 +148,14 @@ describe("the draft ticket in the peek sheet", () => {
     expect(out).toContain("Do it before Friday.");
     expect(out).toMatch(/<option value="mock:DEVOPS" selected="">DEVOPS · DevOps<\/option>/);
     expect(out).toMatch(/<option value="task" selected="">task<\/option>/);
+  });
+
+  it("asks a GitHub Project's new item for a repository, none making a draft issue, in place of a type", () => {
+    const out = view(create(), { repos: ["acme/shop", "acme/web"] });
+    expect(out).toMatch(/<option value="" selected="">None, a draft issue<\/option>/);
+    expect(out).toContain('<option value="acme/web">acme/web</option>');
+    expect(out).not.toContain('aria-label="Type"');
+    expect(view()).not.toContain('aria-label="Repository"');
   });
 
   it("offers Create task and Skip, and has no comments, history, links or sections to jump to", () => {

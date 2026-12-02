@@ -19,6 +19,9 @@ pub struct NewItem {
     pub priority: Option<Priority>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// The repository (`owner/name`) a new item of a GitHub Project is an issue in. None makes a draft issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// Triage fields. `None` leaves a field alone; there is no way to clear one.
@@ -85,6 +88,8 @@ pub enum Intent {
     /// can tell the text moved and refuse instead of overwriting someone else's edit. `flattened` names what the
     /// description holds that a rewrite turns into plain text (images, tables, panels).
     Rewrite { item: ItemRef, title: Option<TitleChange>, body: Option<BodyChange>, #[serde(default)] flattened: Vec<String> },
+    /// Turns a GitHub Project's draft issue into an issue in `repo` (`owner/name`). The item keeps its key.
+    Convert { item: ItemRef, repo: String },
     /// Legacy: a draft to start an agent, from before Pip started agents itself. Stored ones stay readable; none is written.
     #[serde(rename_all = "camelCase")]
     StartRun { connection_id: String, item: Option<ItemRef>, spec: Box<RunSpec> },
@@ -165,7 +170,9 @@ pub struct MaybePosted {
 }
 
 /// What a tracker can be asked to do. The tracker-bound draft kinds of `Intent`, and nothing Gossamr does itself.
+/// One lives only for the length of an approval, so a large `Create` costs nothing worth boxing it for.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Write {
     Comment { item: ItemRef, body: Doc },
     Transition { item: ItemRef, to: String },
@@ -174,6 +181,7 @@ pub enum Write {
     Link { from: ItemRef, to: ItemRef, kind: LinkKind },
     Subtasks { parent: ItemRef, summaries: Vec<String> },
     Rewrite { item: ItemRef, title: Option<TitleChange>, body: Option<BodyChange> },
+    Convert { item: ItemRef, repo: String },
 }
 
 impl From<Write> for Intent {
@@ -186,6 +194,7 @@ impl From<Write> for Intent {
             Write::Link { from, to, kind } => Intent::Link { from, to, kind },
             Write::Subtasks { parent, summaries } => Intent::Subtasks { parent, summaries },
             Write::Rewrite { item, title, body } => Intent::Rewrite { item, title, body, flattened: Vec::new() },
+            Write::Convert { item, repo } => Intent::Convert { item, repo },
         }
     }
 }
@@ -202,6 +211,7 @@ impl Intent {
             Intent::Link { from, to, kind } => Write::Link { from: from.clone(), to: to.clone(), kind: *kind },
             Intent::Subtasks { parent, summaries } => Write::Subtasks { parent: parent.clone(), summaries: summaries.clone() },
             Intent::Rewrite { item, title, body, .. } => Write::Rewrite { item: item.clone(), title: title.clone(), body: body.clone() },
+            Intent::Convert { item, repo } => Write::Convert { item: item.clone(), repo: repo.clone() },
             Intent::StartRun { .. } | Intent::FollowUp { .. } | Intent::RunAnswer { .. } | Intent::GithubReview { .. } => return None,
         })
     }
@@ -209,7 +219,7 @@ impl Intent {
     /// The existing item the intent was drafted against, if any.
     pub fn target(&self) -> Option<&ItemRef> {
         match self {
-            Intent::Comment { item, .. } | Intent::Transition { item, .. } | Intent::Update { item, .. } | Intent::Rewrite { item, .. } => Some(item),
+            Intent::Comment { item, .. } | Intent::Transition { item, .. } | Intent::Update { item, .. } | Intent::Rewrite { item, .. } | Intent::Convert { item, .. } => Some(item),
             Intent::Link { from, .. } => Some(from),
             Intent::Subtasks { parent, .. } => Some(parent),
             Intent::StartRun { item, .. } | Intent::FollowUp { item, .. } | Intent::RunAnswer { item, .. } | Intent::GithubReview { item, .. } => item.as_ref(),
@@ -224,6 +234,7 @@ impl Intent {
             Intent::Transition { item, .. } => Some(("transition", item_key(item))),
             Intent::Rewrite { item, .. } => Some(("rewrite", item_key(item))),
             Intent::Update { item, .. } => Some(("update", item_key(item))),
+            Intent::Convert { item, .. } => Some(("convert", item_key(item))),
             Intent::Subtasks { parent, .. } => Some(("subtasks", item_key(parent))),
             Intent::Link { from, to, .. } => Some(("link", serde_json::json!([item_key(from), item_key(to)]).to_string())),
             Intent::GithubReview { connection_id, repo, number, .. } => Some(("githubReview", serde_json::json!([connection_id, repo.to_lowercase(), number]).to_string())),
@@ -520,6 +531,8 @@ pub fn reconcile(proposal: &Proposal, items: &[WorkItem], ctx: &ReconcileContext
             if exists { retire("the link already exists") } else { Verdict::Keep }
         }
         Intent::Rewrite { title, body, .. } => reconcile_rewrite(title.as_ref(), body.as_ref(), current),
+        Intent::Convert { .. } if current.project.as_ref().is_some_and(|p| p.content != super::ProjectContent::DraftIssue) => retire("the item is already an issue or pull request"),
+        Intent::Convert { .. } => Verdict::Keep,
         Intent::Subtasks { .. } | Intent::Create { .. } | Intent::StartRun { .. } | Intent::FollowUp { .. } | Intent::RunAnswer { .. } | Intent::GithubReview { .. } => Verdict::Keep,
     }
 }

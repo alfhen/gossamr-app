@@ -88,7 +88,7 @@ import { MockRuns, STOPPABLE } from "./mockRuns";
 import { MockModels } from "./mockModels";
 import { seedDrafts } from "./mockDrafts";
 import { exposeMockClock, type MockOptions, type TicketEdit } from "./mockWatch";
-import { GITHUB_CONNECTION, MockGithub } from "./mockGithub";
+import { GITHUB_CONNECTION, GITHUB_LOGIN, MockGithub } from "./mockGithub";
 import { isJira } from "../workspace/domains";
 import { jiraSnapshot, mockCloudId, mockJiraHost, mockJiraStatus } from "./mockProbes";
 import { MockProviders } from "./mockProviders";
@@ -438,7 +438,7 @@ export class MockBackend implements Backend {
     if (options.runs?.seed === "gemini") Object.assign(this.providers.add("gemini", "Gemini"), { probe: "ready" });
     this.runs.choiceFor = (workstream) => (workstream ? this.workstreams.get(workstream)?.workstream.agentsModel : null) ?? this.models.get().agents;
     // A draft made, approved or skipped in a workstream goes in its audit, by whoever did it.
-    this.proposals.hasConnection = (id) => this.connectorFor(id) !== undefined;
+    this.proposals.hasConnection = (id) => this.connectorFor(id) !== undefined || this.projects.has(id);
     this.proposals.runRole = (id) => this.runs.get(id)?.spec.role ?? null;
     this.proposals.audit = (p, actor, action, detail, workstream) => void this.workstreams.record(workstream ?? workstreamOf(p), actor, action, { proposalId: p.id, ...(detail ? { detail } : {}) });
     this.workstreams.pendingDrafts = () => this.proposals.list({ states: ["pending"] });
@@ -503,11 +503,11 @@ export class MockBackend implements Backend {
   /** Drafts live in memory; `proposals.draft` stands in for the assistant. */
   readonly proposals = new MockProposals(async (intent, already) => {
     if (this.applyToConnector(intent, already)) return this.appliedToConnector;
-    const project = this.projects.get(targetOf(intent)?.connectionId ?? "");
+    const project = this.projectOf(intent);
     if (project) {
-      project.apply(intent);
+      const made = project.apply(intent);
       this.cacheListeners.forEach((l) => l({ connectionId: project.connectionId }));
-      return [];
+      return made;
     }
     switch (intent.type) {
       case "comment":
@@ -789,17 +789,20 @@ export class MockBackend implements Backend {
     return Promise.resolve(this.proposals.list(query));
   }
 
+  /** The project a draft writes to, for a draft on one of its items or a new item in it. */
+  private projectOf(intent: Intent) {
+    return this.projects.get(intent.type === "create" ? intent.container.connectionId : (targetOf(intent)?.connectionId ?? ""));
+  }
+
   proposalsCreate(intent: Intent, label: string | null = null) {
-    const target = targetOf(intent);
-    const refused = target && this.projects.get(target.connectionId)?.refusal(intent);
+    const refused = this.projectOf(intent)?.refusal(intent);
     if (refused) return Promise.reject(new Error(refused));
     return this.proposals.create(intent, label);
   }
 
   /** Stores a draft the way the assistant would, for the scripted Pip. */
   async pipDraft(intent: Intent, label: string | null, requestId: string) {
-    const target = targetOf(intent);
-    const refused = target && this.projects.get(target.connectionId)?.refusal(intent);
+    const refused = this.projectOf(intent)?.refusal(intent);
     if (refused) throw new Error(refused);
     return this.proposals.draft(intent, label, requestId, this.workstreamOfDraft(requestId, intent));
   }
@@ -968,7 +971,13 @@ export class MockBackend implements Backend {
     return this.proposals.list().some((p) => p.origin.type === "chat" && p.origin.requestId === requestId);
   }
 
-  proposalsEdit(id: string, edit: ProposalEdit) {
+  async proposalsEdit(id: string, edit: ProposalEdit) {
+    const current = this.proposals.list().find((p) => p.id === id);
+    const project = current && this.projectOf(current.intent);
+    if (project && edit.type === "create" && edit.repo && current.intent.type === "create") {
+      const refused = project.refusal({ ...current.intent, fields: { ...current.intent.fields, repo: edit.repo } });
+      if (refused) throw new Error(refused);
+    }
     return this.proposals.edit(id, edit);
   }
 
@@ -1255,6 +1264,8 @@ export class MockBackend implements Backend {
   }
 
   async cacheComments(ref: ItemRef) {
+    const project = this.projects.get(ref.connectionId);
+    if (project) return project.commentsOf(ref);
     return this.connectorFor(ref.connectionId)?.comments(ref) ?? [];
   }
 
@@ -1489,7 +1500,8 @@ export class MockBackend implements Backend {
 
   /** As `Core::add_github_project`: a sample project read with `read:project` alone, refused once it is there. */
   async githubProjectAdd(login: string, owner: string, number: number) {
-    const project = new MockProject(login, owner, number);
+    // A new issue goes in a repository the login's GitHub connection watches, as the desktop's `project_repos`.
+    const project = new MockProject(login, owner, number, () => (login.toLowerCase() === GITHUB_LOGIN ? this.github.watchedRepos() : []));
     project.readOnly = this.options.projectScope === "read";
     if (this.projects.has(project.connectionId)) throw new Error(`You already have ${owner}/${number} as ${login}.`);
     this.projects.set(project.connectionId, project);

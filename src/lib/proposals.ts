@@ -16,6 +16,7 @@ export function targetOf(intent: Intent): ItemRef | null {
     case "transition":
     case "update":
     case "rewrite":
+    case "convert":
       return intent.item;
     case "link":
       return intent.from;
@@ -205,6 +206,7 @@ export function supersessionKey(intent: Intent): string | null {
     case "transition":
     case "rewrite":
     case "update":
+    case "convert":
       return intent.type + ":" + itemTarget(intent.item);
     case "subtasks":
       return "subtasks:" + itemTarget(intent.parent);

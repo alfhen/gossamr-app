@@ -45,6 +45,9 @@ pub enum Edit {
         kind: Option<ItemKind>,
         #[serde(default)]
         container: Option<ContainerRef>,
+        /// A GitHub Project's new item's repository; an empty one makes it a draft issue.
+        #[serde(default)]
+        repo: Option<String>,
     },
     /// A ticket text rewrite's new title and description as Markdown; the ones left out stay as they are.
     Rewrite {
@@ -82,7 +85,7 @@ impl Edit {
                 parent: parent.clone(),
                 summaries: summaries.iter().map(|s| s.trim().to_string()).collect(),
             }),
-            (Edit::Create { title, body, mentions, kind, container }, Intent::Create { container: was, fields, link }) => {
+            (Edit::Create { title, body, mentions, kind, container, repo }, Intent::Create { container: was, fields, link }) => {
                 let container = container.clone().unwrap_or_else(|| was.clone());
                 if container.connection_id != was.connection_id {
                     return Err(Error::Proposal("a new item can't move to another connection".into()));
@@ -100,6 +103,9 @@ impl Edit {
                 }
                 if let Some(kind) = kind {
                     fields.kind = *kind;
+                }
+                if let Some(repo) = repo {
+                    fields.repo = Some(repo.trim().to_string()).filter(|r| !r.is_empty());
                 }
                 Ok(Intent::Create { container, fields, link: link.clone() })
             }
@@ -140,6 +146,7 @@ const FORK_REFUSAL: &str = "That pull request comes from a fork. Reviewing it wo
 impl Core {
     /// Stores a draft for `scope`'s connection, noting how its item looks now so a later sync can tell what changed.
     pub async fn propose(&self, scope: &Scope, mut draft: Draft) -> Result<Proposal> {
+        self.refuse_for_project(&draft.intent)?;
         let at = Utc::now();
         self.with_db_for(scope, |db| {
             if let Some(target) = draft.intent.target() {
@@ -230,6 +237,8 @@ impl Core {
     }
 
     pub async fn edit_proposal(&self, id: &str, edit: &Edit) -> Result<Proposal> {
+        let current = self.with_proposals(|db| db.proposal(id)).await?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
+        self.refuse_for_project(&edit.apply_to(&current.intent)?)?;
         self.with_proposals(|db| {
             let current = db.proposal(id)?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
             let intent = edit.apply_to(&current.intent)?;
@@ -459,6 +468,10 @@ impl Core {
     pub async fn approve_proposal(&self, id: &str) -> Result<Proposal> {
         let scope = self.scope_of_draft(id).await?;
         let tracker = self.tracker(&scope)?;
+        // The watched repositories may have changed since the draft was made.
+        if let Some(draft) = self.with_proposals(|db| db.proposal(id)).await? {
+            self.refuse_for_project(&draft.intent)?;
+        }
         let claimed = {
             let _gate = self.draft_gate.lock().await;
             self.refuse_while_held(&scope.connection_id)?;
@@ -466,6 +479,9 @@ impl Core {
         };
         let outcome = proposals::execute(tracker.as_ref(), &claimed).await;
         let wrote = outcome.error.is_none() || !outcome.created.is_empty();
+        // A project refuses a write the cache was behind on (a move made on GitHub, an item gone), and only a read
+        // ends that: drafting again from the same cache would be refused again.
+        let refused = !wrote && matches!(outcome.error, Some(Error::Proposal(_))) && self.is_project(&scope.connection_id);
         let done = self.with_db_for(&scope, |db| {
             let at = Utc::now();
             let done = proposals::finish(db, id, outcome, at)?;
@@ -475,11 +491,13 @@ impl Core {
             Ok(done)
         })
         .await?;
+        match done.target() {
+            Some(item) if wrote => self.after_write(&scope, &item.key).await,
+            Some(item) if refused && self.refresh(&scope, &item.key).await.is_err() => self.wake.notify_one(),
+            None if wrote || refused => self.wake.notify_one(),
+            _ => {}
+        }
         if wrote {
-            match done.target() {
-                Some(item) => self.after_write(&scope, &item.key).await,
-                None => self.wake.notify_one(),
-            }
             // What the person just wrote is the workstream's basis now, so the supervisor doesn't take the approved write
             // for drift; the fields it didn't write are still compared.
             if let Some(ws) = done.workstream().filter(|_| done.state == ProposalState::Applied) {
@@ -645,7 +663,7 @@ mod tests {
     async fn a_hand_made_new_item_draft_is_pending_and_stays_in_its_connection() {
         use crate::domain::{ContainerRef, ItemKind, NewItem};
         let fx = crate::inbox::testing::fixture().await;
-        let fields = |title: &str| NewItem { title: title.into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] };
+        let fields = |title: &str| NewItem { title: title.into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
         let container = |connection: &str| ContainerRef { connection_id: connection.into(), external_id: "10000".into() };
         let here = fx.item("CA-1").connection_id;
 
@@ -810,7 +828,7 @@ mod tests {
     fn a_create_edit_changes_only_the_fields_it_names() {
         use crate::domain::NewItem;
         let at = |id: &str| ContainerRef { connection_id: "c".into(), external_id: id.into() };
-        let fields = NewItem { title: "Old".into(), body: Doc::paragraph("keep"), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec!["x".into()] };
+        let fields = NewItem { title: "Old".into(), body: Doc::paragraph("keep"), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec!["x".into()], repo: None };
         let current = Intent::Create { container: at("1"), fields, link: None };
 
         let edit: Edit = serde_json::from_str(r#"{"type":"create","title":" New ","kind":"bug","container":{"connectionId":"c","externalId":"2"}}"#).unwrap();
@@ -821,9 +839,9 @@ mod tests {
         let Intent::Create { fields, .. } = body.apply_to(&current).unwrap() else { panic!() };
         assert_eq!(fields.body.plain_text(), "Fresh text");
 
-        let elsewhere = Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: Some(ContainerRef { connection_id: "other".into(), external_id: "1".into() }) };
+        let elsewhere = Edit::Create { title: None, body: None, mentions: vec![], kind: None, repo: None, container: Some(ContainerRef { connection_id: "other".into(), external_id: "1".into() }) };
         assert!(elsewhere.apply_to(&current).is_err());
-        assert!(Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: None }.apply_to(&Intent::Transition { item: item_ref("1"), to: "d".into() }).is_err());
+        assert!(Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: None, repo: None }.apply_to(&Intent::Transition { item: item_ref("1"), to: "d".into() }).is_err());
     }
 
     #[test]

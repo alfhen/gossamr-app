@@ -17,7 +17,7 @@ pub(crate) const LOGIN: &str = "ann";
 pub(crate) const NO_STATUS_ID: &str = NO_STATUS;
 pub(crate) const RESET: &str = "2026-11-30T13:00:00Z";
 
-fn status(option: &str, name: &str) -> Value {
+pub(crate) fn status(option: &str, name: &str) -> Value {
     json!({ "optionId": option, "name": name, "field": { "id": "PVTSSF_status", "name": "Status" } })
 }
 
@@ -726,7 +726,12 @@ async fn a_move_from_a_column_the_item_left_on_github_since_the_draft_sends_noth
     let to_done = Write::Transition { item: item_a(), to: "opt_done".into() };
     let draft = draft_of(&to_done, "opt_todo", "2026-11-20T09:00:00Z");
     let (server, result) = applied_from(then_stop(answer(&target_at("ISSUE", Some("opt_doing"), issue.clone()), "project")), to_done.clone(), &draft).await;
-    assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("moved on GitHub") && m.contains("nothing was written")), "{result:?}");
+    assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("another column on GitHub") && m.contains("Wait for the board")), "{result:?}");
+    assert!(mutations(&server).is_empty());
+    let mut unseen = draft.clone();
+    unseen.basis = None;
+    let (server, result) = applied_from(then_stop(answer(&target_at("ISSUE", Some("opt_todo"), issue.clone()), "project")), to_done.clone(), &unseen).await;
+    assert!(matches!(result, Err(crate::error::Error::Proposal(ref m)) if m.contains("nothing was written")), "a draft made before the item was cached: {result:?}");
     assert!(mutations(&server).is_empty());
 
     let (server, result) = applied_from(vec![answer(&target_at("ISSUE", Some("opt_todo"), issue.clone()), "project"), answer(&mutated("updateProjectV2ItemFieldValue"), "project")], to_done.clone(), &draft).await;
@@ -780,6 +785,111 @@ async fn every_refusal_at_approval_says_nothing_was_written_and_a_hidden_issue_i
         assert!(message.contains("nothing was written"), "{message}");
         assert!(mutations(&server).is_empty());
     }
+    let (server, failed) = applied(vec![Reply::status(502, "{}")], hi()).await;
+    assert!(failed.unwrap_err().to_string().contains("nothing was written"), "a read that failed before any mutation");
+    assert!(mutations(&server).is_empty());
     let (_, hidden) = applied(then_stop(answer(&target_answer("ISSUE", Value::Null), "project")), hi()).await;
     assert!(hidden.unwrap_err().to_string().contains("doesn't show this login"));
+}
+
+/// GitHub's answer about where a new issue goes: the project's id and, when asked, the repository.
+fn place_answer(repo: Option<Value>) -> String {
+    json!({ "data": { "repositoryOwner": { "projectV2": { "id": "PVT_roadmap" } }, "repository": repo } }).to_string()
+}
+
+fn repo(permission: &str, issues: bool) -> Value {
+    json!({ "id": "R_shop", "nameWithOwner": "acme/shop", "viewerPermission": permission, "hasIssuesEnabled": issues })
+}
+
+fn new_item(repo: Option<&str>) -> Write {
+    let fields = crate::domain::NewItem {
+        title: " Sketch the import ".into(),
+        body: crate::domain::Doc::paragraph("First pass"),
+        kind: ItemKind::Task,
+        assignee: None,
+        parent: None,
+        priority: None,
+        labels: vec![],
+        repo: repo.map(String::from),
+    };
+    Write::Create { container: ContainerRef { connection_id: connection_id(), external_id: "acme/7".into() }, fields, link: None }
+}
+
+#[tokio::test]
+async fn a_new_item_with_no_repository_is_a_draft_issue_and_with_one_an_issue_in_the_project() {
+    let drafted = json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_new" } } } }).to_string();
+    let (server, result) = applied(vec![answer(&place_answer(None), "project"), answer(&drafted, "project")], new_item(None)).await;
+    assert_eq!(result.unwrap().created, vec![Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_new")]);
+    let sent = mutations(&server);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["query"].as_str().unwrap().contains("addProjectV2DraftIssue(input: $input)"));
+    assert_eq!(sent[0]["variables"]["input"], json!({ "projectId": "PVT_roadmap", "title": "Sketch the import", "body": "First pass" }));
+    assert_eq!(requests(&server)[0]["variables"]["withRepo"], json!(false));
+
+    let elsewhere = json!({ "id": "PVTI_other", "project": { "id": "PVT_other" } });
+    let issued = json!({ "data": { "createIssue": { "issue": { "projectItems": { "nodes": [elsewhere, { "id": "PVTI_issue", "project": { "id": "PVT_roadmap" } }] } } } } }).to_string();
+    let (server, result) = applied(vec![answer(&place_answer(Some(repo("WRITE", true))), "project"), answer(&issued, "project")], new_item(Some("acme/shop"))).await;
+    assert_eq!(result.unwrap().created[0].key, "PVTI_issue", "the new issue's item in this project");
+    let sent = mutations(&server);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["query"].as_str().unwrap().contains("createIssue(input: $input)"));
+    assert_eq!(sent[0]["variables"]["input"], json!({ "repositoryId": "R_shop", "title": "Sketch the import", "body": "First pass", "projectV2Ids": ["PVT_roadmap"] }));
+    assert_eq!(requests(&server)[0]["variables"], json!({ "owner": OWNER, "number": 7, "repoOwner": "acme", "repoName": "shop", "withRepo": true }));
+}
+
+#[tokio::test]
+async fn a_draft_issue_made_an_issue_stays_the_same_item_in_the_repository_named() {
+    let convert = Write::Convert { item: item_a(), repo: "acme/shop".into() };
+    let converted = json!({ "data": { "convertProjectV2DraftIssueItemToIssue": { "item": { "id": "PVTI_a" } } } }).to_string();
+    let replies = vec![answer(&target_answer("DRAFT_ISSUE", json!({})), "project"), answer(&place_answer(Some(repo("ADMIN", true))), "project"), answer(&converted, "project")];
+    let (server, result) = applied(replies, convert.clone()).await;
+    result.unwrap();
+    let sent = mutations(&server);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["query"].as_str().unwrap().contains("convertProjectV2DraftIssueItemToIssue(input: $input)"));
+    assert_eq!(sent[0]["variables"]["input"], json!({ "itemId": "PVTI_a", "repositoryId": "R_shop" }));
+
+    let (server, result) = applied(then_stop(answer(&target_answer("ISSUE", json!({ "id": "I_12" })), "project")), convert).await;
+    assert!(result.unwrap_err().to_string().contains("already an issue"));
+    assert!(mutations(&server).is_empty());
+}
+
+#[tokio::test]
+async fn a_repository_this_login_cant_write_or_open_issues_in_takes_no_new_issue() {
+    let cases = [
+        (place_answer(Some(Value::Null)), new_item(Some("acme/shop")), "can't see acme/shop"),
+        (place_answer(Some(repo("READ", true))), new_item(Some("acme/shop")), "can't write to acme/shop"),
+        (place_answer(Some(repo("TRIAGE", true))), new_item(Some("acme/shop")), "can't write to acme/shop"),
+        (place_answer(Some(repo("WRITE", false))), new_item(Some("acme/shop")), "issues turned off"),
+        (json!({ "data": { "repositoryOwner": null } }).to_string(), new_item(None), "can't see acme/7"),
+    ];
+    for (answered, write, says) in cases {
+        let (server, result) = applied(then_stop(answer(&answered, "project")), write).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(says) && message.contains("nothing was written"), "{message}");
+        assert!(mutations(&server).is_empty());
+    }
+    let Write::Create { container, mut fields, link } = new_item(None) else { unreachable!() };
+    let other = Write::Create { container: ContainerRef { external_id: "acme/8".into(), ..container.clone() }, fields: fields.clone(), link: None };
+    fields.labels = vec!["bug".into()];
+    for write in [other, Write::Create { container, fields, link }] {
+        let (server, result) = applied(then_stop(Reply::status(500, "{}")), write).await;
+        assert!(result.unwrap_err().to_string().contains("nothing was written"));
+        assert!(requests(&server).is_empty(), "refused before any request");
+    }
+}
+
+#[tokio::test]
+async fn a_project_item_s_comments_are_read_from_its_issue_and_an_item_with_none_has_none() {
+    let comment = |id: &str, login: Value, at: &str| json!({ "id": id, "body": "Seen it", "createdAt": at, "author": login });
+    let nodes = vec![comment("IC_1", json!({ "login": "Ada" }), "2026-11-20T09:00:00Z"), comment("IC_2", Value::Null, "2026-11-21T09:00:00Z")];
+    let answered = json!({ "data": { "node": { "content": { "comments": { "nodes": nodes } } } } }).to_string();
+    let (server, tracker) = served(then_stop(answer(&answered, "project"))).await;
+    let comments = tracker.comments(&item_a()).await.unwrap();
+    assert_eq!(comments.iter().map(|c| (c.id.as_str(), c.author.account_id.as_str(), c.body.plain_text())).collect::<Vec<_>>(), vec![("IC_1", "ada", "Seen it".to_string()), ("IC_2", "ghost", "Seen it".to_string())]);
+    assert_eq!(requests(&server)[0]["variables"], json!({ "item": "PVTI_a" }));
+    assert!(mutations(&server).is_empty());
+
+    let (_, tracker) = served(then_stop(answer(&json!({ "data": { "node": { "content": {} } } }).to_string(), "project"))).await;
+    assert!(tracker.comments(&item_a()).await.unwrap().is_empty(), "a draft issue");
 }

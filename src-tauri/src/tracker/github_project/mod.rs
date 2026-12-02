@@ -195,6 +195,14 @@ fn container_id(connection_id: &str) -> String {
     connection_id.trim_start_matches("ghproject:").rsplit_once(':').map_or_else(String::new, |(project, _)| project.to_string())
 }
 
+/// The latest comments on a project item's issue or pull request, oldest first.
+const COMMENTS: &str = r#"query($item: ID!) {
+  node(id: $item) { ... on ProjectV2Item { content {
+    ... on Issue { comments(last: 100) { nodes { id body createdAt author { login } } } }
+    ... on PullRequest { comments(last: 100) { nodes { id body createdAt author { login } } } }
+  } } }
+}"#;
+
 pub struct GithubProjectTracker {
     client: Client,
     connection: Connection,
@@ -291,8 +299,20 @@ impl WorkTracker for GithubProjectTracker {
         Ok(self.container().await?.workflow)
     }
 
-    async fn comments(&self, _: &ItemRef) -> Result<Vec<Comment>> {
-        Ok(Vec::new())
+    /// The comments on the item's issue or pull request, read live. A draft issue and a redacted item have none.
+    async fn comments(&self, item: &ItemRef) -> Result<Vec<Comment>> {
+        let data = self.client.post(COMMENTS, serde_json::json!({ "item": item.external_id })).await?;
+        let nodes = data["node"]["content"]["comments"]["nodes"].as_array().cloned().unwrap_or_default();
+        Ok(nodes
+            .into_iter()
+            .filter_map(|c| {
+                let created = c["createdAt"].as_str()?.parse().ok()?;
+                // A deleted account answers with no author; GitHub shows it as "ghost".
+                let login = c["author"]["login"].as_str().unwrap_or("ghost");
+                let body = c["body"].as_str().unwrap_or_default();
+                Some(Comment { id: c["id"].as_str()?.into(), author: person(&self.connection.id, login), body: Doc::from_text(body, &[]), created, mentions: Vec::new() })
+            })
+            .collect())
     }
 
     async fn transitions(&self, _: &ItemRef) -> Result<Vec<Move>> {

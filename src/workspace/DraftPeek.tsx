@@ -36,6 +36,8 @@ export interface DraftPeekViewProps extends Pick<PeekViewProps, "motion" | "wide
   proposal: Create;
   fields: DraftFields;
   containers: WorkContainer[];
+  /** For a GitHub Project's new item, the repositories it can be an issue in; undefined for any other. */
+  repos?: string[];
   people: Person[];
   working: boolean;
   error: string | null;
@@ -89,7 +91,7 @@ function DraftNav({ place, onStep }: { place: DraftPlace; onStep(id: string, how
   );
 }
 
-export function DraftPeekView({ proposal: p, fields, containers, people, working, error, onChange, onCommit, onCreate, onSkip, place, onStep, onOpenRun, onFinishWithPip, ...view }: DraftPeekViewProps) {
+export function DraftPeekView({ proposal: p, fields, containers, repos, people, working, error, onChange, onCommit, onCreate, onSkip, place, onStep, onOpenRun, onFinishWithPip, ...view }: DraftPeekViewProps) {
   const { state } = p;
   const open = state.type === "pending";
   const created = state.type === "applied" ? (p.created[0]?.key ?? null) : null;
@@ -142,16 +144,30 @@ export function DraftPeekView({ proposal: p, fields, containers, people, working
             ))}
           </select>
         </label>
-        <label className="flex items-center gap-1.5">
-          Type
-          <select aria-label="Type" value={fields.kind} disabled={!open} onChange={(e) => onChange({ kind: e.target.value as WorkItemKind })} onBlur={onCommit} className={`${CHIP_SELECT} capitalize`}>
-            {ITEM_KINDS.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-        </label>
+        {repos ? (
+          <label className="flex items-center gap-1.5">
+            Repository
+            <select aria-label="Repository" value={fields.repo} disabled={!open} onChange={(e) => onChange({ repo: e.target.value })} onBlur={onCommit} className={CHIP_SELECT}>
+              <option value="">None, a draft issue</option>
+              {[...new Set([...repos, fields.repo].filter(Boolean))].map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <label className="flex items-center gap-1.5">
+            Type
+            <select aria-label="Type" value={fields.kind} disabled={!open} onChange={(e) => onChange({ kind: e.target.value as WorkItemKind })} onBlur={onCommit} className={`${CHIP_SELECT} capitalize`}>
+              {ITEM_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {parent && (
           <span>
             Parent <b className="font-mono font-semibold text-ws-ink">{parent.key}</b>
@@ -279,6 +295,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
   const backend = useBackend();
   const names = useWorkspace((s) => s.names);
   const containers = useWorkspace((s) => s.containers);
+  const project = useWorkspace((s) => s.connections.find((c) => c.kind === "githubProject" && c.id === p.intent.container.connectionId));
   const people = useMemo(() => Object.entries(names).map(([accountId, name]) => ({ accountId, name })), [names]);
   const [fields, setFields] = useState(() => fieldsOf(p));
   const [working, setWorking] = useState(false);
@@ -300,6 +317,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
       mentions: f.body === was.body ? now.mentions : f.mentions,
       kind: f.kind === was.kind ? now.kind : f.kind,
       container: containerKey(f.container) === containerKey(was.container) ? now.container : f.container,
+      repo: f.repo === was.repo ? now.repo : f.repo,
     }));
   }, [p]);
 
@@ -428,6 +446,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
       proposal={p}
       fields={fields}
       containers={allContainers({ containers })}
+      repos={project ? (project.repos ?? []) : undefined}
       people={people}
       working={working}
       error={error}

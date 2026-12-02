@@ -347,6 +347,8 @@ export type Intent =
   | { type: "update"; item: ItemRef; patch: WorkPatch }
   | { type: "link"; from: ItemRef; to: ItemRef; kind: WorkLink["kind"] }
   | { type: "subtasks"; parent: ItemRef; summaries: string[] }
+  /** Turns a GitHub Project's draft issue into an issue in `repo` (`owner/name`); the item keeps its key. */
+  | { type: "convert"; item: ItemRef; repo: string }
   /** A new title and/or description, each with the text it was drafted against; an approval refuses when the ticket no longer reads that way. */
   | { type: "rewrite"; item: ItemRef; title: TitleChange | null; body: BodyChange | null; /** What the old description holds that this turns into plain text, such as `tables`. */ flattened: string[] }
   /** History only: Pip starts agents directly now. Stored drafts of it still read; none can be made or applied. */
@@ -416,6 +418,8 @@ export interface NewWorkItem {
   parent: ItemRef | null;
   priority: WorkPriority | null;
   labels: string[];
+  /** The repository (`owner/name`) a GitHub Project's new item is an issue in; absent makes a draft issue. */
+  repo?: string | null;
 }
 
 /** Triage fields; null leaves a field alone. */
@@ -501,7 +505,7 @@ export type ProposalEdit =
   /** A rewrite's new title and description as Markdown; the ones left out stay as they are. */
   | { type: "rewrite"; title?: string; body?: string }
   /** A new item's fields; the ones left out stay as they are. */
-  | { type: "create"; title?: string; body?: string; mentions?: { accountId: string; name: string }[]; kind?: WorkItemKind; container?: ContainerRef }
+  | { type: "create"; title?: string; body?: string; mentions?: { accountId: string; name: string }[]; kind?: WorkItemKind; container?: ContainerRef; /** A project's new item's repository; "" makes it a draft issue. */ repo?: string }
   /** A review draft's summary and comments, as the person rewords and drops them; the ones left out stay as they are. A person's edit never moves a comment or adds one. */
   | { type: "githubReview"; summary?: string; comments?: ReviewComment[] };
 
@@ -1086,6 +1090,8 @@ export interface ConnectionInfo {
   held?: string;
   /** The field a GitHub Project's columns come from, when you picked one instead of Status. */
   field?: string;
+  /** The repositories a GitHub Project's new issue can go in: those its login's GitHub connection watches. */
+  repos?: string[];
 }
 
 /**

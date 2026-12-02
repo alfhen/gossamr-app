@@ -15,12 +15,51 @@ pub(super) fn refuse_for_project_item(intent: &Intent, item: Option<&WorkItem>) 
     match (project.content, intent) {
         (ProjectContent::Redacted, _) => Err(crate::tracker::project_redacted()),
         (ProjectContent::DraftIssue, Intent::Comment { .. }) => Err(crate::tracker::project_no_comments()),
-        (_, Intent::Transition { .. } | Intent::Comment { .. }) => Ok(()),
+        (_, Intent::Convert { .. }) if project.content != ProjectContent::DraftIssue => Err(Error::Proposal("Only a draft issue can be made an issue.".into())),
+        (_, Intent::Transition { .. } | Intent::Comment { .. } | Intent::Convert { .. }) => Ok(()),
         _ => Err(crate::tracker::project_unsupported()),
     }
 }
 
 impl Core {
+    pub(super) fn is_project(&self, connection_id: &str) -> bool {
+        self.registry.connection(connection_id).is_some_and(|c| c.kind == ConnectionKind::GithubProject)
+    }
+
+    /// The repositories a project's new issue can go in: the ones its login's GitHub connection watches.
+    pub(super) fn project_repos(&self, project: &Connection) -> Vec<String> {
+        if project.kind != ConnectionKind::GithubProject {
+            return Vec::new();
+        }
+        let mut repos = self.watched_repos(&Connection::github_id(&project.account)).unwrap_or_default();
+        repos.sort_by_key(|r| r.to_ascii_lowercase());
+        repos
+    }
+
+    /// What a new item or a conversion can't be, checked when the draft is made, edited and approved: a repository
+    /// only for a GitHub Project, and only one its login's GitHub connection watches; a project's new item takes no
+    /// other field.
+    pub(super) fn refuse_for_project(&self, intent: &Intent) -> Result<()> {
+        let (connection_id, repo) = match intent {
+            Intent::Create { container, fields, link } => {
+                let project = self.is_project(&container.connection_id);
+                if project && (link.is_some() || fields.assignee.is_some() || fields.parent.is_some() || fields.priority.is_some() || !fields.labels.is_empty()) {
+                    return Err(crate::tracker::project_unsupported());
+                }
+                (&container.connection_id, fields.repo.as_deref())
+            }
+            Intent::Convert { item, repo } => (&item.connection_id, Some(repo.as_str())),
+            _ => return Ok(()),
+        };
+        let Some(repo) = repo else { return Ok(()) };
+        let connection = self.registry.connection(connection_id).filter(|c| c.kind == ConnectionKind::GithubProject);
+        let Some(connection) = connection else { return Err(Error::Proposal("Only a GitHub Project's item goes in a repository.".into())) };
+        if !self.project_repos(&connection).iter().any(|r| r.eq_ignore_ascii_case(repo)) {
+            return Err(Error::Proposal(format!("{repo} isn't a repository {} watches on GitHub. Watch it in Settings first.", connection.account)));
+        }
+        Ok(())
+    }
+
     /// The Jira sign-ins, then the registered GitHub Projects in the order they were added.
     pub(super) async fn accounts(&self) -> Vec<SignedIn> {
         let mut all = self.auth.accounts().await;
@@ -117,7 +156,7 @@ pub(crate) mod tests {
     use crate::codehost::github::testserver::{add_route, serve, Server};
     use crate::domain::{CreatedBy, Doc, Filter, Intent, ItemRef, Origin, ProjectContent, ProposalState};
     use crate::sync::Trigger;
-    use crate::tracker::testing::project::{answer, draft, issue, mutated, mutations, page, page_with, redacted, target_at, todo, LOGIN, OWNER};
+    use crate::tracker::testing::project::{answer, draft, issue, mutated, mutations, page, page_with, redacted, status, target_at, todo, LOGIN, OWNER};
     use crate::tracker::Registry;
 
     /// A Core whose project connections read from the servers given by connection id, signed in to nothing else.
@@ -237,15 +276,105 @@ pub(crate) mod tests {
         let pip = |to: &str| crate::proposals::Draft::from_pip("r1", None, Intent::Transition { item: item.clone(), to: to.into() }, None);
         let proposal = core.propose(&scope, pip("opt_done")).await.unwrap();
         let moved = target_at("DRAFT_ISSUE", Some("opt_doing"), serde_json::json!({ "__typename": "DraftIssue" }));
-        add_route(&server.routes, "POST /graphql", vec![answer(&moved, "project"), answer(&mutated("updateProjectV2ItemFieldValue"), "project")]);
+        add_route(&server.routes, "POST /graphql", vec![answer(&moved, "project"), answer(&doing_page(), "project")]);
         let done = core.approve_proposal(&proposal.id).await.unwrap();
         assert_eq!(done.state, ProposalState::Pending);
-        assert!(done.error.as_deref().is_some_and(|e| e.contains("moved on GitHub") && e.contains("nothing was written")), "{:?}", done.error);
+        assert!(done.error.as_deref().is_some_and(|e| e.contains("another column on GitHub") && e.contains("nothing was written")), "{:?}", done.error);
         assert!(mutations(&server).is_empty());
         let newer = core.propose(&scope, pip("opt_doing")).await.unwrap();
         let older = core.with_app_db(|db| Ok(db.proposal(&proposal.id)?.unwrap())).await.unwrap();
         assert_eq!(older.state, ProposalState::Retired(crate::proposals::REPLACED_REASON.into()), "a refusal that wrote nothing isn't kept as maybe sent");
         assert_eq!(older.superseded_by.as_deref(), Some(newer.id.as_str()));
+    }
+
+    fn doing_page() -> String {
+        page(vec![draft("PVTI_lADOmixedCase", "Sketch", Some(status("opt_doing", "In Progress")))], None)
+    }
+
+    #[tokio::test]
+    async fn a_move_refused_because_the_board_was_behind_reads_the_item_again_so_approving_again_works() {
+        let (core, scope, item, server) = synced_project().await;
+        let proposal = core.draft_as_user(Intent::Transition { item: item.clone(), to: "opt_done".into() }, None).await.unwrap();
+        let at = |option: &str| answer(&target_at("DRAFT_ISSUE", Some(option), serde_json::json!({ "__typename": "DraftIssue" })), "project");
+        add_route(&server.routes, "POST /graphql", vec![at("opt_doing"), answer(&doing_page(), "project")]);
+        assert_eq!(core.approve_proposal(&proposal.id).await.unwrap().state, ProposalState::Pending);
+        let shown = core.search_cached(&scope, &Filter::And { filters: vec![] }).await.unwrap();
+        assert_eq!(shown[0].status.id, "opt_doing", "the board shows the column GitHub has, without waiting for a sync");
+        let rebased = core.with_app_db(|db| Ok(db.proposal(&proposal.id)?.unwrap())).await.unwrap();
+        assert_eq!(rebased.basis.unwrap().status_id, "opt_doing");
+
+        add_route(&server.routes, "POST /graphql", vec![at("opt_doing"), answer(&mutated("updateProjectV2ItemFieldValue"), "project"), answer(&doing_page(), "project")]);
+        assert_eq!(core.approve_proposal(&proposal.id).await.unwrap().state, ProposalState::Applied);
+        assert_eq!(mutations(&server).len(), 1);
+    }
+
+    /// A Core with the synced project of `synced_project` and a GitHub connection for its login watching `repos`.
+    async fn with_watched(repos: &[&str]) -> (Arc<Core>, Scope, ItemRef, Server) {
+        let (core, scope, item, server) = synced_project().await;
+        let github = Connection::github_id(LOGIN);
+        core.code.insert_for_test(LOGIN);
+        let changes: Vec<_> = repos.iter().map(|r| crate::domain::WatchChange { container_id: (*r).into(), watched: Some(true), ..Default::default() }).collect();
+        core.code_watch_set_containers(&github, &changes).await.unwrap();
+        (core, scope, item, server)
+    }
+
+    #[tokio::test]
+    async fn a_new_issue_or_a_conversion_names_a_repository_the_project_s_login_watches() {
+        let (core, scope, item, server) = with_watched(&["acme/shop"]).await;
+        let row = core.connections().await.unwrap().into_iter().find(|c| c.id == scope.connection_id).unwrap();
+        assert_eq!(row.repos, ["acme/shop"]);
+        let container = crate::domain::ContainerRef { connection_id: scope.connection_id.clone(), external_id: "acme/7".into() };
+        let fields = |repo: Option<&str>| crate::domain::NewItem { title: "Sketch".into(), body: Doc::default(), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: repo.map(String::from) };
+        let create = |repo: Option<&str>| Intent::Create { container: container.clone(), fields: fields(repo), link: None };
+
+        for refused in [create(Some("acme/other")), Intent::Convert { item: item.clone(), repo: "acme/other".into() }] {
+            let e = core.draft_as_user(refused, None).await.unwrap_err().to_string();
+            assert!(e.contains("acme/other isn't a repository ann watches"), "{e}");
+        }
+        let drafted = core.draft_as_user(create(None), None).await.unwrap();
+        core.draft_as_user(create(Some("ACME/shop")), None).await.unwrap();
+        core.draft_as_user(Intent::Convert { item: item.clone(), repo: "acme/shop".into() }, None).await.unwrap();
+        let edit = super::super::drafts::Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: None, repo: Some("acme/other".into()) };
+        assert!(core.edit_proposal(&drafted.id, &edit).await.is_err(), "an edit can't name another repository either");
+        let edit = super::super::drafts::Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: None, repo: Some("acme/shop".into()) };
+        let Intent::Create { fields, .. } = core.edit_proposal(&drafted.id, &edit).await.unwrap().intent else { panic!() };
+        assert_eq!(fields.repo.as_deref(), Some("acme/shop"));
+
+        let mut labelled = fields.clone();
+        labelled.labels = vec!["bug".into()];
+        let e = core.draft_as_user(Intent::Create { container, fields: labelled, link: None }, None).await.unwrap_err();
+        assert_eq!(e.to_string(), crate::tracker::project_unsupported().to_string(), "a project's new item has no labels to set");
+        assert!(mutations(&server).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_conversion_waits_for_a_watched_repository_at_approval_and_retires_once_the_item_is_an_issue() {
+        let (core, _, item, server) = with_watched(&["acme/shop"]).await;
+        let convert = core.draft_as_user(Intent::Convert { item: item.clone(), repo: "acme/shop".into() }, None).await.unwrap();
+        let unwatch = crate::domain::WatchChange { container_id: "acme/shop".into(), watched: Some(false), ..Default::default() };
+        core.code_watch_set_containers(&Connection::github_id(LOGIN), &[unwatch]).await.unwrap();
+        let seen = server.seen.lock().unwrap().len();
+        let e = core.approve_proposal(&convert.id).await.unwrap_err();
+        assert!(e.to_string().contains("acme/shop isn't a repository ann watches"), "{e}");
+        assert_eq!(server.seen.lock().unwrap().len(), seen, "nothing is asked of GitHub");
+
+        add_route(&server.routes, "POST /graphql", vec![answer(&page(vec![issue("PVTI_lADOmixedCase", 12, todo())], None), "project")]);
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let retired = core.with_app_db(|db| Ok(db.proposal(&convert.id)?.unwrap())).await.unwrap();
+        assert_eq!(retired.state, ProposalState::Retired("the item is already an issue or pull request".into()));
+    }
+
+    #[tokio::test]
+    async fn only_a_project_s_draft_issue_can_be_made_an_issue() {
+        let (core, _, item, server) = with_watched(&["acme/shop"]).await;
+        add_route(&server.routes, "POST /graphql", vec![answer(&page(vec![issue("PVTI_lADOmixedCase", 12, todo())], None), "project")]);
+        core.sync_if_due(Trigger::Now).await.into_iter().for_each(|(_, r)| assert!(r.is_ok()));
+        let e = core.draft_as_user(Intent::Convert { item, repo: "acme/shop".into() }, None).await.unwrap_err();
+        assert!(e.to_string().contains("Only a draft issue"), "{e}");
+        let fx = crate::inbox::testing::fixture().await;
+        let e = fx.core.draft_as_user(Intent::Convert { item: fx.item("CA-1"), repo: "acme/shop".into() }, None).await.unwrap_err();
+        assert!(e.to_string().contains("Only a GitHub Project's item"), "{e}");
+        assert!(mutations(&server).is_empty());
     }
 
     #[tokio::test]
@@ -409,14 +538,17 @@ pub(crate) mod tests {
     /// Writes to a real scratch GitHub Project, only through drafts it approves itself. It moves the project's first
     /// draft issue to another column, clears its column, then puts it back where it was. With
     /// `GOSSAMR_PROJECT_COMMENT=1` it also comments once on the issue `GOSSAMR_PROJECT_ISSUE` names, and checks on
-    /// GitHub that the comment is there once. It runs only when `GOSSAMR_PROJECT_WRITE` names the same project as
-    /// `GOSSAMR_PROJECT`, and stops if the login lacks `project`.
+    /// GitHub that the comment is there once. With `GOSSAMR_PROJECT_REPO=<owner>/<repo>`, a scratch repository, it
+    /// adds a draft issue, makes it an issue in that repository and checks it kept its key; then it closes that issue
+    /// and takes it out of the project, outside Gossamr, so runs don't pile up. It runs only when
+    /// `GOSSAMR_PROJECT_WRITE` names the same project as `GOSSAMR_PROJECT`, and stops if the login lacks `project`.
     #[tokio::test]
     #[ignore = "writes to a real scratch GitHub Project through the real gh"]
     async fn github_project_write_real() {
         let project = std::env::var("GOSSAMR_PROJECT").expect("GOSSAMR_PROJECT=<owner>/<number>");
         assert_eq!(std::env::var("GOSSAMR_PROJECT_WRITE").ok().as_deref(), Some(project.as_str()), "GOSSAMR_PROJECT_WRITE must name the scratch project too");
         let (core, connection, dir, token) = real_core(&["project"]).await;
+        let started = Utc::now();
         let scope = scope(&connection);
         let now = |core: Arc<Core>, key: String| {
             let scope = scope.clone();
@@ -432,6 +564,7 @@ pub(crate) mod tests {
             for (_, result) in core.sync_if_due(Trigger::Now).await {
                 result.expect("the project syncs");
             }
+            done
         };
 
         let items = core.search_cached(&scope, &Filter::And { filters: vec![] }).await.unwrap();
@@ -455,10 +588,40 @@ pub(crate) mod tests {
             let issue = items.iter().find(|i| i.project.as_ref().and_then(|p| p.reference.as_deref()).is_some_and(|r| r.eq_ignore_ascii_case(&named))).expect("the named issue is in the project");
             let body = format!("A test comment from Gossamr's real write test, {}.", Utc::now().to_rfc3339());
             approve(core.clone(), Intent::Comment { item: issue.item.clone(), body: Doc::paragraph(&body) }).await;
-            let url = format!("{}/repos/{repo}/issues/{number}/comments?per_page=100", crate::codehost::github::API_BASE);
+            // Comments since the run started, so earlier runs' comments never push this one off the page.
+            let url = format!("{}/repos/{repo}/issues/{number}/comments?per_page=100&since={}", crate::codehost::github::API_BASE, started.format("%Y-%m-%dT%H:%M:%SZ"));
             let res = crate::net::client().get(url).bearer_auth(&token).header("User-Agent", "gossamr-test").send().await.unwrap();
             let comments: Vec<serde_json::Value> = res.error_for_status().unwrap().json().await.unwrap();
             assert_eq!(comments.iter().filter(|c| c["body"].as_str().is_some_and(|b| b.trim() == body)).count(), 1, "the comment posted once");
+        }
+
+        if let Ok(repo) = std::env::var("GOSSAMR_PROJECT_REPO") {
+            core.code.insert_for_test(&connection.account);
+            let change = crate::domain::WatchChange { container_id: repo.clone(), watched: Some(true), ..Default::default() };
+            core.code_watch_set_containers(&crate::tracker::Connection::github_id(&connection.account), &[change]).await.unwrap();
+            let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
+            let title = format!("A test draft issue from Gossamr's real write test, {}", Utc::now().to_rfc3339());
+            let fields = crate::domain::NewItem { title, body: Doc::paragraph("Made an issue by the same test."), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
+            let made = approve(core.clone(), Intent::Create { container, fields, link: None }).await.created[0].clone();
+            assert_eq!(now(core.clone(), made.key.clone()).await.project.unwrap().content, ProjectContent::DraftIssue);
+            approve(core.clone(), Intent::Convert { item: made.clone(), repo: repo.clone() }).await;
+            let issue = now(core.clone(), made.key.clone()).await.project.unwrap();
+            assert_eq!(issue.content, ProjectContent::Issue, "the same key is an issue now");
+            let reference = issue.reference.expect("the issue's owner/repo#n");
+            assert!(reference.to_lowercase().starts_with(&format!("{}#", repo.to_lowercase())), "{reference}");
+
+            let http = crate::net::client();
+            let number = reference.rsplit_once('#').unwrap().1;
+            let url = format!("{}/repos/{repo}/issues/{number}", crate::codehost::github::API_BASE);
+            let closed = http.patch(url).bearer_auth(&token).header("User-Agent", "gossamr-test").json(&serde_json::json!({ "state": "closed" })).send().await.unwrap();
+            closed.error_for_status().expect("the test's issue is closed");
+            let project_id = core.containers_in(&scope).await.unwrap()[0].container_ref.external_id.clone();
+            let (owner, number) = project_id.split_once('/').unwrap();
+            let find = serde_json::json!({ "query": "query($o: String!, $n: Int!) { repositoryOwner(login: $o) { ... on User { projectV2(number: $n) { id } } ... on Organization { projectV2(number: $n) { id } } } }", "variables": { "o": owner, "n": number.parse::<u64>().unwrap() } });
+            let found: serde_json::Value = http.post(format!("{}/graphql", crate::codehost::github::API_BASE)).bearer_auth(&token).json(&find).send().await.unwrap().json().await.unwrap();
+            let remove = serde_json::json!({ "query": "mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: { projectId: $p, itemId: $i }) { deletedItemId } }", "variables": { "p": found["data"]["repositoryOwner"]["projectV2"]["id"], "i": made.external_id } });
+            let removed: serde_json::Value = http.post(format!("{}/graphql", crate::codehost::github::API_BASE)).bearer_auth(&token).json(&remove).send().await.unwrap().json().await.unwrap();
+            assert_eq!(removed["data"]["deleteProjectV2Item"]["deletedItemId"], made.external_id.as_str(), "{removed}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

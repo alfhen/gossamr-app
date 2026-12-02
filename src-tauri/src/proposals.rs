@@ -1371,7 +1371,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let create = |title: &str| Intent::Create {
             container: ContainerRef { connection_id: "jira".into(), external_id: "project".into() },
-            fields: crate::domain::NewItem { title: title.into(), body: Doc::default(), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] },
+            fields: crate::domain::NewItem { title: title.into(), body: Doc::default(), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None },
             link: None,
         };
         let first = made(&db, in_ws("w1", create("First")));
