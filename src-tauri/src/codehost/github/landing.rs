@@ -74,7 +74,7 @@ struct MergeAnswer {
 impl GithubHost {
     pub(super) async fn landing_pull(&self, repo: &str, number: u64) -> Result<PullHead> {
         let (pull, _): (Pull, _) = self.api.json(&format!("/repos/{repo}/pulls/{number}")).await?;
-        Ok(PullHead { head_sha: pull.head.sha, open: pull.state == "open" && pull.merged_at.is_none(), draft: pull.draft, changed_files: pull.changed_files })
+        Ok(PullHead { head_sha: pull.head.sha, base: pull.base.name, open: pull.state == "open" && pull.merged_at.is_none(), draft: pull.draft, changed_files: pull.changed_files })
     }
 
     pub(super) async fn landing_paths(&self, repo: &str, number: u64) -> Result<ChangedPaths> {

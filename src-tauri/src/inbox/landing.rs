@@ -2,6 +2,9 @@
 //! five conditions read from GitHub, the repo set to "merge when all five hold", and a wave the person landed there
 //! themself before. Anything that can't be read counts as failed.
 //!
+//! `Core::land` is the one way in. It reads the repo's settings, the person's login and the verified commit and verdict
+//! from the app's own store, so no caller, Pip's tools and agents' included, can vouch for any of them.
+//!
 //! Nothing lands by itself until waves run on the workflow host, so outside the tests nothing calls `land` yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -20,7 +23,7 @@ pub const GATES_FILE: &str = ".github/pipeline.json";
 /// Gated whatever the gates file says, matched in any letter case: what steers agents and the gates themselves.
 const FLOOR: [&str; 8] = [".github", ".github/**", "**/.claude", "**/.claude/**", "**/AGENTS.md", "**/CLAUDE.md", "**/CLAUDE.local.md", "docs/goals.md"];
 
-/// Check run conclusions that count as green.
+/// Check run conclusions that count as green. A required check must be `success`.
 const GREEN: [&str; 3] = ["success", "neutral", "skipped"];
 
 /// Who merges in a repo. Anything but `AllFive` is "I merge".
@@ -32,8 +35,8 @@ pub enum LandingMode {
     AllFive,
 }
 
-/// A repo's landing settings, as Settings shows them.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// A repo's landing settings, as Settings shows them. Never `Deserialize`: they come only from the app's own store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoLanding {
     pub repo: String,
@@ -53,7 +56,7 @@ pub struct Verdict {
     pub built_or_reviewed_by: Vec<String>,
 }
 
-/// A pull request a wave asks to land: the commit that was verified and the merge-safety verdict.
+/// A pull request a wave asks to land: the commit that was verified and the merge-safety verdict, as the app recorded them.
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub repo: String,
@@ -160,10 +163,12 @@ fn default_ci_checks() -> Vec<String> {
 }
 
 /// The gates and required checks from the default branch's gates file, never the pull request's own copy.
-async fn read_gates(host: &dyn CodeHost, repo: &str) -> std::result::Result<Gates, (Condition, String)> {
+/// Also gives the default branch's name.
+async fn read_gates(host: &dyn CodeHost, repo: &str) -> std::result::Result<(String, Gates), (Condition, String)> {
     let file = host.default_branch_file(repo, GATES_FILE).await.map_err(|e| (Condition::Gates, format!("{GATES_FILE} couldn't be read: {e}")))?;
     let text = file.text.ok_or_else(|| (Condition::Gates, format!("{} has no {GATES_FILE}", file.branch)))?;
-    serde_json::from_str(&text).map_err(|e| (Condition::Gates, format!("{GATES_FILE} on {} isn't a list of gates: {e}", file.branch)))
+    let gates = serde_json::from_str(&text).map_err(|e| (Condition::Gates, format!("{GATES_FILE} on {} isn't a list of gates: {e}", file.branch)))?;
+    Ok((file.branch, gates))
 }
 
 fn head_holds(pull: &PullHead, verified: &str) -> Check {
@@ -200,8 +205,9 @@ async fn gates_hold(host: &dyn CodeHost, c: &Candidate, pull: &PullHead, gates: 
 
 async fn ci_holds(host: &dyn CodeHost, c: &Candidate, required: &[String]) -> Check {
     let checks = host.checks_at(&c.repo, &c.verified_sha).await.map_err(|e| (Condition::Ci, format!("the checks couldn't be read: {e}")))?;
-    if checks.runs.is_empty() && checks.statuses.is_empty() {
-        return fail(Condition::Ci, "the commit has no checks at all");
+    // Anyone who can push can post a commit status, agents included, with your `gh`; a check run needs a GitHub App.
+    if checks.runs.is_empty() {
+        return fail(Condition::Ci, "the commit has no check runs, and a commit status alone isn't CI");
     }
     if let Some(run) = checks.runs.iter().find(|r| r.status != "completed" || !r.conclusion.as_deref().is_some_and(|c| GREEN.contains(&c))) {
         return fail(Condition::Ci, format!("{} is {}", run.name, run.conclusion.as_deref().unwrap_or(&run.status)));
@@ -209,9 +215,9 @@ async fn ci_holds(host: &dyn CodeHost, c: &Candidate, required: &[String]) -> Ch
     if !checks.statuses.is_empty() && checks.combined != "success" {
         return fail(Condition::Ci, format!("the commit statuses are {}", checks.combined));
     }
-    let found = |name: &String| checks.runs.iter().any(|r| &r.name == name) || checks.statuses.iter().any(|s| &s.context == name && s.state == "success");
-    if let Some(missing) = required.iter().find(|n| !found(n)) {
-        return fail(Condition::Ci, format!("the required check {missing} hasn't passed on this commit"));
+    let passed = |name: &String| checks.runs.iter().any(|r| &r.name == name && r.conclusion.as_deref() == Some("success"));
+    if let Some(missing) = required.iter().find(|n| !passed(n)) {
+        return fail(Condition::Ci, format!("the required check {missing} hasn't succeeded on this commit"));
     }
     Ok(())
 }
@@ -222,6 +228,9 @@ async fn review_holds(host: &dyn CodeHost, c: &Candidate, owner: &str, bot: Opti
     let Some(bot) = bot.filter(|b| !b.trim().is_empty()) else { return fail(Condition::Review, "no review bot is named for this repo") };
     if bot.eq_ignore_ascii_case(owner) {
         return fail(Condition::Review, format!("{bot} is your own account, which agents act as"));
+    }
+    if let Some(problem) = bot_problem(bot) {
+        return fail(Condition::Review, problem);
     }
     let reviews = host.submitted_reviews(&c.repo, c.number).await.map_err(|e| (Condition::Review, format!("the reviews couldn't be read: {e}")))?;
     let last = reviews.iter().rev().find(|r| r.author.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(bot)));
@@ -251,7 +260,11 @@ fn safety_holds(c: &Candidate) -> Check {
 async fn five_hold(host: &dyn CodeHost, owner: &str, settings: &RepoLanding, c: &Candidate) -> Check {
     let pull = host.pull_head(&c.repo, c.number).await.map_err(|e| (Condition::Head, format!("the pull request couldn't be read: {e}")))?;
     head_holds(&pull, &c.verified_sha)?;
-    let gates = read_gates(host, &c.repo).await?;
+    let (default_branch, gates) = read_gates(host, &c.repo).await?;
+    // The gates are the default branch's, so they say nothing of a merge into any other branch.
+    if pull.base != default_branch {
+        return fail(Condition::Head, format!("the pull request merges into {}, not the default branch {default_branch}", pull.base));
+    }
     gates_hold(host, c, &pull, &gates).await?;
     ci_holds(host, c, &gates.ci_checks).await?;
     review_holds(host, c, owner, settings.review_bot.as_deref()).await?;
@@ -259,8 +272,9 @@ async fn five_hold(host: &dyn CodeHost, owner: &str, settings: &RepoLanding, c: 
 }
 
 /// Merges `c` when all five conditions hold, the repo is set to "merge when all five hold" and the person has landed a
-/// wave there before; otherwise says why not. `owner` is the login of the person's GitHub account.
-pub async fn land(host: &dyn CodeHost, owner: &str, settings: &RepoLanding, c: &Candidate) -> Outcome {
+/// wave there before; otherwise says why not. `owner` is the login of the person's GitHub account. Private, so that
+/// only `Core::land`, which reads every argument itself, reaches it.
+async fn land(host: &dyn CodeHost, owner: &str, settings: &RepoLanding, c: &Candidate) -> Outcome {
     if let Err((condition, why)) = five_hold(host, owner, settings, c).await {
         return Outcome::Blocked { condition, why };
     }
@@ -284,15 +298,33 @@ fn is_login(login: &str) -> bool {
     (1..=39).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !name.starts_with('-') && !name.ends_with('-')
 }
 
+/// Why `bot` can't be the review bot, or `None`. Only a GitHub App acts as a `[bot]` login, where any person could sign up
+/// as the name without it; and every workflow, one an agent pushes included, acts as `github-actions[bot]`.
+fn bot_problem(bot: &str) -> Option<String> {
+    if !is_login(bot) {
+        return Some(format!("{bot:?} isn't a GitHub login."));
+    }
+    if !bot.ends_with("[bot]") {
+        return Some(format!("{bot} isn't an app's login. A review bot's login ends in [bot]."));
+    }
+    if bot.eq_ignore_ascii_case("github-actions[bot]") {
+        return Some("Any workflow acts as github-actions[bot], an agent's too, so its approval can't count.".into());
+    }
+    None
+}
+
 impl Core {
-    /// Lands `c` in a repo of GitHub connection `connection_id`, with that repo's settings and the connection's account
-    /// as the person's own.
+    /// Lands pull request `number` of `repo`, of GitHub connection `connection_id`, with that repo's settings, the
+    /// verified commit and verdict the app recorded for it, and the connection's account as the person's own.
     #[allow(dead_code)]
-    pub async fn land(&self, connection_id: &str, c: &Candidate) -> Result<Outcome> {
+    pub async fn land(&self, connection_id: &str, repo: &str, number: u64) -> Result<Outcome> {
         let owner = self.code.session(connection_id)?.login;
         let host = self.code_host(connection_id).await?;
-        let settings = self.with_app_db(|db| db.repo_landing(connection_id, &c.repo)).await?;
-        Ok(land(host.as_ref(), &owner, &settings, c).await)
+        let (settings, candidate) = self.with_app_db(|db| Ok((db.repo_landing(connection_id, repo)?, db.landing_candidate(connection_id, repo, number)?))).await?;
+        let Some(c) = candidate else {
+            return Ok(Outcome::Blocked { condition: Condition::Head, why: format!("no wave verified {repo}#{number}") });
+        };
+        Ok(land(host.as_ref(), &owner, &settings, &c).await)
     }
 
     /// The landing settings of the repos of GitHub connection `connection_id` that have any.
@@ -301,7 +333,8 @@ impl Core {
         self.with_app_db(|db| db.landing_settings(connection_id)).await
     }
 
-    /// Sets who merges in `repo` and the review bot whose approval counts. The person's own account can't be the bot.
+    /// Sets who merges in `repo` and the review bot whose approval counts. No account `gh` holds on this Mac can be the
+    /// bot, since agents may act as any of them.
     pub async fn set_landing_settings(&self, connection_id: &str, repo: &str, mode: LandingMode, review_bot: Option<&str>) -> Result<()> {
         let owner = self.code.session(connection_id)?.login;
         let repo = repo.trim();
@@ -310,11 +343,16 @@ impl Core {
         }
         let bot = review_bot.map(str::trim).filter(|b| !b.is_empty());
         if let Some(bot) = bot {
-            if !is_login(bot) {
-                return Err(Error::Input(format!("{bot:?} isn't a GitHub login.")));
+            if let Some(problem) = bot_problem(bot) {
+                return Err(Error::Input(problem));
             }
-            if bot.eq_ignore_ascii_case(&owner) {
-                return Err(Error::Input("That's your own account. Agents act as you, so its approval can't count.".into()));
+            let gh = self.github_gh_accounts().await;
+            if gh.accounts.is_empty() {
+                let why = gh.message.unwrap_or_default();
+                return Err(Error::Input(format!("Gossamr couldn't ask gh which accounts this Mac holds, so it can't tell {bot} isn't one of them. {why}")));
+            }
+            if std::iter::once(owner.as_str()).chain(gh.accounts.iter().map(|a| a.login.as_str())).any(|mine| mine.eq_ignore_ascii_case(bot)) {
+                return Err(Error::Input(format!("{bot} is an account gh holds on this Mac. Agents can act as it, so its approval can't count.")));
             }
         }
         if mode == LandingMode::AllFive && bot.is_none() {

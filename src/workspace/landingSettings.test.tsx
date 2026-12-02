@@ -3,30 +3,49 @@ import { describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import { reviewBotProblem } from "../lib/landing";
 import type { RepoLanding } from "../types";
-import { LandingForm } from "./LandingSettings";
+import { LandingForm, type SaveProblem } from "./LandingSettings";
 
 const SAVED: RepoLanding = { repo: "acme/webshop", mode: "person", reviewBot: null, personLandedAt: null };
-const form = (saved: RepoLanding) => renderToStaticMarkup(<LandingForm repo="acme/webshop" owner="ada" saved={saved} busy={false} problem={null} onSave={vi.fn()} onClose={vi.fn()} />);
+const form = (saved: RepoLanding, problem: SaveProblem | null = null) =>
+  renderToStaticMarkup(<LandingForm repo="acme/webshop" saved={saved} busy={false} problem={problem} onSave={vi.fn()} onClose={vi.fn()} />);
+const saveDisabled = (html: string) => /<button type="submit"[^>]*disabled=""/.test(html);
 
 describe("a repo's landing settings", () => {
-  it("start on I merge and say every wave waits for you until you have merged one", () => {
+  it("start on I merge, as one choice of two, and say every wave waits for you until you have merged one", () => {
     const html = form(SAVED);
-    expect(html).toMatch(/checked=""[^>]*\/><span>I merge</);
+    expect(html).toContain('role="radiogroup"');
+    expect(html).toMatch(/role="radio" aria-checked="true"[^>]*>I merge</);
+    expect(html).toContain("the merge-safety verdict is safe");
     expect(html).toContain("Until you have merged a wave here yourself, every wave waits for you.");
     expect(html).toContain("Branch protection that applies to admins");
   });
 
-  it("refuse your own account as the review bot, since agents act as you", () => {
-    expect(reviewBotProblem("Ada", "ada")).toContain("your own account");
-    expect(reviewBotProblem("coderabbitai[bot]", "ada")).toBeNull();
-    expect(reviewBotProblem("not a login", "ada")).toContain("isn't a GitHub login");
-    expect(form({ ...SAVED, reviewBot: "ada" })).toContain("your own account");
+  it("take only an app's login as the review bot, and never github-actions[bot]", () => {
+    expect(reviewBotProblem("coderabbitai[bot]")).toBeNull();
+    expect(reviewBotProblem("coderabbitai")).toContain("isn't an app's login");
+    expect(reviewBotProblem("GitHub-Actions[bot]")).toContain("Any workflow");
+    expect(reviewBotProblem("not a login")).toContain("isn't a GitHub login");
+    expect(form({ ...SAVED, reviewBot: "ada" })).toContain("isn&#x27;t an app&#x27;s login");
+  });
+
+  it("show a failed save only while the form holds what was sent, and its own checks first", () => {
+    const sent: SaveProblem = { text: "gh holds that account", mode: "allFive", bot: "helper-app[bot]" };
+    const holding = form({ ...SAVED, mode: "allFive", reviewBot: "helper-app[bot]" }, sent);
+    expect(holding).toContain("gh holds that account");
+    expect(saveDisabled(holding)).toBe(false);
+    const edited = form({ ...SAVED, mode: "allFive", reviewBot: "coderabbitai[bot]" }, sent);
+    expect(edited).not.toContain("gh holds that account");
+    const emptied = form({ ...SAVED, mode: "allFive", reviewBot: null }, { ...sent, bot: "" });
+    expect(emptied).toContain("Name the review bot first");
+    expect(emptied).not.toContain("gh holds that account");
+    expect(saveDisabled(emptied)).toBe(true);
   });
 
   it("are kept per repo by the mock, which refuses merging by itself with no review bot", async () => {
     const b = new MockBackend();
     await expect(b.setLandingSettings("github:ada", "acme/webshop", "allFive", null)).rejects.toThrow("Name the review bot first");
-    await expect(b.setLandingSettings("github:ada", "acme/webshop", "person", "ADA")).rejects.toThrow("your own account");
+    await expect(b.setLandingSettings("github:ada", "acme/webshop", "person", "ADA")).rejects.toThrow("isn't an app's login");
+    await expect(b.setLandingSettings("github:ada", "acme/webshop", "allFive", "github-actions[bot]")).rejects.toThrow("Any workflow");
     await b.setLandingSettings("github:ada", "Acme/Webshop", "allFive", "coderabbitai[bot]");
     expect(await b.landingSettings("github:ada")).toEqual([{ repo: "acme/webshop", mode: "allFive", reviewBot: "coderabbitai[bot]", personLandedAt: null }]);
     expect(await b.landingSettings("github:bob")).toEqual([]);

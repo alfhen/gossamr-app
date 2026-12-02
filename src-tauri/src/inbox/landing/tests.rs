@@ -32,6 +32,7 @@ fn file_reply(text: &str) -> Reply {
 #[derive(Clone)]
 struct Fake {
     head: String,
+    base: &'static str,
     changed_files: u64,
     files: Vec<&'static str>,
     gates: Option<String>,
@@ -45,6 +46,7 @@ impl Default for Fake {
     fn default() -> Self {
         Self {
             head: HEAD.into(),
+            base: "main",
             changed_files: 2,
             files: vec!["src/cart.rs", "src/pay.rs"],
             gates: Some(r#"{"gates": ["**/migrations/**", "docs/plan-*.md"], "ciChecks": ["ci"]}"#.into()),
@@ -77,12 +79,12 @@ fn landed_before() -> RepoLanding {
     RepoLanding { repo: REPO.into(), mode: LandingMode::AllFive, review_bot: Some(BOT.into()), person_landed_at: Some("2026-11-30T09:00:00Z".into()) }
 }
 
-async fn server(f: &Fake) -> Server {
+fn routes(f: &Fake) -> Vec<(String, Vec<Reply>)> {
     let pull = serde_json::json!({
         "number": 7, "state": "open", "draft": false, "title": "Fix the cart", "body": null,
         "created_at": "2026-12-01T08:00:00Z", "updated_at": "2026-12-01T09:00:00Z", "merged_at": null,
         "html_url": "https://github.com/acme/webshop/pull/7", "user": { "login": "ann" },
-        "head": { "ref": "fix-cart", "sha": f.head, "repo": { "full_name": REPO } }, "base": { "ref": "main", "sha": "bbb" },
+        "head": { "ref": "fix-cart", "sha": f.head, "repo": { "full_name": REPO } }, "base": { "ref": f.base, "sha": "bbb" },
         "changed_files": f.changed_files,
     });
     let files: Vec<_> = f.files.iter().map(|p| serde_json::json!({ "filename": p, "status": "modified" })).collect();
@@ -90,18 +92,22 @@ async fn server(f: &Fake) -> Server {
         Some(text) => file_reply(text),
         None => Reply::status(404, r#"{"message": "Not Found"}"#),
     };
-    serve(vec![
-        ("/repos/acme/webshop/pulls/7", vec![Reply::ok(&pull.to_string())]),
-        ("/repos/acme/webshop", vec![Reply::ok(r#"{"full_name": "acme/webshop", "name": "webshop", "default_branch": "main"}"#)]),
-        ("/repos/acme/webshop/contents/.github/pipeline.json?ref=refs%2Fheads%2Fmain", vec![gates]),
-        ("/repos/acme/webshop/pulls/7/files", vec![Reply::ok(&serde_json::Value::Array(files).to_string())]),
-        (&format!("/repos/acme/webshop/commits/{HEAD}/check-runs"), vec![f.runs.clone()]),
-        (&format!("/repos/acme/webshop/commits/{HEAD}/check-runs?per_page=100&page=2"), vec![Reply::ok(r#"{"total_count": 3, "check_runs": []}"#)]),
-        (&format!("/repos/acme/webshop/commits/{HEAD}/status"), vec![f.status.clone()]),
-        ("/repos/acme/webshop/pulls/7/reviews", vec![f.reviews.clone()]),
-        ("PUT /repos/acme/webshop/pulls/7/merge", vec![f.merge.clone()]),
-    ])
-    .await
+    vec![
+        ("/repos/acme/webshop/pulls/7".into(), vec![Reply::ok(&pull.to_string())]),
+        ("/repos/acme/webshop".into(), vec![Reply::ok(r#"{"full_name": "acme/webshop", "name": "webshop", "default_branch": "main"}"#)]),
+        ("/repos/acme/webshop/contents/.github/pipeline.json?ref=refs%2Fheads%2Fmain".into(), vec![gates]),
+        ("/repos/acme/webshop/pulls/7/files".into(), vec![Reply::ok(&serde_json::Value::Array(files).to_string())]),
+        (format!("/repos/acme/webshop/commits/{HEAD}/check-runs"), vec![f.runs.clone()]),
+        (format!("/repos/acme/webshop/commits/{HEAD}/check-runs?per_page=100&page=2"), vec![Reply::ok(r#"{"total_count": 3, "check_runs": []}"#)]),
+        (format!("/repos/acme/webshop/commits/{HEAD}/status"), vec![f.status.clone()]),
+        ("/repos/acme/webshop/pulls/7/reviews".into(), vec![f.reviews.clone()]),
+        ("PUT /repos/acme/webshop/pulls/7/merge".into(), vec![f.merge.clone()]),
+    ]
+}
+
+async fn server(f: &Fake) -> Server {
+    let routes = routes(f);
+    serve(routes.iter().map(|(t, r)| (t.as_str(), r.clone())).collect()).await
 }
 
 fn host(server: &Server) -> GithubHost {
@@ -112,16 +118,20 @@ fn merges_sent(server: &Server) -> usize {
     server.seen.lock().unwrap().iter().filter(|s| s.method == "PUT").count()
 }
 
-/// Lands `c` on a server made from `f` and prints the outcome.
-async fn run(f: &Fake, settings: &RepoLanding, c: &Candidate) -> (Outcome, Server) {
-    let server = server(f).await;
-    let outcome = land(&host(&server), OWNER, settings, c).await;
-    match &outcome {
+fn print(outcome: &Outcome) {
+    match outcome {
         Outcome::Blocked { condition, why } => println!("blocked: {condition} does not hold: {why}"),
         Outcome::WaitsForYou(why) => println!("waits for you: {why}"),
         Outcome::Merged { sha } => println!("merged as {sha}"),
         Outcome::Refused(why) => println!("refused by GitHub: {why}"),
     }
+}
+
+/// Lands `c` on a server made from `f` and prints the outcome.
+async fn run(f: &Fake, settings: &RepoLanding, c: &Candidate) -> (Outcome, Server) {
+    let server = server(f).await;
+    let outcome = land(&host(&server), OWNER, settings, c).await;
+    print(&outcome);
     (outcome, server)
 }
 
@@ -211,7 +221,37 @@ async fn landing_is_blocked_by_a_403_on_commit_statuses() {
 async fn landing_is_blocked_by_no_checks_at_all() {
     let f = Fake { runs: Reply::ok(r#"{"total_count": 0, "check_runs": []}"#), ..Fake::default() };
     let why = blocked_by(&f, &landed_before(), &candidate(), Condition::Ci).await;
-    assert!(why.contains("no checks"));
+    assert!(why.contains("no check runs"));
+}
+
+#[tokio::test]
+async fn landing_does_not_count_a_commit_status_as_ci_since_agents_can_post_one_as_you() {
+    let no_runs = r#"{"total_count": 0, "check_runs": []}"#;
+    let ci_status = r#"{"state": "success", "total_count": 1, "statuses": [{"context": "ci", "state": "success"}]}"#;
+    let status_only = Fake { runs: Reply::ok(no_runs), status: Reply::ok(ci_status), ..Fake::default() };
+    blocked_by(&status_only, &landed_before(), &candidate(), Condition::Ci).await;
+    let nothing_required = Fake { gates: Some(r#"{"gates": [], "ciChecks": []}"#.into()), ..status_only };
+    let why = blocked_by(&nothing_required, &landed_before(), &candidate(), Condition::Ci).await;
+    assert!(why.contains("no check runs"), "{why}");
+    let lint_run = r#"{"total_count": 1, "check_runs": [{"name": "lint", "status": "completed", "conclusion": "success"}]}"#;
+    let required_by_status = Fake { runs: Reply::ok(lint_run), status: Reply::ok(ci_status), ..Fake::default() };
+    let why = blocked_by(&required_by_status, &landed_before(), &candidate(), Condition::Ci).await;
+    assert!(why.contains("required check ci"), "{why}");
+}
+
+#[tokio::test]
+async fn landing_is_blocked_by_a_required_check_that_was_skipped_or_neutral() {
+    for conclusion in ["skipped", "neutral"] {
+        let runs = format!(r#"{{"total_count": 1, "check_runs": [{{"name": "ci", "status": "completed", "conclusion": "{conclusion}"}}]}}"#);
+        let why = blocked_by(&Fake { runs: Reply::ok(&runs), ..Fake::default() }, &landed_before(), &candidate(), Condition::Ci).await;
+        assert!(why.contains("required check ci"), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn landing_is_blocked_by_a_pull_request_that_merges_into_another_branch_than_the_default() {
+    let why = blocked_by(&Fake { base: "release", ..Fake::default() }, &landed_before(), &candidate(), Condition::Head).await;
+    assert!(why.contains("release") && why.contains("main"), "{why}");
 }
 
 #[tokio::test]
@@ -278,6 +318,15 @@ async fn landing_does_not_count_a_reply_or_a_resolved_thread_from_your_account_a
     let as_bot = RepoLanding { review_bot: Some("Ann".into()), ..landed_before() };
     let why = blocked_by(&f, &as_bot, &candidate(), Condition::Review).await;
     assert!(why.contains("your own account"));
+}
+
+#[tokio::test]
+async fn landing_does_not_count_a_review_bot_that_is_no_app_or_is_any_workflow() {
+    for bot in ["review-bot", "github-actions[bot]"] {
+        let f = Fake { reviews: reviews(&[(bot, "APPROVED", HEAD)]), ..Fake::default() };
+        let named = RepoLanding { review_bot: Some(bot.into()), ..landed_before() };
+        blocked_by(&f, &named, &candidate(), Condition::Review).await;
+    }
 }
 
 #[tokio::test]
@@ -352,4 +401,87 @@ fn landed_before_on(at: &str) -> RepoLanding {
 fn landing_review_bots_must_be_github_logins() {
     assert!(is_login("coderabbitai[bot]") && is_login("review-bot") && is_login("a"));
     assert!(!is_login("") && !is_login("-bot") && !is_login("bot-") && !is_login("a b") && !is_login("x[bot][bot]") && !is_login(&"a".repeat(40)));
+    assert_eq!(bot_problem("coderabbitai[bot]"), None);
+    assert!(bot_problem("coderabbitai").is_some_and(|p| p.contains("isn't an app's login")));
+    assert!(bot_problem("GitHub-Actions[bot]").is_some_and(|p| p.contains("Any workflow")));
+}
+
+#[test]
+fn landing_candidates_are_kept_per_pull_request_and_a_verdict_with_an_unreadable_list_is_none() {
+    let db = Db::in_memory().unwrap();
+    assert_eq!(db.landing_candidate("github:ann", REPO, 7).unwrap().map(|c| c.verified_sha), None);
+    db.record_landing_candidate("github:ann", &candidate()).unwrap();
+    let read = db.landing_candidate("github:ann", "Acme/Webshop", 7).unwrap().unwrap();
+    assert_eq!((read.verified_sha.as_str(), read.verdict), (HEAD, safe()));
+    assert!(db.landing_candidate("github:bob", REPO, 7).unwrap().is_none(), "per connection");
+    db.execute_batch("UPDATE landing_candidates SET built_or_reviewed_by = 'nope'").unwrap();
+    assert_eq!(db.landing_candidate("github:ann", REPO, 7).unwrap().unwrap().verdict, None);
+}
+
+/// The attributes just above an item, its doc comment aside.
+fn attributes_of(source: &str, item: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let at = lines.iter().position(|l| l.starts_with(item)).unwrap_or_else(|| panic!("{item} not found"));
+    let above = lines[..at].iter().rev().take_while(|l| l.starts_with("#[") || l.starts_with("///"));
+    above.filter(|l| l.starts_with("#[")).copied().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn landing_is_reached_only_through_core_land_which_reads_what_it_trusts_itself() {
+    let source = include_str!("../landing.rs");
+    assert!(source.contains("\nasync fn land(host: &dyn CodeHost"), "the free land is private, so no other module calls it");
+    for public in ["pub async fn land(host", "pub(crate) async fn land(host", "pub(super) async fn land(host"] {
+        assert!(!source.contains(public), "{public}");
+    }
+    assert!(source.contains("pub async fn land(&self, connection_id: &str, repo: &str, number: u64)"), "Core::land takes no settings, login or verdict");
+    for item in ["pub struct RepoLanding", "pub struct Candidate", "pub struct Verdict", "pub struct Cleared"] {
+        assert!(!attributes_of(source, item).contains("Deserialize"), "{item} can't come from the page or a tool");
+    }
+    assert_eq!(source.matches("Cleared { repo").count(), 1, "one place makes a Cleared");
+}
+
+#[tokio::test]
+async fn landing_from_the_app_reads_the_settings_and_the_verdict_from_its_own_store() {
+    let lx = crate::inbox::code::tests::linked(routes(&Fake::default()), Some("repo")).await;
+    let core = &lx.fx.core;
+    let land = || async { core.land("github:ann", REPO, 7).await.unwrap() };
+    let outcome = land().await;
+    print(&outcome);
+    assert!(matches!(&outcome, Outcome::Blocked { condition: Condition::Head, why } if why.contains("no wave verified")), "{outcome:?}");
+    core.with_app_db(|db| {
+        db.set_landing_settings("github:ann", REPO, LandingMode::AllFive, Some(BOT))?;
+        db.record_person_landing("github:ann", REPO, "2026-11-30T09:00:00Z")?;
+        db.record_landing_candidate("github:ann", &Candidate { verdict: Some(Verdict { safe: false, ..safe().unwrap() }), ..candidate() })
+    })
+    .await
+    .unwrap();
+    let outcome = land().await;
+    print(&outcome);
+    assert!(matches!(outcome, Outcome::Blocked { condition: Condition::Safety, .. }), "{outcome:?}");
+    core.with_app_db(|db| db.record_landing_candidate("github:ann", &candidate())).await.unwrap();
+    let outcome = land().await;
+    print(&outcome);
+    assert_eq!(outcome, Outcome::Merged { sha: "5a5a5a".into() });
+    assert_eq!(lx.server.seen.lock().unwrap().iter().filter(|s| s.method == "PUT").count(), 1);
+}
+
+#[tokio::test]
+async fn landing_settings_refuse_a_bot_that_is_no_app_any_workflow_or_an_account_gh_holds() {
+    let lx = crate::inbox::code::tests::linked(vec![], Some("repo")).await;
+    let core = &lx.fx.core;
+    let gh = core.code.auth.gh_dirs()[0].join("gh");
+    let hosts = r#"{"hosts":{"github.com":[{"state":"success","login":"ann","active":true},{"state":"success","login":"helper-app[bot]","active":false}]}}"#;
+    std::fs::write(&gh, format!("#!/bin/sh\ncase \"$1 $2\" in\n\"auth token\") echo ghp_x ;;\n\"auth status\") echo '{hosts}' ;;\n*) exit 1 ;;\nesac\n")).unwrap();
+    let set = |bot: &'static str| core.set_landing_settings("github:ann", REPO, LandingMode::AllFive, Some(bot));
+    let refused = |r: Result<()>| match r {
+        Err(Error::Input(why)) => why,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(refused(set("coderabbitai").await).contains("isn't an app's login"));
+    assert!(refused(set("github-actions[bot]").await).contains("Any workflow"));
+    assert!(refused(set("Helper-App[bot]").await).contains("gh holds on this Mac"));
+    set("coderabbitai[bot]").await.unwrap();
+    std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(refused(set("coderabbitai[bot]").await).contains("couldn't ask gh"), "a gh that can't answer refuses every bot");
+    core.set_landing_settings("github:ann", REPO, LandingMode::Person, None).await.unwrap();
 }

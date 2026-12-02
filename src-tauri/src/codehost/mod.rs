@@ -116,6 +116,8 @@ pub struct Notices {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PullHead {
     pub head_sha: String,
+    /// The branch it merges into.
+    pub base: String,
     /// Open and not merged.
     pub open: bool,
     pub draft: bool,

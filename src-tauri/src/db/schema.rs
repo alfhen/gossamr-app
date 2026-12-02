@@ -561,6 +561,17 @@ CREATE TABLE landing_repos (
   review_bot TEXT,
   person_landed_at TEXT,
   PRIMARY KEY (connection_id, repo)
+) WITHOUT ROWID;
+CREATE TABLE landing_candidates (
+  connection_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  verified_sha TEXT NOT NULL,
+  verdict_safe INTEGER,
+  verdict_sha TEXT,
+  verdict_session TEXT,
+  built_or_reviewed_by TEXT NOT NULL DEFAULT '[]',
+  PRIMARY KEY (connection_id, repo, number)
 ) WITHOUT ROWID;";
 
 const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS];

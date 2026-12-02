@@ -48,7 +48,7 @@ import { stepOf } from "../lib/roles";
 import { fold } from "../lib/mentions";
 import { nameProblem } from "../lib/connectionName";
 import { GH_LOGIN_COMMAND } from "../lib/githubUrl";
-import { loginOf, reviewBotProblem } from "../lib/landing";
+import { landingFormProblem } from "../lib/landing";
 import { docFromText, docText } from "../lib/docs";
 import { ticketBlockText } from "./mockTicket";
 import { bodyChange, docFromMarkdown, markdownOf } from "./mockMarkdown";
@@ -1514,9 +1514,8 @@ export class MockBackend implements Backend {
 
   async setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null) {
     const bot = reviewBot?.trim() || null;
-    const problem = bot ? reviewBotProblem(bot, loginOf(connectionId)) : null;
+    const problem = landingFormProblem(mode, bot ?? "");
     if (problem) throw new Error(problem);
-    if (mode === "allFive" && !bot) throw new Error("Name the review bot first. Without its approval nothing merges by itself.");
     const key = repo.trim().toLowerCase();
     const rows = (this.landing.get(connectionId) ?? []).filter((r) => r.repo !== key);
     const was = this.landing.get(connectionId)?.find((r) => r.repo === key);

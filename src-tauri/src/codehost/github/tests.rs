@@ -666,10 +666,11 @@ fn the_writes_to_github_are_the_comment_review_in_write_rs_and_the_merge_in_land
         ("codehost/keys.rs", include_str!("../keys.rs")),
     ];
     for (name, source) in elsewhere {
-        assert!(!source.contains("post_json") && !source.contains(".post(") && !source.contains(".put(") && !source.contains(".patch("), "{name} writes to GitHub");
+        let writes = ["post_json", "write_json", ".post(", ".put(", ".patch(", ".request("];
+        assert!(!writes.iter().any(|w| source.contains(w)), "{name} writes to GitHub");
     }
     let write = include_str!("write.rs");
-    assert_eq!(write.matches("post_json(").count(), 1, "one request");
+    assert_eq!((write.matches("post_json(").count(), write.matches("write_json(").count()), (1, 0), "one request");
     assert_eq!(write.matches("/reviews").count(), 1, "to one endpoint");
     assert!(write.contains("const EVENT: &str = \"COMMENT\";") && !write.contains("APPROVE") && !write.contains("REQUEST_CHANGES"), "as a comment only");
     let landing = include_str!("landing.rs");

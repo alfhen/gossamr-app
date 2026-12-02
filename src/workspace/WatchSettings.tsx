@@ -64,8 +64,8 @@ export function SettingsRowView({ row, noun, pinOnly, onPin, onUnwatch }: Settin
           </Button>
         )}
         {code && (
-          <Button variant="plain" size="sm" aria-label={`Landing in ${row.key}`} aria-expanded={landing} onClick={() => setLanding((v) => !v)}>
-            Landing
+          <Button variant="plain" size="sm" aria-label={`Choose who merges in ${row.key}`} aria-expanded={landing} onClick={() => setLanding((v) => !v)}>
+            Choose who merges
           </Button>
         )}
         {!pinOnly && (
