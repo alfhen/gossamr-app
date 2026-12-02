@@ -120,7 +120,7 @@ async fn the_cap_counts_every_run_going_on_the_harness_whatever_started_it() {
 }
 
 #[tokio::test]
-async fn a_run_a_quit_left_launching_is_failed_as_interrupted_once_the_moves_are_done_and_the_harness_is_swept() {
+async fn a_run_a_quit_left_launching_is_failed_as_interrupted_once_its_drivers_move_is_done_and_the_harness_is_swept() {
     let rig = ready().await;
     let half = rig.set(&rig.queued(1).await, |r| (r.state, r.launched_at) = (RunState::Launching, Some(chrono::Utc::now()))).await;
     let old = rig.set(&rig.queued(2).await, |r| (r.state, r.short_id) = (RunState::Launching, crate::runs::cli::ShortId::parse("0123abcd"))).await;
@@ -128,9 +128,8 @@ async fn a_run_a_quit_left_launching_is_failed_as_interrupted_once_the_moves_are
     assert_eq!(rig.get(&half).await.state, RunState::Launching, "recovery leaves it to the harness's pass");
     rig.svc.sweep_harness().await;
     assert_eq!(rig.get(&half).await.state, RunState::Launching, "an old launch a quit cut looks the same: the move's, until it is done");
-    for driver in ["claude", "codex"] {
-        rig.fx.core.mark_harness_moved(driver).await.unwrap();
-    }
+    // Codex's move may wait on a login of its own; a Claude run is not held for it.
+    rig.fx.core.mark_harness_moved("claude").await.unwrap();
     rig.svc.sweep_harness().await;
     let after = rig.get(&half).await;
     assert_eq!((after.state, after.failure), (RunState::Failed, Some(RunFailure::Other)));

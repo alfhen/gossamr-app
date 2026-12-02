@@ -1204,10 +1204,102 @@ async fn the_move_stops_an_old_launch_a_quit_cut_before_it_stored_its_session_by
     assert_eq!(rig.cli.0.lock().unwrap().stops, vec!["0c0c0c0c".to_owned()], "the session in its worktree, never your own");
     let after = rig.get(&cut).await;
     assert_eq!((after.state, after.failure), (RunState::Failed, Some(crate::domain::RunFailure::Interrupted)));
-    assert_eq!(rig.get(&never_started).await.state, RunState::Launching, "with no old agent to stop, it is the sweep's");
+    let never = rig.get(&never_started).await;
+    assert_eq!((never.state, never.error.as_deref()), (RunState::Failed, Some("Launch was interrupted")), "with no old agent found, the move fails it");
     assert!(rig.fx.core.harness_moved("claude").await.unwrap());
-    rig.svc.sweep_harness().await;
-    assert_eq!(rig.get(&never_started).await.state, RunState::Failed);
+}
+
+#[tokio::test]
+async fn the_move_finds_a_cut_launch_claude_still_lists_at_its_clone_root_by_the_name_the_old_launch_gave_it() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    let named = |id: &str, name: &str| {
+        let mut session = crate::runs::testing::FakeCli::session(id, &cut.spec.clone_path);
+        session.name = Some(name.into());
+        session
+    };
+    let its_name = format!("Gossamr: Agent {}", cut.spec.role.as_str());
+    rig.cli.with(|s| s.sessions.extend([named("0d0d0d0d", &its_name), named("0e0e0e0e", "Gossamr: CE-9 build")]));
+    rig.svc.move_to_harness().await;
+    assert_eq!(rig.cli.0.lock().unwrap().stops, vec!["0d0d0d0d".to_owned()], "only the one under its name");
+    let after = rig.get(&cut).await;
+    assert_eq!((after.state, after.error.as_deref()), (RunState::Failed, Some(INTERRUPTED_UNCLEANABLE)), "stopped as an old agent, and with no session stored Clean up can't remove its worktree");
+}
+
+#[tokio::test]
+async fn a_held_move_still_fails_a_harness_launch_a_quit_cut_and_closes_its_open() {
+    let (_repo, setup) = on_a_bare_repo();
+    let mut served = Served::idle();
+    served.serve_on(WORKS_LONG, 4, setup);
+    let rig = on_harness(&served).await;
+    // An old agent whose stop fails holds Claude's move at every start.
+    let held = old_path(&rig, 1, RunState::Working).await;
+    rig.cli.with(|s| s.stop_fails = true);
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(2), None).await.unwrap(), |r| {
+        r.state = RunState::Launching;
+        r.launched_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+    }).await;
+    let open = Op::Open { provider: MOCK.into(), cwd: None, repo: Some("acme/webshop".into()), base: Some("main".into()), branch: Some(cut.spec.name.clone()), locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools: vec![], result_schema: None };
+    let opened = served.client().await.call(open).await.unwrap();
+    rig.svc.move_to_harness().await;
+    assert!(!rig.fx.core.harness_moved("claude").await.unwrap());
+    assert_eq!(rig.get(&held).await.state, RunState::Working);
+    let after = rig.get(&cut).await;
+    assert_eq!((after.state, after.error.as_deref()), (RunState::Failed, Some("Launch was interrupted")));
+    let row = sessions(&served).await.into_iter().find(|s| s["id"] == opened["session"]).unwrap();
+    assert_eq!(row["running"], false, "the open it cut is closed: {row}");
+}
+
+#[tokio::test]
+async fn the_move_stops_the_session_a_finished_old_run_still_holds_open_once_so_a_removed_login_cant_strand_it() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let done = old_path(&rig, 1, RunState::Done).await;
+    let failed = old_path(&rig, 2, RunState::Failed).await;
+    let stopped = old_path(&rig, 3, RunState::Stopped).await;
+    let cleaned = rig.set(&old_path(&rig, 4, RunState::Done).await, |r| r.worktree_removed_at = Some(chrono::Utc::now())).await;
+    let earlier = crate::runs::cli::ShortId::parse("0e0e0e0e").unwrap();
+    let left_one = rig.set(&old_path(&rig, 5, RunState::Done).await, |r| {
+        r.worktree_removed_at = Some(chrono::Utc::now());
+        r.earlier_sessions = vec![crate::domain::EarlierSession { short_id: earlier.clone(), session_id: None, removed: false }];
+    }).await;
+    // A launch that failed after its session started, which it never stored.
+    let unstored = rig.set(&rig.fx.core.queue_test_run(rig.spec(6), None).await.unwrap(), |r| r.state = RunState::Failed).await;
+    std::fs::create_dir_all(&unstored.expected_worktree).unwrap();
+    std::fs::create_dir_all(&done.expected_worktree).unwrap();
+    let listed = |id: &str, cwd: &std::path::Path, state: &str, name: Option<String>| {
+        let mut session = crate::runs::testing::FakeCli::session(id, cwd);
+        (session.state, session.name) = (Some(state.into()), name);
+        session
+    };
+    let elsewhere = std::path::Path::new("/elsewhere");
+    let its_name = format!("Gossamr: Agent {}", unstored.spec.role.as_str());
+    rig.cli.with(|s| {
+        s.sessions.extend([
+            listed("00000001", elsewhere, "done", None),
+            listed("00000002", elsewhere, "working", None),
+            listed("00000003", elsewhere, "stopped", None),
+            listed("00000004", elsewhere, "done", None),
+            listed(earlier.as_str(), elsewhere, "done", None),
+            listed("0f0f0f0f", &unstored.expected_worktree, "done", Some(its_name)),
+            // Yours, in a finished run's worktree, where you went on with its work.
+            listed("0a0a0a0a", &done.expected_worktree, "working", Some("my own".into())),
+        ])
+    });
+    rig.svc.move_to_harness().await;
+    let (mut stops, listings) = {
+        let s = rig.cli.0.lock().unwrap();
+        (s.stops.clone(), s.listings)
+    };
+    stops.sort();
+    assert_eq!(stops, ["00000001", "00000002", "0e0e0e0e", "0f0f0f0f"], "never one already stopped, one Clean up dealt with, or yours");
+    assert_eq!(listings, 1, "one listing for each login");
+    assert_eq!(rig.get(&done).await.state, RunState::Done, "it keeps its state");
+    assert!(rig.fx.core.harness_moved("claude-finished").await.unwrap());
+    rig.svc.move_to_harness().await;
+    assert_eq!(rig.cli.0.lock().unwrap().stops.len(), 4, "once");
+    let _ = (failed, stopped, cleaned, left_one);
 }
 
 #[tokio::test]

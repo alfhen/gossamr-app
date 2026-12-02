@@ -50,6 +50,10 @@ const OLD_AGENT_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_se
 /// server's port file, and each Codex run's folder. Removed once every old agent is stopped.
 const OLD_AGENT_FILES: &str = "agents";
 
+/// The `harness_move` row of the one-time stop of the sessions finished runs of the old path still hold, which came a
+/// release after both moves.
+const FINISHED_OLD_SESSIONS: &str = "claude-finished";
+
 /// Under the data folder, where the report server before that kept each agent's config file and token.
 const OLDER_REPORT_FILES: &str = "report";
 
@@ -98,11 +102,18 @@ fn remove_old_agent_files(data_dir: &std::path::Path) {
     }
 }
 
+/// The name the old path gave a run's session with `--name`.
+fn old_session_name(run: &Run) -> String {
+    format!("Gossamr: {} {}", run.item.as_ref().map_or("Agent", |i| i.key.as_str()), run.spec.role.as_str())
+}
+
 /// The sessions Claude's listing still has going for an old-path run: its own, an earlier one, or one that works in
-/// its worktree. An interactive session is never a run's.
-fn old_sessions_of(listed: &[super::cli::AgentEntry], run: &Run) -> Vec<super::cli::ShortId> {
+/// its worktree. Claude lists a session at its clone root until its worktree exists, so one there under the name the
+/// old launch gave it is the run's too. Without `by_worktree`, a session in its worktree must have that name too, so one
+/// you started there yourself is left alone. An interactive session is never a run's.
+fn old_sessions_of(listed: &[super::cli::AgentEntry], run: &Run, by_worktree: bool) -> Vec<super::cli::ShortId> {
     let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let worktree = real(&run.expected_worktree);
+    let (worktree, clone, name) = (real(&run.expected_worktree), real(&run.spec.clone_path), old_session_name(run));
     let ids = run.session_ids();
     let live = |e: &super::cli::AgentEntry| match e.state.as_deref() {
         Some("stopped") => false,
@@ -114,14 +125,22 @@ fn old_sessions_of(listed: &[super::cli::AgentEntry], run: &Run) -> Vec<super::c
         .filter(|e| e.kind.as_deref() != Some("interactive") && live(e))
         .filter_map(|e| {
             let id = e.id.as_deref().and_then(super::cli::ShortId::parse)?;
-            (ids.contains(&id) || e.cwd.as_deref().is_some_and(|cwd| real(std::path::Path::new(cwd)) == worktree)).then_some(id)
+            let at = e.cwd.as_deref().map(|cwd| real(std::path::Path::new(cwd)));
+            let named = e.name.as_deref() == Some(name.as_str());
+            let in_its_place = at.as_ref() == Some(&worktree) && (by_worktree || named) || at.as_ref() == Some(&clone) && named;
+            (ids.contains(&id) || in_its_place).then_some(id)
         })
         .collect()
 }
 
 /// Stops each session Claude's listing on the run's login still has going for an old-path run. Whether it found any.
 pub(super) async fn stop_old_sessions(claude: &dyn super::cli::ClaudeCli, run: &Run) -> std::result::Result<bool, String> {
-    let found = old_sessions_of(&claude.agents(true).await.map_err(|e| e.to_string())?, run);
+    stop_listed(claude, &claude.agents(true).await.map_err(|e| e.to_string())?, run, true).await
+}
+
+/// As `stop_old_sessions`, from a listing already read.
+async fn stop_listed(claude: &dyn super::cli::ClaudeCli, listed: &[super::cli::AgentEntry], run: &Run, by_worktree: bool) -> std::result::Result<bool, String> {
+    let found = old_sessions_of(listed, run, by_worktree);
     for id in &found {
         stop_old_session(claude, id).await?;
     }
@@ -315,6 +334,9 @@ fn wakes(run: &Run, follow: &crate::domain::SessionFollow) -> bool {
 /// What an agent of the old path reads when the move to the harness stopped it.
 pub const INTERRUPTED: &str = "Gossamr stopped this agent when it moved agents to the harness, and it can't pick up where it stopped. Its worktree is kept; Clean up removes it. Ask Pip to start it again.";
 pub const INTERRUPTED_BEFORE_ANSWER: &str = "Gossamr stopped this agent when it moved agents to the harness, before you answered its question, and it can't pick up where it stopped. Its worktree is kept; Clean up removes it. Ask Pip to start it again.";
+/// The same for a run that never stored its session, which Clean up can't remove.
+const INTERRUPTED_UNCLEANABLE: &str = "Gossamr stopped this agent when it moved agents to the harness, and it can't pick up where it stopped. Its worktree is kept; remove it yourself once you no longer need it. Ask Pip to start it again.";
+const INTERRUPTED_BEFORE_ANSWER_UNCLEANABLE: &str = "Gossamr stopped this agent when it moved agents to the harness, before you answered its question, and it can't pick up where it stopped. Its worktree is kept; remove it yourself once you no longer need it. Ask Pip to start it again.";
 
 pub use super::consumer::CARRY_ONS;
 
@@ -552,13 +574,19 @@ impl RunService {
 
     /// Once, when Claude's runs first go to the harness: stops each agent the old `claude --bg` path still has going,
     /// by the session the app's own database names for its run (or, for a launch a quit cut before it named one, the
-    /// session working in its worktree), and marks the run interrupted. Its worktree stays; Clean up removes it with
-    /// git. A run that is over, or queued, is left alone: a queued one starts on the harness. A stop that fails, or a
-    /// login that can't be read, leaves the move to be tried again at the next start. Once both moves are done, the
-    /// files the old paths kept for their agents go.
+    /// session working in its worktree), and marks the run interrupted. A launch a quit cut with no old agent found is
+    /// failed as interrupted. Its worktree stays; Clean up removes it with git. A queued run is left alone, and starts
+    /// on the harness; a finished one keeps its state, and the session it may still hold open is stopped once. A stop
+    /// that fails, or a login that can't be read, leaves its step to be tried again at the next start. Once both moves
+    /// are done, the files the old paths kept for their agents go.
     pub async fn move_to_harness(&self) {
         for driver in [Driver::Claude, Driver::Codex] {
             self.move_runs_of(driver).await;
+        }
+        if self.harness.is_some() && matches!(self.core.harness_moved(FINISHED_OLD_SESSIONS).await, Ok(false)) && self.stop_finished_old_sessions().await {
+            if let Err(e) = self.core.mark_harness_moved(FINISHED_OLD_SESSIONS).await {
+                eprintln!("couldn't note that finished runs' old sessions were stopped; it runs again at the next start: {e}");
+            }
         }
         let mut moved = true;
         for driver in [Driver::Claude, Driver::Codex] {
@@ -583,21 +611,26 @@ impl RunService {
         // Every run passed over is left for the next start, so the move is marked done only once none is.
         let mut all_stopped = true;
         let left = |run: &Run, why: &str| eprintln!("the move to the harness left run {} for the next start: {why}", run.id);
+        // Launches a quit cut with no old agent found: an open on the harness, or one of the old path that never started.
+        let mut cut = vec![];
         for run in runs.iter().filter(|run| run.harness_session.is_none()) {
-            // Only a removed instance gives no toolchain: its run is still marked interrupted, so the move can finish,
-            // and its clean-up goes by git alone. Its driver is then what the run recorded: only the old Codex path
-            // stored its agent's process. A login that can't be read now may be read at the next start.
+            // As the old Codex path's own stop read it: the newest turn's record in the run's folder, else the run's row.
+            // It needs no login, so it is stopped whatever the login says.
+            let recorded = old_codex_process(&self.core.data_dir(), &run.id).or_else(|| run.process.clone());
+            // Only a removed instance, or a process on record, goes on without a toolchain: its run is still marked
+            // interrupted, so the move can finish, and its clean-up goes by git alone. Its driver is then what the run
+            // recorded: only the old Codex path stored its agent's process. A login that can't be read now may be read
+            // at the next start.
             let tc = match self.observing_toolchain_of(run).await {
                 Ok(tc) => Some(tc),
                 Err(super::toolchain::ToolchainError::UnknownInstance(_)) => None,
+                Err(_) if recorded.is_some() => None,
                 Err(e) => {
                     left(run, &format!("its login can't be read: {}", Failure::from(e)));
                     all_stopped = false;
                     continue;
                 }
             };
-            // As the old Codex path's own stop read it: the newest turn's record in the run's folder, else the run's row.
-            let recorded = old_codex_process(&self.core.data_dir(), &run.id).or_else(|| run.process.clone());
             let of = tc.as_ref().map_or(if recorded.is_some() { Driver::Codex } else { Driver::Claude }, |tc| tc.driver);
             if of != driver {
                 continue;
@@ -613,9 +646,13 @@ impl RunService {
             };
             match stopped {
                 Ok(true) => {}
-                // No old agent ever started for it, or this is an open on the harness a quit cut: the sweep fails it,
-                // and closes the session the harness may have opened for it.
-                Ok(false) => continue,
+                // No old agent ever started for it, or this is an open on the harness a quit cut. Failed below, once
+                // the session the harness may have opened for it is closed.
+                Ok(false) if run.state == RunState::Launching => {
+                    cut.push(run);
+                    continue;
+                }
+                Ok(false) => {}
                 Err(e) => {
                     left(run, &format!("its agent couldn't be stopped: {e}"));
                     all_stopped = false;
@@ -644,7 +681,13 @@ impl RunService {
                 eprintln!("couldn't record that run {} was interrupted: {e}", run.id);
             }
             run.state = RunState::Failed;
-            run.error = Some(if asked { INTERRUPTED_BEFORE_ANSWER } else { INTERRUPTED }.into());
+            run.error = Some(match (asked, run.short_id.is_some()) {
+                (true, true) => INTERRUPTED_BEFORE_ANSWER,
+                (false, true) => INTERRUPTED,
+                // Clean up needs the session the run never stored.
+                (true, false) => INTERRUPTED_BEFORE_ANSWER_UNCLEANABLE,
+                (false, false) => INTERRUPTED_UNCLEANABLE,
+            }.into());
             run.failure = Some(crate::domain::RunFailure::Interrupted);
             run.ended_at = Some(chrono::Utc::now());
             if let Err(e) = self.store(&run).await {
@@ -654,6 +697,13 @@ impl RunService {
             // It waited on you: Pip hears that it can't be answered now.
             if asked {
                 self.notifier.notify(&run, super::tracker::Attention::Failed);
+            }
+        }
+        if let Some(on) = self.harness.as_ref().filter(|_| !cut.is_empty()) {
+            if self.close_cut_opens(on, &cut).await {
+                for run in cut {
+                    self.fail_cut(run).await;
+                }
             }
         }
         if all_stopped {
@@ -672,34 +722,29 @@ impl RunService {
         let Some(on) = &self.harness else { return };
         let _turn = self.launching.lock().await;
         let Ok(runs) = self.core.runs_list(&crate::domain::RunQuery::default()).await else { return };
-        let Ok(listed) = on.link.call(Op::Sessions).await else { return };
-        for row in listed.as_array().into_iter().flatten().filter(|row| row["running"] == true) {
-            let (Some(id), Some(repo), Some(branch), Some(created)) = (row["id"].as_str(), row["repo"].as_str(), row["branch"].as_str(), row["created_ms"].as_i64()) else { continue };
-            let opened_for = |run: &&Run| {
-                run.state == RunState::Launching
-                    && run.harness_session.is_none()
-                    && run.spec.repo == repo
-                    && run.spec.name == branch
-                    && run.launched_at.is_some_and(|at| (0..=OPEN_TAKES_UP_TO_MS).contains(&(created - at.timestamp_millis())))
-            };
-            if runs.iter().any(|run| opened_for(&run)) && matches!(self.core.session_run(id).await, Ok(None)) {
-                let _ = on.link.call(Op::Close { session: id.to_owned() }).await;
-            }
+        if !self.close_cut_opens(on, &runs.iter().collect::<Vec<_>>()).await {
+            return;
         }
         // An open the app quit in the middle of never binds its run now. A run of the old path is the move's, and one
-        // whose launch a quit cut looks the same, so none is failed here until both moves are done.
-        let mut moved = true;
-        for driver in [Driver::Claude, Driver::Codex] {
-            moved &= matches!(self.core.harness_moved(driver.name()).await, Ok(true));
-        }
-        let cut = |run: &&Run| moved && run.state == RunState::Launching && run.harness_session.is_none() && run.short_id.is_none();
+        // whose launch a quit cut looks the same, so none is failed here until the move of its own driver is done:
+        // until then that move fails those it found no old agent for.
+        let moved = [matches!(self.core.harness_moved(Driver::Claude.name()).await, Ok(true)), matches!(self.core.harness_moved(Driver::Codex.name()).await, Ok(true))];
+        let cut = |run: &&Run| run.state == RunState::Launching && run.harness_session.is_none() && run.short_id.is_none();
         for run in runs.iter().filter(cut) {
-            if let Ok(mut run) = self.load(&run.id).await {
-                if run.state == RunState::Launching && run.harness_session.is_none() {
-                    if let Err(e) = self.fail(&mut run, &Failure::Interrupted).await {
-                        eprintln!("couldn't fail run {} that a restart left launching: {e}", run.id);
-                    }
-                }
+            let driver = match self.observing_toolchain_of(run).await {
+                Ok(tc) => Some(tc.driver),
+                Err(super::toolchain::ToolchainError::UnknownInstance(_)) if old_codex_process(&self.core.data_dir(), &run.id).or_else(|| run.process.clone()).is_some() => Some(Driver::Codex),
+                Err(super::toolchain::ToolchainError::UnknownInstance(_)) => Some(Driver::Claude),
+                Err(_) => None,
+            };
+            let its_move_done = match driver {
+                Some(Driver::Claude) => moved[0],
+                Some(Driver::Codex) => moved[1],
+                Some(_) => true,
+                None => moved[0] && moved[1],
+            };
+            if its_move_done {
+                self.fail_cut(run).await;
             }
         }
         for run in runs.iter().filter(|run| matches!(run.state, RunState::Launching | RunState::Failed)) {
@@ -718,6 +763,80 @@ impl RunService {
                 }
             }
         }
+    }
+
+    /// Closes each session the harness runs for an open the app quit in the middle of: on the repo and branch of one of
+    /// `runs` still Launching with no session, created just after that run launched, and bound to no run. Whether the
+    /// harness's sessions could be listed.
+    async fn close_cut_opens(&self, on: &OnHarness, runs: &[&Run]) -> bool {
+        let Ok(listed) = on.link.call(Op::Sessions).await else { return false };
+        for row in listed.as_array().into_iter().flatten().filter(|row| row["running"] == true) {
+            let (Some(id), Some(repo), Some(branch), Some(created)) = (row["id"].as_str(), row["repo"].as_str(), row["branch"].as_str(), row["created_ms"].as_i64()) else { continue };
+            let opened_for = |run: &&&Run| {
+                run.state == RunState::Launching
+                    && run.harness_session.is_none()
+                    && run.spec.repo == repo
+                    && run.spec.name == branch
+                    && run.launched_at.is_some_and(|at| (0..=OPEN_TAKES_UP_TO_MS).contains(&(created - at.timestamp_millis())))
+            };
+            if runs.iter().any(|run| opened_for(&run)) && matches!(self.core.session_run(id).await, Ok(None)) {
+                let _ = on.link.call(Op::Close { session: id.to_owned() }).await;
+            }
+        }
+        true
+    }
+
+    /// Fails a run a quit left launching with no session, as interrupted, if it still is.
+    async fn fail_cut(&self, run: &Run) {
+        if let Ok(mut run) = self.load(&run.id).await {
+            if run.state == RunState::Launching && run.harness_session.is_none() {
+                if let Err(e) = self.fail(&mut run, &Failure::Interrupted).await {
+                    eprintln!("couldn't fail run {} that a restart left launching: {e}", run.id);
+                }
+            }
+        }
+    }
+
+    /// A finished run of the old path can still hold its `--bg` session open, and once its login is removed nothing
+    /// reaches it, so the move stops each while its worktree is there and its login is known. Clean up stops them too.
+    /// Whether none was passed over.
+    async fn stop_finished_old_sessions(&self) -> bool {
+        let over = vec![RunState::Done, RunState::Stopped, RunState::Failed];
+        let Ok(runs) = self.core.runs_list(&crate::domain::RunQuery { states: Some(over), ..Default::default() }).await else { return false };
+        let old = |run: &&Run| {
+            let kept = run.worktree_removed_at.is_none() && (run.short_id.is_some() || run.expected_worktree.symlink_metadata().is_ok());
+            run.harness_session.is_none() && (kept || !run.leftover_sessions().is_empty())
+        };
+        let mut listings: std::collections::HashMap<String, Vec<super::cli::AgentEntry>> = Default::default();
+        let mut all_stopped = true;
+        for run in runs.iter().filter(old) {
+            let tc = match self.observing_toolchain_of(run).await {
+                Ok(tc) => tc,
+                Err(super::toolchain::ToolchainError::UnknownInstance(_)) => continue,
+                Err(e) => {
+                    eprintln!("the move to the harness left run {} for the next start: its login can't be read: {}", run.id, Failure::from(e));
+                    all_stopped = false;
+                    continue;
+                }
+            };
+            let Some(claude) = tc.claude() else { continue };
+            if !listings.contains_key(&tc.instance_id) {
+                match claude.agents(true).await {
+                    Ok(listed) => listings.insert(tc.instance_id.clone(), listed),
+                    Err(e) => {
+                        eprintln!("the move to the harness left run {} for the next start: its sessions couldn't be listed: {e}", run.id);
+                        all_stopped = false;
+                        continue;
+                    }
+                };
+            }
+            // A finished run's worktree may be where you went on with its work in a session of your own.
+            if let Err(e) = stop_listed(claude.as_ref(), &listings[&tc.instance_id], run, false).await {
+                eprintln!("the move to the harness left run {} for the next start: its session couldn't be stopped: {e}", run.id);
+                all_stopped = false;
+            }
+        }
+        all_stopped
     }
 
     /// The link of a run that is a harness session, and its session.

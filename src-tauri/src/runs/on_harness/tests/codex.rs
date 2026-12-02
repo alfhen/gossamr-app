@@ -418,6 +418,33 @@ async fn the_move_stops_a_codex_launch_a_quit_cut_before_it_stored_its_thread_by
     assert!(!folder.exists(), "its folder goes once both moves are done");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_move_stops_a_codex_agent_on_record_by_its_pid_when_its_login_cant_be_read() {
+    let served = Served::new(WORKS_LONG, 4);
+    let tune = |mut svc: RunService| {
+        svc.tools = Arc::new(super::Unreadable);
+        svc
+    };
+    let rig = on_harness_tuned(&served, MOCK, 6, CATCH_UP_TAKES_UP_TO, Duration::ZERO, tune).await;
+    rig.fx.core.mark_harness_moved("claude").await.unwrap();
+    let (mut live, process) = old_codex();
+    let (mut cut_live, cut_process) = old_codex();
+    let going = rig.set(&old_path(&rig, 1, RunState::Working).await, |r| r.process = Some(process.clone())).await;
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(2), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    let folder = rig.fx.core.data_dir().join("agents/runs").join(&cut.id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("events-1.jsonl"), "").unwrap();
+    std::fs::write(folder.join("process-1.json"), serde_json::json!({ "pid": cut_process.pid, "started": cut_process.started }).to_string()).unwrap();
+    rig.svc.move_to_harness().await;
+    assert!(gone(&mut live), "the codex exec its row recorded was stopped");
+    assert!(gone(&mut cut_live), "and the one its folder recorded");
+    for run in [&going, &cut] {
+        let after = rig.get(run).await;
+        assert_eq!((after.state, after.failure), (RunState::Failed, Some(RunFailure::Interrupted)));
+    }
+    assert!(rig.fx.core.harness_moved("codex").await.unwrap());
+}
+
 /// A toolchain source that knows no instance, as after the run's instance was removed.
 struct Removed;
 
