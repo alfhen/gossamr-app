@@ -15,6 +15,9 @@ const localStorage = {
   removeItem: (k: string) => void saved.delete(k),
 };
 vi.stubGlobal("localStorage", localStorage);
+// Node 25 and later have a sessionStorage of their own that every open of the store in this file would mark, so each open
+// after the first would count as a reload. The tests open the store as a fresh start unless they give it a tab's storage.
+vi.stubGlobal("sessionStorage", undefined);
 afterAll(() => vi.unstubAllGlobals());
 
 describe("the mock pip-turn store", () => {

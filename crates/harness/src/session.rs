@@ -3383,7 +3383,7 @@ mod tests {
         harness.shutdown().await;
         drop(harness);
         // Started again with no driver for the session's provider: Terminal may still run it.
-        let without = Harness::new(Store::open(&dir).unwrap(), Vec::new(), Settings::default());
+        let without = Harness::new(reopened(&dir).await, Vec::new(), Settings::default());
         let refused = without.clean_up(&id).await.unwrap_err().to_string();
         assert!(refused.contains("has no mock right now") && refused.contains("not cleaned up"), "{refused}");
     }

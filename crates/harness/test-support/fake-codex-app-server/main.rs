@@ -60,8 +60,7 @@ fn main() -> ExitCode {
             }
         }
         if let [pid_file, ..] = files {
-            let written = Path::new(pid_file).with_extension("part");
-            let _ = std::fs::write(&written, std::process::id().to_string()).and_then(|()| std::fs::rename(&written, pid_file));
+            write_pid(Path::new(pid_file), std::process::id());
         }
         std::thread::sleep(std::time::Duration::from_secs(seconds.parse().unwrap_or(60)));
         return ExitCode::SUCCESS;
@@ -78,6 +77,12 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Writes `pid` to `file` whole: a test that waits for the file to exist reads the pid, never an empty file.
+fn write_pid(file: &Path, pid: u32) {
+    let part = file.with_extension("part");
+    let _ = std::fs::write(&part, pid.to_string()).and_then(|()| std::fs::rename(&part, file));
 }
 
 fn schema(folder: &Path) -> ExitCode {
@@ -105,7 +110,7 @@ fn serve(out: &Path, argv: &[String]) -> ExitCode {
     let shown_argv = |secrets: &[String]| Value::from(argv.iter().map(|arg| redact::text(arg, secrets)).collect::<Vec<_>>()).to_string();
     let _ = std::fs::write(out.join("argv.json"), shown_argv(&[]));
     let _ = std::fs::write(out.join("env.json"), Value::Object(env).to_string());
-    let _ = std::fs::write(out.join("pid"), std::process::id().to_string());
+    write_pid(&out.join("pid"), std::process::id());
     let Ok(mut requests) = std::fs::File::create(out.join("requests.jsonl")) else { return ExitCode::from(1) };
     let mut fake = Fake { out: out.to_owned(), turns: 0, turn: None, headers: 0, answers: 0 };
     let stdin = std::io::stdin();
@@ -308,7 +313,7 @@ impl Fake {
         if std::env::var("FAKE_APP_SERVER_TURN").as_deref() == Ok("command") {
             let sleep = std::process::Command::new("/bin/sleep").arg("60").process_group(0).spawn();
             if let Ok(sleep) = sleep {
-                let _ = std::fs::write(self.out.join("command.pid"), sleep.id().to_string());
+                write_pid(&self.out.join("command.pid"), sleep.id());
             }
             self.notify("item/started", json!({"threadId": thread, "turnId": turn, "item": {"type": "commandExecution", "id": format!("cmd-{n}"), "command": "sleep 60"}}));
             return;
