@@ -242,7 +242,6 @@ mod tests {
     use crate::inbox::testing::{fixture_with_shell, Fixture};
     use crate::runs::env::ShellCapture;
     use crate::runs::failure::Failure;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_test_build_looks_in_no_folder_of_the_machine() {
@@ -252,18 +251,12 @@ mod tests {
 
     /// A `claude` that prints the login variables it was started with.
     fn fake_claude(dir: &std::path::Path) -> PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join("claude");
-        std::fs::write(&path, "#!/bin/sh\necho \"${CLAUDE_CONFIG_DIR:-unset}|${ANTHROPIC_API_KEY:-unset}\"\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        harness::testing::fake_cli(&dir.join("claude"), "echo \"${CLAUDE_CONFIG_DIR:-unset}|${ANTHROPIC_API_KEY:-unset}\"")
     }
 
     fn shell_printing(dir: &std::path::Path, claude: &std::path::Path) -> ShellCapture {
-        let path = dir.join("fakeshell");
         let vars = format!("PATH=/usr/bin\\0FAKE_CLAUDE={}\\0CLAUDE_CONFIG_DIR=/shell/folder\\0ANTHROPIC_API_KEY=sk-shell\\0", claude.display());
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '\\0GOSSAMR_ENV_BEGIN\\0{vars}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = harness::testing::fake_cli(&dir.join("fakeshell"), &format!("printf '\\0GOSSAMR_ENV_BEGIN\\0{vars}'"));
         ShellCapture::with_shell(&path.display().to_string())
     }
 
@@ -309,7 +302,7 @@ mod tests {
     async fn a_signed_out_instance_with_a_folder_fails_preflight_in_its_own_name_with_its_own_folder_help() {
         let dir = std::env::temp_dir().join(format!("gossamr-toolchain-signedout-{}", std::process::id()));
         let claude = fake_claude(&dir);
-        std::fs::write(&claude, "#!/bin/sh\necho '{\"loggedIn\":false}'\n").unwrap();
+        harness::testing::fake_cli(&claude, "echo '{\"loggedIn\":false}'");
         let fx = fixture_with_shell(shell_printing(&dir, &claude)).await;
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(the_fake);
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
@@ -397,9 +390,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let counter = dir.join("runs");
         let _ = std::fs::remove_file(&counter);
-        let shell = dir.join("failing-shell");
-        std::fs::write(&shell, format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", counter.display())).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = harness::testing::fake_cli(&dir.join("failing-shell"), &format!("echo x >> '{}'\nexit 1", counter.display()));
         let fx = fixture_with_shell(ShellCapture::with_shell(&shell.display().to_string())).await;
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(the_fake);
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
