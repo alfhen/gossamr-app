@@ -4,7 +4,8 @@ import { useBackend } from "../backend/useBackend";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
 import { containerKey } from "../lib/filter";
-import { leftByRun } from "../lib/proposals";
+import { attemptUnconfirmed, leftByRun } from "../lib/proposals";
+import { isProjectRef } from "../lib/shownKey";
 import type { Person, Proposal, WorkContainer, WorkItemKind } from "../types";
 import { allContainers, useWorkspace } from "../workspaceStore";
 import { createdItemKey, draftAfter, draftItem, draftKey, editFor, fieldsOf, ITEM_KINDS, placeOf, waitingCreates, type DraftFields, type DraftPlace } from "./draftTicket";
@@ -101,6 +102,8 @@ export function DraftPeekView({ proposal: p, fields, containers, repos, people, 
   const parent = p.intent.fields.parent;
   const priority = p.intent.fields.priority;
   const held = useHeldNote(p);
+  // An edit clears what the last attempt said, and with it the look for what that attempt may have made.
+  const maybeMade = open && isProjectRef(p.intent.container) && attemptUnconfirmed(p);
 
   const slots: DraftSlots = {
     banner: (
@@ -116,6 +119,11 @@ export function DraftPeekView({ proposal: p, fields, containers, repos, people, 
           <span className="font-normal">· not created yet</span>
           <span className="ml-auto font-normal text-ws-ink3">{state.type === "applied" ? "Created" : state.type === "applying" ? "Creating…" : "Needs your approval"}</span>
         </div>
+        {maybeMade && (
+          <p data-draft-maybe-made role="note" className="m-0 text-sm font-semibold text-ws-blocked">
+            This may already be on GitHub. Check before you change it.
+          </p>
+        )}
       </div>
     ),
     title: (

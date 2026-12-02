@@ -311,7 +311,9 @@ pub async fn apply(client: &Client, project: (&str, u64), field: &str, write: &W
                 return Err(unsupported_write());
             }
             let title = fields.title.trim();
-            let placed = place(client, project, fields.repo.as_deref(), draft.map(|d| (title, d.created_at))).await?;
+            // Only a retry whose last answer was lost looks: another draft with the same title is an item of its own.
+            let unsure = draft.filter(|d| crate::proposals::attempt_unconfirmed(d));
+            let placed = place(client, project, fields.repo.as_deref(), unsure.map(|d| (title, d.created_at))).await?;
             if let Some(id) = placed.made {
                 return Ok(Applied { created: vec![ItemRef { connection_id: container.connection_id.clone(), key: id.clone(), external_id: id }], error: None });
             }

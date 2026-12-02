@@ -136,7 +136,7 @@ fn connection_id() -> String {
 
 async fn sync_into(db: &Db, tracker: &GithubProjectTracker) -> crate::sync::Pulled {
     let pulled = sync::pull(tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &WatchSet::default()).await.unwrap();
-    sync::store(db, &connection_id(), LOGIN, &pulled, Plan::Full, Utc::now(), "2000-01-01T00:00:00Z").unwrap();
+    sync::store(db, &connection_id(), LOGIN, &pulled, &tracker.settling(), Plan::Full, Utc::now(), "2000-01-01T00:00:00Z").unwrap();
     pulled
 }
 
@@ -553,7 +553,7 @@ async fn a_scope_that_narrows_the_read_removes_nothing() {
     let none_watched = WatchSet { mode: crate::domain::WatchMode::Selected, watches: vec![] };
     let pulled = sync::pull(&tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &none_watched).await.unwrap();
     assert!(!pulled.complete);
-    sync::store(&db, &connection_id(), LOGIN, &pulled, Plan::Full, Utc::now(), "2000-01-01T00:00:00Z").unwrap();
+    sync::store(&db, &connection_id(), LOGIN, &pulled, &[], Plan::Full, Utc::now(), "2000-01-01T00:00:00Z").unwrap();
     assert_eq!(cached(&db).len(), 1);
 }
 
@@ -844,32 +844,37 @@ pub(crate) fn one_answer(mut item: Value) -> String {
 }
 
 #[tokio::test]
-async fn a_new_item_is_read_by_its_own_id_and_the_list_cant_drop_or_overwrite_it_while_it_settles() {
+async fn a_new_item_is_read_by_its_own_id_and_no_list_can_drop_or_overwrite_it_while_it_settles() {
     // Only `projectItem.id` is the item; the draft issue inside it has an id of its own.
     let drafted = json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_new", "content": { "id": "DI_new" } } } } }).to_string();
     let lagging = page(vec![draft("PVTI_a", "Sketch", todo())], None);
     let stale = page(vec![draft("PVTI_a", "Sketch", todo()), draft("PVTI_new", "An old title", todo())], None);
-    let replies = [place_answer(None), drafted, one_answer(draft("PVTI_new", "Sketch the import", None)), lagging, stale];
+    let replies = [lagging.clone(), place_answer(None), drafted, one_answer(draft("PVTI_new", "Sketch the import", None)), lagging, stale];
     let (server, tracker) = served(replies.iter().map(|r| answer(r, "project")).collect()).await;
+    let db = Db::in_memory().unwrap();
+    // A sync whose list was read before the write, and is stored after it.
+    let in_flight = sync::pull(&tracker, &connection_id(), Plan::Full, &SyncState::default(), &[], "2000-01-01T00:00:00Z", Utc::now(), &WatchSet::default()).await.unwrap();
     let made = tracker.apply(&new_item(None)).await.unwrap().created;
     assert_eq!(made, vec![Connection::github_project(OWNER, 7, LOGIN, "").item("PVTI_new")]);
 
     let item = tracker.item(&made[0], "").await.unwrap();
     assert_eq!((item.title.as_str(), item.status.id.as_str()), ("Sketch the import", NO_STATUS));
-    assert_eq!(item.project.unwrap().content, ProjectContent::DraftIssue);
-    assert_eq!(requests(&server)[2]["variables"], json!({ "id": "PVTI_new", "field": "Status" }), "read by the project item's id");
+    assert_eq!(item.project.as_ref().unwrap().content, ProjectContent::DraftIssue);
+    assert_eq!(requests(&server)[3]["variables"], json!({ "id": "PVTI_new", "field": "Status" }), "read by the project item's id");
+    db.upsert_items(&[item], &crate::db::stamp(Utc::now())).unwrap();
+    let title = |db: &Db| cached(db).into_iter().find(|i| i.item.external_id == "PVTI_new").map(|i| i.title);
 
-    let options = SearchOptions::default();
-    for (list, why) in [("left out", "a list that doesn't show it yet"), ("stale", "a list that shows it as it was")] {
-        let followed = tracker.followed(0, &ContainerScope::Everything, &options).await.unwrap();
-        assert!(followed.complete, "{list}");
-        assert!(followed.items.iter().all(|i| i.item.external_id != "PVTI_new"), "{why}");
-        assert_eq!(followed.kept, vec!["PVTI_new".to_string()], "the cache keeps its own read over {why}");
+    sync::store(&db, &connection_id(), LOGIN, &in_flight, &tracker.settling(), Plan::Full, Utc::now(), "2000-01-01T00:00:00Z").unwrap();
+    assert_eq!(title(&db).as_deref(), Some("Sketch the import"), "a sync read before the write keeps it");
+    for why in ["a list that doesn't show it yet", "a list that shows it as it was"] {
+        let pulled = sync_into(&db, &tracker).await;
+        assert!(pulled.complete, "{why}");
+        assert_eq!(title(&db).as_deref(), Some("Sketch the import"), "the cache keeps its own read over {why}");
     }
 }
 
 /// The read before a create, with what this login (`ann`) made since: `items` in the project, `issues` in `acme/shop`.
-fn made_answer(items: Vec<Value>, issues: Option<Vec<Value>>) -> String {
+pub(crate) fn made_answer(items: Vec<Value>, issues: Option<Vec<Value>>) -> String {
     let repository = issues.map(|nodes| {
         let mut r = repo("WRITE", true);
         r["issues"] = json!({ "nodes": nodes });
@@ -878,7 +883,7 @@ fn made_answer(items: Vec<Value>, issues: Option<Vec<Value>>) -> String {
     json!({ "data": { "viewer": { "login": "Ann" }, "repositoryOwner": { "projectV2": { "id": "PVT_roadmap", "items": { "nodes": items } } }, "repository": repository } }).to_string()
 }
 
-fn made_draft(id: &str, title: &str, by: &str, at: &str) -> Value {
+pub(crate) fn made_draft(id: &str, title: &str, by: &str, at: &str) -> Value {
     json!({ "id": id, "type": "DRAFT_ISSUE", "content": { "title": title, "createdAt": at, "creator": { "login": by } } })
 }
 
@@ -891,7 +896,7 @@ async fn a_create_whose_last_answer_was_lost_takes_the_item_it_made_instead_of_m
     let drafted_at = "2026-11-25T09:00:00Z";
     let made = json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_second" } } } }).to_string();
     let write = new_item(None);
-    let draft = draft_of(&write, NO_STATUS, drafted_at);
+    let draft = crate::domain::Proposal { error: Some("GitHub didn't answer in time.".into()), ..draft_of(&write, NO_STATUS, drafted_at) };
 
     let mine = made_draft("PVTI_first", "Sketch the import", "ann", "2026-11-25T09:05:00Z");
     let (server, result) = applied_from(then_stop(answer(&made_answer(vec![mine], None), "project")), write.clone(), &draft).await;
@@ -919,6 +924,20 @@ async fn a_create_whose_last_answer_was_lost_takes_the_item_it_made_instead_of_m
     let e = result.unwrap_err().to_string();
     assert!(e.contains("opened acme/shop#31 with this title") && e.contains("nothing was written"), "{e}");
     assert!(mutations(&server).is_empty(), "no second issue");
+}
+
+#[tokio::test]
+async fn a_create_with_no_attempt_that_may_have_gone_out_looks_for_nothing_and_is_sent() {
+    let made = json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": "PVTI_second" } } } }).to_string();
+    let write = new_item(None);
+    let mine = made_draft("PVTI_first", "Sketch the import", "ann", "2026-11-25T09:05:00Z");
+    for (error, why) in [(None, "a first try"), (Some("A draft issue has no comments on GitHub, so nothing was written."), "a retry after a refusal")] {
+        let draft = crate::domain::Proposal { error: error.map(String::from), ..draft_of(&write, NO_STATUS, "2026-11-25T09:00:00Z") };
+        let (server, result) = applied_from(vec![answer(&made_answer(vec![mine.clone()], None), "project"), answer(&made, "project")], write.clone(), &draft).await;
+        assert_eq!(result.unwrap().created[0].key, "PVTI_second", "{why}: another draft with the same title is an item of its own");
+        assert_eq!(requests(&server)[0]["variables"]["made"], json!(false), "{why}");
+        assert_eq!(mutations(&server).len(), 1, "{why}");
+    }
 }
 
 #[tokio::test]

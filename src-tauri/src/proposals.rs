@@ -336,11 +336,14 @@ pub fn supersession(older: &Proposal, newer: &Proposal) -> Supersession {
     Supersession::Supersede
 }
 
+/// Said after a refusal that wrote nothing when an earlier attempt may have written: the draft stays unsure.
+pub const EARLIER_MAY_HAVE_WRITTEN: &str = "An earlier approval may have written it already.";
+
 /// The last attempt may have written something: the app closed while it was being applied, or the tracker answered
 /// after the write was sent. A refusal that says nothing was written, or that this tracker can't edit text, is not
-/// one of these, so the next draft of the same kind replaces it.
-fn attempt_unconfirmed(p: &Proposal) -> bool {
-    p.error.as_deref().is_some_and(|e| !e.contains("nothing was written") && !e.contains("can't change a ticket's title or description"))
+/// one of these, so the next draft of the same kind replaces it, unless an attempt before it may have written.
+pub(crate) fn attempt_unconfirmed(p: &Proposal) -> bool {
+    p.error.as_deref().is_some_and(|e| e.contains(EARLIER_MAY_HAVE_WRITTEN) || (!e.contains("nothing was written") && !e.contains("can't change a ticket's title or description")))
 }
 
 #[derive(Debug, Default)]
@@ -585,8 +588,21 @@ async fn guard_rewrite(tracker: &dyn WorkTracker, item: &ItemRef, title: Option<
     Ok(())
 }
 
-/// Hands the proposal's intent to the tracker. Subtasks a previous attempt created are left out.
+/// Hands the proposal's intent to the tracker. Subtasks a previous attempt created are left out. A draft whose last
+/// attempt may have written stays one that may have, whatever this attempt says, so a retry still looks first.
 pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
+    let mut outcome = attempt(tracker, p).await;
+    if attempt_unconfirmed(p) && outcome.created.is_empty() {
+        if let Some(Error::Proposal(e)) = &outcome.error {
+            if !e.contains(EARLIER_MAY_HAVE_WRITTEN) {
+                outcome.error = Some(Error::Proposal(format!("{e} {EARLIER_MAY_HAVE_WRITTEN}")));
+            }
+        }
+    }
+    outcome
+}
+
+async fn attempt(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
     if let Intent::Rewrite { item, title, body, .. } = &p.intent {
         if let Err(error) = guard_rewrite(tracker, item, title.as_ref(), body.as_ref()).await {
             return Outcome { created: vec![], error: Some(error) };
@@ -943,6 +959,18 @@ mod tests {
         db.save_proposal(&stored).unwrap();
         let newer = made(&db, Draft::from_pip("r", None, rewrite(Some(("Old", "Better")), None), None));
         assert!(matches!(load(&db, &p.id).unwrap().state, ProposalState::Retired(reason) if reason == REPLACED_REASON));
+        assert_eq!(load(&db, &newer.id).unwrap().state, ProposalState::Pending);
+    }
+
+    #[test]
+    fn a_rewrite_refused_after_an_attempt_that_may_have_written_stays_beside_the_next_draft() {
+        let db = Db::in_memory().unwrap();
+        let p = made(&db, Draft::from_pip("r", None, rewrite(Some(("Old", "New")), None), None));
+        let mut stored = load(&db, &p.id).unwrap();
+        stored.error = Some(format!("CA-1 changed since this was drafted, so nothing was written. {EARLIER_MAY_HAVE_WRITTEN}"));
+        db.save_proposal(&stored).unwrap();
+        let newer = made(&db, Draft::from_pip("r", None, rewrite(Some(("Old", "Better")), None), None));
+        assert_eq!(load(&db, &p.id).unwrap().state, ProposalState::Pending);
         assert_eq!(load(&db, &newer.id).unwrap().state, ProposalState::Pending);
     }
 

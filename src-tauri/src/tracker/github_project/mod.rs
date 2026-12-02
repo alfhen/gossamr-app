@@ -31,7 +31,26 @@ pub const STATUS_FIELD: &str = "Status";
 pub const NO_STATUS: &str = "no-status";
 /// How long an item Gossamr made or made an issue is read by itself, not from the paged list, which can lag behind
 /// the write.
-const SETTLING: Duration = Duration::minutes(2);
+pub(crate) const SETTLING: Duration = Duration::minutes(2);
+
+/// A new item whose last approval may have made it is looked for before it is sent again, and GitHub may not list it
+/// until `SETTLING` has passed since that attempt (the draft's `updated_at`): until then, approving it again waits.
+pub(crate) fn hold_retry(draft: &crate::domain::Proposal, now: DateTime<Utc>) -> Result<()> {
+    if !matches!(draft.intent, crate::domain::Intent::Create { .. }) || !crate::proposals::attempt_unconfirmed(draft) {
+        return Ok(());
+    }
+    let left = (draft.updated_at + SETTLING - now).num_seconds();
+    if left <= 0 {
+        return Ok(());
+    }
+    let wait = match (left + 59) / 60 {
+        1 => "a minute".to_string(),
+        n => format!("{n} minutes"),
+    };
+    Err(Error::Proposal(format!(
+        "The last approval may have made this on GitHub, and GitHub can take a couple of minutes to list it. Approve again in {wait}, so Gossamr can find it instead of making a second one."
+    )))
+}
 
 impl Connection {
     /// `ghproject:<owner>/<number>:<login>`, with its own cache file apart from the code host's `github:<login>`. The
@@ -245,7 +264,7 @@ impl GithubProjectTracker {
     }
 
     /// The items written less than `SETTLING` ago.
-    fn settling(&self) -> Vec<String> {
+    fn written_lately(&self) -> Vec<String> {
         let mut written = self.written.lock().expect("project lock poisoned");
         let since = Utc::now() - SETTLING;
         written.retain(|(_, at)| *at > since);
@@ -284,24 +303,20 @@ impl WorkTracker for GithubProjectTracker {
 
     /// Every item of the project, whatever the window: Projects can't say what changed since a time.
     async fn followed(&self, _: u32, _: &ContainerScope, _: &SearchOptions) -> Result<Followed> {
-        let mut read = self.read().await?;
-        // The list may not show a settling item yet, or show it as it was: the cache keeps what its own read gave.
-        let settling = self.settling();
-        read.items.retain(|i| !settling.contains(&i.item.external_id));
-        for id in settling {
-            if !read.kept.contains(&id) {
-                read.kept.push(id);
-            }
-        }
-        Ok(read)
+        self.read().await
     }
 
     async fn children(&self, _: &[ItemRef], _: &SearchOptions) -> Result<Vec<WorkItem>> {
         Ok(Vec::new())
     }
 
+    /// The list may not show these yet, or show them as they were.
+    fn settling(&self) -> Vec<String> {
+        self.written_lately()
+    }
+
     async fn item(&self, item: &ItemRef, _: &str) -> Result<WorkItem> {
-        if self.settling().contains(&item.external_id) {
+        if self.written_lately().contains(&item.external_id) {
             let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
             let Some((found, fields)) = self.client.item(project, &item.external_id, self.field.as_deref().unwrap_or(STATUS_FIELD)).await? else {
                 return Err(Error::Api { status: 404, message: format!("{} is no longer in the project", item.key) });

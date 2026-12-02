@@ -700,7 +700,7 @@ impl Core {
         self.update_sync(&connection_id, |state| (state.held, state.slow_until) = (pulled.held.clone(), pulled.slow_until));
 
         self.with_db_for(scope, |db| {
-            let stored = sync::store(db, &connection_id, &me.account_id, &pulled, plan, started, &unread_after)?;
+            let stored = sync::store(db, &connection_id, &me.account_id, &pulled, &tracker.settling(), plan, started, &unread_after)?;
             db.set_meta(LAST_SYNC, &stamp(started))?;
             let containers_changed = pulled.containers.is_some();
             // A draft that can't be re-judged must not stop the items from syncing, but it keeps the connection's drafts held.

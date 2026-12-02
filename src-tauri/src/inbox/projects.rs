@@ -421,6 +421,85 @@ pub(crate) mod tests {
         assert!(mutations(&server).is_empty());
     }
 
+    fn sketch(container: &crate::domain::ContainerRef) -> Intent {
+        let fields = crate::domain::NewItem { title: "Sketch the import".into(), body: Doc::paragraph("First pass"), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
+        Intent::Create { container: container.clone(), fields, link: None }
+    }
+
+    fn drafted_as(id: &str) -> String {
+        serde_json::json!({ "data": { "addProjectV2DraftIssue": { "projectItem": { "id": id } } } }).to_string()
+    }
+
+    #[tokio::test]
+    async fn two_waiting_drafts_with_the_same_title_approved_in_turn_make_two_items() {
+        use crate::tracker::testing::project::{made_answer, made_draft, one_answer};
+        let (core, scope, _, server) = with_watched(&["acme/shop"]).await;
+        let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
+        // Each read would show the item the first one made, by this login and with this title, if it were asked for.
+        let listed = made_answer(vec![made_draft("PVTI_one", "Sketch the import", "ann", "2099-01-01T00:00:00Z")], None);
+        let replies = [listed.clone(), drafted_as("PVTI_one"), one_answer(draft("PVTI_one", "Sketch the import", None)), listed, drafted_as("PVTI_two"), one_answer(draft("PVTI_two", "Sketch the import", None))];
+        add_route(&server.routes, "POST /graphql", replies.iter().map(|r| answer(r, "project")).collect());
+        let first = core.draft_as_user(sketch(&container), None).await.unwrap();
+        let second = core.draft_as_user(sketch(&container), None).await.unwrap();
+
+        let made: Vec<_> = [first.id, second.id].iter().map(|id| (core.clone(), id.clone())).collect();
+        let mut keys = Vec::new();
+        for (core, id) in made {
+            let done = core.approve_proposal(&id).await.unwrap();
+            assert_eq!(done.state, ProposalState::Applied);
+            keys.push(done.created[0].key.clone());
+        }
+        assert_eq!(keys, ["PVTI_one", "PVTI_two"]);
+        assert_eq!(mutations(&server).len(), 2, "the second draft is an item of its own, with its own description");
+    }
+
+    async fn lost_answer(core: &Core, scope: &Scope, id: &str, error: Option<&str>, ago: Duration) {
+        core.with_db_for(scope, |db| {
+            let mut p = db.proposal(id)?.unwrap();
+            if let Some(error) = error {
+                p.error = Some(error.into());
+            }
+            p.updated_at = Utc::now() - ago;
+            db.save_proposal(&p).map(|_| ())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_lost_answer_waits_for_github_s_list_then_takes_the_item_it_made() {
+        use crate::tracker::testing::project::{made_answer, made_draft};
+        let (core, scope, _, server) = with_watched(&["acme/shop"]).await;
+        let container = core.containers_in(&scope).await.unwrap()[0].container_ref.clone();
+        let drafted = core.draft_as_user(sketch(&container), None).await.unwrap();
+        let asked = || server.seen.lock().unwrap().len();
+
+        lost_answer(&core, &scope, &drafted.id, Some("GitHub didn't answer in time."), Duration::seconds(30)).await;
+        let before = asked();
+        let e = core.approve_proposal(&drafted.id).await.unwrap_err().to_string();
+        assert!(e.contains("Approve again in 2 minutes"), "{e}");
+        assert_eq!(asked(), before, "nothing is read or sent while GitHub may not list it");
+        let waiting = core.proposal(&drafted.id).await.unwrap().unwrap();
+        assert_eq!((waiting.state, waiting.error.as_deref()), (ProposalState::Pending, Some("GitHub didn't answer in time.")));
+
+        // A refusal that wrote nothing leaves the draft one that may have been made, so the next approval waits and looks.
+        lost_answer(&core, &scope, &drafted.id, None, Duration::minutes(3)).await;
+        let unseen = serde_json::json!({ "data": { "repositoryOwner": { "projectV2": null } } }).to_string();
+        add_route(&server.routes, "POST /graphql", vec![answer(&unseen, "project")]);
+        let refused = core.approve_proposal(&drafted.id).await.unwrap();
+        let error = refused.error.unwrap();
+        assert!(error.contains("nothing was written") && error.contains(crate::proposals::EARLIER_MAY_HAVE_WRITTEN), "{error}");
+        let e = core.approve_proposal(&drafted.id).await.unwrap_err().to_string();
+        assert!(e.contains("Approve again in"), "{e}");
+
+        lost_answer(&core, &scope, &drafted.id, None, Duration::minutes(3)).await;
+        let listed = made_answer(vec![made_draft("PVTI_first", "Sketch the import", "ann", "2099-01-01T00:00:00Z")], None);
+        add_route(&server.routes, "POST /graphql", vec![answer(&listed, "project"), answer(&crate::tracker::testing::project::one_answer(draft("PVTI_first", "Sketch the import", None)), "project")]);
+        let done = core.approve_proposal(&drafted.id).await.unwrap();
+        assert_eq!((done.state, done.created[0].key.as_str()), (ProposalState::Applied, "PVTI_first"));
+        assert!(mutations(&server).is_empty(), "the item it made is taken, not made again");
+    }
+
     #[tokio::test]
     async fn only_a_project_s_draft_issue_can_be_made_an_issue() {
         let (core, _, item, server) = with_watched(&["acme/shop"]).await;

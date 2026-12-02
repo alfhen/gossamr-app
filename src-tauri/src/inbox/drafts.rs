@@ -472,6 +472,9 @@ impl Core {
         // The watched repositories may have changed since the draft was made.
         if let Some(draft) = self.with_proposals(|db| db.proposal(id)).await? {
             self.refuse_for_project(&draft.intent)?;
+            if self.is_project(&scope.connection_id) {
+                crate::tracker::project_hold_retry(&draft, Utc::now())?;
+            }
         }
         let claimed = {
             let _gate = self.draft_gate.lock().await;

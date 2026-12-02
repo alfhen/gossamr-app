@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import { docFromText } from "../lib/docs";
+import { EARLIER_MAY_HAVE_WRITTEN } from "../lib/proposals";
 import type { ContainerRef, Proposal, WorkContainer } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { DraftPeekView, type DraftPeekViewProps } from "./DraftPeek";
@@ -156,6 +157,17 @@ describe("the draft ticket in the peek sheet", () => {
     expect(out).toContain('<option value="acme/web">acme/web</option>');
     expect(out).not.toContain('aria-label="Type"');
     expect(view()).not.toContain('aria-label="Repository"');
+  });
+
+  it("says a project's new item may already be on GitHub when its last approval may have made it, before you change it", () => {
+    const project = { connectionId: "ghproject:acme/7:ann", externalId: "acme/7" };
+    const inProject = (error: string | null) => create({ error, intent: { ...create().intent, container: project } });
+    const note = "This may already be on GitHub. Check before you change it.";
+    expect(view(inProject("GitHub didn't answer in time."))).toContain(note);
+    expect(view(inProject(`This login can't see acme/7 now, so nothing was written. ${EARLIER_MAY_HAVE_WRITTEN}`))).toContain(note);
+    expect(view(inProject("This login can't see acme/7 now, so nothing was written."))).not.toContain(note);
+    expect(view(inProject(null))).not.toContain(note);
+    expect(view(create({ error: "Jira didn't answer in time." }))).not.toContain(note);
   });
 
   it("offers Create task and Skip, and has no comments, history, links or sections to jump to", () => {

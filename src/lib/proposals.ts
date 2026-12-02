@@ -227,8 +227,14 @@ export function supersessionKey(intent: Intent): string | null {
 
 export type Supersession = { type: "unrelated" } | { type: "supersede" } | { type: "alongside"; reason: typeof KEPT_EDITED | typeof KEPT_MAYBE_POSTED | typeof KEPT_PARTIAL | typeof KEPT_UNCONFIRMED };
 
+/** Said after a refusal that wrote nothing when an earlier attempt may have written. Mirrors `EARLIER_MAY_HAVE_WRITTEN` in `proposals.rs`. */
+export const EARLIER_MAY_HAVE_WRITTEN = "An earlier approval may have written it already.";
+
 /** A refusal that says the write never started. The next draft of the same kind replaces it. Mirrors `attempt_unconfirmed` in `proposals.rs`. */
-const wroteNothing = (error: string) => error.includes("nothing was written") || error.includes("can't change a ticket's title or description");
+const wroteNothing = (error: string) => !error.includes(EARLIER_MAY_HAVE_WRITTEN) && (error.includes("nothing was written") || error.includes("can't change a ticket's title or description"));
+
+/** The last attempt to apply `p` may have written something. */
+export const attemptUnconfirmed = (p: Proposal): boolean => !!p.error && !wroteNothing(p.error);
 
 export function supersession(older: Proposal, newer: Proposal): Supersession {
   const key = supersessionKey(newer.intent);
@@ -236,7 +242,7 @@ export function supersession(older: Proposal, newer: Proposal): Supersession {
   if ((older.createdBy === "user" && older.origin.type !== "run") || older.revisions.some((revision) => revision.note === "Edited")) return { type: "alongside", reason: KEPT_EDITED };
   if (older.maybePosted) return { type: "alongside", reason: KEPT_MAYBE_POSTED };
   if (older.created.length > 0) return { type: "alongside", reason: KEPT_PARTIAL };
-  if (older.error && !wroteNothing(older.error)) return { type: "alongside", reason: KEPT_UNCONFIRMED };
+  if (attemptUnconfirmed(older)) return { type: "alongside", reason: KEPT_UNCONFIRMED };
   return { type: "supersede" };
 }
 

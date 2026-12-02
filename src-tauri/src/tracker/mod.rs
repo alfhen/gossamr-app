@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod github_project;
+pub(crate) use github_project::hold_retry as project_hold_retry;
 pub use github_project::{no_comments as project_no_comments, redacted as project_redacted, unsupported_write as project_unsupported};
 mod jira;
 
@@ -166,6 +167,11 @@ pub trait WorkTracker: Send + Sync {
     async fn children(&self, parents: &[ItemRef], opts: &SearchOptions) -> Result<Vec<WorkItem>>;
 
     async fn item(&self, item: &ItemRef, history_since: &str) -> Result<WorkItem>;
+
+    /// The items this tracker wrote too recently for a read of many to be sure of, which `item` reads one by one.
+    fn settling(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Every container with its workflow.
     async fn containers(&self) -> Result<Vec<Container>>;
