@@ -5,6 +5,7 @@ const rail = (page: Page) => page.locator("aside", { has: page.getByRole("naviga
 const rowOf = (page: Page, name: string) => page.getByRole("listitem", { name: `${name} connection` });
 
 async function watchSuggested(page: Page) {
+  await page.getByRole("button", { name: "Select suggested" }).click();
   await page.getByRole("button", { name: "Start watching" }).click();
   await expect(page.getByRole("button", { name: "Start watching" })).toHaveCount(0);
 }
