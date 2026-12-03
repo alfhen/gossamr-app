@@ -1,4 +1,4 @@
-//! The one write Gossamr makes to GitHub: a plain comment review of a pull request, posted once when the person
+//! A plain comment review of a pull request, posted once when the person
 //! approves a review draft. Never an approval or a request for changes, and no other endpoint.
 
 use chrono::Utc;

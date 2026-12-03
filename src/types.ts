@@ -1320,3 +1320,14 @@ export interface CodeRef {
 export interface DevLinksChanged {
   connectionId: string;
 }
+
+/** Who merges a wave's pull requests in a repo: you ("person"), or Gossamr when all five landing conditions hold. */
+export type LandingMode = "person" | "allFive";
+
+/** A repo's landing settings. Waves wait for you there until `personLandedAt` is set. */
+export interface RepoLanding {
+  repo: string;
+  mode: LandingMode;
+  reviewBot: string | null;
+  personLandedAt: string | null;
+}
