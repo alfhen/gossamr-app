@@ -102,6 +102,7 @@ async fn creating_an_issue_sends_the_project_type_id_and_adf_and_reads_the_new_k
         parent: Some(item("EX-100")),
         priority: Some(Priority::High),
         labels: vec!["checkout".into()],
+        repo: None,
     };
     let link = Link { from: item("NEW"), to: item("EX-7"), kind: LinkKind::Blocks };
     let intent = Write::Create { container: ContainerRef { connection_id: "jira:site:me".into(), external_id: "EX".into() }, fields, link: Some(link) };
@@ -142,7 +143,7 @@ async fn a_failed_link_after_a_create_keeps_the_new_issue_and_carries_jiras_word
         (&format!("POST {API}/issueLink"), vec![Reply::status(404, refused)]),
     ])
     .await;
-    let fields = NewItem { title: "t".into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] };
+    let fields = NewItem { title: "t".into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
     let link = Link { from: item("NEW"), to: item("EX-7"), kind: LinkKind::Blocks };
     let intent = Write::Create { container: ContainerRef { connection_id: "jira:site:me".into(), external_id: "EX".into() }, fields, link: Some(link) };
     let applied = tracker(&server).apply(&intent).await.unwrap();

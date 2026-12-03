@@ -36,7 +36,7 @@ import { focusPip, useItemWorkstream, useWorkstreams } from "./workstreamsStore"
 import { useToasts } from "./toasts";
 import { isTypingTarget } from "../lib/keys";
 import { isProjectRef, keyTip, shownKey, wholeKey } from "../lib/shownKey";
-import { ProjectFacts, ProjectKey } from "./ProjectBits";
+import { ProjectFacts, ProjectKey, ToIssue } from "./ProjectBits";
 
 /**
  * The peek's "Start a workstream": the workstream opens as `start` shows it, which over Agents is its detail, so closing the
@@ -788,7 +788,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
           </SectionCard>
         ) : undefined
       }
-      composer={!commentable ? null : <Composer item={item} disabled={!backend} reply={replyTo} onCancelReply={() => setReplyTo(null)} />}
+      composer={commentable ? <Composer item={item} disabled={!backend} reply={replyTo} onCancelReply={() => setReplyTo(null)} /> : !readOnly && item.project?.content === "draftIssue" ? <ToIssue item={item} /> : null}
       notice={notice}
       onMenu={setMenuOpen}
       onMove={(s) => void move(s)}
