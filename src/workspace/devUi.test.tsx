@@ -244,6 +244,7 @@ describe("repositories in the pickers and settings", () => {
     );
     expect(row).toContain("3 changes synced");
     expect(row).toContain("Unwatch");
+    expect(row).toContain('aria-label="Choose who merges in acme/infra"');
     expect(row).not.toContain("Pin ");
     expect(row).not.toContain("Involved");
   });

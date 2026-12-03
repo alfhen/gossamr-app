@@ -1,5 +1,9 @@
+import { useState } from "react";
+import { useBackend } from "../backend/useBackend";
+import { Button } from "../components/Button";
 import { shownKey } from "../lib/shownKey";
-import type { ItemRef, ProjectItem } from "../types";
+import type { ItemRef, ProjectItem, WorkItem } from "../types";
+import { useWorkspace } from "../workspaceStore";
 import { copyText } from "./AgentSheet";
 import { openOnGithub } from "./githubUi";
 import { useToasts } from "./toasts";
@@ -46,5 +50,44 @@ export function ProjectKey({ item, hint }: { item: ItemRef; hint: string }) {
     <button type="button" onClick={() => void copy()} aria-label={`Copy the id ${item.key}`} title={`${item.key}. Click to copy. ${hint}`} className="min-w-0 shrink truncate rounded font-mono text-sm font-semibold text-ws-ink2 hover:text-ws-ink">
       {shownKey(item)}
     </button>
+  );
+}
+
+const NO_REPOS: string[] = [];
+
+/** For a project's draft issue, in place of a comment box: drafts making it an issue in a repository its login watches. */
+export function ToIssue({ item }: { item: WorkItem }) {
+  const backend = useBackend();
+  const repos = useWorkspace((s) => s.connections.find((c) => c.id === item.item.connectionId)?.repos) ?? NO_REPOS;
+  const [picked, setPicked] = useState("");
+  const [note, setNote] = useState<string | null>(null);
+  const repo = repos.includes(picked) ? picked : (repos[0] ?? "");
+  if (!repos.length) return <p className="m-0 text-sm text-ws-ink3">A draft issue has no comments. To make it an issue, watch its repository on GitHub in Settings.</p>;
+  const draft = async () => {
+    try {
+      await backend!.proposalsCreate({ type: "convert", item: item.item, repo });
+      await useWorkspace.getState().refreshProposals();
+      setNote(`Drafted: make it an issue in ${repo}.`);
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-sm text-ws-ink2">
+      <label className="flex items-center gap-1.5">
+        Make it an issue in
+        <select aria-label="Repository" value={repo} onChange={(e) => setPicked(e.target.value)} className="rounded-md border border-ws-sep2 bg-ws-win px-1.5 py-0.5 font-semibold text-ws-ink">
+          {repos.map((r) => (
+            <option key={r} value={r}>
+              {r}
+            </option>
+          ))}
+        </select>
+      </label>
+      <Button variant="plain" disabled={!backend} onClick={() => void draft()}>
+        Draft it
+      </Button>
+      {note && <span role="status">{note}</span>}
+    </div>
   );
 }

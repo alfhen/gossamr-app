@@ -472,6 +472,18 @@ async fn github_project_field(app: AppHandle, core: State<'_, CoreState>, connec
     Ok(())
 }
 
+/// Each repo's landing settings for a GitHub connection: who merges and the review bot whose approval counts.
+#[tauri::command]
+async fn landing_settings(core: State<'_, CoreState>, connection_id: String) -> Result<Vec<inbox::landing::RepoLanding>> {
+    core.landing_settings(&connection_id).await
+}
+
+/// Sets who merges in a repo and its review bot. Writes nothing to GitHub.
+#[tauri::command]
+async fn set_landing_settings(core: State<'_, CoreState>, connection_id: String, repo: String, mode: inbox::landing::LandingMode, review_bot: Option<String>) -> Result<()> {
+    core.set_landing_settings(&connection_id, &repo, mode, review_bot.as_deref()).await
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -1233,6 +1245,8 @@ pub fn run() {
             github_connect,
             github_project_add,
             github_project_field,
+            landing_settings,
+            set_landing_settings,
             github_gh_accounts,
             github_open_login,
             proposals_list,

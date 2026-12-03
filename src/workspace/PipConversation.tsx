@@ -9,7 +9,7 @@ import { runRef } from "../lib/runNames";
 import { labelsByRun } from "../lib/workstreamStage";
 import { workstreamOfConversation } from "../lib/conversations";
 import { MAX_IMAGES, defaultQuestion } from "../lib/pipImages";
-import type { ItemRef, Proposal, Workstream } from "../types";
+import type { ConnectionInfo, ItemRef, Proposal, Workstream } from "../types";
 import { LiveDraftPreview } from "./DraftPreview";
 import { PIP_INPUT_ID, PIP_ROOT, stepDraftCards, upToNewestDraft } from "./draftKeys";
 import { PipRunStrip } from "./PipRunCard";
@@ -24,6 +24,8 @@ import { maskSecrets } from "../lib/riskyText";
 import { Button } from "../components/Button";
 import { PipAvatar } from "./PipAvatar";
 import { PipWorkSlot } from "./PipWork";
+import { useWorkspace } from "../workspaceStore";
+import { primaryConnection } from "./domains";
 
 export { PIP_INPUT_ID };
 /** The Pip pane's conversation when no workstream is in focus, and each workstream's own (`ws:<id>`). */
@@ -332,12 +334,18 @@ export function useAnswering(conversation: string): boolean {
 export function workstreamIntro(workstream: Pick<Workstream, "itemKey" | "title"> | null): string {
   const key = workstream?.itemKey ?? null;
   const title = workstream?.title?.trim() || null;
-  const name = title ? (key && !title.startsWith(key) ? `${key} ${title}` : title) : (key ?? "this ticket");
+  const name = title ? (key && !title.startsWith(key) ? `${key} ${title}` : title) : (key ?? "this workstream");
   return `Everything for ${name} stays here: its agents, drafts and our conversation.`;
 }
 
-/** What General's empty conversation opens with. */
-export const GENERAL_INTRO = "Ask me about a ticket, or tell me what to show or draft.";
+/** What General's empty conversation opens with: about tickets only when there is a tracker to hold them. */
+export const generalIntro = (tracker: boolean): string =>
+  tracker ? "Ask me about a ticket, or tell me what to show or draft." : "Ask me about your workstreams and repositories, or tell me what to show or draft.";
+
+/** Whether General may talk of tickets. Until the connections load it assumes a tracker, as the workspace does. */
+export const talksOfTickets = (s: { connections: readonly ConnectionInfo[]; connectionsLoaded: boolean }): boolean => !s.connectionsLoaded || primaryConnection(s.connections) !== undefined;
+
+export const useGeneralIntro = (): string => generalIntro(useWorkspace(talksOfTickets));
 
 /**
  * The conversation itself: running agents, drafts left from before, then each question with its answer. Up and down move
@@ -350,6 +358,7 @@ export function PipConversation({ conversation, proposals, bodyRef, ticket = nul
   const firstQueued = turns.find((t) => t.status === "queued")?.requestId;
   const ownRef = useRef<HTMLDivElement>(null);
   const ref = bodyRef ?? ownRef;
+  const intro = useGeneralIntro();
 
   useEffect(() => {
     ref.current?.scrollTo({ top: ref.current.scrollHeight });
@@ -365,7 +374,7 @@ export function PipConversation({ conversation, proposals, bodyRef, ticket = nul
             {workstreamIntro(workstream)}
           </p>
         ) : (
-          <p className="m-0 text-ws-ink2">{GENERAL_INTRO}</p>
+          <p className="m-0 text-ws-ink2">{intro}</p>
         ))}
       {turns.map((t) => (
         <TurnView key={t.requestId} turn={t} proposals={proposals} afterQueued={t.status === "queued" && t.requestId !== firstQueued} />

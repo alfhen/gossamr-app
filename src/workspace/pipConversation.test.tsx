@@ -3,11 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { itemRef } from "../backend/mockConnector";
 import { useClaude, type Turn } from "../claudeStore";
 import { docFromText } from "../lib/docs";
-import type { Intent, Proposal, RunSpec, WorkstreamView, Run, WorkContainer, WorkItem } from "../types";
+import type { ConnectionInfo, Intent, Proposal, RunSpec, WorkstreamView, Run, WorkContainer, WorkItem } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { draftDecisions } from "./DraftPreview";
 import { DRAFT_CARD, onDraftCardKey, stepDraftCards, upToNewestDraft } from "./draftKeys";
-import { Composer, ComposerFooter, sendsOnEnter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro } from "./PipConversation";
+import { Composer, ComposerFooter, sendsOnEnter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro, generalIntro, talksOfTickets } from "./PipConversation";
 import { useWorkView } from "./workViewStore";
 import { useTabs } from "./tabsStore";
 import { useRuns } from "./runsStore";
@@ -256,12 +256,28 @@ describe("PipConversation", () => {
     const ws = renderToStaticMarkup(<PipConversation conversation={workstreamConversation("ws-404")} proposals={[]} />);
     expect(ws).toContain("data-empty-workstream");
     const intro = /<p data-empty-workstream="true"[^>]*>([^<]*)<\/p>/.exec(ws)?.[1] ?? "";
-    expect(intro).toBe("Everything for this ticket stays here: its agents, drafts and our conversation.");
+    expect(intro).toBe("Everything for this workstream stays here: its agents, drafts and our conversation.");
     expect(ws).not.toContain("/stop");
     expect(ws).not.toContain("Ask me about a ticket");
     const general = renderToStaticMarkup(<PipConversation conversation={GENERAL_CONVERSATION} proposals={[]} />);
     expect(general).toContain("Ask me about a ticket");
     expect(general).not.toContain("data-empty-workstream");
+  });
+
+  it("opens General on workstreams and repositories with GitHub alone, and on tickets once a tracker is there", () => {
+    const github = { id: "github:ada", kind: "github", enabled: true } as ConnectionInfo;
+    const project = { id: "githubProject:acme-7", kind: "githubProject", enabled: true } as ConnectionInfo;
+    const jira = { id: "jira:acme", kind: "jira", enabled: true } as ConnectionInfo;
+    const sample = { id: "mock", kind: "mock", enabled: true } as ConnectionInfo;
+    const loaded = (connections: ConnectionInfo[]) => talksOfTickets({ connections, connectionsLoaded: true });
+    expect(loaded([github])).toBe(false);
+    expect(loaded([])).toBe(false);
+    expect(loaded([github, project])).toBe(true);
+    expect(loaded([jira])).toBe(true);
+    expect(loaded([sample])).toBe(true);
+    expect(talksOfTickets({ connections: [], connectionsLoaded: false })).toBe(true);
+    expect(generalIntro(false)).toBe("Ask me about your workstreams and repositories, or tell me what to show or draft.");
+    expect(generalIntro(true)).toBe("Ask me about a ticket, or tell me what to show or draft.");
   });
 
   it("names the workstream's ticket in its intro,", () => {

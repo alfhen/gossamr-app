@@ -104,7 +104,8 @@ impl Db {
     }
 
     /// Moves a pending proposal to `Applying` and returns it, or `None` when it wasn't pending. The state column is
-    /// the guard, so two callers can't both start the same proposal.
+    /// the guard, so two callers can't both start the same proposal. The stored copy has no `error` while it applies;
+    /// the one returned keeps the last attempt's, so the write can tell a retry after a lost answer from a first try.
     pub fn begin_applying(&self, id: &str, at: DateTime<Utc>) -> Result<Option<Proposal>> {
         if self.proposal(id)?.is_none() {
             return Ok(None);
@@ -124,12 +125,13 @@ impl Db {
         }
         p.state = ProposalState::Applying;
         p.updated_at = at;
-        p.error = None;
+        let last = p.error.take();
         tx.execute(
             "UPDATE proposals SET updated_at = ?2, data = ?3 WHERE id = ?1",
             params![id, stamp(at), serde_json::to_string(&p)?],
         )?;
         tx.commit()?;
+        p.error = last;
         Ok(Some(p))
     }
 
