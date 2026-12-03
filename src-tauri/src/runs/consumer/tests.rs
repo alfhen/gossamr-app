@@ -214,6 +214,20 @@ fn a_new_turn_after_a_failed_one_takes_the_run_out_of_failed_and_its_requests_sh
 }
 
 #[test]
+fn a_long_question_is_kept_whole_for_the_person_to_answer_and_one_past_any_real_length_is_cut_at_a_word_and_says_so() {
+    let mut p = Played::new();
+    p.play(started());
+    let long = format!("{} The note at the end matters.", "Should the merge-safe check read only? ".repeat(50));
+    assert!(long.chars().count() > 2_000);
+    p.play([Body::Question { id: "q1".into(), text: long.clone() }]);
+    assert_eq!(p.run.needs.as_deref(), Some(long.as_str()));
+    let huge = "word ".repeat(QUESTION_KEPT);
+    p.play([Body::Question { id: "q2".into(), text: huge }]);
+    let kept = p.run.needs.clone().unwrap();
+    assert!(kept.ends_with("word…") && kept.chars().count() <= QUESTION_KEPT + 1, "cut after a whole word, marked");
+}
+
+#[test]
 fn a_withheld_question_keeps_what_was_read_of_it_and_a_withheld_result_leaves_the_result_alone() {
     let mut p = Played::new();
     p.play(started());
