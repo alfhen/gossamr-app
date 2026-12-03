@@ -164,6 +164,21 @@ impl Serving {
         }
     }
 
+    /// Sends one op to the harness as a client does.
+    fn op(&self, op: harness::api::Op) -> Value {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let token = harness::auth::Token::parse(&self.token).unwrap();
+            let mut client = harness::client::Client::connect(&self.dir, &token).await.unwrap();
+            client.call(op).await.unwrap()
+        })
+    }
+
+    fn events(&self, session: &str) -> Vec<Value> {
+        let out = self.output(&["events", session]);
+        String::from_utf8_lossy(&out.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
     fn effects(&self) -> usize {
         std::fs::read_to_string(self.work().join("effects")).map_or(0, |text| text.lines().count())
     }
@@ -568,4 +583,55 @@ fn a_resume_tells_of_no_question_already_answered() {
     let out = serving.output(&["workflow", "resume", &run]);
     assert_eq!(printed(&out), json!({ "ok": true }));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("which branch?"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_session_written_down_whose_prompt_a_restart_kept_from_it_is_opened_again_and_the_call_goes_on() {
+    let mut serving = serve(ANSWERS, &[]);
+    let out = serving.run("return await agent('work', { label: 'work' })", &[]);
+    assert_eq!(printed(&out), json!({ "ok": true }));
+    let run = run_name(&out);
+    // A session opened and never prompted, then a restart: what a host leaves when the harness restarts between
+    // writing the session down and sending its prompt.
+    let unprompted = serving.op(harness::api::Op::Open {
+        provider: "mock".into(), cwd: Some(serving.work()), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None,
+        permissions: harness::driver::Permissions::Ask, ends_with_client: false, tools: vec![], result_schema: None,
+    })["session"].as_str().unwrap().to_owned();
+    serving.restart();
+    let journal = serving.dir.join("workflows").join(&run).join("journal.jsonl");
+    let kept: String = serving.journal(&run).into_iter().filter(|record| record.get("end").is_none() && record.get("done").is_none()).map(|mut record| {
+        if let Some(session) = record.get_mut("session") {
+            session["id"] = json!(unprompted);
+        }
+        format!("{record}\n")
+    }).collect();
+    std::fs::write(&journal, kept).unwrap();
+
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }));
+    let opened: Vec<String> = serving.journal(&run).into_iter().filter_map(|record| record["session"]["id"].as_str().map(str::to_owned)).collect();
+    assert_eq!(opened.len(), 2, "{opened:?}");
+    assert_ne!(opened[1], unprompted, "a new session did the call");
+    assert!(!serving.events(&unprompted).iter().any(|event| event["type"] == "prompted"));
+}
+
+#[test]
+fn a_stop_or_a_cancel_during_an_agent_call_fails_the_call_rather_than_answer_null() {
+    let slow = "{\"prompt\": null}\n{\"sleep\": 5000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    for cancel in [true, false] {
+        let serving = serve(slow, &[]);
+        let script = serving.write("workflow.js", "try { return await agent('slow', { label: 'slow' }) } catch (e) { return 'caught' }");
+        let host = serving.spawn(&["workflow", "run", script.to_str().unwrap(), "--provider", "mock"]);
+        let session = serving.prompted();
+        serving.op(match cancel {
+            true => harness::api::Op::Cancel { session: session.clone() },
+            false => harness::api::Op::Close { session: session.clone() },
+        });
+        let out = host.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "cancel {cancel}: {stderr} {}", String::from_utf8_lossy(&out.stdout));
+        assert!(stderr.contains(if cancel { "was cancelled" } else { "stopped before its work ended" }), "{stderr}");
+        let run = run_name(&out);
+        assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some() || record.get("done").is_some()), "cancel {cancel}");
+    }
 }

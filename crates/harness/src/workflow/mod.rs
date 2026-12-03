@@ -338,7 +338,7 @@ impl Host {
     async fn agent(&self, key: &str, request: &Value, known: Call, start: impl FnOnce(&str) -> Result<()>) -> Result<Answer> {
         let _slot = self.agents.acquire().await.map_err(|_| Error::ShutDown)?;
         let mut client = Client::connect(&self.dir, &self.token).await?;
-        let (session, clone, fresh) = match known.session {
+        let (mut session, mut clone, mut fresh) = match known.session {
             Some(session) => {
                 if known.limits_not_enforced {
                     limits_not_enforced(&session);
@@ -351,7 +351,15 @@ impl Host {
                 (session, clone, true)
             }
         };
-        match self.carry(&mut client, &session, request, fresh).await {
+        let carried = loop {
+            match self.carry(&mut client, &session, request, fresh).await {
+                Ok(Some(value)) => break Ok(value),
+                // It never got its prompt and no longer runs, so it never ran: a new session does the call.
+                Ok(None) => ((session, clone), fresh) = (self.open(&mut client, key, request).await?, true),
+                Err(e) => break Err(e),
+            }
+        };
+        match carried {
             Ok(value) => {
                 self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
                 let _ = client.call(Op::Close { session }).await;
@@ -388,11 +396,12 @@ impl Host {
 
     /// Sends a fresh session its prompt and follows it. A session an earlier start opened is read from its first event:
     /// one that never got its prompt gets it now, and one whose last turn failed carries on, resumed if it no longer runs.
-    async fn carry(&self, client: &mut Client, session: &str, request: &Value, fresh: bool) -> Result<Value> {
+    /// None: it never got its prompt and no longer runs, as when the harness restarted before the prompt went out.
+    async fn carry(&self, client: &mut Client, session: &str, request: &Value, fresh: bool) -> Result<Option<Value>> {
         let send = |text: String| Op::Send { session: session.to_owned(), text, permissions: None };
         if fresh {
             client.call(send(self.prompt(request)?)).await?;
-            return follow(client, session, Followed::default(), false).await;
+            return follow(client, session, Followed::default(), false).await.map(Some);
         }
         let (mut followed, mut prompted) = (Followed::default(), false);
         client
@@ -404,11 +413,14 @@ impl Host {
         followed.asks.values().for_each(|(_, line)| eprintln!("{line}"));
         client.call(Op::Watch { session: session.to_owned(), after: followed.seen }).await?;
         if !prompted {
-            client.call(send(self.prompt(request)?)).await?;
+            match client.call(send(self.prompt(request)?)).await {
+                Err(e) if e.to_string().ends_with(&Error::NotRunning(session.to_owned()).to_string()) => return Ok(None),
+                sent => drop(sent?),
+            }
         } else if followed.failed.take().is_some() && client.call(send(CARRY_ON.into())).await.is_ok() {
-            return follow(client, session, followed, false).await;
+            return follow(client, session, followed, false).await.map(Some);
         }
-        follow(client, session, followed, prompted).await
+        follow(client, session, followed, prompted).await.map(Some)
     }
 
     /// The call's first prompt: its role's text, if it names one, then its task.
@@ -588,6 +600,8 @@ struct Followed {
     ended: bool,
     /// The provider failed the turn, by a usage limit or a sign-out say: no answer, and the call goes on once it is fixed.
     failed: Option<String>,
+    /// Someone cancelled the turn: no answer, and no "carry on", which would undo the cancel.
+    cancelled: bool,
     seen: u64,
 }
 
@@ -618,14 +632,14 @@ impl Followed {
             }
             Body::PermissionClosed { id } | Body::Answered { id, .. } => drop(self.asks.remove(&id)),
             Body::Background { running } => self.background = running,
-            Body::TurnEnded { how } => self.ended = how != TurnEnd::Cancelled,
+            Body::TurnEnded { how } => (self.ended, self.cancelled) = (how != TurnEnd::Cancelled, how == TurnEnd::Cancelled),
             Body::Failed { kind, reason } => {
                 self.ended = false;
                 if !matches!(kind, FailKind::AgentStopped | FailKind::Stuck | FailKind::Harness) {
                     self.failed = Some(format!("{reason} ({kind:?})"));
                 }
             }
-            Body::Started { .. } | Body::Prompted { .. } | Body::TurnStarted => (self.ended, self.failed) = (false, None),
+            Body::Started { .. } | Body::Prompted { .. } | Body::TurnStarted => (self.ended, self.failed, self.cancelled) = (false, None, false),
             _ => {}
         }
     }
@@ -641,6 +655,9 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
         if let Some(why) = &followed.failed {
             return Err(Error::Said(format!("the turn of session {session} failed: {why}")));
         }
+        if followed.cancelled {
+            return Err(Error::Said(format!("the turn of session {session} was cancelled; to go on, send it what to do with `harness send {session} <text> --token-stdin`")));
+        }
         let settled = followed.ended && !followed.asks.values().any(|(question, _)| *question) && !followed.background;
         let push = if settled {
             match tokio::time::timeout(SETTLE, client.push()).await {
@@ -653,6 +670,7 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
         let event = match push {
             Some(Push::Event { session: of, event }) if of == session => event,
             Some(Push::Event { .. }) => continue,
+            Some(Push::End { session: of } | Push::Lost { session: of, .. }) if of != session => continue,
             Some(Push::Lost { reason, .. }) => return Err(Error::Said(format!("the events of session {session} were lost ({reason})"))),
             Some(Push::End { .. }) | None if settled => return Ok(followed.value),
             Some(Push::End { .. }) | None if resumable => {
