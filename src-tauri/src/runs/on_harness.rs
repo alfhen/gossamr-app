@@ -205,10 +205,27 @@ impl Connect for ViaSidecar {
             None => Err("Gossamr has no folder for the harness.".into()),
         }
     }
+
+    fn moved(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.0.as_ref().as_ref().map(|sidecar| sidecar.moved())
+    }
+
+    fn server(&self) -> Option<String> {
+        self.0.as_ref().as_ref().and_then(|sidecar| sidecar.status().server).map(|server| server.host)
+    }
+
+    fn left(&self) {
+        if let Some(sidecar) = self.0.as_ref() {
+            sidecar.left();
+        }
+    }
 }
 
 /// The provider of a debug build's mock switch.
 pub const MOCK: &str = "mock";
+
+/// Why a run on your server isn't opened in Terminal: its worktree and its provider's session are on the server.
+pub const ONLY_THIS_MAC: &str = "Taking over in Terminal works only on this Mac's harness. Move agents back to this Mac in Settings > Harness first.";
 
 /// How long after a run launched the harness can create its session: an open waits for the shell and makes a clone.
 const OPEN_TAKES_UP_TO_MS: i64 = 10 * 60 * 1000;
@@ -947,7 +964,8 @@ impl RunService {
                     None => return Some(Ok(Some(format!("{UNCHECKED}: the harness didn't say which branch it is on. Try again in a moment.")))),
                 },
             };
-            if let Some((branch, worktree)) = work {
+            // A worktree on your server is not this Mac's to ask: the harness's own clean up refuses what git would keep.
+            if let Some((branch, worktree)) = work.filter(|_| self.core.agents_server().is_none()) {
                 match self.kept_on_harness(run, &branch, &worktree).await {
                     Ok(None) => {}
                     Ok(Some(kept)) => return Some(Ok(Some(with_way_out(&plain_refusal(&kept, session), run)))),
@@ -1115,6 +1133,10 @@ impl RunService {
     /// `None` for a run not on the harness.
     pub(super) async fn hand_over_on_harness(&self, run: &Run, take_over: bool) -> Option<Result<()>> {
         let (link, session) = self.on_harness_of(run)?;
+        // Before anything stops: the server's agent would stop, and Terminal here has nothing to open.
+        if self.core.agents_server().is_some() {
+            return Some(Err(Error::Proposal(ONLY_THIS_MAC.into())));
+        }
         Some(async {
             let handing = self.handing_of(&run.id);
             let _handing = handing.lock().await;
@@ -1250,6 +1272,9 @@ impl RunService {
     /// The provider's own resume of a run handed over to Terminal, as you would type it there: in its worktree, on its
     /// login, with no guard and none of Gossamr's tools.
     pub async fn resume_command(&self, run_id: &str) -> Result<String> {
+        if self.core.agents_server().is_some() {
+            return Err(Error::Proposal(ONLY_THIS_MAC.into()));
+        }
         let run = self.load(run_id).await?;
         let (_, session) = self.on_harness_of(&run).filter(|_| run.handed_over).ok_or_else(|| Error::Proposal(NOT_HANDED_OVER.into()))?;
         let follow = self.core.session_run(session).await?.map(|(_, follow)| follow).unwrap_or_default();

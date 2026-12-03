@@ -12,9 +12,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use crate::api::{Call, Hello, MAX_MESSAGE, Op, PROTOCOL, Proof, Reply, socket_path};
-use crate::auth::{Token, encode};
+use crate::auth::{Token, decode, encode, harness_proven};
 use crate::error::{Error, Result};
 use crate::event::{Body, Event};
+use crate::tls::{Binding, Io};
 
 /// What the harness pushes: an event of a session, the end of a watch, or the end of one that lost events, with why.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,7 +26,7 @@ pub enum Push {
 }
 
 pub struct Client {
-    ws: WebSocketStream<UnixStream>,
+    ws: WebSocketStream<Box<dyn Io>>,
     next_id: u64,
     pushes: VecDeque<Push>,
     pub hello: Hello,
@@ -51,8 +52,24 @@ impl Client {
         tokio::time::timeout(limit, Client::prove(dir, token, true)).await.map_err(|_| silent())?
     }
 
+    /// Connects over TLS to the harness at `socket`, the near end of a forward of its socket from another machine. The
+    /// proof is bound to the channel, and the harness must prove the token's stored key back on it, or the connection
+    /// is refused: a relay, or a program posing as the harness, gets nothing it can use.
+    pub async fn connect_tls(socket: &Path, token: &Token, limit: Duration) -> Result<Client> {
+        let silent = || Error::Protocol(format!("the harness did not answer within {} s", limit.as_secs_f32()));
+        let proved = async {
+            let (stream, binding) = crate::tls::connect(UnixStream::connect(socket).await?).await?;
+            Client::prove_on(stream, Some(binding), token, false).await
+        };
+        tokio::time::timeout(limit, proved).await.map_err(|_| silent())?
+    }
+
     async fn prove(dir: &Path, token: &Token, any_protocol: bool) -> Result<Client> {
         let stream = UnixStream::connect(socket_path(dir)?).await?;
+        Client::prove_on(Box::new(stream), None, token, any_protocol).await
+    }
+
+    async fn prove_on(stream: Box<dyn Io>, binding: Option<Binding>, token: &Token, any_protocol: bool) -> Result<Client> {
         let config = crate::server::config();
         let (ws, _) = client_async_with_config("ws://harness/", stream, Some(config)).await.map_err(|e| Error::Protocol(e.to_string()))?;
         let mut client = Client { ws, next_id: 0, pushes: VecDeque::new(), hello: Hello { protocol: 0, build: String::new(), challenge: String::new() } };
@@ -65,11 +82,17 @@ impl Client {
         if client.hello.protocol != PROTOCOL && !any_protocol {
             return Err(Error::Protocol(format!("the harness speaks protocol {}, this client {PROTOCOL}", client.hello.protocol)));
         }
-        client.write(&Proof { proof: encode(&token.answer(hello.as_bytes())) }).await?;
+        let answer = token.answer_bound(hello.as_bytes(), binding.as_ref());
+        client.write(&Proof { proof: encode(&answer) }).await?;
         let reply: Reply = client.read().await?;
-        match reply.error {
-            None => Ok(client),
-            Some(error) => Err(Error::Said(error)),
+        if let Some(error) = reply.error {
+            return Err(Error::Said(error));
+        }
+        let Some(binding) = binding else { return Ok(client) };
+        let back = reply.ok.as_ref().and_then(|ok| ok["harness"].as_str()).and_then(decode);
+        match back.is_some_and(|back| harness_proven(token, &binding, hello.as_bytes(), &answer, &back)) {
+            true => Ok(client),
+            false => Err(Error::Protocol("the harness did not prove it holds this token: it may be another program in the way".into())),
         }
     }
 

@@ -153,3 +153,17 @@ impl Connect for Direct {
     }
 }
 
+/// `Direct`, as the harness on your server is reached: none of this Mac's folders or CLIs are its.
+pub struct OnServer(pub Direct);
+
+#[async_trait]
+impl Connect for OnServer {
+    async fn connect(&self) -> Result<Client, String> {
+        self.0.connect().await
+    }
+
+    fn server(&self) -> Option<String> {
+        Some("build-box".into())
+    }
+}
+

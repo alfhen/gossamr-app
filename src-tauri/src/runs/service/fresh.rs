@@ -102,6 +102,10 @@ impl RunService {
     /// `check()` to refuse. A fetch that can't be made is noted on the run and the launch goes on. Says who git commits as in the clone.
     pub(super) async fn prepare(&self, run: &Run) -> std::result::Result<Option<CommitIdentity>, Failure> {
         let spec = &run.spec;
+        // On your server its harness clones there.
+        if self.core.agents_server().is_some() {
+            return Ok(None);
+        }
         let Some(home) = self.fresh_home() else { return Ok(None) };
         if work_path(&home, &spec.repo).ok() != Some(real(&spec.clone_path)) {
             return Ok(None);

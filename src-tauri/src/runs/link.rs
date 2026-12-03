@@ -29,6 +29,16 @@ use crate::model_choice::AgentPermissions;
 #[async_trait]
 pub trait Connect: Send + Sync {
     async fn connect(&self) -> Result<Client, String>;
+    /// Changes when connections go to another harness, so the watching one lets go of the last.
+    fn moved(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+    /// The host of your server, while agents run there and not on this Mac.
+    fn server(&self) -> Option<String> {
+        None
+    }
+    /// The calls agents wait on, on the harness they leave, were answered: the move can go on.
+    fn left(&self) {}
 }
 
 /// Answers a run's call of a tool the app declared: the output, and whether it is an error.
@@ -56,6 +66,9 @@ pub const NOT_RUNNING: &str = "Its agent isn't running any more, so it takes no 
 pub const NOT_OPEN: &str = "That request isn't open any more: it was answered or withdrawn, or it isn't this run's.";
 /// An answer to a permission request of a session the harness no longer runs.
 pub const NOT_RUNNING_TO_ANSWER: &str = "Its agent isn't running any more, so the request can't be answered.";
+
+/// What a call of the app's tools gets when agents move to another harness while it waits.
+pub const MOVED_AWAY: &str = "Gossamr moved agents to another harness, so no one here can answer this call";
 
 const RETRY_FIRST: Duration = Duration::from_millis(100);
 const RETRY_MOST: Duration = Duration::from_secs(5);
@@ -277,7 +290,10 @@ impl Link {
             Op::Open { permissions, .. } if !own_sandbox => Some(*permissions),
             _ => None,
         };
-        let opened = self.call(op).await.map_err(|e| format!("it didn't open a session: {e}"))?;
+        // One connection, so a session that can't be followed is closed on the harness that opened it, even when agents
+        // moved meanwhile.
+        let mut client = self.inner.connect.connect().await.map_err(|e| format!("it didn't open a session: {e}"))?;
+        let opened = client.call(op).await.map_err(|e| format!("it didn't open a session: {e}"))?;
         let session = opened["session"].as_str().ok_or("it answered an open with no session")?.to_owned();
         let bound = self.inner.core.bind_run_session(run_id, &session).await;
         // Before the session is followed, so no event of its start finds the mark missing.
@@ -298,7 +314,7 @@ impl Link {
         };
         if let Err(why) = followed {
             // A session no run follows is one nothing would stop or clean up.
-            let _ = self.call(Op::Close { session }).await;
+            let _ = client.call(Op::Close { session }).await;
             return Err(why);
         }
         if let Some(permissions) = asked {
@@ -580,8 +596,13 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
     let mut lost_at = LostAt::new();
     // No strong hold on the link while waiting, so the task ends once the last `Link` is dropped.
     let connect = |inner: &std::sync::Weak<Inner>| inner.upgrade().map(|link| link.connect.clone());
+    let mut moved = connect(&inner).and_then(|connector| connector.moved());
     loop {
         let Some(connector) = connect(&inner) else { return };
+        // A move from now on is one this connection may not have gone to.
+        if let Some(moved) = moved.as_mut() {
+            moved.mark_unchanged();
+        }
         let mut client = match connector.connect().await {
             Ok(client) => client,
             Err(e) => {
@@ -629,6 +650,14 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
                         }
                     }
                 },
+                // Watched again on the harness agents moved to: a session of the one before is not there, and waits.
+                _ = changed(&mut moved) => {
+                    if let Some(link) = inner.upgrade() {
+                        link.leave(&mut client).await;
+                    }
+                    connector.left();
+                    break;
+                }
                 // `push` keeps what it has read, so a command that wins the race loses no event.
                 push = client.push() => {
                     let Some(link) = inner.upgrade() else { return };
@@ -671,6 +700,15 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
             }
         }
     }
+}
+
+async fn changed(moved: &mut Option<watch::Receiver<u64>>) {
+    if let Some(moved) = moved {
+        if moved.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Watches every session the app still follows, from after the last event it applied, and answers the calls of its
@@ -917,6 +955,20 @@ impl Inner {
             self.answer_tool(session, applied.run, id, name, input);
         }
         Ok(())
+    }
+
+    /// Fails, on the harness agents leave, each call of the app's tools an agent there waits on: its answer could only
+    /// reach the other harness, and the agent would wait for its call's limit.
+    async fn leave(&self, client: &mut Client) {
+        let Ok(followed) = self.core.followed_sessions().await else { return };
+        for (session, follow) in followed {
+            for (call, ..) in follow.calls {
+                let failed = Op::ToolResult { session: session.clone(), call, output: Value::String(MOVED_AWAY.into()), error: true };
+                if let Err(e) = client.call(failed).await {
+                    eprintln!("couldn't fail a call of session {session} as agents moved: {e}");
+                }
+            }
+        }
     }
 
     fn answer_tool(&self, session: &str, run: Run, call: String, name: String, input: Value) {

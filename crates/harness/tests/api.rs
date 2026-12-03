@@ -1510,7 +1510,7 @@ async fn permissions_a_send_with_a_choice_switches_the_agent_before_its_prompt_a
 }
 
 fn open_locked(images: Vec<harness::driver::Image>, continues: Option<&str>) -> Op {
-    Op::OpenLocked { provider: "mock".into(), cwd: "/nowhere".into(), model: None, login: None, effort: None, tools: tools(), system: Some("Be brief.".into()), images, continues: continues.map(str::to_owned) }
+    Op::OpenLocked { provider: "mock".into(), cwd: Some("/nowhere".into()), model: None, login: None, effort: None, tools: tools(), system: Some("Be brief.".into()), images, continues: continues.map(str::to_owned) }
 }
 
 #[tokio::test]
@@ -1541,6 +1541,19 @@ async fn open_locked_answers_the_endpoint_name_serves_the_clients_tools_alone_an
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(matches!(served.harness.resume(&session).await, Err(Error::EndedWithClient(_))), "never resumed");
+}
+
+#[tokio::test]
+async fn open_locked_with_no_folder_works_in_a_private_folder_of_the_harnesss_own_for_a_client_on_another_machine() {
+    let served = serve("{\"prompt\": null}");
+    let mut client = connect(&served).await;
+    let Op::OpenLocked { provider, model, login, effort, tools, system, images, continues, .. } = open_locked(vec![], None) else { unreachable!() };
+    let opened = client.call(Op::OpenLocked { provider, cwd: None, model, login, effort, tools, system, images, continues }).await.unwrap();
+    let sessions = client.call(Op::Sessions).await.unwrap();
+    let row = sessions.as_array().unwrap().iter().find(|row| row["id"] == opened["session"]).unwrap().clone();
+    let sandbox = served.dir.join(harness::work::SANDBOX).canonicalize().unwrap();
+    assert_eq!(row["cwd"].as_str(), Some(sandbox.to_str().unwrap()), "{row}");
+    assert_eq!(std::fs::metadata(&sandbox).unwrap().permissions().mode() & 0o777, 0o700, "only you can open it");
 }
 
 #[tokio::test]

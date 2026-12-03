@@ -119,13 +119,14 @@ fn ended(ok: bool, message: impl Into<String>) -> (bool, Option<String>) {
 
 /// What a turn asks the harness for: a locked session on `provider` whose only tools are `declared`, Pip's own,
 /// served by the harness on the session's own endpoint. It names no server of the app's: the agents' route of the
-/// app's MCP server is out of Pip's reach.
-fn open_op(provider: &str, req: &AgentRequest, declared: Vec<ToolSpec>) -> Op {
+/// app's MCP server is out of Pip's reach. On your server (`away`) it names no folder of this Mac: the harness there
+/// has its own.
+fn open_op(provider: &str, req: &AgentRequest, declared: Vec<ToolSpec>, away: bool) -> Op {
     let mock = provider == crate::runs::on_harness::MOCK;
     let chosen = |value: &Option<String>| value.clone().filter(|_| !mock);
     Op::OpenLocked {
         provider: provider.to_owned(),
-        cwd: req.sandbox.path().to_path_buf(),
+        cwd: (!away).then(|| req.sandbox.path().to_path_buf()),
         model: chosen(&req.launch.model),
         login: chosen(&req.launch.login),
         effort: chosen(&req.launch.effort),
@@ -157,6 +158,10 @@ impl ClaudeCodeProvider {
         if self.harness.as_ref().is_some_and(|on| on.provider == crate::runs::on_harness::MOCK) {
             return Some(PathBuf::from(crate::runs::on_harness::MOCK));
         }
+        // On your server Pip runs the server's `claude`, which its harness checks.
+        if self.harness.as_ref().is_some_and(|on| on.connect.server().is_some()) {
+            return Some(PathBuf::from(crate::connections::Driver::Claude.binary()));
+        }
         crate::runs::toolchain::find_binary(crate::connections::Driver::Claude, shell)
     }
 
@@ -171,7 +176,7 @@ impl ClaudeCodeProvider {
         let unreachable = |e: String| Error::Claude(format!("Pip couldn't reach the harness: {e}"));
         let mut client = on.connect.connect().await.map_err(unreachable)?;
         let declared = declared(&req.tools);
-        let open = open_op(&on.provider, &req, declared.clone());
+        let open = open_op(&on.provider, &req, declared.clone(), on.connect.server().is_some());
         let opened = client.call(open).await.map_err(|e| Error::Claude(format!("Pip couldn't start: {e}")))?;
         let (Some(session), Some(endpoint)) = (opened["session"].as_str().map(str::to_owned), opened["endpoint"].as_str()) else {
             return Err(Error::Claude("the harness opened Pip's session but did not name it".into()));

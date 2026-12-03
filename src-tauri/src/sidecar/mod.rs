@@ -22,6 +22,9 @@ use harness::client::Client;
 use harness::error::Error as HarnessError;
 use serde::{Deserialize, Serialize};
 
+pub mod server;
+#[cfg(test)]
+mod server_tests;
 #[cfg(test)]
 mod tests;
 
@@ -59,6 +62,13 @@ pub trait Keep: Send + Sync {
     fn reread(&self) -> crate::error::Result<()>;
     fn load(&self) -> crate::error::Result<Option<String>>;
     fn save(&self, hex: &str) -> crate::error::Result<()>;
+    /// The client token of the harness on your server.
+    fn load_server(&self) -> crate::error::Result<Option<String>> {
+        Err(crate::error::Error::KeychainUnavailable("no place for the server's token".into()))
+    }
+    fn save_server(&self, _hex: &str) -> crate::error::Result<()> {
+        Err(crate::error::Error::KeychainUnavailable("no place for the server's token".into()))
+    }
 }
 
 /// The app's vault item.
@@ -74,6 +84,12 @@ impl Keep for VaultItem {
     fn save(&self, hex: &str) -> crate::error::Result<()> {
         crate::secrets::save(TOKEN_ACCOUNT, &hex)
     }
+    fn load_server(&self) -> crate::error::Result<Option<String>> {
+        crate::secrets::load(server::SERVER_TOKEN_ACCOUNT)
+    }
+    fn save_server(&self, hex: &str) -> crate::error::Result<()> {
+        crate::secrets::save(server::SERVER_TOKEN_ACCOUNT, &hex)
+    }
 }
 
 impl Keep for crate::secrets::Vault {
@@ -85,6 +101,12 @@ impl Keep for crate::secrets::Vault {
     }
     fn save(&self, hex: &str) -> crate::error::Result<()> {
         crate::secrets::Vault::save(self, TOKEN_ACCOUNT, &hex)
+    }
+    fn load_server(&self) -> crate::error::Result<Option<String>> {
+        crate::secrets::Vault::load(self, server::SERVER_TOKEN_ACCOUNT)
+    }
+    fn save_server(&self, hex: &str) -> crate::error::Result<()> {
+        crate::secrets::Vault::save(self, server::SERVER_TOKEN_ACCOUNT, &hex)
     }
 }
 
@@ -113,6 +135,9 @@ pub struct Status {
     /// The harness serves the mock a debug build's `GOSSAMR_MOCK_SCRIPT` names, and the app's agents run on that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mock: bool,
+    /// The server agents run on, when it is not this Mac.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<server::Server>,
 }
 
 impl Status {
@@ -121,7 +146,7 @@ impl Status {
     }
 
     fn new(state: State, message: Option<String>) -> Status {
-        Status { state, build: None, bundled_build: None, update: false, message, mock: false }
+        Status { state, build: None, bundled_build: None, update: false, message, mock: false, server: None }
     }
 }
 
@@ -140,7 +165,20 @@ struct Inner {
     bundled_build: Option<Option<String>>,
     excluded: bool,
     stopped_by_you: bool,
+    /// While set, agents run there, and the harness here is neither started nor stopped.
+    server: Option<server::Server>,
+    server_token: Option<Token>,
 }
+
+/// What reaching the server takes, read under the lock: which server, its token, and the move it is of.
+struct Away {
+    server: server::Server,
+    token: Result<Token, String>,
+    epoch: u64,
+}
+
+/// How long a move waits for the link to answer, on the harness agents leave, the calls they wait on.
+const LEAVE_WITHIN: Duration = Duration::from_secs(2);
 
 pub struct Sidecar {
     dir: PathBuf,
@@ -152,6 +190,17 @@ pub struct Sidecar {
     status: Mutex<Status>,
     /// Counts the harnesses this app started, so the runs a start cut are carried on once per start.
     starts: tokio::sync::watch::Sender<u64>,
+    /// Counts the times agents moved to another harness, so a connection to the last one is let go.
+    moves: tokio::sync::watch::Sender<u64>,
+    /// Counts the times the server may change, a move that is still being tried included: a forward to the one before
+    /// is given up, and a caller that read it starts none.
+    tries: tokio::sync::watch::Sender<u64>,
+    /// Told by the link once it has answered, on the harness agents leave, the calls they wait on.
+    left: tokio::sync::Notify,
+    forwarder: Box<dyn server::Forwarder>,
+    /// The forward and its server. Apart from `work`, so `ssh` signing in holds up only what needs the server; a move
+    /// holds `work` through its own trial.
+    forward: tokio::sync::Mutex<Option<(server::Server, Box<dyn server::Forwarding>)>>,
     #[cfg(test)]
     waiting: tokio::sync::Notify,
 }
@@ -160,15 +209,22 @@ impl Sidecar {
     pub fn new(dir: PathBuf, program: PathBuf, keep: Box<dyn Keep>, limits: Limits) -> Sidecar {
         // The harness runs in its data folder, so a relative one would name another folder there.
         let dir = std::path::absolute(&dir).unwrap_or(dir);
-        let inner = Inner { token: None, bundled_build: None, excluded: false, stopped_by_you: false };
+        let chosen = server::load(&dir);
+        let status = Status { server: chosen.clone(), ..Status::new(State::Starting, None) };
+        let inner = Inner { token: None, bundled_build: None, excluded: false, stopped_by_you: false, server: chosen, server_token: None };
         Sidecar {
             dir,
             program,
             keep,
             limits,
             work: tokio::sync::Mutex::new(inner),
-            status: Mutex::new(Status::new(State::Starting, None)),
+            status: Mutex::new(status),
             starts: tokio::sync::watch::channel(0).0,
+            moves: tokio::sync::watch::channel(0).0,
+            tries: tokio::sync::watch::channel(0).0,
+            left: tokio::sync::Notify::new(),
+            forwarder: Box::new(server::Ssh(server::SSH.into())),
+            forward: tokio::sync::Mutex::new(None),
             #[cfg(test)]
             waiting: tokio::sync::Notify::new(),
         }
@@ -180,6 +236,13 @@ impl Sidecar {
         Some(Sidecar::new(harness::store::default_dir()?, program, Box::new(VaultItem), limits))
     }
 
+    /// Forwards to a server with `forwarder` in place of `ssh`.
+    #[cfg(test)]
+    pub fn with_forwarder(mut self, forwarder: Box<dyn server::Forwarder>) -> Sidecar {
+        self.forwarder = forwarder;
+        self
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -187,6 +250,10 @@ impl Sidecar {
     /// Starts or adopts the harness unless it was stopped from Settings. While another call is at work, its status.
     pub async fn ensure(&self) -> Status {
         let Ok(mut inner) = self.work.try_lock() else { return self.status() };
+        if let Some(away) = self.away(&mut inner) {
+            drop(inner);
+            return self.reach_server(away).await;
+        }
         self.ensure_with(&mut inner).await
     }
 
@@ -194,6 +261,10 @@ impl Sidecar {
     /// link's first connect does, would otherwise leave the harness unstarted until Settings > Harness.
     pub async fn start_up(&self) -> Status {
         let mut inner = self.work.lock().await;
+        if let Some(away) = self.away(&mut inner) {
+            drop(inner);
+            return self.reach_server(away).await;
+        }
         self.ensure_with(&mut inner).await
     }
 
@@ -212,6 +283,11 @@ impl Sidecar {
 
     pub async fn act(&self, action: Action) -> Status {
         let mut inner = self.work.lock().await;
+        // A server's harness is started and stopped there; Start only tries to reach it again.
+        if let Some(away) = self.away(&mut inner) {
+            drop(inner);
+            return self.reach_server(away).await;
+        }
         // Before the call: a Stop whose answer is lost may still have stopped it, and a read must not start it again.
         inner.stopped_by_you = action == Action::Stop;
         self.run(&mut inner, Some(action)).await
@@ -231,6 +307,10 @@ impl Sidecar {
     pub async fn client(&self) -> Result<Client, String> {
         let token = {
             let mut inner = self.work.lock().await;
+            if let Some(away) = self.away(&mut inner) {
+                drop(inner);
+                return self.connect_away(away).await;
+            }
             match &inner.token {
                 Some(token) => token.clone(),
                 None => {
@@ -253,6 +333,169 @@ impl Sidecar {
             PROTOCOL => Ok(client),
             other => Err(format!("The running harness speaks protocol {other}, and Gossamr {PROTOCOL}. Settings > Harness says what to do.")),
         }
+    }
+
+    /// Stops the forward to the server as the app quits. Its pid file says which process it is, so this needs no lock.
+    pub fn let_go(&self) {
+        server::stop_left(&self.dir);
+    }
+
+    /// Changes each time agents move to another harness: a connection to the one before is then let go.
+    pub fn moved(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.moves.subscribe()
+    }
+
+    /// The link has answered, on the harness agents leave, the calls they wait on there.
+    pub fn left(&self) {
+        self.left.notify_waiters();
+    }
+
+    /// Says agents are moving, and gives the link a moment to answer, on the harness they leave, the calls they wait on:
+    /// no answer to them would come from the other one, and each agent would wait for its call's limit.
+    async fn leave(&self) {
+        let left = self.left.notified();
+        tokio::pin!(left);
+        left.as_mut().enable();
+        self.moves.send_modify(|n| *n += 1);
+        if self.moves.receiver_count() > 0 {
+            let _ = tokio::time::timeout(LEAVE_WITHIN, left).await;
+        }
+    }
+
+    /// Moves agents to `server`, with `token` when it is new, or back to this Mac with none. A server is tried first, and
+    /// chosen only once its harness proved the token: until then agents stay where they ran. Runs started on the other
+    /// harness wait there until you move back.
+    pub async fn choose(&self, choice: Option<(server::Server, Option<String>)>) -> Result<Status, String> {
+        let mut inner = self.work.lock().await;
+        let Some((chosen, token)) = choice else {
+            server::keep(&self.dir, None).map_err(|e| format!("Gossamr couldn't forget the server: {e}"))?;
+            if inner.server.is_some() {
+                self.tries.send_modify(|n| *n += 1);
+                self.leave().await;
+            }
+            (inner.server, inner.server_token) = (None, None);
+            *self.forward.lock().await = None;
+            if inner.stopped_by_you {
+                // You stopped the harness here before agents moved: it stays stopped until you start it.
+                self.set(Status::new(State::Stopped, None));
+            }
+            return Ok(self.ensure_with(&mut inner).await);
+        };
+        if let Some(why) = chosen.refused() {
+            return Err(why);
+        }
+        // Read before anything changes, so a move that fails puts back the token it found. Unreadable, a new token still
+        // moves agents.
+        let found = self.server_token(&mut inner);
+        let token = match token.as_deref().map(str::trim).filter(|hex| !hex.is_empty()) {
+            Some(hex) => Token::parse(hex).ok_or("That isn't a harness token: it is the 64 hex digits `harness token first` prints.")?,
+            None => found.clone()?.ok_or("Give the token `harness token first` printed on the server.")?,
+        };
+        let kept = found.ok().flatten();
+        // A new token for the server agents run on now moves no one.
+        let moving = inner.server.as_ref() != Some(&chosen);
+        if moving {
+            self.tries.send_modify(|n| *n += 1);
+        }
+        let before = (inner.server.replace(chosen.clone()), inner.server_token.replace(token.clone()));
+        let away = Away { server: chosen.clone(), token: Ok(token.clone()), epoch: *self.tries.borrow() };
+        let kept = self.connect_away(away).await.and_then(|client| {
+            self.keep.save_server(&token.hex()).map_err(|e| format!("Gossamr couldn't keep the server's token in the Keychain: {e}"))?;
+            if let Err(e) = server::keep(&self.dir, Some(&chosen)) {
+                // The token of the server still chosen goes back, so the two never disagree.
+                if let Some(kept) = &kept {
+                    let _ = self.keep.save_server(&kept.hex());
+                }
+                return Err(format!("Gossamr couldn't keep the server: {e}"));
+            }
+            Ok(client)
+        });
+        match kept {
+            Ok(client) => {
+                // Only now, as the server proved the token: a move that fails costs the agents nothing.
+                if moving {
+                    self.leave().await;
+                }
+                let status = Status { build: Some(client.hello.build), server: Some(chosen), ..Status::new(State::Running, None) };
+                self.set(status.clone());
+                Ok(status)
+            }
+            Err(why) => {
+                (inner.server, inner.server_token) = before;
+                *self.forward.lock().await = None;
+                Err(why)
+            }
+        }
+    }
+
+    /// The chosen server, if any, with its token and the move it is of.
+    fn away(&self, inner: &mut Inner) -> Option<Away> {
+        let server = inner.server.clone()?;
+        let token = self.server_token(inner).and_then(|token| token.ok_or_else(|| format!("Gossamr has no token for the harness on {}. Give it in Settings > Harness.", server.host)));
+        Some(Away { server, token, epoch: *self.tries.borrow() })
+    }
+
+    /// Reaches the server and says how it stands, unless agents moved meanwhile.
+    async fn reach_server(&self, away: Away) -> Status {
+        let (server, epoch) = (away.server.clone(), away.epoch);
+        let status = match self.connect_away(away).await {
+            Ok(client) => Status { build: Some(client.hello.build), ..Status::new(State::Running, None) },
+            Err(why) => Status::new(State::Failed, Some(why)),
+        };
+        let status = Status { server: Some(server), ..status };
+        if *self.tries.borrow() == epoch {
+            self.set(status.clone());
+        }
+        status
+    }
+
+    /// The server's token, read from the vault once.
+    fn server_token(&self, inner: &mut Inner) -> Result<Option<Token>, String> {
+        if inner.server_token.is_none() {
+            let refused = |e: crate::error::Error| format!("Gossamr couldn't read the server's token from the Keychain: {e}");
+            self.keep.reread().map_err(refused)?;
+            inner.server_token = self.keep.load_server().map_err(refused)?.as_deref().and_then(Token::parse);
+        }
+        Ok(inner.server_token.clone())
+    }
+
+    /// A client of the server's harness, through its forward.
+    async fn connect_away(&self, away: Away) -> Result<Client, String> {
+        let token = away.token?;
+        let near = self.forward(&away.server, away.epoch).await?;
+        connect_server(&near, &token, &away.server.host, self.limits.prove_within).await
+    }
+
+    /// The forward to `server`, started if it isn't going: its near end. Refused once the server may have changed after
+    /// `epoch`, so a caller that read it before a move never starts a forward to the one agents leave.
+    async fn forward(&self, server: &server::Server, epoch: u64) -> Result<PathBuf, String> {
+        let near = server::near(&self.dir);
+        if !server::forwardable(&near.to_string_lossy()) {
+            return Err(format!("The harness's folder has a `:`, `$` or `%` in its path, which an SSH forward can't take: {}", self.dir.display()));
+        }
+        if let Some(other) = server::kept_by_another(&self.dir).filter(|other| other != server) {
+            return Err(format!("Another Gossamr on this Mac runs agents on {}. Choose the same server there, or quit it first.", other.host));
+        }
+        let mut held = self.forward.lock().await;
+        if *self.tries.borrow() != epoch {
+            return Err("Agents moved to another harness meanwhile.".into());
+        }
+        let going = held.as_mut().is_some_and(|(to, forward)| to == server && forward.alive());
+        if !going && server::kept_by_another(&self.dir).is_none() {
+            *held = None;
+            DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).map_err(|e| format!("Gossamr couldn't make the harness's folder: {e}"))?;
+            // A near end left by an app that quit would read as ready before this forward is.
+            server::stop_left(&self.dir);
+            let mut forward = self.forwarder.start(server, &near).map_err(|e| format!("Gossamr couldn't start ssh: {e}"))?;
+            // A move gives up a forward still signing in, so moving back never waits on a server that doesn't answer.
+            let mut tries = self.tries.subscribe();
+            tokio::select! {
+                ready = server::ready(forward.as_mut(), &near, server::SIGN_IN_WITHIN) => ready?,
+                _ = tries.wait_for(|now| *now != epoch) => return Err("Agents moved to another harness meanwhile.".into()),
+            }
+            *held = Some((server.clone(), forward));
+        }
+        Ok(near)
     }
 
     async fn run(&self, inner: &mut Inner, action: Option<Action>) -> Status {
@@ -486,6 +729,16 @@ impl Sidecar {
     fn last_log_line(&self) -> String {
         let log = std::fs::read_to_string(self.dir.join(LOG)).unwrap_or_default();
         log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("it said nothing").trim_start_matches("harness: ").to_owned()
+    }
+}
+
+async fn connect_server(near: &Path, token: &Token, host: &str, within: Duration) -> Result<Client, String> {
+    match Client::connect_tls(near, token, within).await {
+        Ok(client) => Ok(client),
+        Err(e) if harness::client::not_proven(&e) => {
+            Err(format!("The harness on {host} doesn't know this token. Give the one `harness token first` printed there, or one `harness token new` made from a token it holds."))
+        }
+        Err(e) => Err(format!("Gossamr couldn't reach the harness on {host}. Check that `harness serve` runs there: {e}")),
     }
 }
 
