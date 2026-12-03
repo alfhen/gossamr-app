@@ -317,6 +317,11 @@ describe("needs: a run that finished with loose ends", () => {
     expect(n.title).toBe("R1 finished with a commit not pushed");
   });
 
+  it("says nothing of a finish's loose ends once the run is handed over or its worktree is cleaned up", () => {
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, handedOver: true }] }))).toEqual([]);
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, worktreeRemovedAt: iso(1) }] }))).toEqual([]);
+  });
+
   it("names a finish without a report, and a finish with nothing left is no need", () => {
     expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, looseEnds: { unreported: true } }] }))[0].title).toBe("R1 finished without its report");
     expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, looseEnds: undefined }] }))).toEqual([]);

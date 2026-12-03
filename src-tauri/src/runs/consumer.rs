@@ -204,7 +204,10 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             rows.add("done", "Gave its result", None);
         }
         Body::Result { data } => {
-            follow.report_blocked = Some(data.get("status").and_then(Value::as_str) == Some("blocked"));
+            // Only a report that fits: one that doesn't is no report, whatever its `status` says.
+            if let Ok(fits) = crate::runs::report::check(&data) {
+                follow.report_blocked = Some(fits.report.status == crate::runs::report::ReportStatus::Blocked);
+            }
             run.result = cleaned_answer(&result_text(&data));
             run.result_complete = run.result.is_some();
             rows.add("done", "Gave its result", None);
@@ -562,14 +565,17 @@ fn runs_git_commit(input: &Value) -> bool {
 }
 
 /// A run its session takes up again at `at`, after a finish, a failed turn, a stop or a close: no longer over, and
-/// its next end is a new one.
+/// its next end is a new one. A failure's retry is not: one that fails again at once is the same failure, which woke
+/// Pip already.
 fn reopen(run: &mut Run, at: DateTime<Utc>) {
     run.ended_at = None;
     if matches!(run.state, RunState::Failed | RunState::Stopped | RunState::Done) {
+        if run.state != RunState::Failed {
+            run.continued_at = Some(at);
+        }
         run.state = RunState::Working;
         run.error = None;
         run.failure = None;
-        run.continued_at = Some(at);
         run.loose_ends = None;
     }
 }

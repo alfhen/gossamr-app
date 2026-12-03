@@ -970,6 +970,25 @@ fn a_finished_run_that_takes_a_new_turn_is_carried_on_from_that_turns_start_and_
 }
 
 #[test]
+fn a_failed_run_taken_up_again_keeps_when_it_last_went_back_to_work_so_a_failure_at_once_is_the_same_failure() {
+    let mut p = Played::new();
+    p.play(started()).play([Body::TurnEnded { how: TurnEnd::Done }, Body::Prompted { text: "Push it.".into() }, Body::TurnStarted]);
+    let carried = p.run.continued_at;
+    assert!(carried.is_some());
+    p.play([Body::Failed { kind: FailKind::Provider, reason: "usage limit".into() }]);
+    assert_eq!(p.run.state, RunState::Failed);
+    p.play([Body::Prompted { text: "Try again.".into() }, Body::TurnStarted]);
+    assert_eq!((p.run.state, p.run.continued_at), (RunState::Working, carried));
+}
+
+#[test]
+fn a_report_that_does_not_fit_says_nothing_of_blocked() {
+    let mut p = Played::new();
+    p.play(started()).play([Body::Result { data: json!({ "status": "blocked" }) }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(!p.run.loose_ends.as_ref().is_some_and(|ends| ends.blocked), "{:?}", p.run.loose_ends);
+}
+
+#[test]
 fn a_report_that_says_blocked_leaves_each_finish_blocked_until_a_report_says_done() {
     let mut p = Played::new();
     p.play(started()).play([Body::Result { data: json!({ "status": "blocked", "note": "Signing fails." }) }, Body::TurnEnded { how: TurnEnd::Done }]);

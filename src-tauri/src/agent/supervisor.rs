@@ -148,10 +148,13 @@ impl WakeFact {
 }
 
 /// `done`, or `done@<when it was carried on>` for a run that finished again; a question is keyed by when it was asked.
-/// A failure is keyed so only on the harness: a run from before it kept its plain key, so a restart wakes no one for it.
+/// On the harness the time is in milliseconds, so two turns within a second are two finishes, and a failure is keyed so
+/// too. A run from before the harness keeps its key in seconds, and a plain one for a failure, so a restart wakes no
+/// one for it.
 fn mark(run: &Run, state: WakeState) -> String {
     let base = state.as_str();
     let again = |at: Option<DateTime<Utc>>| match at {
+        Some(at) if run.harness_session.is_some() => format!("{base}@{}", at.timestamp_millis()),
         Some(at) => format!("{base}@{}", at.timestamp()),
         None => base.to_string(),
     };

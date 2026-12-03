@@ -20,7 +20,7 @@ An item belongs in Needs you when it is:
 
 - an agent's question, permission prompt or sign-in request;
 - a failed agent that has not been dismissed or superseded by a newer run of the same role on the same work;
-- an agent that finished with loose ends: its report said blocked, it gave no report, or its branch has commits no remote branch has. Dismissing it dismisses that finish only, and Pip's wake for the finish says the same;
+- an agent that finished with loose ends: its report said blocked, it gave no report, or its branch has commits no remote branch has (not counted once its pull request is merged or closed). It goes when the run works again, is handed over or is cleaned up. Dismissing it dismisses that finish only, and Pip's wake for the finish says the same;
 - a pending draft that has not been replaced;
 - a question Pip asked with `ask_person`;
 - a paused workstream.

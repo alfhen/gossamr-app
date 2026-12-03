@@ -1,5 +1,5 @@
 import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type WorkstreamView } from "../types";
-import { permissionRequest } from "../workspace/agentsLogic";
+import { leftUnfinished, looseEndsSaid, permissionRequest } from "../workspace/agentsLogic";
 import { openPermissions, permissionWants, requestOrdinal, subjectLine } from "../workspace/permissionLogic";
 import { failureHelp } from "../workspace/failureHelp";
 import { DEFAULT_INSTANCE, instanceOf } from "../workspace/providerLogic";
@@ -211,18 +211,7 @@ function draftWorkstream(p: Proposal, open: readonly WorkstreamView[]): string |
   return open.find((v) => inWorkstreamPane(p, v.workstream))?.workstream.id ?? null;
 }
 
-/** What dismisses a run that finished with loose ends: that finish only, so the next one that leaves some shows again. */
-export const unfinishedKey = (run: Pick<Run, "id" | "endedAt">) => `unfinished:${run.id}@${run.endedAt ?? ""}`;
-
-/** What a finish left undone, in words: "its report says it is blocked", "2 commits are not pushed". */
-export function looseEndsSaid(ends: NonNullable<Run["looseEnds"]>): string[] {
-  const unpushed = ends.unpushed ?? 0;
-  return [
-    ...(ends.blocked ? ["its report says it is blocked"] : []),
-    ...(unpushed > 0 ? [`${unpushed} ${unpushed === 1 ? "commit is" : "commits are"} not pushed`] : []),
-    ...(ends.unreported ? ["it gave no report"] : []),
-  ];
-}
+export { leftUnfinished, looseEndsSaid, unfinishedKey } from "../workspace/agentsLogic";
 
 /** "R2" in its workstream, else the run's role. */
 function runName(run: Run, ws: WorkstreamView | null): string {
@@ -477,7 +466,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         secondary: [action("dismiss", "Dismiss")],
         batchable: false,
       });
-    } else if (run.state === "done" && run.looseEnds && looseEndsSaid(run.looseEnds).length && latest.has(run.id) && !dismissed.has(unfinishedKey(run))) {
+    } else if (run.looseEnds && leftUnfinished(run, dismissed) && latest.has(run.id)) {
       const ends = run.looseEnds;
       const unpushed = ends.unpushed ?? 0;
       out.push({
