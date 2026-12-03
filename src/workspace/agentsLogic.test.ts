@@ -10,6 +10,7 @@ import {
   applyFilters,
   needsScope,
   needsAttention,
+  unfinishedKey,
   yourAgents,
   formatTokens,
   groupRunsByWorkstream,
@@ -116,6 +117,13 @@ describe("the runs that wait on the person", () => {
     expect(runs.filter((r) => needsAttention(r, new Set(["d"]))).map((r) => r.id)).toEqual(["a", "b", "c"]);
     expect(yourAgents(runs, none).map((r) => r.id)).toEqual(["a", "b", "c", "d", "e"]);
     expect(yourAgents(runs, new Set(["d"])).map((r) => r.id)).toEqual(["a", "b", "c", "e"]);
+  });
+
+  it("count a finish that left loose ends until that finish is dismissed, so Pip's list and Your agents show it", () => {
+    const blocked = run("done", { id: "u", endedAt: iso(5), looseEnds: { blocked: true } });
+    expect(needsAttention(blocked, none)).toBe(true);
+    expect(yourAgents([blocked], none).map((r) => r.id)).toEqual(["u"]);
+    expect(needsAttention(blocked, new Set([unfinishedKey(blocked)]))).toBe(false);
   });
 
   it("leave out queued, done and stopped runs", () => {

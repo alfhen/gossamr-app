@@ -289,9 +289,31 @@ export function stepRun(order: readonly string[], current: string | null, delta:
   return order[Math.min(order.length - 1, Math.max(0, at + delta))];
 }
 
-/** A run that needs the person, or a failed one they haven't dismissed: the runs `yourAgents` counts as waiting on the person. */
-export const needsAttention = (run: Pick<Run, "id" | "state">, dismissed: ReadonlySet<string>) =>
-  needsPerson(run) || (run.state === "failed" && !dismissed.has(run.id));
+/** What dismisses a run that finished with loose ends: that finish only, so the next one that leaves some shows again. */
+export const unfinishedKey = (run: Pick<Run, "id" | "endedAt">) => `unfinished:${run.id}@${run.endedAt ?? ""}`;
+
+/** What a finish left undone, in words: "its report says it is blocked", "2 commits are not pushed". */
+export function looseEndsSaid(ends: NonNullable<Run["looseEnds"]>): string[] {
+  const unpushed = ends.unpushed ?? 0;
+  return [
+    ...(ends.blocked ? ["its report says it is blocked"] : []),
+    ...(unpushed > 0 ? [`${unpushed} ${unpushed === 1 ? "commit is" : "commits are"} not pushed`] : []),
+    ...(ends.unreported ? ["it gave no report"] : []),
+  ];
+}
+
+type Finished = Pick<Run, "id" | "state"> & Partial<Pick<Run, "endedAt" | "looseEnds" | "handedOver" | "worktreeRemovedAt">>;
+
+/**
+ * A run that finished with loose ends you haven't dismissed. Its loose ends were read as it finished, so once it is
+ * handed over to Terminal or its worktree is cleaned up they say nothing of it now.
+ */
+export const leftUnfinished = (run: Finished, dismissed: ReadonlySet<string>) =>
+  run.state === "done" && !!run.looseEnds && looseEndsSaid(run.looseEnds).length > 0 && !run.handedOver && !run.worktreeRemovedAt && !dismissed.has(unfinishedKey({ id: run.id, endedAt: run.endedAt ?? null }));
+
+/** A run that needs the person, a failed one they haven't dismissed, or one that finished with loose ends: the runs `yourAgents` counts as waiting on the person. */
+export const needsAttention = (run: Finished, dismissed: ReadonlySet<string>) =>
+  needsPerson(run) || (run.state === "failed" && !dismissed.has(run.id)) || leftUnfinished(run, dismissed);
 
 const AT_WORK: readonly RunState[] = ["queued", "launching", "working"];
 

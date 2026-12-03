@@ -285,6 +285,14 @@ impl Git {
         self.out_or_why_within(clone, &["branch", "-d", "--", branch], GIT_WRITE_TIMEOUT).await.map(drop)
     }
 
+    /// How many commits `branch` has in `dir` that no remote-tracking branch has: the work a push hasn't sent. The
+    /// branch, not HEAD, so a pull request checked out detached is none. None when git can't say, as in a folder that is
+    /// gone.
+    pub async fn unpushed(&self, dir: &Path, branch: &str) -> Option<u32> {
+        let local = format!("refs/heads/{branch}");
+        self.out(dir, &["rev-list", "--count", &local, "--not", "--remotes", "--"]).await?.parse().ok()
+    }
+
     /// What `origin/HEAD` points at in the clone, when it knows.
     pub async fn default_branch(&self, clone: &Path) -> Option<String> {
         let name = self.out(clone, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).await?;
@@ -566,6 +574,7 @@ case "$*" in
   "worktree remove -- "*) [ ! -f "$dir/.fake-worktree-dirty" ] || { echo "fatal: '$4' contains modified or untracked files, use --force to delete it" >&2; exit 128; }; rm -rf "$4" ;;
   "branch --list --format=%(refname:short) -- "*) cat "$dir/.fake-branches" 2>/dev/null | grep -Fx -- "$5"; true ;;
   "rev-parse --verify --quiet refs/remotes/origin/"*) echo abc ;;
+  "rev-list --count refs/heads/"*" --not --remotes --") cat "$dir/.fake-unpushed" 2>/dev/null || echo 0 ;;
   "rev-parse --verify --quiet "*) exit 1 ;;
   "merge-base --is-ancestor "*) [ ! -f "$dir/.fake-branch-unmerged" ] || exit 1 ;;
   "branch -d -- "*) [ ! -f "$dir/.fake-branch-unmerged" ] || { echo "error: the branch '$4' is not fully merged." >&2; exit 1; } ;;
@@ -865,6 +874,37 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("git.log")).unwrap();
         let forced: Vec<&str> = log.split_whitespace().filter(|word| ["--force", "-f", "-D"].contains(word)).collect();
         assert!(forced.is_empty(), "git was told {forced:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unpushed_counts_a_branchs_commits_no_remote_branch_has_and_never_a_detached_checkout() {
+        let dir = scratch("unpushed-count");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (origin, clone) = (dir.join("origin.git"), dir.join("clone"));
+        let run = |at: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(at).args(["-c", "user.name=Sample", "-c", "user.email=sample@example.com", "-c", "commit.gpgsign=false"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        init(&clone);
+        run(&dir, &["init", "--quiet", "--bare", "origin.git"]);
+        run(&clone, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        run(&clone, &["checkout", "--quiet", "-b", "fix"]);
+        run(&clone, &["commit", "--quiet", "--allow-empty", "-m", "base"]);
+        run(&clone, &["push", "--quiet", "origin", "fix"]);
+        let git = git_in(&home);
+        assert_eq!(git.unpushed(&clone, "fix").await, Some(0));
+        run(&clone, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        run(&clone, &["commit", "--quiet", "--allow-empty", "-m", "two"]);
+        assert_eq!(git.unpushed(&clone, "fix").await, Some(2));
+        run(&clone, &["push", "--quiet", "origin", "fix"]);
+        assert_eq!(git.unpushed(&clone, "fix").await, Some(0), "pushed");
+        run(&clone, &["checkout", "--quiet", "--detach"]);
+        run(&clone, &["commit", "--quiet", "--allow-empty", "-m", "someone else's"]);
+        assert_eq!(git.unpushed(&clone, "fix").await, Some(0), "a detached checkout's commits are not the branch's");
+        assert_eq!(git.unpushed(&clone, "gone").await, None);
+        assert_eq!(git.unpushed(&dir.join("nowhere"), "fix").await, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

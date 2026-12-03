@@ -228,8 +228,24 @@ fn fixtures() -> Value {
 }
 
 #[test]
+fn the_shared_loose_ends_and_wake_key_fixtures_read_the_same_here() {
+    let all = fixtures();
+    for case in all["looseEnds"].as_array().unwrap() {
+        let fact: WakeFact = serde_json::from_value(case["fact"].clone()).unwrap();
+        assert_eq!(event_line(&WakeFacts { workstream: "w".into(), facts: vec![fact] }), case["line"].as_str().unwrap(), "{}", case["name"]);
+    }
+    for case in all["keys"].as_array().unwrap() {
+        let at = |field: &str| case["run"][field].as_str().map(|t| chrono::DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc));
+        let mut run = Run::queued("r1".into(), "p1".into(), "c1".into(), None, run_spec(), Utc::now());
+        (run.continued_at, run.last_progress_at, run.harness_session) = (at("continuedAt"), at("lastProgressAt").unwrap(), case["run"]["harnessSession"].as_str().map(str::to_owned));
+        let state: WakeState = serde_json::from_value(case["state"].clone()).unwrap();
+        assert_eq!(WakeFact::new(&run, state).key(), case["key"].as_str().unwrap(), "{}", case["name"]);
+    }
+}
+
+#[test]
 fn merged_facts_give_one_line_each_and_the_request_names_no_ticket() {
-    let fact = |run: &str, kind: &str, state| WakeFact { run: run.into(), role: Role::parse(kind).unwrap(), state, mark: String::new(), drafts: 0 };
+    let fact = |run: &str, kind: &str, state| WakeFact { run: run.into(), role: Role::parse(kind).unwrap(), state, mark: String::new(), drafts: 0, loose_ends: None };
     let mut facts = WakeFacts { workstream: "w1".into(), facts: vec![fact("r1", "investigate", WakeState::Done)] };
     facts.merge(&WakeFacts { workstream: "w1".into(), facts: vec![fact("r1", "investigate", WakeState::Done), fact("r2", "triage", WakeState::Failed)] });
     assert_eq!(event_line(&facts), "[Event] run r1 (investigate) Done\n[Event] run r2 (triage) Failed");
@@ -243,6 +259,19 @@ fn old_structured_wake_metadata_is_ignored_instead_of_becoming_a_verdict() {
         "planRecommended": true, "openQuestions": 2, "waitingForPr": true
     })).unwrap();
     assert_eq!(event_line(&WakeFacts { workstream: "w1".into(), facts: vec![fact] }), "[Event] run r1 (reviewer) Done");
+}
+
+#[tokio::test]
+async fn a_run_on_the_harness_that_fails_again_after_it_went_back_to_work_is_a_new_failure_and_one_from_before_it_is_not() {
+    let t = setup().await;
+    let failed = t.run("r1", "builder", RunState::Failed, |r| r.harness_session = Some("hs-r1".into())).await;
+    assert_eq!(WakeFact::new(&failed, WakeState::Failed).key(), "failed");
+    let at = Utc::now();
+    let again = Run { continued_at: Some(at), ..failed.clone() };
+    assert_eq!(WakeFact::new(&again, WakeState::Failed).key(), format!("failed@{}", at.timestamp_millis()), "in milliseconds on the harness");
+    let before_the_harness = Run { harness_session: None, ..again };
+    assert_eq!(WakeFact::new(&before_the_harness, WakeState::Failed).key(), "failed", "its key from before stays, so no restart wakes Pip for it");
+    assert_eq!(WakeFact::new(&before_the_harness, WakeState::Done).key(), format!("done@{}", at.timestamp()), "and a finish's in seconds");
 }
 
 #[tokio::test]
@@ -1331,3 +1360,152 @@ async fn a_stop_from_outside_wakes_pip_from_its_runs_event_and_one_the_person_ma
     assert_eq!(t.wake_turns().await.len(), 1, "the person's own stop wakes nobody");
 }
 
+
+// Runs on the mock harness, told to the supervisor by the link and the run service as the app wires them.
+
+struct OnMock {
+    rig: crate::runs::rig::Rig,
+    sup: Arc<Supervisor>,
+    _pip: Arc<AgentService>,
+    _served: crate::runs::link::served::Served,
+}
+
+async fn on_mock(script: &str) -> OnMock {
+    on_mock_in(crate::inbox::testing::fixture_watching(&["acme/webshop"]).await, script).await
+}
+
+async fn on_mock_in(fx: Fixture, script: &str) -> OnMock {
+    use crate::runs::link::served::{Direct, Served};
+    let svc = service(&fx, &Fake::default()).await;
+    let sup = supervisor(&fx, &svc, &Arc::default());
+    let served = Served::new(script, 4);
+    let direct = Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() });
+    let notifier: Arc<dyn RunNotifier> = sup.clone();
+    let reads = Arc::new(crate::agent::agent_tools::HarnessReads(fx.core.clone()));
+    let link = Arc::new(crate::runs::link::Link::start(fx.core.clone(), direct, reads, notifier.clone(), Arc::new(|_| {})));
+    let on = crate::runs::on_harness::OnHarness { link, provider: crate::runs::on_harness::MOCK.into() };
+    let rig = crate::runs::rig::ready_on(fx, |svc| svc.with_harness(on).with_notifier(notifier)).await;
+    OnMock { rig, sup, _pip: svc, _served: served }
+}
+
+impl OnMock {
+    async fn wake_turns(&self, ws: &str) -> Vec<PipTurn> {
+        self.rig.fx.core.pip_turns(&format!("ws:{ws}")).await.unwrap().into_iter().filter(|t| t.kind == "wake").collect()
+    }
+
+    /// The wake turns of `ws` once there are `n`.
+    async fn woken(&self, ws: &str, n: usize) -> Vec<PipTurn> {
+        for _ in 0..1000 {
+            let turns = self.wake_turns(ws).await;
+            if turns.len() >= n {
+                return turns;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("Pip was not woken {n} times: {:?}", self.wake_turns(ws).await.iter().map(|t| &t.prompt).collect::<Vec<_>>());
+    }
+}
+
+const FINISHES_TWICE: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
+{"prompt": null}
+{"call": {"name": "result", "input": {"status": "done", "note": "Committed."}}}
+{"end": "done"}
+{"prompt": null}
+{"call": {"name": "result", "input": {"status": "done", "note": "Pushed."}}}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_run_pip_messages_after_it_finished_wakes_pip_again_when_it_finishes_again_and_only_once() {
+    let m = on_mock(FINISHES_TWICE).await;
+    let (run, ws) = m.rig.launched_in_workstream(1).await;
+    m.rig.until(&run, "finished", |r| r.state == RunState::Done).await;
+    m.woken(&ws, 1).await;
+    crate::agent::AgentDriver::message(&*m.rig.svc, &run.id, "Push it, then report the sha.").await.unwrap();
+    m.rig.until(&run, "worked again", |r| r.state != RunState::Done).await;
+    let again = m.rig.until(&run, "finished again", |r| r.state == RunState::Done).await;
+    let turns = m.woken(&ws, 2).await;
+    assert!(turns[1].prompt.contains("Done"), "{}", turns[1].prompt);
+    assert!(again.continued_at.is_some(), "its second finish is told from its first");
+    m.sup.sweep_at(Utc::now()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(m.wake_turns(&ws).await.len(), 2, "each finish wakes Pip once");
+}
+
+const BLOCKED_WITH_A_COMMIT: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
+{"prompt": null}
+{"call": {"name": "ask", "input": {"question": "Commit now?"}}}
+{"call": {"name": "result", "input": {"status": "blocked", "note": "Signing fails, so nothing is pushed."}}}
+{"end": "done"}
+{"prompt": null}"#;
+
+/// Waits for the run to ask, then gives it what the mock provider doesn't make: a worktree on branch `fix-cart`, a real
+/// git repository whose origin has the first commit and not the `unpushed` after it.
+async fn asked_with_commits(m: &OnMock, run: &Run, unpushed: usize) -> Run {
+    let asking = m.rig.until(run, "asked", |r| r.state == RunState::NeedsAnswer).await;
+    let asking = m.rig.set(&asking, |r| r.branch = Some("fix-cart".into())).await;
+    let (worktree, origin) = (asking.expected_worktree.clone(), asking.expected_worktree.with_extension("origin.git"));
+    std::fs::create_dir_all(&worktree).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&worktree).args(["-c", "user.name=Sample", "-c", "user.email=sample@example.com", "-c", "commit.gpgsign=false"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "--quiet", "--bare", origin.to_str().unwrap()]);
+    git(&["init", "--quiet"]);
+    git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&["checkout", "--quiet", "-b", "fix-cart"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "base"]);
+    git(&["push", "--quiet", "origin", "fix-cart"]);
+    for n in 0..unpushed {
+        git(&["commit", "--quiet", "--allow-empty", "-m", &format!("local {n}")]);
+    }
+    asking
+}
+
+#[tokio::test]
+async fn a_run_that_finishes_blocked_with_commits_not_pushed_says_so_on_the_run_and_in_pips_wake() {
+    let m = on_mock(BLOCKED_WITH_A_COMMIT).await;
+    let (run, ws) = m.rig.launched_in_workstream(1).await;
+    asked_with_commits(&m, &run, 2).await;
+    m.rig.svc.answer(&run.id, "Yes.").await.unwrap();
+    let done = m.rig.until(&run, "finished", |r| r.state == RunState::Done).await;
+    assert_eq!(done.loose_ends, Some(LooseEnds { blocked: true, unreported: false, unpushed: 2 }));
+    let turns = m.woken(&ws, 2).await;
+    let finished = turns.iter().find(|t| t.prompt.contains(") Done")).expect("a wake for the finish");
+    assert!(finished.prompt.contains("Done, unfinished: its report says blocked, 2 commits not pushed"), "{}", finished.prompt);
+    assert!(!finished.prompt.contains("Signing fails"), "the agent's words stay out of the wake");
+}
+
+#[tokio::test]
+async fn a_run_whose_pull_request_was_merged_counts_no_commit_as_not_pushed() {
+    let m = on_mock(BLOCKED_WITH_A_COMMIT).await;
+    let (run, ws) = m.rig.launched_in_workstream(1).await;
+    asked_with_commits(&m, &run, 2).await;
+    // A squash merge deletes the branch, and the next fetch drops `origin/fix-cart`: every commit reads as unpushed.
+    let mut merged = crate::codehost::links::tests::pr(301, "fix-cart", "Fix the cart", "");
+    merged.state = crate::domain::CodeChangeState::Merged;
+    m.rig.fx.core.with_code_db("github:ann", |db| db.upsert_code_changes(&[merged], "2026-09-29T00:00:00Z")).unwrap();
+    m.rig.svc.answer(&run.id, "Yes.").await.unwrap();
+    m.woken(&ws, 2).await;
+    assert_eq!(m.rig.get(&run).await.loose_ends, Some(LooseEnds { blocked: true, ..Default::default() }));
+}
+
+#[tokio::test]
+async fn a_finish_waits_at_most_two_seconds_for_its_count_and_then_says_nothing_of_commits() {
+    let dir = std::env::temp_dir().join(format!("gossamr-slow-shell-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shell = dir.join("slow-shell");
+    std::fs::write(&shell, "#!/bin/sh\nexec sleep 6\n").unwrap();
+    std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    harness::repo::testing::wait_until_executable(&shell);
+    let fx = crate::inbox::testing::fixture_watching_on(&["acme/webshop"], harness::env::ShellCapture::with_shell(shell.to_str().unwrap())).await;
+    let m = on_mock_in(fx, BLOCKED_WITH_A_COMMIT).await;
+    let (run, _) = m.rig.launched_in_workstream(1).await;
+    asked_with_commits(&m, &run, 2).await;
+    let at = std::time::Instant::now();
+    m.rig.svc.answer(&run.id, "Yes.").await.unwrap();
+    let done = m.rig.until(&run, "finished", |r| r.state == RunState::Done).await;
+    assert!(at.elapsed() < Duration::from_millis(4_500), "the shell's capture gives up only after 5 s: {:?}", at.elapsed());
+    assert_eq!(done.loose_ends, Some(LooseEnds { blocked: true, ..Default::default() }));
+    let _ = std::fs::remove_dir_all(dir);
+}

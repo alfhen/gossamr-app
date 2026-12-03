@@ -1,5 +1,5 @@
 import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type WorkstreamView } from "../types";
-import { permissionRequest } from "../workspace/agentsLogic";
+import { leftUnfinished, looseEndsSaid, permissionRequest } from "../workspace/agentsLogic";
 import { openPermissions, permissionWants, requestOrdinal, subjectLine } from "../workspace/permissionLogic";
 import { failureHelp } from "../workspace/failureHelp";
 import { DEFAULT_INSTANCE, instanceOf } from "../workspace/providerLogic";
@@ -26,6 +26,7 @@ export type NeedKind =
   | "question"
   | "signIn"
   | "failure"
+  | "unfinished"
   | "paused"
   | "draft"
   | "review"
@@ -210,6 +211,8 @@ function draftWorkstream(p: Proposal, open: readonly WorkstreamView[]): string |
   return open.find((v) => inWorkstreamPane(p, v.workstream))?.workstream.id ?? null;
 }
 
+export { leftUnfinished, looseEndsSaid, unfinishedKey } from "../workspace/agentsLogic";
+
 /** "R2" in its workstream, else the run's role. */
 function runName(run: Run, ws: WorkstreamView | null): string {
   return ws?.labels.find(([id]) => id === run.id)?.[1] ?? `${roleLabel(run.spec.role)} agent`;
@@ -306,7 +309,8 @@ export function latestRuns(runs: readonly Pick<Run, "id" | "item" | "spec" | "qu
  *
  * A retired or superseded draft never shows. A failure is a need only
  * while it is the latest run of its role on its ticket (`latestRuns`), and stays until the person deals with it: Retry, a
- * fix, or a Dismiss (`dismissed`); looking at it clears nothing. A finished run is a state, not a need.
+ * fix, or a Dismiss (`dismissed`); looking at it clears nothing. A finished run is a state, not a need, unless it finished
+ * with loose ends (blocked, commits not pushed, no report): that finish is one until the run works again or it is dismissed.
  */
 export function needs({ workstreams, runs, proposals, dismissed, pausedAt, titleOf, connections = [] }: NeedsInput): Need[] {
   const kept = workstreamTitles(workstreams);
@@ -459,6 +463,20 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         why: `${name} failed: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
         ifYouWait: "Nothing retries by itself; it stays here until you retry or dismiss it.",
         primary: help?.primary ? action("open", help.primary.label) : help?.retry === false || run.harnessSession ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
+        secondary: [action("dismiss", "Dismiss")],
+        batchable: false,
+      });
+    } else if (run.looseEnds && leftUnfinished(run, dismissed) && latest.has(run.id)) {
+      const ends = run.looseEnds;
+      const unpushed = ends.unpushed ?? 0;
+      out.push({
+        ...base,
+        group: "unblock",
+        kind: "unfinished",
+        title: ends.blocked ? `${name} finished blocked` : unpushed > 0 ? `${name} finished with ${unpushed === 1 ? "a commit" : `${unpushed} commits`} not pushed` : `${name} finished without its report`,
+        why: `${name} finished, but ${looseEndsSaid(ends).join("; ")}.`,
+        ifYouWait: "Nothing carries on by itself; it stays here until you message the agent or dismiss it.",
+        primary: action("open", "Open the run"),
         secondary: [action("dismiss", "Dismiss")],
         batchable: false,
       });

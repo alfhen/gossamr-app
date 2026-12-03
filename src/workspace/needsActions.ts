@@ -1,4 +1,4 @@
-import type { Need } from "../lib/needs";
+import { unfinishedKey, type Need } from "../lib/needs";
 import { useWorkspace } from "../workspaceStore";
 import { draftKeyAction } from "./draftKeys";
 import { heldNow } from "./draftHold";
@@ -148,7 +148,7 @@ export function keyPlan(need: Need, which: NeedKey): KeyPlan | null {
   if (!stop) return null;
   if (need.kind === "pipAsk" && need.workstreamId) return { type: "do", run: () => void useWorkstreams.getState().dismissAsk(need.workstreamId!) };
   if (p) return { type: "do", run: draftDecisions(p.id, p).skip };
-  return run ? { type: "do", run: () => useRuns.getState().dismiss(run.id) } : null;
+  return run ? { type: "do", run: () => useRuns.getState().dismiss(need.kind === "unfinished" ? unfinishedKey(run) : run.id) } : null;
 }
 
 /** What the next Enter does, once a key asked for it; cleared when it is confirmed or cancelled. */

@@ -586,6 +586,16 @@ export type RunFailure =
   | { type: "interrupted" }
   | { type: "other" };
 
+/** What a run's turn left undone when it ended as done, from its report and its worktree. */
+export interface LooseEnds {
+  /** Its last report said blocked. */
+  blocked?: boolean;
+  /** It has given no report. */
+  unreported?: boolean;
+  /** Commits in its worktree that no remote branch has. */
+  unpushed?: number;
+}
+
 export interface Run {
   id: string;
   /** The draft an older run was approved from; empty for a run Pip started. */
@@ -612,6 +622,8 @@ export interface Run {
   resumedHere?: boolean;
   /** Its agent's permission requests that are still open, oldest first. Each is answered once, with `runsAnswerPermission`. */
   permissions?: PermissionRequest[];
+  /** What its last turn left undone though it ended as done: absent while it works, or when it left nothing. */
+  looseEnds?: LooseEnds;
   /** The address and signing key git commits with in the run's clone, read when the run was last made ready. */
   commitEmail?: string | null;
   signingKey?: string | null;

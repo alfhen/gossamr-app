@@ -527,9 +527,11 @@ export const useRuns = create<RunsState>((set, get) => ({
     const kept = new Set([...before, id].slice(-DISMISSED_KEPT));
     writeStored(DISMISSED_KEY, [...kept]);
     set({ dismissed: kept });
-    // A quiet spell is remembered as `quiet:<run id>@<last progress>`; the run is the part between.
+    // A quiet spell is remembered as `quiet:<run id>@<last progress>`, a finish with loose ends as
+    // `unfinished:<run id>@<when it ended>`; the run is the part between.
     const quiet = id.startsWith("quiet:");
-    const runId = quiet ? id.slice("quiet:".length).split("@")[0] : id;
+    const prefixed = /^(quiet|unfinished):/.exec(id);
+    const runId = prefixed ? id.slice(prefixed[0].length).split("@")[0] : id;
     const run = get().runs.find((r) => r.id === runId);
     const name = labelsByRun(get().runs).get(runId) ?? run?.item?.key ?? "the run";
     // Local only: nothing reached the run, so it can be put back exactly.

@@ -466,5 +466,94 @@
         "description"
       ]
     }
+  ],
+  "looseEnds": [
+    {
+      "name": "a finish blocked with commits not pushed and drafts",
+      "fact": {
+        "run": "abc12345",
+        "role": "builder",
+        "state": "done",
+        "looseEnds": {
+          "blocked": true,
+          "unpushed": 2
+        },
+        "drafts": 1
+      },
+      "line": "[Event] run abc12345 (builder) Done, unfinished: its report says blocked, 2 commits not pushed; 1 draft"
+    },
+    {
+      "name": "a finish with no report and one commit not pushed",
+      "fact": {
+        "run": "abc12345",
+        "role": "builder",
+        "state": "done",
+        "looseEnds": {
+          "unreported": true,
+          "unpushed": 1
+        }
+      },
+      "line": "[Event] run abc12345 (builder) Done, unfinished: it gave no report, 1 commit not pushed"
+    },
+    {
+      "name": "a finish that left nothing says nothing more",
+      "fact": {
+        "run": "abc12345",
+        "role": "builder",
+        "state": "done",
+        "looseEnds": {}
+      },
+      "line": "[Event] run abc12345 (builder) Done"
+    }
+  ],
+  "keys": [
+    {
+      "name": "a harness run's finish after it went back to work, in milliseconds",
+      "run": {
+        "continuedAt": "2026-10-01T10:00:00.250Z",
+        "lastProgressAt": "2026-10-01T10:05:00Z",
+        "harnessSession": "hs-1"
+      },
+      "state": "done",
+      "key": "done@1790848800250"
+    },
+    {
+      "name": "a harness run's failure after it went back to work",
+      "run": {
+        "continuedAt": "2026-10-01T10:00:00.250Z",
+        "lastProgressAt": "2026-10-01T10:05:00Z",
+        "harnessSession": "hs-1"
+      },
+      "state": "failed",
+      "key": "failed@1790848800250"
+    },
+    {
+      "name": "a harness run's first failure",
+      "run": {
+        "continuedAt": null,
+        "lastProgressAt": "2026-10-01T10:05:00Z",
+        "harnessSession": "hs-1"
+      },
+      "state": "failed",
+      "key": "failed"
+    },
+    {
+      "name": "a run from before the harness keeps seconds and a plain failure",
+      "run": {
+        "continuedAt": "2026-10-01T10:00:00.250Z",
+        "lastProgressAt": "2026-10-01T10:05:00Z"
+      },
+      "state": "done",
+      "key": "done@1790848800"
+    },
+    {
+      "name": "a run from before the harness keeps a plain failure",
+      "run": {
+        "continuedAt": "2026-10-01T10:00:00.250Z",
+        "lastProgressAt": "2026-10-01T10:05:00Z"
+      },
+      "state": "failed",
+      "key": "failed"
+    }
   ]
 }
