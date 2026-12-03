@@ -11,7 +11,7 @@ import { failureAction } from "./failureActions";
 import { failureHelp } from "./failureHelp";
 import { GroupBatch, GroupChip } from "./NeedsYou";
 import { groupId, openNeed, openPipAsk, setPaneIntent, takePaneIntent } from "./needsActions";
-import { chipLabel, editedTitle } from "../lib/needs";
+import { chipLabel, editedTitle, looseEndsSaid, unfinishedKey } from "../lib/needs";
 import { PermissionAsk } from "./PermissionAsk";
 import { PermissionItem } from "./PermissionRequests";
 import { useWorkView } from "./workViewStore";
@@ -303,6 +303,30 @@ function FailureBody({ run }: { run: Run }) {
   );
 }
 
+function UnfinishedBody({ run }: { run: Run }) {
+  const said = run.looseEnds ? looseEndsSaid(run.looseEnds) : [];
+  return (
+    <Box tone="warn" label="Finished with work left">
+      <BoxTitle icon="alert" tone="warn">
+        It finished with work left
+      </BoxTitle>
+      <ul className="m-0 grid gap-1 pl-5 text-ws-ink">
+        {said.map((line) => (
+          <li key={line}>{line[0].toUpperCase() + line.slice(1)}.</li>
+        ))}
+      </ul>
+      <div className="flex flex-wrap items-center gap-2">
+        <Btn tone="primary" onClick={() => useRuns.getState().openRun(run.id, { stay: true })}>
+          Open the run
+        </Btn>
+        <Btn tone="plain" icon="x" onClick={() => useRuns.getState().dismiss(unfinishedKey(run))} title="Takes this finish out of Needs you. The run stays in Agents.">
+          Dismiss
+        </Btn>
+      </div>
+    </Box>
+  );
+}
+
 function DraftBody({ need, proposal: p }: { need: Need; proposal: Proposal }) {
   const runs = useRuns((s) => s.runs);
   return (
@@ -360,6 +384,8 @@ function Decision({ need }: { need: Need }) {
       return run ? <SignInBox run={run} onAttach={() => void useRuns.getState().attach(run.id)} /> : null;
     case "failure":
       return run ? <FailureBody run={run} /> : null;
+    case "unfinished":
+      return run ? <UnfinishedBody run={run} /> : null;
     case "paused":
       return view ? <PausedBanner view={view} actions={controlActions(view.workstream.id)} /> : null;
     case "plan":

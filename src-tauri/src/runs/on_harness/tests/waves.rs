@@ -232,7 +232,9 @@ async fn a_waves_workflow_that_starts_after_its_turn_reopens_the_run_and_its_end
     let done = until_state(&rig, &run, RunState::Done).await;
     let reopened = until_state(&rig, &done, RunState::Working).await;
     assert_eq!(reopened.ended_at, None, "a Done wave reopens while its workflow runs");
+    assert!(reopened.continued_at.is_some(), "its next finish is a new one, which wakes Pip again");
     let finished = until_state(&rig, &reopened, RunState::Done).await;
     assert!(finished.ended_at.is_some(), "the workflow's end finished it, though no turn followed");
+    assert_eq!(finished.loose_ends, Some(crate::domain::LooseEnds { unreported: true, ..Default::default() }), "the finish says what it left, as a turn's end does");
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Done);
 }

@@ -1,4 +1,4 @@
-import type { Need } from "../lib/needs";
+import { unfinishedKey, type Need } from "../lib/needs";
 import type { WaveAction } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { draftKeyAction } from "./draftKeys";
@@ -152,7 +152,7 @@ export function keyPlan(need: Need, which: NeedKey): KeyPlan | null {
   if (need.kind === "pipAsk" && need.workstreamId) return { type: "do", run: () => void useWorkstreams.getState().dismissAsk(need.workstreamId!) };
   if (need.target.type === "wave") return { type: "do", run: waveAct(need.target.id, "decline") };
   if (p) return { type: "do", run: draftDecisions(p.id, p).skip };
-  return run ? { type: "do", run: () => useRuns.getState().dismiss(run.id) } : null;
+  return run ? { type: "do", run: () => useRuns.getState().dismiss(need.kind === "unfinished" ? unfinishedKey(run) : run.id) } : null;
 }
 
 const waveAct = (id: string, action: WaveAction) => () => void useWorkstreams.getState().actOnWave(id, action);

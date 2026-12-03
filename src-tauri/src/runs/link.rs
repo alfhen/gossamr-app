@@ -127,6 +127,9 @@ struct Inner {
 
 pub type LiveSink = Arc<dyn Fn(&LiveBlock) + Send + Sync>;
 
+/// How long a finish's count of unpushed commits may hold up the events of every session.
+const UNPUSHED_LIMIT: Duration = Duration::from_secs(2);
+
 /// A working run's block as far as it has streamed, for the page.
 pub struct LiveBlock<'a> {
     pub connection_id: &'a str,
@@ -920,6 +923,7 @@ impl Inner {
             Body::ClientToolCall { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
             _ => None,
         };
+        let unpushed = self.unpushed_at_end(session, &event.body).await;
         let now = Utc::now();
         let mut fresh = false;
         let applied = self
@@ -928,6 +932,9 @@ impl Inner {
                 fresh = event.seq == 0 || event.seq > follow.seq;
                 let report = fresh.then(|| consumer::report_of(&event.body)).flatten();
                 let rows = consumer::fold(run, follow, &event, now);
+                if let (true, Some(unpushed), RunState::Done) = (fresh, unpushed, run.state) {
+                    run.loose_ends.get_or_insert_with(Default::default).unpushed = unpushed;
+                }
                 // The version is the app's to know, from the instance's last probe: the harness's check can't read it.
                 if let (true, Some(crate::domain::RunFailure::VersionNotSupported { version: None }), Body::Failed { reason, .. }) = (fresh, &run.failure, &event.body) {
                     let version = self.core.provider_version(run.instance_id());
@@ -984,6 +991,28 @@ impl Inner {
         if let Err(e) = closed {
             eprintln!("couldn't stop session {session} for what it began: {e}");
         }
+    }
+
+    /// The commits the branch of `session`'s run has that no remote branch has, read when its turn ends as done, so
+    /// the end and what it left are stored together, before Pip and the page are told. Every session's events wait on
+    /// it, so it gets `UNPUSHED_LIMIT` in all and says nothing past it. Nothing is counted once the run's pull request
+    /// is merged or closed: its branch may be gone from the remote, and every commit would count.
+    async fn unpushed_at_end(&self, session: &str, body: &Body) -> Option<u32> {
+        if !matches!(body, Body::TurnEnded { how: harness::event::TurnEnd::Done }) {
+            return None;
+        }
+        let (run_id, _) = self.core.session_run(session).await.ok()??;
+        let run = self.core.run(&run_id).await.ok()??;
+        let branch = run.branch.clone()?;
+        if self.core.pull_request_ended(&run) {
+            return None;
+        }
+        let shell = self.core.shell();
+        let count = async move {
+            let git = super::repo::Git::new(shell.get().await.ok()?).with_read_limit(UNPUSHED_LIMIT);
+            git.unpushed(&run.expected_worktree, &branch).await
+        };
+        tokio::time::timeout(UNPUSHED_LIMIT, count).await.ok().flatten().filter(|n| *n > 0)
     }
 
     /// Fails, on the harness agents leave, each call of the app's tools an agent there waits on: its answer could only

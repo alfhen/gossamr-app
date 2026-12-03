@@ -542,8 +542,7 @@ pub struct Run {
     /// never sent to the page.
     #[serde(skip)]
     pub process: Option<RunProcess>,
-    /// Set when the person carried on a finished run in Terminal: it is theirs from then on, and finishing again
-    /// doesn't announce itself a second time.
+    /// When a finished, stopped or failed run last went back to work: each finish after it is a new one, which wakes Pip.
     #[serde(default)]
     pub continued_at: Option<DateTime<Utc>>,
     /// The ticket made from this run's draft once the person approved it.
@@ -610,6 +609,35 @@ pub struct Run {
     /// Its agent's permission requests that are still open, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<PermissionRequest>,
+    /// What its last turn left undone though it ended as done: none while it works, or when it left nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loose_ends: Option<LooseEnds>,
+}
+
+/// What a run's turn left undone when it ended as done, from its report and its worktree. Only flags and a count, so a
+/// wake may say them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LooseEnds {
+    /// Its last report said blocked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+    /// It has given no report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreported: bool,
+    /// Commits in its worktree that no remote branch has.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpushed: u32,
+}
+
+impl LooseEnds {
+    pub fn any(&self) -> bool {
+        self.blocked || self.unreported || self.unpushed > 0
+    }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A permission request of a run on the harness, as the harness sent it: masked there, never cut here. An allow allows
@@ -729,6 +757,7 @@ impl Run {
             handed_over: false,
             resumed_here: false,
             permissions: Vec::new(),
+            loose_ends: None,
         }
     }
 
@@ -752,6 +781,10 @@ pub struct BeforeResume {
     pub ended_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
     pub failure: Option<RunFailure>,
+    #[serde(default)]
+    pub continued_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub loose_ends: Option<LooseEnds>,
 }
 
 /// Kept beside the run and written with it, so an event is applied once, and a reconnect reads on from `seq`.
@@ -834,6 +867,9 @@ pub struct SessionFollow {
     /// sent to it, so the run shows none.
     #[serde(default)]
     pub own_sandbox: bool,
+    /// Whether the run's last report said blocked; none until it gives one.
+    #[serde(default)]
+    pub report_blocked: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

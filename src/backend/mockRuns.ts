@@ -203,7 +203,7 @@ const REPORT_SEEDS: Seed[] = [
     name: "ca-502-refund-path-3c4d",
     state: "done",
     minutesAgo: 20,
-    over: { ...asked("CA-502", "ca-502-refund-path-3c4d"), result: "I could not get the refund path to run.", summary: "Blocked", tokens: 44_000 },
+    over: { ...asked("CA-502", "ca-502-refund-path-3c4d"), result: "I could not get the refund path to run.", summary: "Blocked", tokens: 44_000, looseEnds: { blocked: true } },
     report: row({ report: { status: "blocked", note: "I could not run the refund path: it needs the payment sandbox, which this machine can't reach. A person needs to run it or give access." }, revision: 1, calls: 1 }),
   },
   {

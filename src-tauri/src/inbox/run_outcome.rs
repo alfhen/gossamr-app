@@ -2,7 +2,7 @@ use chrono::Utc;
 use serde::Serialize;
 
 use super::Core;
-use crate::domain::{CodeChange, CodeChangeKind, Run, RunState};
+use crate::domain::{CodeChange, CodeChangeKind, CodeChangeState, Run, RunState};
 use crate::error::{Error, Result};
 use crate::runs::pr;
 use crate::runs::report::{resolve, ReportStatus, Resolved, ResultSource, StoredReport};
@@ -80,6 +80,11 @@ impl Core {
             found.extend(self.with_code_db(&id, |db| db.code_changes_for_branch(&id, &repo, &branches))?);
         }
         Ok(pr::change_for(run, &found))
+    }
+
+    /// Whether the pull request of the run's branch is merged or closed, as far as a sync has cached it.
+    pub fn pull_request_ended(&self, run: &Run) -> bool {
+        matches!(self.change_of(run), Ok(Some(c)) if c.kind == CodeChangeKind::PullRequest && matches!(c.state, CodeChangeState::Merged | CodeChangeState::Closed))
     }
 
     /// The number of the pull request a build opened in its own repository, as far as a sync has cached it. It reads the

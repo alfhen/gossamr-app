@@ -950,8 +950,53 @@ fn a_resume_whose_first_prompt_is_dropped_reads_as_it_did_before_it() {
     assert!(ended.is_some());
     played.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Notice { text: said.clone() }, Body::PromptsDropped]);
     assert_eq!((played.run.state, played.run.ended_at), (before, ended), "not working with an idle agent, and ended when it did");
+    assert_eq!((played.run.continued_at, played.run.loose_ends.clone()), (None, Some(LooseEnds { unreported: true, ..Default::default() })), "nor a finish of its own");
     assert_eq!(played.run.last_detail.as_deref(), Some(said.as_str()));
     assert!(played.follow.waits_for_terminal, "a message may try again");
+}
+
+#[test]
+fn a_finished_run_that_takes_a_new_turn_is_carried_on_from_that_turns_start_and_its_loose_ends_go() {
+    let mut p = Played::new();
+    p.play(started());
+    assert_eq!(p.run.continued_at, None, "a first turn carries nothing on");
+    p.play([Body::TurnEnded { how: TurnEnd::Done }]);
+    assert_eq!((p.run.state, p.run.loose_ends.clone()), (RunState::Done, Some(LooseEnds { unreported: true, ..Default::default() })), "it finished without its report");
+    p.play([Body::Prompted { text: "Push it.".into() }, Body::TurnStarted]);
+    let at = DateTime::from_timestamp_millis(1_700_000_000_000 + p.seq as i64);
+    assert_eq!((p.run.state, p.run.continued_at, p.run.loose_ends.clone()), (RunState::Working, at, None));
+    p.play([Body::Result { data: json!({ "status": "done", "note": "Pushed." }) }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert_eq!((p.run.state, p.run.continued_at, p.run.loose_ends.clone()), (RunState::Done, at, None), "a finish with its report and nothing left");
+}
+
+#[test]
+fn a_failed_run_taken_up_again_keeps_when_it_last_went_back_to_work_so_a_failure_at_once_is_the_same_failure() {
+    let mut p = Played::new();
+    p.play(started()).play([Body::TurnEnded { how: TurnEnd::Done }, Body::Prompted { text: "Push it.".into() }, Body::TurnStarted]);
+    let carried = p.run.continued_at;
+    assert!(carried.is_some());
+    p.play([Body::Failed { kind: FailKind::Provider, reason: "usage limit".into() }]);
+    assert_eq!(p.run.state, RunState::Failed);
+    p.play([Body::Prompted { text: "Try again.".into() }, Body::TurnStarted]);
+    assert_eq!((p.run.state, p.run.continued_at), (RunState::Working, carried));
+}
+
+#[test]
+fn a_report_that_does_not_fit_says_nothing_of_blocked() {
+    let mut p = Played::new();
+    p.play(started()).play([Body::Result { data: json!({ "status": "blocked" }) }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(!p.run.loose_ends.as_ref().is_some_and(|ends| ends.blocked), "{:?}", p.run.loose_ends);
+}
+
+#[test]
+fn a_report_that_says_blocked_leaves_each_finish_blocked_until_a_report_says_done() {
+    let mut p = Played::new();
+    p.play(started()).play([Body::Result { data: json!({ "status": "blocked", "note": "Signing fails." }) }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert_eq!(p.run.loose_ends, Some(LooseEnds { blocked: true, ..Default::default() }));
+    p.play([Body::Prompted { text: "Try again.".into() }, Body::TurnStarted, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert_eq!(p.run.loose_ends, Some(LooseEnds { blocked: true, ..Default::default() }), "a turn with no report keeps the last one's word");
+    p.play([Body::Prompted { text: "Try again.".into() }, Body::TurnStarted, Body::Result { data: json!({ "status": "done", "note": "Signed." }) }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert_eq!(p.run.loose_ends, None);
 }
 
 #[test]
