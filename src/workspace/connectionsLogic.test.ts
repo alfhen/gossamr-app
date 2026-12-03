@@ -32,6 +32,10 @@ describe("a connection's line in the list", () => {
     expect(statusLine({ ...project, enabled: false }, false, now).text).toBe("Off");
   });
 
+  it("keeps Not checked yet for a Jira or GitHub connection that synced, until its own check answers", () => {
+    expect(statusLine({ ...base, lastSyncAt: "2026-10-30T11:57:00Z" }, false).text).toBe("Not checked yet");
+  });
+
   it("lets a check's answer win over the last sync", () => {
     expect(statusLine({ ...github("notSignedIn"), lastSyncAt: CHECKED }, false).text).toBe("Not signed in");
   });

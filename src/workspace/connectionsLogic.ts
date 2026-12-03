@@ -95,7 +95,9 @@ export function statusLine(
   if (!c.enabled || c.status?.state === "off") return { text: "Off", tone: "quiet" };
   const s = c.status;
   if (checking) return { text: "Checking…", tone: "busy" };
-  if (!s && c.lastSyncAt) return { text: `Last synced ${agoText(c.lastSyncAt, now)}`, tone: c.error ? "unsure" : "ok" };
+  // Only a project: it has no sign-in check until the next launch, so its sync is the best word on it. A Jira or GitHub
+  // row gets its check soon after launch, and a green line before it could hide a refused token.
+  if (!s && c.kind === "githubProject" && c.lastSyncAt) return { text: `Last synced ${agoText(c.lastSyncAt, now)}`, tone: c.error ? "unsure" : "ok" };
   if (!s) return { text: "Not checked yet", tone: "quiet" };
   switch (s.state) {
     case "ready":
