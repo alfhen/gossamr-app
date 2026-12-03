@@ -194,9 +194,15 @@ async fn harness_status(sidecar: State<'_, SidecarState>, action: Option<sidecar
 
 /// Moves agents to the harness on your server, reached over SSH, with its token when it is new; or back to this Mac.
 #[tauri::command]
-async fn harness_home(sidecar: State<'_, SidecarState>, server: Option<sidecar::server::Server>, token: Option<String>) -> Result<sidecar::Status> {
+async fn harness_home(app: AppHandle, core: State<'_, CoreState>, sidecar: State<'_, SidecarState>, server: Option<sidecar::server::Server>, token: Option<String>) -> Result<sidecar::Status> {
     let Some(sidecar) = sidecar.as_ref().as_ref() else { return Ok(sidecar::Status::no_folder()) };
+    let before = sidecar.status().server;
     let mut status = sidecar.choose(server.map(|server| (server, token))).await.map_err(error::Error::Input)?;
+    if status.server != before {
+        core.forget_pip_sessions().await?;
+        // The logins Settings shows, and runs wait on, are now the other machine's.
+        probe_connections(&app, &core, Probe::Refresh).await;
+    }
     status.mock = sidecar::mock_script().is_some() && sidecar.serves(runs::on_harness::MOCK).await;
     Ok(status)
 }
@@ -1145,6 +1151,7 @@ pub fn run() {
                 .with_settings(config.agents)
                 .with_agent_channel(bound.channel());
             let sidecar: SidecarState = Arc::new(sidecar::Sidecar::bundled(sidecar::Limits::default()));
+            core.set_harness(Arc::new(runs::on_harness::ViaSidecar(sidecar.clone())));
             // Claude runs open sessions on the harness; Codex stays on its own path until H12.
             {
                 let connect = Arc::new(runs::on_harness::ViaSidecar(sidecar.clone()));

@@ -126,7 +126,7 @@ impl Server {
         } else if first_token().is_some_and(|token| !tokens.iter().any(|known| known.stored_key == token.stored_key())) {
             return Err(Error::Refused(UNKNOWN_TOKEN.into()));
         }
-        let harness = Harness::with_setup(store, drivers, settings, Arc::new(setup));
+        let harness = Harness::with_setup(store, drivers, settings, Arc::new(setup.in_folder(dir)));
         // The store's lock is ours, so a socket or a descriptor left here is a dead harness's.
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket)?;
@@ -516,6 +516,10 @@ impl Client {
                 crate::tools::check_tools(&tools, None)?;
                 let brief = crate::driver::Brief { system, images };
                 crate::session::check_brief(&brief, continues.as_deref())?;
+                let cwd = match cwd {
+                    Some(cwd) => cwd,
+                    None => harness.setup().sandbox()?,
+                };
                 let spec = Open { provider, cwd, locked: true, model, ends_with_client: true, login, effort, tools, brief, continues, client_tools_only: true, ..Open::default() };
                 let proven = harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key))?;
                 if !proven {

@@ -147,7 +147,7 @@ export function SignInStepView({ row, checking, copied, onCopy, onOpenTerminal, 
             Authenticated · {account}
           </p>
         ) : (
-          <p className="mt-1 mb-0 text-ws-ink2">{status?.state === "notSignedIn" ? `Sign in as this ${label}. Run this in Terminal, then check again.` : (status?.message ?? "Checking…")}</p>
+          <p className="mt-1 mb-0 text-ws-ink2">{status?.state === "notSignedIn" && status.fix ? `Sign in as this ${label}. Run this in Terminal, then check again.` : (status?.message ?? "Checking…")}</p>
         )}
       </div>
       {command && (

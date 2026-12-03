@@ -165,10 +165,13 @@ pub enum Op {
     /// tools are served under, so the client can check the `tools` event against its own. `system` is added to the
     /// agent's system prompt, `images` go with the first prompt, and `continues` names a provider session of an
     /// earlier locked session to go on from. Refused, as `open` is, and also: a provider with no locked profile, an
-    /// image that is not PNG, JPEG, GIF or WebP in base64, and a `continues` that is not a provider session id.
+    /// image that is not PNG, JPEG, GIF or WebP in base64, and a `continues` that is not a provider session id. With no
+    /// `cwd`, the session works in `pip-sandbox` in the harness's data folder, empty and private, as a client on another
+    /// machine knows no folder here.
     OpenLocked {
         provider: String,
-        cwd: PathBuf,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]

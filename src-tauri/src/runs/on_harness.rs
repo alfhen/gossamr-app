@@ -88,6 +88,16 @@ impl Connect for ViaSidecar {
     fn moved(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.0.as_ref().as_ref().map(|sidecar| sidecar.moved())
     }
+
+    fn server(&self) -> Option<String> {
+        self.0.as_ref().as_ref().and_then(|sidecar| sidecar.status().server).map(|server| server.host)
+    }
+
+    fn left(&self) {
+        if let Some(sidecar) = self.0.as_ref() {
+            sidecar.left();
+        }
+    }
 }
 
 /// The provider of a debug build's mock switch.
@@ -707,7 +717,8 @@ impl RunService {
                     None => return Some(Ok(Some(format!("{UNCHECKED}: the harness didn't say which branch it is on. Try again in a moment.")))),
                 },
             };
-            if let Some((branch, worktree)) = work {
+            // A worktree on your server is not this Mac's to ask: the harness's own clean up refuses what git would keep.
+            if let Some((branch, worktree)) = work.filter(|_| self.core.agents_server().is_none()) {
                 match self.kept_on_harness(run, &branch, &worktree).await {
                     Ok(None) => {}
                     Ok(Some(kept)) => return Some(Ok(Some(with_way_out(&plain_refusal(&kept, session), run)))),

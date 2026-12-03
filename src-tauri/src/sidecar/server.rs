@@ -34,18 +34,24 @@ pub struct Server {
 }
 
 impl Server {
-    /// Why `ssh` must not be given this, in the app's words. A host is never read as an option, and neither path may
-    /// hold the `:` that separates them in `-L`.
+    /// Why `ssh` must not be given this, in the app's words. A host is never read as an option, and the socket path is
+    /// one `ssh` passes on as it is (`forwardable`).
     pub fn refused(&self) -> Option<String> {
         let plain = |text: &str| !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control());
         if !plain(&self.host) || self.host.starts_with('-') {
             return Some("Give the server as a host name, user@host, or a name from your SSH config.".into());
         }
-        if !self.socket.starts_with('/') || self.socket.contains(':') || self.socket.chars().any(char::is_control) {
+        if !self.socket.starts_with('/') || !forwardable(&self.socket) {
             return Some("Give the full path of the harness's socket on the server, as `harness serve` prints it.".into());
         }
         None
     }
+}
+
+/// Whether `ssh` reads `path` in `-L` as that path: no `:`, which ends it, no `$` or `%`, which it expands from the
+/// app's environment and its own tokens, and no control character.
+pub fn forwardable(path: &str) -> bool {
+    !path.chars().any(|c| matches!(c, ':' | '$' | '%') || c.is_control())
 }
 
 /// The server chosen in `dir`, if any. A file that can't be read chooses none.
@@ -75,11 +81,11 @@ pub fn near(dir: &Path) -> PathBuf {
 }
 
 /// `ssh`'s arguments for a forward of the server's socket to `near`: no command, no terminal, no prompt (keys and the
-/// agent only, as an app has no terminal to ask in), and it exits when the forward can't be made or the server stops
-/// answering. No shared connection: with `ControlPersist` a master would fork away from the app, keep the forward after
+/// agent only, as an app has no terminal to ask in), and it exits when the forward can't be made, the server doesn't
+/// answer within 10 s, or stops answering. No shared connection: with `ControlPersist` a master would fork away from the app, keep the forward after
 /// it is stopped, and leave the app's own `ssh` exiting at once.
 pub fn ssh_args(server: &Server, near: &Path) -> Vec<OsString> {
-    let options = ["BatchMode=yes", "ExitOnForwardFailure=yes", "StreamLocalBindUnlink=yes", "ServerAliveInterval=15", "ServerAliveCountMax=3", "ControlMaster=no", "ControlPath=none"];
+    let options = ["BatchMode=yes", "ConnectTimeout=10", "ExitOnForwardFailure=yes", "StreamLocalBindUnlink=yes", "ServerAliveInterval=15", "ServerAliveCountMax=3", "ControlMaster=no", "ControlPath=none"];
     let mut args: Vec<OsString> = vec!["-N".into(), "-T".into()];
     for option in options {
         args.extend(["-o".into(), option.into()]);
@@ -112,10 +118,13 @@ impl Forwarder for Ssh {
         let log = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&log_path)?;
         let mut command = Command::new(&self.0);
         command.args(ssh_args(server, near)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let pid_file = near.with_file_name(FORWARD_PID);
-        if let (Some(ssh), Some(app)) = (process(child.id()), process(std::process::id())) {
-            let _ = std::fs::write(&pid_file, serde_json::to_vec(&Recorded { ssh, app, server: server.clone() })?);
+        // An `ssh` the app can't find again after a quit is one it could never stop: it goes at once.
+        if let Err(e) = record(&pid_file, &child, server) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
         }
         Ok(Box::new(SshForward { child, near: near.to_owned(), log: log_path, pid_file }))
     }
@@ -156,6 +165,14 @@ struct Recorded {
     ssh: harness::process::Process,
     app: harness::process::Process,
     server: Server,
+}
+
+fn record(pid_file: &Path, child: &Child, server: &Server) -> std::io::Result<()> {
+    let (Some(ssh), Some(app)) = (process(child.id()), process(std::process::id())) else {
+        return Err(std::io::Error::other("its start time couldn't be read"));
+    };
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(pid_file)?;
+    file.write_all(&serde_json::to_vec(&Recorded { ssh, app, server: server.clone() })?)
 }
 
 fn process(pid: u32) -> Option<harness::process::Process> {

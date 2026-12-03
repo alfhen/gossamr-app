@@ -352,7 +352,7 @@ The owner has something usable after wave 4: all three providers, live state, an
 | --- | --- |
 | Moving the whole backend into a daemon | Needed only for a thin client or for Pip with the laptop closed. It put 82 commands on a new wire first. |
 | The page's tests on the real harness | UI work would need a Rust build. |
-| Pairing, TLS, a listening port | SSH forwards the socket. |
+| Pairing, a listening port | SSH forwards the socket. TLS runs inside the forward (H18). |
 | Several harnesses at once | One home at a time. |
 | Pip on Codex or Gemini | Only if H0 proves a locked profile. |
 | Switching logins on quota by itself | Decided against in the connections proposal. Needs you offers it. |

@@ -1,7 +1,8 @@
 //! TLS for a client that reaches the harness from another machine, through an SSH forward of its socket. The client
 //! proof is bound to the channel (RFC 9266, `tls-exporter`), and so is the harness's own proof back (`auth`). Neither
-//! side checks a certificate: the harness shows a raw public key (RFC 7250) it makes at each start, and the two proofs
-//! are what make the channel trusted. A relay in the middle holds two TLS sessions with two exporters, so neither proof
+//! side checks a certificate: the harness shows a raw public key (RFC 7250) it makes at each start, never pinned, and the
+//! two proofs are what make the channel trusted. So the token alone is the trust: whoever holds it, or the store's hash
+//! of it, can pose as the harness. A relay in the middle holds two TLS sessions with two exporters, so neither proof
 //! passes through it. A client on the same machine may skip TLS; the harness tells the two apart by the first byte.
 
 use std::io;

@@ -103,25 +103,33 @@ impl Drop for Running {
     }
 }
 
-/// Answers `read_ticket`, counting the calls it answered.
+/// Answers `read_ticket`, counting the calls it answered; `T-held` it never answers, as a tool still at work.
 #[derive(Default)]
 struct Tickets(AtomicUsize);
 
 #[async_trait]
 impl ClientTools for Tickets {
     async fn call(&self, _run: &Run, _name: &str, input: &Value) -> (Value, bool) {
+        if input["key"] == "T-held" {
+            std::future::pending::<()>().await;
+        }
         self.0.fetch_add(1, SeqCst);
         (json!({ "key": input["key"], "text": "Fix the login page" }), false)
     }
 }
 
-/// On the server: a first turn, then a turn that calls the app's tool and carries on with what it got.
+/// On the server: a first turn, a turn that calls the app's tool and carries on with what it got, and one whose call
+/// the app is still answering.
 const ON_THE_SERVER: &str = r#"{"prompt": null}
 {"say": "On the server."}
 {"end": "done"}
 {"prompt": null}
 {"call": {"name": "read_ticket", "input": {"key": "T-1"}}}
 {"say": "Carried on without it."}
+{"end": "done"}
+{"prompt": null}
+{"call": {"name": "read_ticket", "input": {"key": "T-held"}}}
+{"say": "Went on."}
 {"end": "done"}
 {"prompt": null}"#;
 
@@ -219,8 +227,21 @@ async fn the_app_moves_agents_to_a_second_harness_through_a_forward_and_back() {
     let rows: Vec<String> = rig.fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| e.text).collect();
     assert!(rows.iter().any(|text| text.contains("Carried on without it.")), "{rows:?}");
 
+    // A call the app is still answering when agents move back fails at once on the server: its answer could only reach
+    // the harness here.
+    direct.call(Op::Send { permissions: None, session: session.clone(), text: "once more".into() }).await.unwrap();
+    let held = tokio::time::timeout(WAIT, async {
+        while rig.fx.core.session_run(&session).await.unwrap().unwrap().1.calls.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    held.await.expect("the app took the call");
+
     // And back to this Mac: the forward stops, and the app's connections go to the harness here again.
     let back = manager.choose(None).await.unwrap();
+    let events = turns_ended(&mut direct, &session, 3).await;
+    let failed = events.iter().rfind(|e| e["type"] == "tool_result").unwrap();
+    assert_eq!((failed["error"].clone(), failed["output"].clone()), (json!(true), json!(crate::runs::link::MOVED_AWAY)), "{events:?}");
     assert_eq!((back.state, back.server), (State::Running, None), "{:?}", back.message);
     assert_eq!(relay.stopped.load(SeqCst), relay.started.load(SeqCst), "every forward the app started, it stopped");
     assert!(!here.dir.join("server.sock").exists() && super::server::load(&here.dir).is_none());
@@ -240,7 +261,8 @@ const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-support/fake-s
 fn a_server_is_refused_when_ssh_could_read_it_as_an_option_or_another_path() {
     let server = |host: &str, socket: &str| Server { host: host.into(), socket: socket.into() };
     assert_eq!(server("me@build-box", "/home/me/.local/share/gossamr-harness/harness.sock").refused(), None);
-    for (host, socket) in [("-oProxyCommand=x", "/s.sock"), ("", "/s.sock"), ("two words", "/s.sock"), ("box", "relative.sock"), ("box", "/a:b.sock"), ("box", "/a\n.sock")] {
+    let refused = [("-oProxyCommand=x", "/s.sock"), ("", "/s.sock"), ("two words", "/s.sock"), ("box", "relative.sock"), ("box", "/a:b.sock"), ("box", "/a\n.sock"), ("box", "/x/${HOME}/h.sock"), ("box", "/x/%d/h.sock")];
+    for (host, socket) in refused {
         assert!(server(host, socket).refused().is_some(), "{host:?} {socket:?}");
     }
 }
@@ -259,10 +281,12 @@ async fn the_ssh_forward_takes_no_prompt_ends_with_the_host_and_is_stopped_by_it
     });
     waited.await.unwrap();
     let args = std::fs::read_to_string(tmp.path().join("ssh-args")).unwrap();
-    let expected = ["-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-L"];
+    let expected = ["-N", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-L"];
     let mut want: Vec<String> = expected.map(str::to_owned).into();
     want.extend([format!("{}:/srv/h/harness.sock", near.display()), "--".into(), "build-box".into()]);
     assert_eq!(args.lines().collect::<Vec<_>>(), want);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(tmp.path().join("forward.pid")).unwrap().permissions().mode() & 0o777, 0o600, "only you can read it");
     let timed_out = super::server::ready(forward.as_mut(), &near, std::time::Duration::from_millis(200)).await.unwrap_err();
     assert!(timed_out.contains("wasn't ready"), "{timed_out}");
     let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
@@ -311,4 +335,73 @@ async fn a_forward_a_quit_left_running_is_stopped_by_its_recorded_pid_and_start_
     // Reaped here, as launchd reaps it once the app that started it has gone.
     // SAFETY: waitpid on this process's own child.
     unsafe { libc::waitpid(ssh.pid as libc::pid_t, std::ptr::null_mut(), 0) };
+}
+
+#[test]
+fn an_ssh_whose_pid_cannot_be_recorded_is_stopped_at_once_and_writes_through_no_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::write(&elsewhere, "kept").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, tmp.path().join("forward.pid")).unwrap();
+    let server = Server { host: "build-box".into(), socket: "/srv/h/harness.sock".into() };
+    assert!(super::server::Ssh(FAKE_SSH.into()).start(&server, &tmp.path().join("server.sock")).is_err(), "no forward the app couldn't stop after a quit");
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
+    if let Ok(pid) = std::fs::read_to_string(tmp.path().join("ssh-pid")) {
+        // SAFETY: signal 0 only asks whether the pid is there.
+        assert_eq!(unsafe { libc::kill(pid.trim().parse().unwrap(), 0) }, -1, "stopped and reaped");
+    }
+}
+
+/// As `ssh` to a server that drops every packet: it runs, and its forward never comes.
+struct Hanging;
+
+impl Forwarder for Hanging {
+    fn start(&self, _server: &Server, _near: &Path) -> std::io::Result<Box<dyn Forwarding>> {
+        Ok(Box::new(Silent))
+    }
+}
+
+struct Silent;
+
+impl Forwarding for Silent {
+    fn alive(&mut self) -> bool {
+        true
+    }
+    fn last_words(&self) -> String {
+        String::new()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_back_never_waits_on_a_server_that_does_not_answer() {
+    let here = Served::new(r#"{"prompt": null}"#, 4);
+    let vault = Vault::new(Box::new(FileVault::new(here._tmp.path().join("vault.json"))));
+    vault.save(TOKEN_ACCOUNT, &here.token.hex()).unwrap();
+    vault.save(super::server::SERVER_TOKEN_ACCOUNT, &harness::auth::Token::random().hex()).unwrap();
+    super::server::keep(&here.dir, Some(&Server { host: "build-box".into(), socket: "/srv/h/harness.sock".into() })).unwrap();
+    let manager = Arc::new(Sidecar::new(here.dir.clone(), here._tmp.path().join("no-harness"), Box::new(vault), Limits::default()).with_forwarder(Box::new(Hanging)));
+    let waiting = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.client().await.map(|_| ()) }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let back = tokio::time::timeout(std::time::Duration::from_secs(5), manager.choose(None)).await.expect("the move back did not wait for ssh");
+    assert_eq!((back.unwrap().server, manager.status().server), (None, None));
+    let gave_up = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap().unwrap_err();
+    assert!(gave_up.contains("moved"), "{gave_up}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn back_from_your_server_a_harness_you_stopped_here_stays_stopped_and_settings_says_this_mac() {
+    let (here, there) = (Served::new(r#"{"prompt": null}"#, 4), Served::new(r#"{"prompt": null}"#, 4));
+    let vault = Vault::new(Box::new(FileVault::new(here._tmp.path().join("vault.json"))));
+    vault.save(TOKEN_ACCOUNT, &here.token.hex()).unwrap();
+    let manager = Sidecar::new(here.dir.clone(), here._tmp.path().join("no-harness"), Box::new(vault), Limits::default()).with_forwarder(Box::new(Relaying(Arc::new(Relay::default()))));
+    assert_eq!(manager.ensure().await.state, State::Running);
+    assert_eq!(manager.act(Action::Stop).await.state, State::Stopped);
+    let server = Server { host: "build-box".into(), socket: there.dir.join(SOCKET).display().to_string() };
+    assert_eq!(manager.choose(Some((server, Some(there.token.hex())))).await.unwrap().state, State::Running);
+    let back = manager.choose(None).await.unwrap();
+    assert_eq!((back.state, back.server), (State::Stopped, None), "{:?}", back.message);
+    assert_eq!(manager.ensure().await.server, None);
 }

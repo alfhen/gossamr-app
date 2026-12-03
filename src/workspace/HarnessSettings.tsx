@@ -90,9 +90,11 @@ export function WhereAgentsRun({ status, busy, onHome }: { status: HarnessStatus
       {status.server ? (
         <>
           <p className="m-0">
-            Agents run on <span className="font-mono">{status.server.host}</span>. Pip's turns run there too.
+            Agents run on <span className="font-mono">{status.server.host}</span>. Pip's turns run there too, on the server's own logins.
           </p>
-          <p className="m-0 text-ws-ink2">Agents started on this Mac wait there until you move back.</p>
+          <p className="m-0 text-ws-ink2">
+            Agents started on this Mac wait there until you move back. Pip starts each conversation afresh after a move.
+          </p>
           <div className="flex flex-wrap gap-2">
             <Button disabled={busy} onClick={() => move(null)}>
               Move agents back to this Mac
