@@ -217,6 +217,7 @@ fn ask(id: &str, conversation: &str) -> AskRequest {
         meta: None,
         model: None,
         connection_id: None,
+        answers: None,
         event: None,
     }
 }

@@ -189,6 +189,48 @@ test("Needs you: Pip's question waits in the list and on its row, opens its deci
   await expect(needsYouTray(page)).toContainText("Nothing needs you.");
 });
 
+test("Needs you: a message sent after selecting the workstream's row leaves Pip's question open, and only an answer chosen as one clears it", async ({ page }) => {
+  await openApp(page, MANUAL_PRS);
+  await workstreamOnHome(page);
+  await askPip(page, "ask me which database to use");
+  await homeSettled(page);
+  const item = needOfKind(page, "pipAsk");
+  await expect(item).toHaveCount(1);
+  const to = pipPane(page).locator("[data-composer-to]");
+
+  // Away and back by selecting its row: the pane follows, says where a message goes, and that the question stays open.
+  await closeWorkstreamSheet(page);
+  await expect(to).toHaveText("New message to General");
+  await selectWorkstream(page, "CA-401");
+  await expect(to).toHaveAttribute("data-composer-to", "new");
+  await expect(to).toContainText(/^New message to Workstream: CA-401 /);
+  await expect(to).toContainText("Pip's question stays open: “Which database to use?”");
+  await askPip(page, "what's the status of this?");
+  await homeSettled(page);
+  await expect(item).toHaveCount(1);
+  await expect(item).toContainText("Which database to use?");
+
+  // Answer in Pip sets the composer to answer; going to General and selecting the row again takes that back.
+  await openNeedOfKind(page, "pipAsk");
+  await needsPane(page).getByRole("button", { name: "Answer in Pip" }).click();
+  await expect(to).toHaveAttribute("data-composer-to", "answer");
+  await expect(to).toContainText("Your answer to Pip in Workstream: CA-401");
+  await expect(pipPane(page).getByRole("button", { name: "Answer", exact: true })).toBeVisible();
+  await closeWorkstreamSheet(page);
+  await selectWorkstream(page, "CA-401");
+  await expect(to).toHaveAttribute("data-composer-to", "new");
+
+  // Answered from the answer box under the question, with its Answer button: the question leaves Needs you, and the next
+  // message is a new one.
+  await to.getByRole("button", { name: "Answer it" }).click();
+  await expect(to).toHaveAttribute("data-composer-to", "answer");
+  await pipPane(page).getByRole("textbox", { name: "Ask Pip" }).fill("Postgres");
+  await pipPane(page).getByRole("button", { name: "Answer", exact: true }).click();
+  await homeSettled(page);
+  await expect(item).toHaveCount(0);
+  await expect(to).toHaveText(/^New message to Workstream: CA-401 [^“]*$/);
+});
+
 test("Needs you: a pause is a need with Resume as its decision, whether the person made it or the daily ceiling did", async ({ page }) => {
   await openApp(page, MANUAL_PRS);
   await workstreamOnHome(page);
@@ -289,7 +331,7 @@ test("the rail's batch button approves Pip's two comments and never the descript
   expect((await jiraWrites(page)).map((w) => w.type)).toEqual(["comment", "comment"]);
 });
 
-test("a question from Pip waits in Needs you and clears when it is answered in the conversation", async ({ page }) => {
+test("a question from Pip waits in Needs you and clears when it is answered from the answer box in the conversation", async ({ page }) => {
   await openApp(page, MANUAL_PRS);
   await startWorkstream(page, "CA-401");
   await openAgents(page);
@@ -303,6 +345,7 @@ test("a question from Pip waits in Needs you and clears when it is answered in t
   await expect(needsStack(page).locator("[data-needs-you-need-title]")).toHaveText(["Pip asks you"]);
   await expect(needsStack(page)).toContainText("Which database to use?");
 
+  await pipPane(page).locator("[data-composer-to]").getByRole("button", { name: "Answer it" }).click();
   await askPip(page, "Postgres");
   await homeSettled(page);
   await expect(needsYouCount(page)).toHaveText("0");

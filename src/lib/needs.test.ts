@@ -602,7 +602,7 @@ describe("higherPriority", () => {
 });
 
 describe("Pip asks you", () => {
-  const ws = (over: Parameters<typeof view>[2] = {}) => view("ws-1", "CA-401", { pipAsk: { question: "Which clone should I use for the build?", at: iso(7) }, ...over });
+  const ws = (over: Parameters<typeof view>[2] = {}) => view("ws-1", "CA-401", { pipAsk: { question: "Which clone should I use for the build?", at: iso(7), seq: 3 }, ...over });
 
   it("is a Decide need from ask_person, in its workstream, opening the conversation", () => {
     const [n] = needs(input({ workstreams: [ws()] }));
@@ -615,7 +615,7 @@ describe("Pip asks you", () => {
   it("is gone once the question is answered or dismissed, and never for a closed workstream", () => {
     expect(needs(input({ workstreams: [ws({ pipAsk: null })] }))).toEqual([]);
     expect(needs(input({ workstreams: [ws({ pipAsk: undefined })] }))).toEqual([]);
-    const closed = view("ws-1", "CA-401", { closedAt: iso(1), pipAsk: { question: "Still there?", at: iso(7) } });
+    const closed = view("ws-1", "CA-401", { closedAt: iso(1), pipAsk: { question: "Still there?", at: iso(7), seq: 3 } });
     expect(needs(input({ workstreams: [closed] }))).toEqual([]);
   });
 

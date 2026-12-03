@@ -905,6 +905,7 @@ async fn pip_says(pip: &Arc<crate::agent::AgentService>, id: &str, conversation:
         meta: None,
         model: Some(ModelChoice { instance_id: crate::connections::DEFAULT_CLAUDE.into(), model: "haiku".into(), effort: None }),
         connection_id: None,
+        answers: None,
         event: None,
     };
     pip.ask(ask, Arc::new(move |u| seen.lock().unwrap().push(u.event))).await.expect("the turn starts");

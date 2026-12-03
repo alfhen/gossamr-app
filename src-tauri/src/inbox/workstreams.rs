@@ -733,8 +733,7 @@ impl Core {
     }
 
     /// Records a question Pip asks the person in open workstream `id`: the sanitised question, cut to `PIP_ASK_LIMIT`.
-    /// It stays open until the person answers it in the workstream's conversation or dismisses it, and a newer one
-    /// replaces it.
+    /// It stays open until the person answers it (`answer_pip_ask`) or dismisses it, and a newer one replaces it.
     pub async fn pip_asks_person(&self, scope: &Scope, id: &str, question: &str) -> Result<PipAsk> {
         let question = crate::domain::clip(&flat(question), PIP_ASK_LIMIT);
         if question.is_empty() {
@@ -744,8 +743,8 @@ impl Core {
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             open(db, &connection_id, id)?;
-            db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question))?;
-            Ok(PipAsk { question, at })
+            let stored = db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question))?;
+            Ok(PipAsk { question, at, seq: stored.seq })
         })
         .await
     }
@@ -753,12 +752,23 @@ impl Core {
     /// The person answered or dismissed what Pip asked in workstream `id`; nothing is recorded when none is open.
     /// `how` is `answered` or `dismissed`. Returns whether a question was open.
     pub async fn clear_pip_ask(&self, scope: &Scope, id: &str, how: &str) -> Result<bool> {
+        self.end_pip_ask(scope, id, how, None).await
+    }
+
+    /// The person answered the question Pip asked in workstream `id` on audit line `asked` (`PipAsk::seq`). A newer
+    /// question, or none, stays as it is: the answer was to a question no longer open. Returns whether it was cleared.
+    pub async fn answer_pip_ask(&self, scope: &Scope, id: &str, asked: u32) -> Result<bool> {
+        self.end_pip_ask(scope, id, "answered", Some(asked)).await
+    }
+
+    async fn end_pip_ask(&self, scope: &Scope, id: &str, how: &str, asked: Option<u32>) -> Result<bool> {
         let connection_id = scope.connection_id.clone();
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             owned(db, &connection_id, id)?;
-            if open_pip_ask(&db.workstream_events(id)?).is_none() {
-                return Ok(false);
+            match open_pip_ask(&db.workstream_events(id)?) {
+                Some(open) if asked.is_none_or(|asked| asked == open.seq) => {}
+                _ => return Ok(false),
             }
             db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Person, PIP_ASK_CLEARED, at).detail(how))?;
             Ok(true)

@@ -11,6 +11,7 @@ import { useRuns } from "./runsStore";
 import { currentNeeds } from "./useNeeds";
 import { useTabs } from "./tabsStore";
 import { focusPip, useWorkstreams } from "./workstreamsStore";
+import { usePip } from "./pipStore";
 import { useToasts } from "./toasts";
 
 /**
@@ -61,8 +62,10 @@ export function openInWorkstream(need: Need) {
   if (need.target.type === "run") useRuns.getState().openRun(need.target.id, { stay: true });
 }
 
-/** Shows the conversation Pip asked in, where the person's next message answers it. */
+/** Shows the conversation Pip asked in, with the composer set to answer the question: the message sent next answers it. */
 export function openPipAsk(need: Need) {
+  const ask = need.workstreamId ? useWorkstreams.getState().list.find((v) => v.workstream.id === need.workstreamId)?.pipAsk : null;
+  if (need.workstreamId && ask) usePip.getState().answer(need.workstreamId, ask.seq);
   showGroup(need.workstreamId);
   focusPip(need.workstreamId ?? undefined);
 }
