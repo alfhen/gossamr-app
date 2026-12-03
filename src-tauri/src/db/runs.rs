@@ -7,7 +7,7 @@ use rusqlite::types::Value as Sql;
 use rusqlite::{params, params_from_iter, ErrorCode, OptionalExtension};
 
 use super::{stamp, Db};
-use crate::domain::{Actor, Run, RunEvent, RunQuery, RunState};
+use crate::domain::{Run, RunEvent, RunQuery, RunState};
 use crate::error::{Error, Result};
 use crate::model_choice::ModelChoice;
 
@@ -94,55 +94,6 @@ impl Db {
         self.run_where("start_key = ?", start_key)
     }
 
-    /// Keeps `text`, written by `by`, for the run's next `ask` call or the end of its turn, replacing one already waiting.
-    pub fn put_run_message(&self, run_id: &str, text: &str, by: Actor, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO run_messages (run_id, text, author, queued_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(run_id) DO UPDATE SET text = excluded.text, author = excluded.author, queued_at = excluded.queued_at",
-            params![run_id, text, by.as_str(), stamp(at)],
-        )?;
-        Ok(())
-    }
-
-    /// Puts back a message that was taken but not delivered, unless a newer one is waiting.
-    pub fn restore_run_message(&self, run_id: &str, text: &str, by: Actor, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
-        self.conn.execute("INSERT OR IGNORE INTO run_messages (run_id, text, author, queued_at) VALUES (?1, ?2, ?3, ?4)", params![run_id, text, by.as_str(), stamp(at)])?;
-        Ok(())
-    }
-
-    /// The message waiting for the run, if any, and removes it.
-    pub fn take_run_message(&self, run_id: &str) -> Result<Option<(String, Actor)>> {
-        self.atomically(|db| {
-            let row = db.conn.query_row("SELECT text, author FROM run_messages WHERE run_id = ?1", params![run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
-            if row.is_some() {
-                db.conn.execute("DELETE FROM run_messages WHERE run_id = ?1", params![run_id])?;
-            }
-            Ok(row.map(|(text, author)| (text, Actor::parse(&author).unwrap_or(Actor::Pip))))
-        })
-    }
-
-    pub fn run_message_author(&self, run_id: &str) -> Result<Option<Actor>> {
-        let author: Option<String> = self.conn.query_row("SELECT author FROM run_messages WHERE run_id = ?1", params![run_id], |r| r.get(0)).optional()?;
-        Ok(author.map(|a| Actor::parse(&a).unwrap_or(Actor::Pip)))
-    }
-
-    pub fn run_message(&self, run_id: &str) -> Result<Option<String>> {
-        Ok(self.conn.query_row("SELECT text FROM run_messages WHERE run_id = ?1", params![run_id], |r| r.get(0)).optional()?)
-    }
-
-    /// The ids of the runs with a message waiting, oldest message first.
-    pub fn run_messages_waiting(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT run_id FROM run_messages ORDER BY queued_at, run_id")?;
-        let mut waiting = Vec::new();
-        for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            let id = id?;
-            if self.sees_run(&id)? {
-                waiting.push(id);
-            }
-        }
-        Ok(waiting)
-    }
-
     /// Whether this handle may read or change run `id`: any id when it has no home, else only a run of its connection's.
     fn sees_run(&self, id: &str) -> Result<bool> {
         if !self.is_limited() {
@@ -190,11 +141,6 @@ impl Db {
             params![id, choice.instance_id, serde_json::to_string(choice)?],
         )?;
         Ok(n > 0)
-    }
-
-    /// Whether any run has this short id, whichever connections this handle reaches.
-    pub fn short_id_in_use(&self, short_id: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE short_id = ?1)", [short_id], |r| r.get(0))?)
     }
 
     pub fn run(&self, id: &str) -> Result<Option<Run>> {
@@ -637,27 +583,14 @@ mod tests {
     }
 
     #[test]
-    fn a_message_for_a_run_waits_until_taken_and_a_newer_one_replaces_it() {
-        let db = Db::in_memory().unwrap();
-        assert_eq!(db.take_run_message("r1").unwrap(), None);
-        db.put_run_message("r1", "First.", Actor::Pip, now()).unwrap();
-        db.put_run_message("r1", "Second.", Actor::Pip, now()).unwrap();
-        db.put_run_message("r2", "Other.", Actor::Pip, now() + Duration::seconds(1)).unwrap();
-        assert_eq!(db.run_message("r1").unwrap().as_deref(), Some("Second."));
-        assert_eq!(db.run_messages_waiting().unwrap(), ["r1", "r2"]);
-        assert_eq!(db.take_run_message("r1").unwrap(), Some(("Second.".to_owned(), Actor::Pip)));
-        assert_eq!(db.take_run_message("r1").unwrap(), None, "taken once");
-        assert_eq!(db.run_messages_waiting().unwrap(), ["r2"]);
-    }
-
-    #[test]
     fn deleting_an_archived_run_takes_its_waiting_message_too() {
         let db = Db::in_memory().unwrap();
         stored(&db, "a", RunState::Done);
-        db.put_run_message("a", "Never sent.", Actor::Pip, now()).unwrap();
+        db.conn.execute("INSERT INTO run_messages (run_id, text, author, queued_at) VALUES ('a', 'Never sent.', 'pip', 't')", []).unwrap();
         db.archive_runs(&["a".into()], now()).unwrap();
         assert!(db.delete_archived_run("a").unwrap());
-        assert!(db.run_message("a").unwrap().is_none());
+        let left: i64 = db.conn.query_row("SELECT COUNT(*) FROM run_messages WHERE run_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     fn choice(instance: &str, model: &str) -> ModelChoice {

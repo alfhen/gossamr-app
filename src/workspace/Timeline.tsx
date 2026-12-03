@@ -20,7 +20,7 @@ import { dayBreaks } from "./activityLogic";
 import { useToday } from "./useNow";
 import { useDecisionShown } from "./decisionShown";
 import { LiveDraftPreview, openLiveDraft } from "./DraftPreview";
-import { GENERAL_INTRO, TurnView, workstreamIntro } from "./PipConversation";
+import { TurnView, useGeneralIntro, workstreamIntro } from "./PipConversation";
 import { openNeed } from "./needsActions";
 import { isTypingTarget } from "../lib/keys";
 import { useReviewVerdicts } from "./reviewVerdicts";
@@ -191,6 +191,7 @@ export function TimelineView({
   const today = useToday();
   const days = useMemo(() => dayBreaks(shown, new Date()), [shown, today]);
   const ref = useRef<HTMLDivElement>(null);
+  const intro = useGeneralIntro();
   /** The drafts this timeline has shown waiting: one retired since keeps its card, collapsed with why, rather than vanishing. */
   const seenWaiting = useRef(new Set<string>());
   for (const p of byId.drafts.values()) if (p.state.type === "pending") seenWaiting.current.add(p.id);
@@ -317,7 +318,7 @@ export function TimelineView({
               {workstreamIntro(workstream.workstream)}
             </p>
           ) : (
-            <p className="m-0 text-ws-ink2">{GENERAL_INTRO}</p>
+            <p className="m-0 text-ws-ink2">{intro}</p>
           ))}
         {shown.length === 0 && filter !== "all" && (
           <p data-timeline-empty className="m-0 text-sm text-ws-ink3">

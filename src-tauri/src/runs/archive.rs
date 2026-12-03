@@ -197,10 +197,6 @@ impl RunService {
         if !self.core.delete_archived_run(id).await? {
             return Err(refuse("That run no longer exists."));
         }
-        if let Err(e) = self.index.forget(id) {
-            eprintln!("couldn't update the run index: {e}");
-        }
-        self.forget_tools(id).await;
         self.changed_for(&[run]);
         Ok(Deleted::Deleted)
     }

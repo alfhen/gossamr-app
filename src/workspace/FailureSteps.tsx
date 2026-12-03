@@ -8,24 +8,23 @@ import { refuserOf } from "./cleanupLogic";
 import { useRuns } from "./runsStore";
 import { ownKey } from "./agentKeys";
 
-const ACT_ICONS = { terminal: "term", install: "ext", trust: "shield", cleanup: "folder" } as const;
+const ACT_ICONS = { terminal: "term", install: "ext", cleanup: "folder" } as const;
 
 export interface FailureStepProps {
   run: Run;
   step: { label: string; act: FailureAct };
   primary: boolean;
   size: ButtonProps["size"];
-  trusting?: boolean;
   onAct(act: FailureAct): void;
 }
 
 /** One step a failure offers. Clean up asks before it removes anything, and shows the refusal in its own words. */
-export function FailureStep({ run, step, primary, size, trusting = false, onAct }: FailureStepProps) {
+export function FailureStep({ run, step, primary, size, onAct }: FailureStepProps) {
   if (step.act === "cleanup") return <CleanupStep run={run} label={step.label} primary={primary} size={size} />;
   return (
-    <Button variant={primary ? "primary" : "secondary"} size={size} disabled={step.act === "trust" && trusting} onClick={(ev) => (ev.stopPropagation(), onAct(step.act))}>
+    <Button variant={primary ? "primary" : "secondary"} size={size} onClick={(ev) => (ev.stopPropagation(), onAct(step.act))}>
       {step.act === "pip" ? <PipGlyph /> : <Icon name={ACT_ICONS[step.act]} />}
-      {step.act === "trust" && trusting ? "Trusting…" : step.label}
+      {step.label}
     </Button>
   );
 }

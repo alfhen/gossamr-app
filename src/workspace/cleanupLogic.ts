@@ -1,9 +1,7 @@
 import type { CodeChange, ConnectionInfo, Run } from "../types";
 import { DEFAULT_INSTANCE, instanceOf } from "./providerLogic";
-import { formatBytes } from "./runSheetLogic";
 
 export const STALE_DAYS = 14;
-export const BIG_BYTES = 1024 ** 3;
 const DAY = 86_400_000;
 
 /** How many earlier sessions of the run `claude rm` has not removed yet. */
@@ -19,13 +17,12 @@ export const cleanable = (run: Pick<Run, "state" | "shortId" | "worktreeRemovedA
 
 const endedAt = (run: Pick<Run, "endedAt" | "lastProgressAt">) => Date.parse(run.endedAt ?? run.lastProgressAt);
 
-/** Why cleaning this run up is worth offering, or null when it is not: its pull request is settled, it is old, or it takes a lot of disk. */
-export function cleanupReason(run: Pick<Run, "state" | "shortId" | "worktreeRemovedAt" | "earlierSessions" | "endedAt" | "lastProgressAt"> & Partial<Pick<Run, "failure" | "harnessSession">>, now: number, known: { disk: number | null; change: Pick<CodeChange, "state"> | null }): string | null {
+/** Why cleaning this run up is worth offering, or null when it is not: its pull request is settled, or it is old. */
+export function cleanupReason(run: Pick<Run, "state" | "shortId" | "worktreeRemovedAt" | "earlierSessions" | "endedAt" | "lastProgressAt"> & Partial<Pick<Run, "failure" | "harnessSession">>, now: number, known: { change: Pick<CodeChange, "state"> | null }): string | null {
   // Its failure already offers Clean up, so the sheet doesn't offer it twice.
   if (!cleanable(run) || run.failure?.type === "interrupted") return null;
   if (known.change?.state === "merged" || known.change?.state === "closed") return `Its pull request is ${known.change.state}.`;
   if (now - endedAt(run) > STALE_DAYS * DAY) return `It ended more than ${STALE_DAYS} days ago.`;
-  if (known.disk !== null && known.disk > BIG_BYTES) return `Its session files take ${formatBytes(known.disk)}.`;
   return null;
 }
 
@@ -34,13 +31,11 @@ export interface BulkCleanup {
   reason: string;
 }
 
-/** The finished runs to offer cleaning up together: when any is old, or all of them together are large. */
-export function bulkCleanup(runs: readonly Run[], now: number, totalDisk: number | null): BulkCleanup | null {
+/** The finished runs to offer cleaning up together, when any of them is old. */
+export function bulkCleanup(runs: readonly Run[], now: number): BulkCleanup | null {
   const finished = runs.filter(cleanable);
-  if (!finished.length) return null;
   const old = finished.some((r) => now - endedAt(r) > STALE_DAYS * DAY);
-  if (old) return { runs: finished, reason: `Some ended more than ${STALE_DAYS} days ago.` };
-  return totalDisk !== null && totalDisk > BIG_BYTES ? { runs: finished, reason: "Their session files take a lot of space." } : null;
+  return old ? { runs: finished, reason: `Some ended more than ${STALE_DAYS} days ago.` } : null;
 }
 
 /** What "Clean up finished runs" did, in a sentence. */

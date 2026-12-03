@@ -1,29 +1,9 @@
 use serde_json::{json, Value};
 
 use super::{Report, ReportStatus};
-use crate::domain::REPORT_TOOL;
 use crate::runs::result::{cut, sanitize};
 
-pub const MAX_CALLS: u32 = 12;
-pub const MAX_REJECTIONS: u32 = 5;
 const REPORT_LIMIT: usize = 24_000;
-
-pub fn definition() -> Value {
-    json!({
-        "name": REPORT_TOOL,
-        "description": "Records this run's prose report inside Gossamr so Pip and the person can read it. It changes nothing in Jira, GitHub or the repository. Call it once when you are done, then still write your full answer.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "status": { "type": "string", "enum": ["done", "blocked"] },
-                "note": { "type": "string", "description": "Your full prose report: what you did or found, evidence, and what should happen next. Up to 24000 characters." },
-                "revise": { "type": "boolean", "description": "True to replace a report already recorded." }
-            },
-            "required": ["status", "note"],
-            "additionalProperties": false
-        }
-    })
-}
 
 /// What a harness session's `result` must fit: the report's status and note, in the part of JSON Schema the harness
 /// checks.

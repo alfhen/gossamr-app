@@ -347,6 +347,8 @@ export type Intent =
   | { type: "update"; item: ItemRef; patch: WorkPatch }
   | { type: "link"; from: ItemRef; to: ItemRef; kind: WorkLink["kind"] }
   | { type: "subtasks"; parent: ItemRef; summaries: string[] }
+  /** Turns a GitHub Project's draft issue into an issue in `repo` (`owner/name`); the item keeps its key. */
+  | { type: "convert"; item: ItemRef; repo: string }
   /** A new title and/or description, each with the text it was drafted against; an approval refuses when the ticket no longer reads that way. */
   | { type: "rewrite"; item: ItemRef; title: TitleChange | null; body: BodyChange | null; /** What the old description holds that this turns into plain text, such as `tables`. */ flattened: string[] }
   /** History only: Pip starts agents directly now. Stored drafts of it still read; none can be made or applied. */
@@ -416,6 +418,8 @@ export interface NewWorkItem {
   parent: ItemRef | null;
   priority: WorkPriority | null;
   labels: string[];
+  /** The repository (`owner/name`) a GitHub Project's new item is an issue in; absent makes a draft issue. */
+  repo?: string | null;
 }
 
 /** Triage fields; null leaves a field alone. */
@@ -501,7 +505,7 @@ export type ProposalEdit =
   /** A rewrite's new title and description as Markdown; the ones left out stay as they are. */
   | { type: "rewrite"; title?: string; body?: string }
   /** A new item's fields; the ones left out stay as they are. */
-  | { type: "create"; title?: string; body?: string; mentions?: { accountId: string; name: string }[]; kind?: WorkItemKind; container?: ContainerRef }
+  | { type: "create"; title?: string; body?: string; mentions?: { accountId: string; name: string }[]; kind?: WorkItemKind; container?: ContainerRef; /** A project's new item's repository; "" makes it a draft issue. */ repo?: string }
   /** A review draft's summary and comments, as the person rewords and drops them; the ones left out stay as they are. A person's edit never moves a comment or adds one. */
   | { type: "githubReview"; summary?: string; comments?: ReviewComment[] };
 
@@ -565,7 +569,8 @@ export type RunState = "queued" | "launching" | "working" | "needsAnswer" | "nee
 /**
  * Why a run failed, for the failures the person can fix. `Run.error` has the full text. `signingNeedsYou`: a commit the
  * person's signing agent refused ended the run. `interrupted`: an agent an earlier release started was stopped when
- * Gossamr moved its runs to the harness; its worktree stays, and Clean up removes it.
+ * Gossamr moved its runs to the harness; its worktree stays, and Clean up removes it. `untrustedFolder` and `modeRefused`
+ * are only on runs an earlier release stored: they get no help, and a retry starts them on the harness.
  */
 export type RunFailure =
   | { type: "untrustedFolder"; path: string }
@@ -648,8 +653,6 @@ export interface Run {
   passes?: number;
   /** Sessions this run left behind when it carried on under a new id. */
   earlierSessions?: { shortId: string; sessionId?: string | null; removed?: boolean }[];
-  /** Listed sessions that may be this run carried on, offered when Gossamr can't be sure which one. */
-  possibleContinuations?: { shortId: string; sessionId?: string | null; startedAt?: string | null }[];
   /** The ticket made from this run's draft once the person approved it. */
   createdItem?: ItemRef | null;
   /** Set while an approved run stays queued only because the most agents allowed are running; it starts by itself once a slot frees. */
@@ -1086,6 +1089,8 @@ export interface ConnectionInfo {
   held?: string;
   /** The field a GitHub Project's columns come from, when you picked one instead of Status. */
   field?: string;
+  /** The repositories a GitHub Project's new issue can go in: those its login's GitHub connection watches. */
+  repos?: string[];
 }
 
 /**
@@ -1313,4 +1318,15 @@ export interface CodeRef {
 /** The `devLinks` topic of the `changed` event, when a sync or a live search changed which work items are linked to code. */
 export interface DevLinksChanged {
   connectionId: string;
+}
+
+/** Who merges a wave's pull requests in a repo: you ("person"), or Gossamr when all five landing conditions hold. */
+export type LandingMode = "person" | "allFive";
+
+/** A repo's landing settings. Waves wait for you there until `personLandedAt` is set. */
+export interface RepoLanding {
+  repo: string;
+  mode: LandingMode;
+  reviewBot: string | null;
+  personLandedAt: string | null;
 }

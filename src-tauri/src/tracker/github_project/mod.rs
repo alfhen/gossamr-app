@@ -11,6 +11,7 @@ pub(crate) mod tests;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
 use super::{Applied, Connection, ConnectionKind, Followed, Grouping, Move, SearchOptions, TrackerCaps, TransitionModel, WorkTracker};
 use crate::auth::CredentialSource;
 use crate::domain::{
@@ -28,6 +29,28 @@ use graphql::waiting_for_write;
 pub const STATUS_FIELD: &str = "Status";
 /// The column of an item with no value in that field.
 pub const NO_STATUS: &str = "no-status";
+/// How long an item Gossamr made or made an issue is read by itself, not from the paged list, which can lag behind
+/// the write.
+pub(crate) const SETTLING: Duration = Duration::minutes(2);
+
+/// A new item whose last approval may have made it is looked for before it is sent again, and GitHub may not list it
+/// until `SETTLING` has passed since that attempt (the draft's `updated_at`): until then, approving it again waits.
+pub(crate) fn hold_retry(draft: &crate::domain::Proposal, now: DateTime<Utc>) -> Result<()> {
+    if !matches!(draft.intent, crate::domain::Intent::Create { .. }) || !crate::proposals::attempt_unconfirmed(draft) {
+        return Ok(());
+    }
+    let left = (draft.updated_at + SETTLING - now).num_seconds();
+    if left <= 0 {
+        return Ok(());
+    }
+    let wait = match (left + 59) / 60 {
+        1 => "a minute".to_string(),
+        n => format!("{n} minutes"),
+    };
+    Err(Error::Proposal(format!(
+        "The last approval may have made this on GitHub, and GitHub can take a couple of minutes to list it. Approve again in {wait}, so Gossamr can find it instead of making a second one."
+    )))
+}
 
 impl Connection {
     /// `ghproject:<owner>/<number>:<login>`, with its own cache file apart from the code host's `github:<login>`. The
@@ -195,6 +218,14 @@ fn container_id(connection_id: &str) -> String {
     connection_id.trim_start_matches("ghproject:").rsplit_once(':').map_or_else(String::new, |(project, _)| project.to_string())
 }
 
+/// The latest comments on a project item's issue or pull request, oldest first.
+const COMMENTS: &str = r#"query($item: ID!) {
+  node(id: $item) { ... on ProjectV2Item { content {
+    ... on Issue { comments(last: 100) { nodes { id body createdAt author { login } } } }
+    ... on PullRequest { comments(last: 100) { nodes { id body createdAt author { login } } } }
+  } } }
+}"#;
+
 pub struct GithubProjectTracker {
     client: Client,
     connection: Connection,
@@ -202,11 +233,13 @@ pub struct GithubProjectTracker {
     field: Option<String>,
     /// The container the last read saw.
     seen: Mutex<Option<Container>>,
+    /// Items this tracker made, or made issues, and when.
+    written: Mutex<Vec<(String, DateTime<Utc>)>>,
 }
 
 impl GithubProjectTracker {
     pub fn new(http: reqwest::Client, base: &str, credentials: Arc<dyn CredentialSource>, connection: &Connection, field: Option<String>) -> Self {
-        Self { client: Client::new(http, base, credentials, &connection.account), connection: connection.clone(), field, seen: Mutex::new(None) }
+        Self { client: Client::new(http, base, credentials, &connection.account), connection: connection.clone(), field, seen: Mutex::new(None), written: Mutex::new(Vec::new()) }
     }
 
     async fn read(&self) -> Result<Followed> {
@@ -217,9 +250,25 @@ impl GithubProjectTracker {
         Ok(followed)
     }
 
-    async fn write(&self, write: &Write, draft: Option<&crate::domain::Proposal>) -> Result<Applied> {
+    async fn write(&self, write: &Write, draft: Option<&crate::domain::Proposal>, taken: &[String]) -> Result<Applied> {
         let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
-        write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write, draft).await
+        let applied = write::apply(&self.client, project, self.field.as_deref().unwrap_or(STATUS_FIELD), write, draft, taken).await?;
+        let made = applied.created.iter().map(|i| i.external_id.clone());
+        let converted = match write {
+            Write::Convert { item, .. } => Some(item.external_id.clone()),
+            _ => None,
+        };
+        let now = Utc::now();
+        self.written.lock().expect("project lock poisoned").extend(made.chain(converted).map(|id| (id, now)));
+        Ok(applied)
+    }
+
+    /// The items written less than `SETTLING` ago.
+    fn written_lately(&self) -> Vec<String> {
+        let mut written = self.written.lock().expect("project lock poisoned");
+        let since = Utc::now() - SETTLING;
+        written.retain(|(_, at)| *at > since);
+        written.iter().map(|(id, _)| id.clone()).collect()
     }
 
     async fn container(&self) -> Result<Container> {
@@ -261,7 +310,20 @@ impl WorkTracker for GithubProjectTracker {
         Ok(Vec::new())
     }
 
+    /// The list may not show these yet, or show them as they were.
+    fn settling(&self) -> Vec<String> {
+        self.written_lately()
+    }
+
     async fn item(&self, item: &ItemRef, _: &str) -> Result<WorkItem> {
+        if self.written_lately().contains(&item.external_id) {
+            let project = self.connection.project().ok_or_else(|| Error::Input(format!("{} isn't a GitHub Project.", self.connection.id)))?;
+            let Some((found, fields)) = self.client.item(project, &item.external_id, self.field.as_deref().unwrap_or(STATUS_FIELD)).await? else {
+                return Err(Error::Api { status: 404, message: format!("{} is no longer in the project", item.key) });
+            };
+            let container = ContainerRef { connection_id: self.connection.id.clone(), external_id: container_id(&self.connection.id) };
+            return Ok(work_item(&self.connection.id, &container, status_field(&fields, self.field.as_deref()), found));
+        }
         let read = self.read().await?;
         let complete = read.complete && !read.kept.contains(&item.external_id);
         match read.items.into_iter().find(|i| i.item == *item) {
@@ -291,8 +353,20 @@ impl WorkTracker for GithubProjectTracker {
         Ok(self.container().await?.workflow)
     }
 
-    async fn comments(&self, _: &ItemRef) -> Result<Vec<Comment>> {
-        Ok(Vec::new())
+    /// The comments on the item's issue or pull request, read live. A draft issue and a redacted item have none.
+    async fn comments(&self, item: &ItemRef) -> Result<Vec<Comment>> {
+        let data = self.client.post(COMMENTS, serde_json::json!({ "item": item.external_id })).await?;
+        let nodes = data["node"]["content"]["comments"]["nodes"].as_array().cloned().unwrap_or_default();
+        Ok(nodes
+            .into_iter()
+            .filter_map(|c| {
+                let created = c["createdAt"].as_str()?.parse().ok()?;
+                // A deleted account answers with no author; GitHub shows it as "ghost".
+                let login = c["author"]["login"].as_str().unwrap_or("ghost");
+                let body = c["body"].as_str().unwrap_or_default();
+                Some(Comment { id: c["id"].as_str()?.into(), author: person(&self.connection.id, login), body: Doc::from_text(body, &[]), created, mentions: Vec::new() })
+            })
+            .collect())
     }
 
     async fn transitions(&self, _: &ItemRef) -> Result<Vec<Move>> {
@@ -307,11 +381,11 @@ impl WorkTracker for GithubProjectTracker {
         if !files.is_empty() {
             return Err(Error::Proposal("A GitHub Project takes no files.".into()));
         }
-        self.write(write, None).await
+        self.write(write, None, &[]).await
     }
 
-    async fn apply_draft(&self, write: &Write, draft: &crate::domain::Proposal) -> Result<Applied> {
-        self.write(write, Some(draft)).await
+    async fn apply_draft(&self, write: &Write, draft: &crate::domain::Proposal, taken: &[String]) -> Result<Applied> {
+        self.write(write, Some(draft), taken).await
     }
 
     async fn attach(&self, _: &ItemRef, _: &str, _: &str, _: Vec<u8>) -> Result<Uploaded> {

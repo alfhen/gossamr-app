@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { docFromText } from "../lib/docs";
-import { supersession, supersessionKey } from "../lib/proposals";
+import { EARLIER_MAY_HAVE_WRITTEN, supersession, supersessionKey } from "../lib/proposals";
 import type { Intent, Proposal } from "../types";
 import { MockProposals } from "./mockProposals";
 import { reviewText } from "./mockReviewDraft";
@@ -77,6 +77,8 @@ describe("one supersession rule for eight write kinds", () => {
     expect(supersession(interrupted, proposal(intents[0], { id: "new", createdBy: "pip" }))).toMatchObject({ type: "alongside", reason: "draft_kept_unconfirmed" });
     const refused = proposal(intents[4], { createdBy: "pip", error: "CA-1 changed since this was drafted, so nothing was written." });
     expect(supersession(refused, proposal(intents[4], { id: "new", createdBy: "pip" })).type).toBe("supersede");
+    const refusedAfterALostAnswer = proposal(intents[4], { createdBy: "pip", error: `CA-1 changed since this was drafted, so nothing was written. ${EARLIER_MAY_HAVE_WRITTEN}` });
+    expect(supersession(refusedAfterALostAnswer, proposal(intents[4], { id: "new", createdBy: "pip" }))).toMatchObject({ type: "alongside", reason: "draft_kept_unconfirmed" });
   });
 
   it("bringing a skip back retires the later draft of the same kind", async () => {

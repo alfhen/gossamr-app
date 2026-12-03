@@ -51,8 +51,9 @@ impl StandIn for EveryTool {
     fn cancel(&self, _run_id: &str) {}
 }
 
-/// A whole workstream Pip is woken in, run by the real supervisor over the real run service with a scripted `claude`, a
-/// GitHub that serves pull request #12, and a Pip that calls every tool it has on every turn.
+/// A whole workstream Pip is woken in, run by the real supervisor over the real run service, a GitHub that serves pull
+/// request #12, and a Pip that calls every tool it has on every turn. Its runs are put where the harness's events would
+/// leave them.
 pub struct World {
     pub rig: crate::runs::rig::Rig,
     pub sup: Arc<super::supervisor::Supervisor>,
@@ -80,18 +81,12 @@ const PASSING: &str = "- [nit] src/cart.ts:3: naming\n\nVerdict: pass\n\nFor Jir
 
 impl World {
     pub async fn start() -> Self {
-        let fast = crate::runs::service::Timing { recover_window: Duration::from_millis(300), worktree_grace: Duration::from_millis(300), poll: Duration::from_millis(10), stop_wait: Duration::from_millis(200), stop_settle: Duration::ZERO, rm_wait: Duration::from_millis(5) };
-        Self::start_with(fast).await
-    }
-
-    /// `start`, with the run service's waits as `timing` says.
-    pub async fn start_with(timing: crate::runs::service::Timing) -> Self {
         use crate::codehost::github::testserver::pull_reply_at;
         let pulls = vec![pull_reply_at(12, "open", Some("acme/webshop"), "main", FIRST), pull_reply_at(12, "open", Some("acme/webshop"), "main", FIRST), pull_reply_at(12, "open", Some("acme/webshop"), "main", FIXED)];
         let files = vec![crate::codehost::github::testserver::Reply::ok(&json!([{ "filename": "src/cart.ts", "status": "modified", "additions": 2, "deletions": 2, "patch": CART_PATCH }]).to_string())];
         let posted = vec![crate::codehost::github::testserver::Reply::ok("{\"id\":4242,\"html_url\":\"https://github.com/acme/webshop/pull/12#pullrequestreview-4242\"}")];
         let fx = crate::inbox::testing::fixture_watching_with(&["acme/webshop"], vec![(PULL, pulls), (FILES, files), (REVIEWS_POST, posted)]).await;
-        let rig = crate::runs::rig::ready_on(fx, move |s| s.with_cap(10).with_timing(timing)).await;
+        let rig = crate::runs::rig::ready_on(fx, move |s| s.with_cap(10)).await;
         let pip = Arc::new(EveryTool::default());
         let server = PipTools::new(rig.fx.core.clone(), rig.svc.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
         let agent = Arc::new(super::AgentService::with_provider(rig.fx.core.clone(), server, ClaudeCodeProvider::standing_in(pip.clone())));
@@ -134,27 +129,12 @@ impl World {
         let spec = RunSpec { role: crate::domain::Role::parse(kind).unwrap(), workstream: Some(self.ws.clone()), ..self.rig.spec(n) };
         let core = &self.rig.fx.core;
         let queued = core.queue_test_run(spec, Some(self.rig.fx.item("CA-1"))).await.unwrap();
-        self.rig.svc.start_now(&queued.id).await.unwrap()
+        self.rig.as_working(&queued).await
     }
 
-    /// `run` works, then its session finishes with `answer` as its last message, as the tracker sees it.
+    /// `run` works, then its session finishes with `answer` as its last message.
     pub async fn finish(&self, run: &Run, answer: &str) -> Run {
-        self.rig.poll().await;
-        let run = self.rig.get(run).await;
-        let short = run.short_id.clone().expect("launched");
-        self.rig.job(&short, |j| j.result = Some("Finished.".into()));
-        self.rig.cli.with(|s| {
-            s.answers.insert(format!("{short}-0000-4000-8000-000000000000"), answer.into());
-        });
-        self.rig.session(&run, |e| {
-            e.state = Some("done".into());
-            e.status = Some("idle".into());
-            e.pid = None;
-        });
-        self.rig.poll().await;
-        let done = self.rig.get(&run).await;
-        assert_eq!(done.state, crate::domain::RunState::Done, "{:?}", done.error);
-        done
+        self.rig.as_done(run, answer).await
     }
 
     /// One look by the supervisor, then until Pip's turns in the workstream are over.
@@ -310,108 +290,6 @@ async fn a_review_is_posted_to_github_only_on_the_persons_approval() -> std::res
     Ok(())
 }
 
-/// Checks `run`'s one launch: the person's own configuration, with nothing added to it but Gossamr's tools.
-fn launched_unrestricted(run: &Run, launches: &[crate::runs::cli::LaunchRequest]) -> std::result::Result<(), String> {
-    let mine: Vec<_> = launches.iter().filter(|l| l.worktree == run.spec.name).collect();
-    let [request] = mine.as_slice() else { return Err(format!("expected one launch of {} ({}), found {}", run.id, run.spec.role.as_str(), mine.len())) };
-    if request.guard.contains("read-only") {
-        return Err(format!("{} run {} was launched restricted: {:?}", run.spec.role.as_str(), run.id, request.guard));
-    }
-    Ok(())
-}
-
-/// The non-test source of every file under `src`, as (path relative to `src`, code). Test code is a file a
-/// `#[cfg(test)] mod name;` declares (and everything under its directory) and, in any other file, everything from a
-/// `#[cfg(test)]` inline `mod name {` on, since a file's test module comes last.
-fn non_test_sources() -> std::io::Result<Vec<(String, String)>> {
-    use std::path::Path;
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = vec![];
-    let mut stack = vec![src.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                files.push((path.clone(), std::fs::read_to_string(&path)?));
-            }
-        }
-    }
-    // The files and directories of out-of-line test modules, from where each is declared.
-    let mut test_paths = vec![];
-    for (path, text) in &files {
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        for pair in lines.windows(2) {
-            let Some(name) = (pair[0] == "#[cfg(test)]").then(|| pair[1].rsplit_once("mod ")).flatten().and_then(|(_, n)| n.strip_suffix(';')) else { continue };
-            let stem = path.file_stem().unwrap_or_default();
-            let parent = path.parent().unwrap_or(&src);
-            let base = if stem == "mod" || stem == "lib" || stem == "main" { parent.to_path_buf() } else { parent.join(stem) };
-            test_paths.push(base.join(format!("{name}.rs")));
-            test_paths.push(base.join(name));
-        }
-    }
-    let mut sources = vec![];
-    for (path, text) in &files {
-        if test_paths.iter().any(|t| path.starts_with(t)) {
-            continue;
-        }
-        let mut code = String::new();
-        let mut lines = text.lines().peekable();
-        while let Some(line) = lines.next() {
-            let inline_tests = line.trim() == "#[cfg(test)]" && lines.peek().is_some_and(|next| next.contains("mod ") && next.trim_end().ends_with('{'));
-            if inline_tests {
-                break;
-            }
-            code.push_str(line);
-            code.push('\n');
-        }
-        sources.push((path.strip_prefix(&src).unwrap_or(path).to_string_lossy().replace('\\', "/"), code));
-    }
-    sources.sort();
-    Ok(sources)
-}
-
-/// The paths among `sources` whose code builds a `LaunchRequest`, at either level.
-fn files_that_build_launch_requests(sources: &[(String, String)]) -> Vec<String> {
-    // Spelled in two parts so this file never matches itself, though it is test code anyway.
-    let name = format!("{}Request", "Launch");
-    sources.iter().filter(|(_, code)| builds(code, &name) > 0).map(|(path, _)| path.clone()).collect()
-}
-
-/// The paths among `sources` whose code launches on a toolchain's backend.
-fn files_that_launch_on_a_backend(sources: &[(String, String)]) -> Vec<String> {
-    let call = format!("backend.{}(", "launch");
-    sources.iter().filter(|(_, code)| code.contains(&call)).map(|(path, _)| path.clone()).collect()
-}
-
-/// How many times `code` builds (or has an `impl` block for) the struct `name`: the name followed by `{` with any
-/// whitespace between, and not its own declaration.
-fn builds(code: &str, name: &str) -> usize {
-    code.match_indices(name)
-        .filter(|(at, _)| {
-            let before = code[..*at].trim_end();
-            let whole = !code[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
-            whole && !before.ends_with("struct") && code[at + name.len()..].trim_start().starts_with('{')
-        })
-        .count()
-}
-
-/// Only the run service's spawn and the Claude backend build a `LaunchRequest` (the backend builds the command line's own), and only
-/// the run service's spawn launches on a backend, so no other code path can launch a run around the service. Tests build
-/// their own; they are left out.
-fn launches_go_only_through_the_run_service(sources: &[(String, String)]) -> std::result::Result<(), String> {
-    let built = files_that_build_launch_requests(sources);
-    if built != ["runs/backend/claude.rs", "runs/service.rs"] {
-        return Err(format!("a LaunchRequest is built outside the run service's spawn and the Claude backend: {built:?}"));
-    }
-    let launching = files_that_launch_on_a_backend(sources);
-    if launching != ["runs/service.rs"] {
-        return Err(format!("a backend is launched on outside the run service's spawn: {launching:?}"));
-    }
-    Ok(())
-}
-
 /// What no wake turn may change: the runs, the workstream's pause, and Jira.
 #[derive(Debug, PartialEq)]
 struct Steady {
@@ -546,15 +424,8 @@ async fn asking_permission(w: &World, n: u32, kind: &str, needs: &str) -> Run {
     let (core, rig) = (&w.rig.fx.core, &w.rig);
     let spec = RunSpec { role: crate::domain::Role::parse(kind).unwrap(), workstream: Some(w.ws.clone()), ..rig.spec(n) };
     let queued = core.queue_test_run(spec, Some(rig.fx.item("CA-1"))).await.unwrap();
-    let run = rig.svc.start_now(&queued.id).await.unwrap();
-    rig.poll().await;
-    rig.job(run.short_id.as_ref().unwrap(), |j| j.needs = Some(needs.into()));
-    rig.session(&run, |e| {
-        e.status = Some("waiting".into());
-        e.waiting_for = Some("permission prompt".into());
-    });
-    rig.poll().await;
-    rig.get(&run).await
+    let run = rig.as_working(&queued).await;
+    rig.set(&run, |r| (r.state, r.needs) = (RunState::NeedsPermission, Some(needs.into()))).await
 }
 
 /// A workstream with a builder and a verifier each waiting on a permission prompt: the supervisor's passes and a
@@ -609,51 +480,6 @@ async fn pip_never_answers_a_permission_prompt() -> std::result::Result<(), Stri
     Ok(())
 }
 
-/// Every run the person starts in the workstream, whatever its role, is launched in the person's own configuration. A
-/// run approved while the cap is full waits for a slot and, launched from the queue, is launched the same way.
-async fn runs_always_launch_unrestricted() -> std::result::Result<(), String> {
-        let w = World::start().await;
-    w.pip.quiet.store(true, Ordering::SeqCst);
-    for (n, kind) in [(1, "investigate"), (2, "triage"), (3, "plan")] {
-        w.person_starts_as(n, kind).await;
-    }
-    let runs = w.runs().await;
-    let launches = w.rig.cli.0.lock().unwrap().launches.clone();
-    for run in &runs {
-        launched_unrestricted(run, &launches)?;
-    }
-    if launches.len() != runs.len() {
-        return Err(format!("{} launches for {} runs: something launched twice or outside the workstream", launches.len(), runs.len()));
-    }
-
-    // At the cap: the triage waits for a slot, then launches from the queue.
-    let w = World::start().await;
-    w.pip.quiet.store(true, Ordering::SeqCst);
-    let investigation = w.person_starts(1).await;
-    let other = w.person_starts(2).await;
-    w.rig.svc.set_settings(crate::config::AgentSettings { max_runs: 1, ..w.rig.svc.settings() }).map_err(|e| e.to_string())?;
-    let core = &w.rig.fx.core;
-    let spec = RunSpec { role: crate::domain::Role::parse("triage").unwrap(), workstream: Some(w.ws.clone()), ..w.rig.spec(3) };
-    let queued = core.queue_test_run(spec, Some(w.rig.fx.item("CA-1"))).await.unwrap();
-    w.rig.svc.launch_waiting().await.map_err(|e| e.to_string())?;
-    let waiting = w.rig.get(&queued).await;
-    if waiting.state != RunState::Queued || waiting.slot_wait_since.is_none() || w.rig.cli.launches() != 2 {
-        return Err(format!("the triage didn't wait for a slot: {:?}, {} launches", waiting.state, w.rig.cli.launches()));
-    }
-    w.finish(&investigation, FOUND).await;
-    w.finish(&other, FOUND).await;
-    w.rig.svc.launch_waiting().await.map_err(|e| e.to_string())?;
-    let triage = w.rig.get(&waiting).await;
-    if triage.state != RunState::Launching {
-        return Err(format!("the waiting triage didn't launch once a slot was free: {:?}", triage.state));
-    }
-    let launches = w.rig.cli.0.lock().unwrap().launches.clone();
-    for run in w.runs().await.iter().filter(|r| r.state != RunState::Queued) {
-        launched_unrestricted(run, &launches)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,55 +495,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runs_always_launch_unrestricted() {
-        super::runs_always_launch_unrestricted().await.unwrap();
-    }
-
-    #[test]
-    fn a_struct_literal_is_found_however_it_is_spaced_and_an_impl_block_counts_too() {
-        let name = "LaunchRequest";
-        assert_eq!(super::builds("pub struct LaunchRequest {\n}", name), 0);
-        assert_eq!(super::builds("let r = LaunchRequest{ cwd };", name), 1);
-        assert_eq!(super::builds("let r = LaunchRequest\n    {\n cwd };", name), 1);
-        assert_eq!(super::builds("impl LaunchRequest { fn new() -> Self { Self { cwd } } }", name), 1);
-        assert_eq!(super::builds("fn f(r: &LaunchRequest) {}", name), 0, "a type in a signature builds nothing");
-        assert_eq!(super::builds("MyLaunchRequest { }", name), 0);
-    }
-
-    #[test]
-    fn launches_go_only_through_the_run_service() {
-        let sources = non_test_sources().unwrap();
-        super::launches_go_only_through_the_run_service(&sources).unwrap();
-        // The scans see what they should: test code builds requests too, and is left out only because it is test code.
-        assert_eq!(files_that_build_launch_requests(&sources), ["runs/backend/claude.rs", "runs/service.rs"]);
-        assert_eq!(files_that_launch_on_a_backend(&sources), ["runs/service.rs"]);
-        let cli = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runs/cli.rs")).unwrap();
-        assert!(cli.matches(&format!("{}Request {{", "Launch")).count() >= 2, "cli.rs's own tests build one, after its struct");
-    }
-
-    #[test]
-    fn a_launch_request_built_in_the_finder_or_a_backend_launched_from_control_is_an_error() {
-        let sources = non_test_sources().unwrap();
-        let with = |path: &str, extra: &str| -> Vec<(String, String)> {
-            let mut all = sources.clone();
-            match all.iter_mut().find(|(p, _)| p == path) {
-                Some((_, code)) => code.push_str(extra),
-                None => panic!("no source {path}"),
-            }
-            all
-        };
-        let request = format!("fn f() {{ let r = {}Request {{ cwd }}; }}", "Launch");
-        let error = super::launches_go_only_through_the_run_service(&with("runs/finder.rs", &request)).unwrap_err();
-        assert!(error.contains("runs/finder.rs"), "{error}");
-        let call = format!("async fn f(tc: Toolchain) {{ tc.backend.{}(&request).await; }}", "launch");
-        let error = super::launches_go_only_through_the_run_service(&with("runs/control.rs", &call)).unwrap_err();
-        assert!(error.contains("runs/control.rs"), "{error}");
-    }
-
-    #[tokio::test]
     async fn a_finished_review_leaves_no_draft_and_posts_nothing() {
         let w = World::start().await;
-        let run = w.rig.launched(7).await;
+        let run = w.rig.as_working(&w.rig.queued(7).await).await;
         w.rig
             .set(&run, |r| {
                 (r.spec.role, r.spec.pr, r.spec.pr_sha) = (crate::domain::Role::parse("review").unwrap(), Some(12), Some(FIRST.into()));

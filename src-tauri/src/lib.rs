@@ -147,8 +147,9 @@ impl runs::tracker::RunNotifier for RunNotices {
     }
 }
 
-/// Looks at `claude agents` every few seconds while a run is under way and the window is in front, and every half
-/// minute otherwise; the window gaining focus brings the next look forward. It runs for the life of the app.
+/// Sends the notifications that are due and starts the runs waiting for a slot, every few seconds while a run is under
+/// way and the window is in front, and every half minute otherwise; the window gaining focus brings the next look
+/// forward. It runs for the life of the app.
 fn spawn_run_tracker(app: AppHandle, service: RunsState) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -472,6 +473,18 @@ async fn github_project_field(app: AppHandle, core: State<'_, CoreState>, connec
     Ok(())
 }
 
+/// Each repo's landing settings for a GitHub connection: who merges and the review bot whose approval counts.
+#[tauri::command]
+async fn landing_settings(core: State<'_, CoreState>, connection_id: String) -> Result<Vec<inbox::landing::RepoLanding>> {
+    core.landing_settings(&connection_id).await
+}
+
+/// Sets who merges in a repo and its review bot. Writes nothing to GitHub.
+#[tauri::command]
+async fn set_landing_settings(core: State<'_, CoreState>, connection_id: String, repo: String, mode: inbox::landing::LandingMode, review_bot: Option<String>) -> Result<()> {
+    core.set_landing_settings(&connection_id, &repo, mode, review_bot.as_deref()).await
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -638,7 +651,7 @@ fn model_defaults(app: AppHandle, core: State<'_, CoreState>, set: Option<model_
     Ok(defaults)
 }
 
-/// Removes a finished run's worktree with `claude rm`, never forcing it.
+/// Removes a finished run's worktree, never forcing it.
 #[tauri::command]
 async fn runs_cleanup(runs: State<'_, RunsState>, id: String) -> Result<runs::cleanup::Cleanup> {
     runs.cleanup(&id).await
@@ -681,16 +694,13 @@ async fn runs_delete(runs: State<'_, RunsState>, id: String, remove_worktree: bo
     runs.delete(&id, remove_worktree).await
 }
 
-/// Starts a run that is still queued, as after a restart. With `retry`, launches one whose launch failed, looking for its
-/// session first and starting one only if there is none. With `retry` and `trust`, first trusts the run's own clone for
-/// its login, for a run that failed because Claude doesn't trust it.
+/// Starts a run that is still queued, as after a restart. With `retry`, launches again one whose launch failed before
+/// it got a session.
 #[tauri::command]
-async fn runs_start(runs: State<'_, RunsState>, id: String, retry: bool, trust: Option<bool>) -> Result<Run> {
-    match (retry, trust.unwrap_or(false)) {
-        (true, true) => runs.retry_with_trust(&id).await,
-        (true, false) => runs.retry_launch(&id).await,
-        (false, false) => runs.start_now(&id).await,
-        (false, true) => Err(crate::error::Error::Input("Trust goes with a retry.".into())),
+async fn runs_start(runs: State<'_, RunsState>, id: String, retry: bool) -> Result<Run> {
+    match retry {
+        true => runs.retry_launch(&id).await,
+        false => runs.start_now(&id).await,
     }
 }
 
@@ -797,7 +807,7 @@ async fn runs_stop(runs: State<'_, RunsState>, id: String) -> Result<Run> {
     Ok(stopped)
 }
 
-/// Sends the person's answer to an agent that asked a question: stops its session and wakes it with the answer.
+/// Sends the person's answer to an agent that asked a question.
 #[tauri::command]
 async fn runs_answer(runs: State<'_, RunsState>, id: String, text: String, took_back: Option<bool>) -> Result<Run> {
     runs.answer_took_back(&id, &text, took_back.unwrap_or(false)).await
@@ -808,12 +818,6 @@ async fn runs_answer(runs: State<'_, RunsState>, id: String, text: String, took_
 #[tauri::command]
 async fn runs_answer_permission(runs: State<'_, RunsState>, id: String, request: String, decision: harness::event::Decision) -> Result<Run> {
     runs.answer_permission(&id, &request, decision).await
-}
-
-/// Takes a listed session over as the continuation of a stopped or finished run, when it still passes every check.
-#[tauri::command]
-async fn runs_adopt_session(runs: State<'_, RunsState>, id: String, session: String) -> Result<Run> {
-    runs.adopt_session(&id, &session).await
 }
 
 /// Stops every run Gossamr started, in any account, and the runs waiting for a slot, and nothing else. Nothing is
@@ -848,19 +852,14 @@ async fn workstreams_stop(app: AppHandle, core: State<'_, CoreState>, runs: Stat
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 enum TerminalFor {
-    /// The run's worktree, attached to its session.
+    /// The run's session, handed over to Terminal.
     Session,
     /// Take over in Terminal, from a permission request Gossamr can only deny: the session, with the turn that waits
     /// on it cut.
     TakeOver,
-    /// The run's clone running `claude`, so the person can accept Claude's trust question there. Only for a run that
-    /// failed because the folder isn't trusted; the folder is the one stored with the run.
-    Trust,
-    /// The run's clone running `claude`, so the person can sign in. Only for a run that failed because Claude isn't signed in.
+    /// The run's clone running its CLI, so the person can sign in. Only for a run that failed because its login isn't
+    /// signed in.
     SignIn,
-    /// The run's clone running `claude` in the permission mode `--bg` refused, so the person can accept it once. Only for
-    /// a run that failed because of that mode.
-    Mode { mode: domain::RefusedMode },
 }
 
 /// Opens Terminal for a run.
@@ -869,9 +868,7 @@ async fn runs_open_terminal(runs: State<'_, RunsState>, id: String, purpose: Ter
     match purpose {
         TerminalFor::Session => runs.attach(&id).await,
         TerminalFor::TakeOver => runs.take_over(&id).await,
-        TerminalFor::Trust => runs.open_claude(&id, runs::backend::Purpose::Trust).await,
-        TerminalFor::SignIn => runs.open_claude(&id, runs::backend::Purpose::SignIn).await,
-        TerminalFor::Mode { mode } => runs.open_claude(&id, runs::backend::Purpose::Mode(mode)).await,
+        TerminalFor::SignIn => runs.open_sign_in(&id).await,
     }
 }
 
@@ -887,12 +884,6 @@ async fn runs_take_back(runs: State<'_, RunsState>, id: String) -> Result<Run> {
     runs.take_back(&id).await
 }
 
-/// Bytes the run's session folder uses; a lower bound if counting took too long.
-#[tauri::command]
-async fn runs_disk(runs: State<'_, RunsState>, id: String) -> Result<u64> {
-    runs.disk(&id).await
-}
-
 #[tauri::command]
 async fn runs_events(runs: State<'_, RunsState>, id: String) -> Result<Vec<RunEvent>> {
     runs.events(&id).await
@@ -900,14 +891,13 @@ async fn runs_events(runs: State<'_, RunsState>, id: String) -> Result<Vec<RunEv
 
 /// How many agents are still running in any account, for the sign-out and quit messages.
 #[tauri::command]
-fn runs_keep_running(runs: State<'_, RunsState>) -> usize {
-    runs.keep_running()
+async fn runs_keep_running(runs: State<'_, RunsState>) -> Result<usize> {
+    Ok(runs.keep_running().await)
 }
 
 /// What a run's result holds for the tracker, the tickets it names and the change it produced.
 #[tauri::command]
-async fn runs_outcome(core: State<'_, CoreState>, runs: State<'_, RunsState>, id: String) -> Result<inbox::RunOutcome> {
-    runs.refresh_result(&id).await;
+async fn runs_outcome(core: State<'_, CoreState>, id: String) -> Result<inbox::RunOutcome> {
     core.run_outcome(&id).await
 }
 
@@ -1114,7 +1104,6 @@ pub fn run() {
             let runs_handle = app.handle().clone();
             let open_on_focus = Arc::new(runs::tracker::OpenOnFocus::default());
             app.manage(open_on_focus.clone());
-            let bound = tauri::async_runtime::block_on(agent::mcp::bind(runs::agent_config::config_dir(&core.data_dir())))?;
             // The supervisor hears about runs from the run service and wakes Pip through the agent service, which is
             // built after both; until it is bound it does nothing.
             let (emit_handle, changed_handle) = (app.handle().clone(), app.handle().clone());
@@ -1129,14 +1118,12 @@ pub fn run() {
             let mut service = runs::service::RunService::new(
                     core.clone(),
                     Arc::new(runs::toolchain::SystemToolchain::new(core.clone())),
-                    runs::index::RunIndex::load(&core.data_dir()),
                     Arc::new(move |connection_id| runs_changed(&runs_handle, connection_id)),
                 )
                 .with_notifier(notifier.clone())
-                .with_settings(config.agents)
-                .with_agent_channel(bound.channel());
+                .with_settings(config.agents);
             let sidecar: SidecarState = Arc::new(sidecar::Sidecar::bundled(sidecar::Limits::default()));
-            // Claude runs open sessions on the harness; Codex stays on its own path until H12.
+            // Every run opens a session on the harness.
             {
                 let connect = Arc::new(runs::on_harness::ViaSidecar(sidecar.clone()));
                 let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |connection_id| runs_changed(&runs_changed_too, connection_id));
@@ -1151,7 +1138,6 @@ pub fn run() {
             let service = Arc::new(service);
             let handle = app.handle().clone();
             let (view_handle, ws_handle) = (handle.clone(), handle.clone());
-            agent::mcp::McpServer::start_on(bound, core.clone())?;
             let pip_tools = agent::mcp::PipTools::new(
                 core.clone(),
                 service.clone(),
@@ -1163,7 +1149,6 @@ pub fn run() {
             app.manage::<RunsState>(service.clone());
             spawn_run_tracker(app.handle().clone(), service.clone());
             service.clean_attach_files();
-            service.clean_trust_leftovers();
             tauri::async_runtime::spawn(async move {
                 service.warm().await;
                 service.recover().await;
@@ -1233,6 +1218,8 @@ pub fn run() {
             github_connect,
             github_project_add,
             github_project_field,
+            landing_settings,
+            set_landing_settings,
             github_gh_accounts,
             github_open_login,
             proposals_list,
@@ -1257,13 +1244,11 @@ pub fn run() {
             runs_set_model,
             runs_answer,
             runs_answer_permission,
-            runs_adopt_session,
             runs_stop_all,
             workstreams_stop,
             runs_open_terminal,
             runs_resume_command,
             runs_take_back,
-            runs_disk,
             runs_reveal_work_folder,
             agent_work_folder_git,
             runs_events,

@@ -1,7 +1,7 @@
 import { expect, type Page, test } from "@playwright/test";
 import {
-  advanceRuns, agentsHome, allProjects, askPip, expandNeedsYou, expectToast, homeConversation, homeConversationRegion,
-  homeSettled, MANUAL_PRS, mockRuns, needRow, needsPane, needsYouCount, openAgents, openApp, openPip, paneSettled,
+  advanceRuns, agentsHome, allProjects, askPip, expectToast, homeConversation, homeConversationRegion,
+  homeSettled, MANUAL_PRS, mockRuns, needsYouCount, openAgents, openApp, openPip, paneSettled,
   peekSheet, peekTicket, pipConversation, pipPane, railButton, runSheet, selectWorkstream, showWorkspace, startAgent,
   startWorkstream,
 } from "./support/app";
@@ -45,19 +45,6 @@ async function startInvestigation(page: Page) {
   }
   await expect(peekAgents(page).locator('[data-run-label="R1"]')).toBeVisible();
 }
-
-test("a launch --bg refused for the permission mode offers Terminal to accept it, and Retry waits for that", async ({ page }) => {
-  await openApp(page, "runs=failures");
-  await openAgents(page);
-  await expandNeedsYou(page);
-  await needRow(page, /WEB-122/).click();
-  const retry = needsPane(page).getByRole("button", { name: "Retry", exact: true });
-  await expect(retry).toBeDisabled();
-  await needsPane(page).getByRole("button", { name: "Open Terminal to accept auto mode" }).click();
-  await expect(retry).toBeEnabled();
-  await retry.click();
-  await expect(needRow(page, /WEB-122/)).toHaveCount(0);
-});
 
 test("Ask Pip on a ticket starts an investigation agent, which shows on the Work screen", async ({ page }) => {
   await openApp(page, MANUAL_PRS);

@@ -10,10 +10,33 @@ use crate::auth::CredentialSource;
 use crate::codehost::github::http::error_for;
 use crate::error::{Error, Result};
 
+/// The fields of one item, for the paged read and the read of one item by id.
+macro_rules! item_fragment {
+    () => {
+        r#"fragment I on ProjectV2Item {
+  id type isArchived createdAt updatedAt
+  status: fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } } }
+  fieldValues(first: 30) { nodes {
+    ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } }
+    ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { id name } } }
+    ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2FieldCommon { id name } } }
+    ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2FieldCommon { id name } } }
+    ... on ProjectV2ItemFieldIterationValue { title field { ... on ProjectV2FieldCommon { id name } } }
+  } }
+  content {
+    ... on DraftIssue { title body createdAt updatedAt creator { login } assignees(first: 5) { nodes { login } } }
+    ... on Issue { title body url number state createdAt updatedAt repository { nameWithOwner } author { login } assignees(first: 5) { nodes { login } } labels(first: 10) { nodes { name } } }
+    ... on PullRequest { title body url number state isDraft createdAt updatedAt repository { nameWithOwner } author { login } assignees(first: 5) { nodes { login } } labels(first: 10) { nodes { name } } }
+  }
+}"#
+    };
+}
+
 /// `ProjectV2.items` orders by position only and has no changed-since filter, so every sync reads every item.
 /// `fieldValueByName` on a field the project doesn't have answers null with no error (seen on GitHub), so a project
 /// with no Status field reads normally.
-const QUERY: &str = r#"query($owner: String!, $number: Int!, $after: String, $field: String!) {
+const QUERY: &str = concat!(
+    r#"query($owner: String!, $number: Int!, $after: String, $field: String!) {
   rateLimit { cost limit remaining resetAt }
   repositoryOwner(login: $owner) {
     ... on User { projectV2(number: $number) { ...P } }
@@ -25,24 +48,27 @@ fragment P on ProjectV2 {
   fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
   items(first: 100, after: $after, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
     pageInfo { hasNextPage endCursor }
-    nodes {
-      id type isArchived createdAt updatedAt
-      status: fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } } }
-      fieldValues(first: 30) { nodes {
-        ... on ProjectV2ItemFieldSingleSelectValue { optionId name field { ... on ProjectV2FieldCommon { id name } } }
-        ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { id name } } }
-        ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2FieldCommon { id name } } }
-        ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2FieldCommon { id name } } }
-        ... on ProjectV2ItemFieldIterationValue { title field { ... on ProjectV2FieldCommon { id name } } }
-      } }
-      content {
-        ... on DraftIssue { title body createdAt updatedAt creator { login } assignees(first: 5) { nodes { login } } }
-        ... on Issue { title body url number state createdAt updatedAt repository { nameWithOwner } author { login } assignees(first: 5) { nodes { login } } labels(first: 10) { nodes { name } } }
-        ... on PullRequest { title body url number state isDraft createdAt updatedAt repository { nameWithOwner } author { login } assignees(first: 5) { nodes { login } } labels(first: 10) { nodes { name } } }
-      }
+    nodes { ...I }
+  }
+}
+"#,
+    item_fragment!()
+);
+
+/// One item by its node id, with its project's single-select fields, for an item Gossamr has just written: the paged
+/// list can lag behind a write.
+const ONE: &str = concat!(
+    r#"query($id: ID!, $field: String!) {
+  node(id: $id) {
+    ... on ProjectV2Item {
+      ...I
+      project { number owner { ... on User { login } ... on Organization { login } } fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } }
     }
   }
-}"#;
+}
+"#,
+    item_fragment!()
+);
 
 /// Paging stops while a fifth of the login's points is left: the code host's reads and `gh` itself share them.
 const RESERVE_DIVISOR: u64 = 5;
@@ -322,10 +348,34 @@ impl Client {
             return Err(Error::CodeHost { status: 403, message: held_for(&self.login, &token) });
         }
         match (raw.data, raw.errors.first()) {
+            (_, Some(e)) if e.kind.as_deref() == Some("NOT_FOUND") => Err(Error::CodeHost { status: 404, message: e.message.clone() }),
             (_, Some(e)) => Err(Error::CodeHost { status: 422, message: e.message.clone() }),
             (Some(data), None) => Ok(data),
             (None, None) => Err(Error::CodeHost { status: 502, message: "GitHub answered with nothing.".into() }),
         }
+    }
+
+    /// The item `id` with its project's single-select fields, read by itself, or `None` when it isn't in `owner`'s
+    /// project `number`.
+    pub async fn item(&self, (owner, number): (&str, u64), id: &str, field: &str) -> Result<Option<(Item, Vec<Field>)>> {
+        #[derive(Deserialize)]
+        struct Project {
+            number: u64,
+            owner: Option<Login>,
+            fields: Nodes<Field>,
+        }
+        let data = match self.post(ONE, json!({ "id": id, "field": field })).await {
+            Err(Error::CodeHost { status: 404, .. }) => return Ok(None),
+            other => other?,
+        };
+        let node = &data["node"];
+        let Some(project) = node.get("project").filter(|p| !p.is_null()) else { return Ok(None) };
+        let project: Project = serde_json::from_value(project.clone())?;
+        if project.number != number || !project.owner.is_some_and(|o| o.login.eq_ignore_ascii_case(owner)) {
+            return Ok(None);
+        }
+        let fields = project.fields.nodes.into_iter().filter(|f| f.options.is_some()).collect();
+        Ok(Some((serde_json::from_value(node.clone())?, fields)))
     }
 
     /// Every item of `owner`'s project `number`, with each one's value of `field`, unless the points budget runs low
