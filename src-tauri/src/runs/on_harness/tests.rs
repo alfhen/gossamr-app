@@ -75,7 +75,7 @@ async fn an_approved_run_opens_a_harness_session_sends_its_brief_and_reads_done_
     let run = rig.launched(1).await;
     let done = until_state(&rig, &run, RunState::Done).await;
     let session = done.harness_session.clone().expect("the run is its session");
-    assert!(rig.cli.0.lock().unwrap().calls.is_empty(), "no claude --bg");
+    assert!(rig.cli.0.lock().unwrap().calls.is_empty(), "nothing of Claude's own CLI");
     assert_eq!(done.last_detail.as_deref(), Some("Looking at the cart."));
     let rows = rig.fx.core.run_events(&run.id).await.unwrap();
     assert_eq!(rows.first().map(|row| row.text.as_str()), Some(ON_THE_MOCK), "the run sheet says it is the mock first");
@@ -470,10 +470,9 @@ async fn a_run_on_the_harness_records_the_branch_and_worktree_the_harness_made_s
 }
 
 #[tokio::test]
-async fn a_harness_run_needs_its_login_signed_in_and_not_a_claude_that_has_bg() {
+async fn a_harness_run_needs_its_login_signed_in() {
     let served = Served::new(FINISHES, 4);
     let rig = on_harness(&served).await;
-    rig.cli.with(|s| s.bg = false);
     let run = rig.launched(1).await;
     let opened = rig.get(&run).await;
     assert!(opened.harness_session.is_some(), "opened: {:?}", opened.error);
@@ -1040,7 +1039,6 @@ async fn a_harness_run_is_not_held_back_by_claudes_trust_question_which_its_prin
     std::fs::write(home.join(".claude.json"), projects.to_string()).unwrap();
     std::fs::create_dir_all(home.join(".claude")).unwrap();
     rig.cli.with(|s| s.config_dir = home.join(".claude"));
-    assert_eq!(crate::runs::trust::trusted(&home.join(".claude.json"), &rig.clone), Some(false), "the settings read as untrusted");
     let run = rig.launched(1).await;
     let opened = rig.get(&run).await;
     assert!(opened.harness_session.is_some() && opened.failure.is_none(), "{:?}", opened.error);
@@ -1194,13 +1192,159 @@ async fn the_move_is_done_only_once_every_agent_is_stopped_and_a_job_claude_no_l
 }
 
 #[tokio::test]
-async fn a_launch_with_no_session_yet_keeps_the_move_for_the_next_start() {
+async fn the_move_stops_an_old_launch_a_quit_cut_before_it_stored_its_session_by_the_session_in_its_worktree() {
     let served = Served::new(WORKS_LONG, 4);
     let rig = on_harness(&served).await;
-    let run = rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap();
-    rig.set(&run, |r| r.state = RunState::Launching).await;
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    let never_started = rig.set(&rig.fx.core.queue_test_run(rig.spec(2), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    let mut yours = crate::runs::testing::FakeCli::session("1e1e1e1e", &never_started.expected_worktree);
+    yours.kind = Some("interactive".into());
+    rig.cli.with(|s| s.sessions.extend([crate::runs::testing::FakeCli::session("0c0c0c0c", &cut.expected_worktree), yours]));
+    rig.svc.move_to_harness().await;
+    assert_eq!(rig.cli.0.lock().unwrap().stops, vec!["0c0c0c0c".to_owned()], "the session in its worktree, never your own");
+    let after = rig.get(&cut).await;
+    assert_eq!((after.state, after.failure), (RunState::Failed, Some(crate::domain::RunFailure::Interrupted)));
+    let never = rig.get(&never_started).await;
+    assert_eq!((never.state, never.error.as_deref()), (RunState::Failed, Some("Launch was interrupted")), "with no old agent found, the move fails it");
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
+}
+
+#[tokio::test]
+async fn the_move_finds_a_cut_launch_claude_still_lists_at_its_clone_root_by_the_name_the_old_launch_gave_it() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    let named = |id: &str, name: &str| {
+        let mut session = crate::runs::testing::FakeCli::session(id, &cut.spec.clone_path);
+        session.name = Some(name.into());
+        session
+    };
+    let its_name = format!("Gossamr: Agent {}", cut.spec.role.as_str());
+    rig.cli.with(|s| s.sessions.extend([named("0d0d0d0d", &its_name), named("0e0e0e0e", "Gossamr: CE-9 build")]));
+    rig.svc.move_to_harness().await;
+    assert_eq!(rig.cli.0.lock().unwrap().stops, vec!["0d0d0d0d".to_owned()], "only the one under its name");
+    let after = rig.get(&cut).await;
+    assert_eq!((after.state, after.error.as_deref()), (RunState::Failed, Some(INTERRUPTED_UNCLEANABLE)), "stopped as an old agent, and with no session stored Clean up can't remove its worktree");
+}
+
+#[tokio::test]
+async fn a_held_move_still_fails_a_harness_launch_a_quit_cut_and_closes_its_open() {
+    let (_repo, setup) = on_a_bare_repo();
+    let mut served = Served::idle();
+    served.serve_on(WORKS_LONG, 4, setup);
+    let rig = on_harness(&served).await;
+    // An old agent whose stop fails holds Claude's move at every start.
+    let held = old_path(&rig, 1, RunState::Working).await;
+    rig.cli.with(|s| s.stop_fails = true);
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(2), None).await.unwrap(), |r| {
+        r.state = RunState::Launching;
+        r.launched_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+    }).await;
+    let open = Op::Open { provider: MOCK.into(), cwd: None, repo: Some("acme/webshop".into()), base: Some("main".into()), branch: Some(cut.spec.name.clone()), locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools: vec![], result_schema: None };
+    let opened = served.client().await.call(open).await.unwrap();
+    rig.svc.move_to_harness().await;
+    assert!(!rig.fx.core.harness_moved("claude").await.unwrap());
+    assert_eq!(rig.get(&held).await.state, RunState::Working);
+    let after = rig.get(&cut).await;
+    assert_eq!((after.state, after.error.as_deref()), (RunState::Failed, Some("Launch was interrupted")));
+    let row = sessions(&served).await.into_iter().find(|s| s["id"] == opened["session"]).unwrap();
+    assert_eq!(row["running"], false, "the open it cut is closed: {row}");
+}
+
+#[tokio::test]
+async fn the_move_stops_the_session_a_finished_old_run_still_holds_open_once_so_a_removed_login_cant_strand_it() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let done = old_path(&rig, 1, RunState::Done).await;
+    let failed = old_path(&rig, 2, RunState::Failed).await;
+    let stopped = old_path(&rig, 3, RunState::Stopped).await;
+    let cleaned = rig.set(&old_path(&rig, 4, RunState::Done).await, |r| r.worktree_removed_at = Some(chrono::Utc::now())).await;
+    let earlier = crate::runs::cli::ShortId::parse("0e0e0e0e").unwrap();
+    let left_one = rig.set(&old_path(&rig, 5, RunState::Done).await, |r| {
+        r.worktree_removed_at = Some(chrono::Utc::now());
+        r.earlier_sessions = vec![crate::domain::EarlierSession { short_id: earlier.clone(), session_id: None, removed: false }];
+    }).await;
+    // A launch that failed after its session started, which it never stored.
+    let unstored = rig.set(&rig.fx.core.queue_test_run(rig.spec(6), None).await.unwrap(), |r| r.state = RunState::Failed).await;
+    std::fs::create_dir_all(&unstored.expected_worktree).unwrap();
+    std::fs::create_dir_all(&done.expected_worktree).unwrap();
+    let listed = |id: &str, cwd: &std::path::Path, state: &str, name: Option<String>| {
+        let mut session = crate::runs::testing::FakeCli::session(id, cwd);
+        (session.state, session.name) = (Some(state.into()), name);
+        session
+    };
+    let elsewhere = std::path::Path::new("/elsewhere");
+    let its_name = format!("Gossamr: Agent {}", unstored.spec.role.as_str());
+    rig.cli.with(|s| {
+        s.sessions.extend([
+            listed("00000001", elsewhere, "done", None),
+            listed("00000002", elsewhere, "working", None),
+            listed("00000003", elsewhere, "stopped", None),
+            listed("00000004", elsewhere, "done", None),
+            listed(earlier.as_str(), elsewhere, "done", None),
+            listed("0f0f0f0f", &unstored.expected_worktree, "done", Some(its_name)),
+            // Yours, in a finished run's worktree, where you went on with its work.
+            listed("0a0a0a0a", &done.expected_worktree, "working", Some("my own".into())),
+        ])
+    });
+    rig.svc.move_to_harness().await;
+    let (mut stops, listings) = {
+        let s = rig.cli.0.lock().unwrap();
+        (s.stops.clone(), s.listings)
+    };
+    stops.sort();
+    assert_eq!(stops, ["00000001", "00000002", "0e0e0e0e", "0f0f0f0f"], "never one already stopped, one Clean up dealt with, or yours");
+    assert_eq!(listings, 1, "one listing for each login");
+    assert_eq!(rig.get(&done).await.state, RunState::Done, "it keeps its state");
+    assert!(rig.fx.core.harness_moved("claude-finished").await.unwrap());
+    rig.svc.move_to_harness().await;
+    assert_eq!(rig.cli.0.lock().unwrap().stops.len(), 4, "once");
+    let _ = (failed, stopped, cleaned, left_one);
+}
+
+#[tokio::test]
+async fn a_cut_launch_claude_cant_list_keeps_the_move_and_the_sweep_leaves_it_for_the_next_start() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let cut = rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    rig.cli.with(|s| s.list_fails = true);
     rig.svc.move_to_harness().await;
     assert!(!rig.fx.core.harness_moved("claude").await.unwrap(), "passed over, so not done");
+    rig.svc.sweep_harness().await;
+    assert_eq!(rig.get(&cut).await.state, RunState::Launching, "not failed while its old agent may still be going");
+}
+
+/// A toolchain source whose logins can't be read now, as when the shell's environment couldn't be captured at start.
+struct Unreadable;
+
+#[async_trait::async_trait]
+impl crate::runs::toolchain::ToolchainSource for Unreadable {
+    async fn get(&self) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        Err(crate::runs::toolchain::ToolchainError::NoEnvironment("the shell took too long".into()))
+    }
+
+    async fn for_instance(&self, _id: &str) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        self.get().await
+    }
+
+    async fn observe_instance(&self, _id: &str) -> std::result::Result<crate::runs::toolchain::Toolchain, crate::runs::toolchain::ToolchainError> {
+        self.get().await
+    }
+}
+
+#[tokio::test]
+async fn the_move_leaves_a_run_whose_login_cant_be_read_now_going_for_the_next_start() {
+    let served = Served::new(WORKS_LONG, 4);
+    let tune = |mut svc: RunService| {
+        svc.tools = Arc::new(Unreadable);
+        svc
+    };
+    let rig = on_harness_tuned(&served, "mock", 6, CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, tune).await;
+    let going = old_path(&rig, 1, RunState::Working).await;
+    rig.svc.move_to_harness().await;
+    let after = rig.get(&going).await;
+    assert_eq!((after.state, after.failure), (RunState::Working, None), "its agent may still be going");
+    assert!(!rig.fx.core.harness_moved("claude").await.unwrap());
 }
 
 #[tokio::test]
@@ -2970,3 +3114,70 @@ async fn hand_over_resume_here_after_a_take_back_the_app_missed_follows_the_sess
 
 mod codex;
 mod gemini;
+
+#[tokio::test]
+async fn once_both_moves_are_done_the_files_the_old_paths_wrote_go_and_nothing_else() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let data = rig.fx.core.data_dir();
+    let old = data.join("agents");
+    for dir in ["runs/r1", "runs/r2", "acme/webshop/.git"] {
+        std::fs::create_dir_all(old.join(dir)).unwrap();
+    }
+    std::fs::create_dir_all(data.join("report")).unwrap();
+    for file in ["runs/r1/events-1.jsonl", "runs/r1/process-1.json", "runs/r1/final.txt", "r1.json", "port"] {
+        std::fs::write(old.join(file), "{}").unwrap();
+    }
+    std::fs::write(data.join("report/r0.json"), "{\"token\":\"older\"}").unwrap();
+    // What the old paths never wrote, as when a debug build's data folder is the work folder.
+    std::fs::write(old.join("runs/r2/notes.md"), "mine").unwrap();
+    rig.fx.core.mark_harness_moved("codex").await.unwrap();
+    // Claude's move waits on a launch it can't yet tell has no agent going, so the files stay until it is done.
+    rig.set(&rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap(), |r| r.state = RunState::Launching).await;
+    rig.cli.with(|s| s.list_fails = true);
+    rig.svc.move_to_harness().await;
+    assert!(old.join("r1.json").exists() && data.join("report/r0.json").exists(), "the move isn't done");
+    rig.cli.with(|s| s.list_fails = false);
+    rig.svc.move_to_harness().await;
+    assert!(rig.fx.core.harness_moved("claude").await.unwrap());
+    for gone in [old.join("runs/r1"), old.join("r1.json"), old.join("port"), data.join("report")] {
+        assert!(!gone.exists(), "{} is gone once both moves are done", gone.display());
+    }
+    assert!(old.join("acme/webshop/.git").is_dir() && old.join("runs/r2/notes.md").exists(), "nothing else is touched");
+    rig.svc.move_to_harness().await;
+}
+
+#[tokio::test]
+async fn stop_all_stops_every_run_on_the_harness_and_keep_running_counts_the_same_runs() {
+    let served = Served::new(WORKS_LONG, 4);
+    let rig = on_harness(&served).await;
+    let (first, second) = (rig.launched(1).await, rig.launched(2).await);
+    for run in [&first, &second] {
+        until_state(&rig, run, RunState::Working).await;
+    }
+    // Signed out mid-turn: its session is still open.
+    rig.set(&second, |r| r.state = RunState::SystemBlocked).await;
+    assert_eq!(rig.svc.keep_running().await, 2);
+    let tally = rig.svc.stop_all().await.unwrap();
+    assert_eq!((tally.stopped, tally.failed), (2, 0), "{tally:?}");
+    for run in [&first, &second] {
+        until_state(&rig, run, RunState::Stopped).await;
+    }
+    assert_eq!(rig.svc.keep_running().await, 0);
+}
+
+#[tokio::test]
+async fn a_workstream_run_that_finishes_asks_for_a_code_sync_so_its_pull_request_is_found() {
+    let served = Served::new(FINISHES, 4);
+    let rig = on_harness(&served).await;
+    let synced = || tokio::time::timeout(std::time::Duration::from_millis(200), rig.fx.core.wake.notified());
+    // What setting up the watched repositories asked for is taken first.
+    while synced().await.is_ok() {}
+    let (run, _) = rig.launched_in_workstream(1).await;
+    until_state(&rig, &run, RunState::Done).await;
+    assert!(synced().await.is_ok(), "finishing asked for a sync");
+    while synced().await.is_ok() {}
+    let loose = rig.launched(2).await;
+    until_state(&rig, &loose, RunState::Done).await;
+    assert!(synced().await.is_err(), "a run in no workstream asks for none");
+}

@@ -994,7 +994,14 @@ impl Inner {
         if run.state != before.state || new_need {
             match run.state {
                 RunState::NeedsAnswer | RunState::NeedsPermission => self.notifier.notify(run, Attention::Needs),
-                RunState::Done => self.notifier.notify(run, Attention::Done),
+                RunState::Done => {
+                    self.notifier.notify(run, Attention::Done);
+                    // A workstream's build pushed its branch and opened a draft pull request; a review of it waits until
+                    // a code sync has found that, so one is asked for now rather than at the next interval.
+                    if run.spec.workstream.is_some() {
+                        self.core.request_code_sync();
+                    }
+                }
                 RunState::Failed => self.notifier.notify(run, Attention::Failed),
                 RunState::Stopped => self.notifier.stopped(run),
                 _ => {}

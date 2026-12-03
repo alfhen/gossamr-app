@@ -4,11 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { Run, RunState, WorkstreamView } from "../types";
 import { AgentCard, RunLabel, onActivate } from "./AgentCard";
-import { FailureNext, OpenInTerminal, type FailureState } from "./AgentParts";
+import { FailureNext, OpenInTerminal } from "./AgentParts";
 import { NeedsBadge } from "./AgentsHome";
 import { AgentsScreen, StopAll, keyAction, type AgentsActions, type AgentsScreenProps } from "./AgentsView";
 import { NO_FILTERS } from "./agentsLogic";
-import { STILL_UNTRUSTED } from "./failureHelp";
 
 // The cards are called as plain functions in "opening a run", outside a render, so the store hook behind their state label is stood in for by the pure `stateView`.
 vi.mock("./useStateView", async () => {
@@ -78,8 +77,8 @@ const run = (state: RunState, over: Partial<Run> = {}): Run => ({ ...eight()[0],
 
 const buttonsOf = (html: string) => [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]+>/g, "").trim());
 
-const card = (r: Run, opened = false, trust?: FailureState["trust"]) =>
-  renderToStaticMarkup(<AgentCard run={r} now={NOW} selected={false} position={1} total={1} ticketTitle={null} onOpen={vi.fn()} onAttach={vi.fn()} failure={{ opened, trust, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
+const card = (r: Run, opened = false) =>
+  renderToStaticMarkup(<AgentCard run={r} now={NOW} selected={false} position={1} total={1} ticketTitle={null} onOpen={vi.fn()} onAttach={vi.fn()} failure={{ opened, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
 
 beforeEach(() => {
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
@@ -89,59 +88,19 @@ const failures = () => new MockBackend({ runs: { seed: "failures" } }).runs.list
 const failed = (type: string) => failures().find((r) => r.failure?.type === type)!;
 
 describe("a failed launch on a card", () => {
-  it("explains an untrusted clone in a line and offers Trust, then Terminal, with Retry waiting until Terminal was used", () => {
+  it("shows a run an earlier release stored as untrusted as a plain failure, in its recorded words and with no step", () => {
     const out = card(failed("untrustedFolder"));
-    expect(out).toContain("Claude hasn&#x27;t trusted Gossamr&#x27;s clone of acme/storefront yet.");
-    expect(buttonsOf(out)).toEqual(["Trust this clone for Claude", "Trust in Terminal instead", "Retry"]);
-    expect(out).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Retry/);
-    expect(out).not.toContain("accept the trust prompt");
-  });
-
-  it("shows what trusting allows beside every Trust button, never one without it", () => {
-    for (const refused of [null, "Claude has no settings file yet."]) {
-      const out = card(failed("untrustedFolder"), false, { trusting: false, refused });
-      expect(buttonsOf(out)).toContain("Trust this clone for Claude");
-      expect(out).toContain("hooks, MCP servers and permission rules");
-      expect(out).toContain("They run on your Mac as you.");
-    }
-    const trusting = card(failed("untrustedFolder"), false, { trusting: true, refused: null });
-    expect(trusting).toContain("They run on your Mac as you.");
-    const outside = card({ ...failed("untrustedFolder"), inWorkFolder: false });
-    expect(outside).not.toContain("They run on your Mac as you.");
-  });
-
-  it("shows Trusting… while the clone is being trusted, and keeps the button from being pressed twice", () => {
-    const out = card(failed("untrustedFolder"), false, { trusting: true, refused: null });
-    expect(buttonsOf(out)).toEqual(["Trusting…", "Trust in Terminal instead", "Retry"]);
-    expect(out).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Trusting…/);
-  });
-
-  it("puts Terminal first and says why after Gossamr refused to trust the clone", () => {
-    const why = "Claude hasn't made its settings for Claude yet. Trust it in Terminal.";
-    const out = card(failed("untrustedFolder"), false, { trusting: false, refused: why });
-    expect(buttonsOf(out)).toEqual(["Trust in Terminal", "Trust this clone for Claude", "Retry"]);
-    expect(out).toContain(why.replace(/'/g, "&#x27;"));
-    expect(out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Trust in Terminal<\/button>/)![0]).toContain("ws-btn--primary");
-  });
-
-  it("drops the one-click button for good once Claude refused after the trust was saved", () => {
-    const out = card(failed("untrustedFolder"), false, { trusting: false, refused: STILL_UNTRUSTED });
-    expect(buttonsOf(out)).toEqual(["Trust in Terminal", "Retry"]);
-    expect(out).toContain("Claude still doesn&#x27;t trust it. Its settings may have changed in a new version.");
-  });
-
-  it("offers a run set up in the person's own clone no trust button", () => {
-    const out = card({ ...failed("untrustedFolder"), inWorkFolder: false });
-    expect(buttonsOf(out)).not.toContain("Trust this clone for Claude");
+    expect(out).toContain("Claude doesn&#x27;t trust /Users/sample/Gossamr/agents/acme/storefront yet.");
+    expect(buttonsOf(out)).toEqual([]);
   });
 
   it("enables Retry once Terminal was opened, and makes it the next step", () => {
-    const out = card(failed("untrustedFolder"), true);
+    const out = card(failed("notSignedIn"), true);
     expect(out).not.toMatch(/<button[^>]*disabled=""/);
     const retry = out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Retry<\/button>/)![0];
-    const trust = out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Trust this clone for Claude<\/button>/)![0];
+    const signIn = out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Open Terminal to sign in<\/button>/)![0];
     expect(retry).toContain("ws-btn--primary");
-    expect(trust).not.toContain("ws-btn--primary");
+    expect(signIn).not.toContain("ws-btn--primary");
   });
 
   it.each([
@@ -164,13 +123,13 @@ describe("a failed launch on a card", () => {
   });
 
   it("offers nothing for a failure after the session began", () => {
-    const out = card({ ...failed("untrustedFolder"), shortId: "1000a000" });
+    const out = card({ ...failed("notSignedIn"), shortId: "1000a000" });
     expect(buttonsOf(out)).toEqual([]);
   });
 
   it("shows the short line on each failure card", () => {
     const out = screen({ runs: failures() });
-    expect(out).toContain("Claude hasn&#x27;t trusted Gossamr&#x27;s clone of acme/storefront yet.");
+    expect(out).toContain("Claude isn&#x27;t signed in.");
     expect(out).toContain("Too many agents are running at once.");
   });
 });
@@ -586,23 +545,23 @@ describe("controls inside a card", () => {
 
   it("keeps a click on the failure buttons from also opening the run", () => {
     const failure = { opened: true, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } };
-    const bs = buttons(FailureNext({ run: failed("untrustedFolder"), failure }));
-    expect(bs).toHaveLength(3);
+    const bs = buttons(FailureNext({ run: failed("notSignedIn"), failure }));
+    expect(bs).toHaveLength(2);
     for (const b of bs) expect(click(b)).toHaveBeenCalledOnce();
-    expect(failure.on.act.mock.calls).toEqual([["trust"], ["terminal"]]);
+    expect(failure.on.act.mock.calls).toEqual([["terminal"]]);
     expect(failure.on.retry).toHaveBeenCalledOnce();
   });
 });
 
 describe("a disabled Retry says why in view", () => {
   it("shows the reason as text linked to the button, not only a title, and nothing once Retry is ready", () => {
-    const waiting = renderToStaticMarkup(<FailureNext run={failed("untrustedFolder")} failure={{ opened: false, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
+    const waiting = renderToStaticMarkup(<FailureNext run={failed("notSignedIn")} failure={{ opened: false, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
     const id = /aria-describedby="([^"]+)"/.exec(waiting)?.[1];
     expect(id).toBeTruthy();
     expect(waiting).toContain(`id="${id}"`);
     expect(waiting).toContain("Do the step above first, then retry</span>");
     expect(waiting).not.toContain("title=");
-    const ready = renderToStaticMarkup(<FailureNext run={failed("untrustedFolder")} failure={{ opened: true, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
+    const ready = renderToStaticMarkup(<FailureNext run={failed("notSignedIn")} failure={{ opened: true, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
     expect(ready).not.toContain("Do the step above first");
     expect(ready).not.toContain("aria-describedby");
   });

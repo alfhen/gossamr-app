@@ -16,7 +16,6 @@ use crate::agent::{AgentRequest, AskRequest, EventStream, REMOVED};
 use crate::claude::{ClaudeCodeProvider, StandIn};
 use crate::db::PipTurn;
 use crate::domain::fixtures::run_spec;
-use crate::config::AgentSettings;
 use crate::domain::workstream::{PauseReason, WAKES_PER_WORKSTREAM_PER_DAY, WAKE_TURNS_PER_DAY};
 use crate::domain::{Doc, Intent, RunSpec, Workstream};
 use crate::inbox::testing::{fixture, Fixture};
@@ -1144,7 +1143,7 @@ async fn notify_under_the_launch_lock_returns_at_once_and_the_wake_follows() {
     let svc = service(&rig.fx, &fake).await;
     let sup = supervisor(&rig.fx, &svc, &Arc::default());
     let _ = sup_slot.set(sup.clone());
-    let (run, ws) = rig.launched_in_workstream(1).await;
+    let (run, ws) = rig.working_in_workstream(1).await;
     let conversation = format!("ws:{ws}");
     let woken = |fx: &Fixture| {
         let core = fx.core.clone();
@@ -1169,21 +1168,6 @@ async fn notify_under_the_launch_lock_returns_at_once_and_the_wake_follows() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(woken(&rig.fx).await, 1);
-
-    // Through a real poll, which tells the notifier while it holds the lock: the poll finishes, then Pip is woken
-    // once for the run that finished again after the person carried on.
-    rig.poll().await;
-    let short = run.short_id.clone().unwrap();
-    rig.job(&short, |j| j.result = Some("Found it.".into()));
-    rig.session(&run, |e| {
-        e.state = Some("done".into());
-        e.status = Some("idle".into());
-    });
-    tokio::time::timeout(Duration::from_secs(10), rig.poll()).await.expect("the poll isn't held up by the supervisor");
-    assert_eq!(rig.get(&run).await.state, RunState::Done);
-    sup.sweep_at(Utc::now()).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(woken(&rig.fx).await, 1, "the same finish wakes Pip once, from the hand-made notice");
 }
 
 // Pausing, and a wake that never started.
@@ -1347,169 +1331,3 @@ async fn a_stop_from_outside_wakes_pip_from_its_runs_event_and_one_the_person_ma
     assert_eq!(t.wake_turns().await.len(), 1, "the person's own stop wakes nobody");
 }
 
-// Launching what waits, beside the run service's own lock.
-
-mod launching {
-    use super::*;
-    use crate::agent::world::World;
-    use crate::runs::service::Timing;
-
-    const FOUND: &str = "I read the cart.\n\nFor Jira:\nThe cart rounds twice.";
-
-    async fn until_ok<F, Fut>(what: &str, mut ok: F)
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = bool>,
-    {
-        for _ in 0..500 {
-            if ok().await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("never {what}");
-    }
-
-    #[tokio::test]
-    async fn launching_what_waits_while_a_poll_runs_starts_each_run_once() {
-        let w = World::start().await;
-        w.pip.quiet.store(true, Ordering::SeqCst);
-        let core = &w.rig.fx.core;
-        let mut queued = Vec::new();
-        for n in 1..=3 {
-            let spec = RunSpec { workstream: Some(w.ws.clone()), ..w.rig.spec(n) };
-            queued.push(core.queue_test_run(spec, Some(w.rig.fx.item("CA-1"))).await.unwrap());
-        }
-        let (svc, other) = (w.rig.svc.clone(), w.rig.svc.clone());
-        let raced = async { tokio::join!(svc.launch_waiting(), other.poll(), svc.launch_waiting()) };
-        let (a, _, b) = tokio::time::timeout(Duration::from_secs(10), raced).await.expect("no deadlock");
-        let mut started = a.unwrap();
-        started.extend(b.unwrap());
-        started.sort();
-        let mut ids: Vec<String> = queued.iter().map(|r| r.id.clone()).collect();
-        ids.sort();
-        assert_eq!(started, ids, "each started once");
-        assert_eq!(w.rig.cli.launches(), 3);
-    }
-
-    /// Six approvals at once with room for three, then, all at once: two launches of what waits, a poll, two runs
-    /// finishing and an answer settling under the lock. On a real, short clock, as the answer's settle and `git` need.
-    #[tokio::test]
-    async fn approvals_over_the_cap_wait_and_launch_in_approval_order_never_over_it_and_never_deadlocked() {
-        use crate::runs::launcher::RunLauncher;
-        let settle = Timing { recover_window: Duration::from_millis(300), worktree_grace: Duration::from_millis(300), poll: Duration::from_millis(10), stop_wait: Duration::from_millis(200), stop_settle: Duration::from_millis(300), rm_wait: Duration::from_millis(5) };
-        let w = World::start_with(settle).await;
-        w.pip.quiet.store(true, Ordering::SeqCst);
-        let svc = w.rig.svc.clone();
-        svc.set_settings(AgentSettings { max_runs: 3, ..svc.settings() }).unwrap();
-        let core = &w.rig.fx.core;
-        // Approved one after another, half in the workstream and half in none.
-        let mut approved = Vec::new();
-        for n in 1..=6 {
-            let spec = RunSpec { workstream: (n % 2 == 0).then(|| w.ws.clone()), ..w.rig.spec(n) };
-            approved.push(core.queue_test_run(spec, Some(w.rig.fx.item("CA-1"))).await.unwrap());
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        let stop_sampling = Arc::new(AtomicBool::new(false));
-        let sampler = {
-            let (svc, stop) = (svc.clone(), stop_sampling.clone());
-            tokio::spawn(async move {
-                let mut most = 0;
-                while !stop.load(Ordering::SeqCst) {
-                    most = most.max(svc.keep_running());
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                most
-            })
-        };
-
-        let mut launches = tokio::task::JoinSet::new();
-        for run in &approved {
-            let (svc, id) = (svc.clone(), run.id.clone());
-            launches.spawn(async move { svc.launch(&id).await });
-        }
-        let results = tokio::time::timeout(Duration::from_secs(20), launches.join_all()).await.expect("no deadlock launching");
-        assert!(results.iter().all(Result::is_ok), "a launch over the cap is not an error: {results:?}");
-        let mut first = Vec::new();
-        let mut waiting = Vec::new();
-        for run in &approved {
-            let run = w.rig.get(run).await;
-            match run.state {
-                RunState::Launching => first.push(run),
-                RunState::Queued => {
-                    assert!(run.slot_wait_since.is_some() && run.error.is_none(), "waiting, not failed");
-                    waiting.push(run);
-                }
-                other => panic!("{} is {}", run.id, other.as_str()),
-            }
-        }
-        assert_eq!((first.len(), waiting.len()), (3, 3));
-        assert_eq!(w.rig.cli.launches(), 3);
-
-        // The first three work; one asks a question.
-        w.rig.poll().await;
-        let asking = first[0].clone();
-        w.rig.session(&asking, |e| {
-            e.state = Some("blocked".into());
-            e.pid = None;
-        });
-        w.rig.poll().await;
-        assert_eq!(w.rig.get(&asking).await.state, RunState::NeedsAnswer);
-
-        // The session of `run` ends with an answer, for the next poll to see.
-        let ends = |run: &Run| {
-            let run = run.clone();
-            let short = run.short_id.clone().expect("launched");
-            w.rig.job(&short, |j| j.result = Some("Finished.".into()));
-            w.rig.cli.with(|s| {
-                s.answers.insert(format!("{short}-0000-4000-8000-000000000000"), FOUND.into());
-            });
-            w.rig.session(&run, |e| {
-                e.state = Some("done".into());
-                e.status = Some("idle".into());
-                e.pid = None;
-            });
-        };
-        async fn done(w: &World, run: &Run) -> bool {
-            w.rig.poll().await;
-            w.rig.get(run).await.state == RunState::Done
-        }
-        ends(&first[1]);
-        ends(&first[2]);
-        let all_at_once = async {
-            tokio::join!(svc.answer(&asking.id, "Yes, go ahead"), w.rig.poll(), svc.launch_waiting(), svc.poll(), svc.launch_waiting(), w.rig.poll())
-        };
-        let (answered, _, a, _, b, _) = tokio::time::timeout(Duration::from_secs(30), all_at_once).await.expect("no lock deadlock");
-        assert_eq!(answered.unwrap().state, RunState::Working);
-        a.unwrap();
-        b.unwrap();
-        until_ok("two finished", || async { done(&w, &first[1]).await && done(&w, &first[2]).await }).await;
-        // Two finished, so two of the waiting have their slots once whatever is left over looks again.
-        until_ok("two of the waiting launched", || async { svc.launch_waiting().await.unwrap(); w.rig.cli.launches() == 5 }).await;
-        assert_eq!(w.rig.get(&waiting[2]).await.state, RunState::Queued, "the answered run kept its slot");
-        ends(&w.rig.get(&asking).await);
-        until_ok("the answered one finished", || done(&w, &asking)).await;
-        until_ok("the last one launched", || async { svc.launch_waiting().await.unwrap(); w.rig.cli.launches() == 6 }).await;
-        for _ in 0..3 {
-            svc.launch_waiting().await.unwrap();
-            w.rig.poll().await;
-        }
-        stop_sampling.store(true, Ordering::SeqCst);
-        assert!(sampler.await.unwrap() <= 3, "never more than the cap live");
-
-        let names: Vec<String> = w.rig.cli.0.lock().unwrap().launches.iter().map(|l| l.worktree.clone()).collect();
-        assert_eq!(names.len(), 6, "{names:?}");
-        let mut distinct = names.clone();
-        distinct.sort();
-        distinct.dedup();
-        assert_eq!(distinct.len(), 6, "each approved run launched exactly once: {names:?}");
-        let position = |run: &Run| names.iter().position(|n| *n == run.spec.name).unwrap();
-        let order: Vec<usize> = waiting.iter().map(position).collect();
-        assert!(waiting.windows(2).all(|p| (p[0].queued_at, &p[0].id) < (p[1].queued_at, &p[1].id)), "listed in approval order");
-        assert!(order.windows(2).all(|p| p[0] < p[1]), "the waiting launched in approval order: {order:?}");
-        assert!(order[0] > 2, "after the first three");
-        for run in &waiting {
-            assert_eq!(w.rig.get(run).await.slot_wait_since, None);
-        }
-    }
-}

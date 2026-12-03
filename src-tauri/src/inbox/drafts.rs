@@ -350,16 +350,6 @@ impl Core {
         Ok(self.with_proposals(|db| db.run(id)).await?.map(|run| self.in_work_folder(run)))
     }
 
-    /// `run`, whether or not its connection is registered, so a run that is out of reach is not taken for a missing one.
-    pub async fn run_in_store(&self, id: &str) -> Result<Option<Run>> {
-        self.with_app_db(|db| db.run(id)).await
-    }
-
-    /// Whether a run of any connection has this short id. Reads the whole table on purpose: the id is unique across it.
-    pub async fn short_id_in_use(&self, id: &crate::runs::cli::ShortId) -> Result<bool> {
-        self.with_app_db(|db| db.short_id_in_use(id.as_str())).await
-    }
-
     /// Archives the listed runs that are over; returns the ids that were archived.
     pub async fn archive_runs(&self, ids: &[String], at: chrono::DateTime<chrono::Utc>) -> Result<Vec<String>> {
         self.with_proposals(|db| db.archive_runs(ids, at)).await
@@ -398,8 +388,8 @@ impl Core {
     }
 
     /// Applies `f` to the run that follows `session` and stores the run, the rows `f` returns and how far the session
-    /// is followed, in one transaction. Where the run is filed stays the person's to change meanwhile, as in
-    /// `save_observed_run`: `f` sees the stored run, read in the same transaction.
+    /// is followed, in one transaction. Where the run is filed stays the person's to change meanwhile: `f` sees the stored
+    /// run, read in the same transaction.
     pub async fn apply_session(
         &self,
         session: &str,
@@ -430,27 +420,6 @@ impl Core {
     /// Adds events after the run's last one; at most 500 are kept per run. Returns how many were stored.
     pub async fn append_run_events(&self, run_id: &str, events: &[RunEvent]) -> Result<usize> {
         self.with_proposals(|db| db.append_events(run_id, events)).await
-    }
-
-    /// Saves what the tracker observed of `run` (its state, timings, results), keeping the workstream the stored run has
-    /// now: a run brought into a workstream (or taken back by Undo) while the tracker was looking stays where it was put.
-    /// The read and the write are one database operation.
-    pub async fn save_observed_run(&self, run: &Run) -> Result<()> {
-        let stored = self
-            .with_proposals(|db| {
-                let workstream = db.run(&run.id)?.map(|now| now.spec.workstream);
-                let run = match workstream {
-                    Some(workstream) => Run { spec: crate::domain::RunSpec { workstream, ..run.spec.clone() }, ..run.clone() },
-                    None => run.clone(),
-                };
-                db.save_run(&run)
-            })
-            .await?;
-        if stored {
-            Ok(())
-        } else {
-            Err(Error::Proposal("that run no longer exists".into()))
-        }
     }
 
     /// Stores a run's new state. Only the run service writes runs after approval.

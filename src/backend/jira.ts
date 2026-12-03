@@ -265,10 +265,6 @@ export class JiraBackend implements Backend {
     return invoke<Run>("runs_answer_permission", { id, request, decision });
   }
 
-  runsAdoptSession(id: string, session: string) {
-    return invoke<Run>("runs_adopt_session", { id, session });
-  }
-
   runsStopAll() {
     return invoke<{ stopped: number; failed: number; waiting: number }>("runs_stop_all");
   }
@@ -287,14 +283,6 @@ export class JiraBackend implements Backend {
 
   runsTakeBack(id: string) {
     return invoke<Run>("runs_take_back", { id });
-  }
-
-  runsTrustFolder(id: string) {
-    return invoke<void>("runs_open_terminal", { id, purpose: { type: "trust" } });
-  }
-
-  runsAcceptMode(id: string, mode: "auto" | "bypass") {
-    return invoke<void>("runs_open_terminal", { id, purpose: { type: "mode", mode } });
   }
 
   runsSignIn(id: string) {
@@ -323,10 +311,6 @@ export class JiraBackend implements Backend {
 
   runsRevealWorkFolder() {
     return invoke<void>("runs_reveal_work_folder");
-  }
-
-  runsDisk(id: string) {
-    return invoke<number>("runs_disk", { id });
   }
 
   runsSettings() {
@@ -401,8 +385,8 @@ export class JiraBackend implements Backend {
     return invoke<DeleteResult>("runs_delete", { id, removeWorktree });
   }
 
-  runsRetryLaunch(id: string, options?: { trust?: boolean }) {
-    return invoke<Run>("runs_start", { id, retry: true, ...(options?.trust && { trust: true }) });
+  runsRetryLaunch(id: string) {
+    return invoke<Run>("runs_start", { id, retry: true });
   }
 
   onRunsChanged(listener: (change: RunsChanged) => void) {

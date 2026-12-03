@@ -2115,11 +2115,6 @@ pub(crate) mod testing {
             self.core.with_db_for(&self.scope, |db| db.insert_run(run)).await.unwrap();
         }
 
-        /// Takes `connection_id` out of the registry while its token stays in the vault, as a launch that registered only the bound sessions leaves it.
-        pub fn unregister(&self, connection_id: &str) {
-            self.core.registry.remove(connection_id);
-        }
-
         /// Stores `ws` as it is, whatever its connection.
         pub async fn insert_workstream(&self, ws: &crate::domain::Workstream) {
             self.core.with_db_for(&self.scope, |db| db.insert_workstream(ws)).await.unwrap();

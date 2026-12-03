@@ -1,35 +1,22 @@
-//! Pip's tools, and the app's MCP server for the agents that do not run on the harness.
+//! Pip's tools.
 //!
 //! Pip gets read tools, draft tools and agent tools, as client tools of its locked harness session (`PipTools`). A
 //! draft is stored for the user to approve; nothing here writes to a tracker. That keeps "Pip never changes a tracker
 //! without your approval" true regardless of what the model decides. Starting, messaging and stopping agents are not
-//! drafts: they are Pip's own actions, recorded as Pip's. An agent gets four tools of its own (`agent_tools`) and never
+//! drafts: they are Pip's own actions, recorded as Pip's. An agent gets two tools of its own (`agent_tools`) and never
 //! sees Pip's.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
 use serde_json::{json, Value};
-use tokio::sync::Semaphore;
-
-use harness::mcp::{bearer, local_request, message, rpc, Answer, ServerInfo};
 
 use crate::auth::Scope;
-use super::agent_tools::{self, AgentSide};
 use super::context::draft_line;
 use super::AgentDriver;
-use crate::domain::{ASK_TOOL, ContainerRef, DiffSide, Doc, Filter, Intent, ItemKind, ItemRef, LinkKind, NewItem, Origin, Patch, Proposal, ProposalQuery, ReviewComment, StateKind, Transitions};
+use crate::domain::{ContainerRef, DiffSide, Doc, Filter, Intent, ItemKind, ItemRef, LinkKind, NewItem, Origin, Patch, Proposal, ProposalQuery, ReviewComment, StateKind, Transitions};
 use crate::inbox::{Core, TextSeen};
 use crate::model::CachedTicket;
 use crate::proposals::{self, Draft};
-use crate::runs::agent_config::AgentChannel;
-use crate::runs::report::well_formed;
 
 const SEARCH_LIMIT: usize = 50;
 const SEARCH_DEFAULT: usize = 20;
@@ -145,111 +132,6 @@ impl PipTools {
     pub async fn call(&self, request_id: &str, name: &str, input: &Value) -> (String, bool) {
         let reply = call_tool(&self.0, request_id, &json!({ "name": name, "arguments": input })).await;
         (reply["content"][0]["text"].as_str().unwrap_or_default().to_owned(), reply["isError"].as_bool().unwrap_or(true))
-    }
-}
-
-/// The agents' server: an agent that does not run on the harness (a Codex run, until it does) reaches its own four
-/// tools at `/agent/{run_id}` with a token stored as a hash, which stays valid across restarts, so a restart on the
-/// same port is invisible to a session that outlives it. Pip's tools are not served here.
-struct Serving {
-    agents: AgentSide,
-    port: u16,
-    agent_slots: Semaphore,
-    ask_slots: Semaphore,
-}
-
-/// An agent's quick calls are a report or a read.
-const AGENT_IN_FLIGHT: usize = 4;
-/// Pending `ask` calls wait for minutes, so they are counted apart from the quick ones.
-const ASKS_IN_FLIGHT: usize = 16;
-/// A plan is up to 24,000 characters, which is under 100 KB as UTF-8.
-const BODY_LIMIT_BYTES: usize = 128 * 1024;
-const PORT_FILE: &str = "port";
-
-/// A listener on loopback and what a launch needs to know about it. Bound first so the run service can be given the
-/// port before the server that needs the run service is started.
-pub struct Bound {
-    listener: tokio::net::TcpListener,
-    channel: Arc<AgentChannel>,
-}
-
-impl Bound {
-    pub fn channel(&self) -> Arc<AgentChannel> {
-        self.channel.clone()
-    }
-}
-
-/// Binds loopback on the port used last time when it is free, so a session that outlives a restart still finds the
-/// server; any other port is remembered for next time. `dir` holds the port file and the per-run config files.
-pub async fn bind(dir: PathBuf) -> std::io::Result<Bound> {
-    std::fs::create_dir_all(&dir)?;
-    let remembered = std::fs::read_to_string(dir.join(PORT_FILE)).ok().and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != 0);
-    let listener = match remembered {
-        Some(port) => match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(listener) => listener,
-            Err(e) => {
-                eprintln!("the MCP server couldn't take its last port {port} ({e}), so it uses another; sessions started before keep the old address");
-                tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?
-            }
-        },
-        None => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
-    };
-    let port = listener.local_addr()?.port();
-    if remembered != Some(port) {
-        if let Err(e) = std::fs::write(dir.join(PORT_FILE), port.to_string()) {
-            eprintln!("couldn't remember the MCP server's port: {e}");
-        }
-    }
-    Ok(Bound { listener, channel: Arc::new(AgentChannel::new(port, dir)) })
-}
-
-/// The agents' server, while it runs.
-pub struct McpServer;
-
-impl McpServer {
-    pub fn start_on(bound: Bound, core: Arc<Core>) -> std::io::Result<Self> {
-        let Bound { listener, channel } = bound;
-        let port = channel.port();
-        let state = Arc::new(Serving { agents: AgentSide::new(core), port, agent_slots: Semaphore::new(AGENT_IN_FLIGHT), ask_slots: Semaphore::new(ASKS_IN_FLIGHT) });
-        let router = Router::new().route("/agent/{run_id}", post(agent_endpoint)).layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES)).with_state(state);
-        tauri::async_runtime::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        Ok(Self)
-    }
-}
-
-async fn agent_endpoint(State(st): State<Arc<Serving>>, Path(run_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(quick) = st.agent_slots.try_acquire() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
-    if !local_request(&headers, st.port) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    // Only a missing or malformed bearer is a 401; a client that sees one for a legitimate session may start OAuth.
-    let Some(token) = bearer(&headers).filter(|t| well_formed(t)) else { return StatusCode::UNAUTHORIZED.into_response() };
-    let msg = match message(&body) {
-        Ok(msg) => msg,
-        Err(status) => return status.into_response(),
-    };
-    let params = msg["params"].clone();
-    let asking = msg["method"] == "tools/call" && params["name"] == ASK_TOOL;
-    let _held = if asking {
-        drop(quick);
-        match st.ask_slots.try_acquire() {
-            Ok(slot) => slot,
-            Err(_) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
-        }
-    } else {
-        quick
-    };
-    answer(rpc(msg, GOSSAMR, agent_tools::tools, async { Ok(st.agents.call(&run_id, token, &params).await) }).await)
-}
-
-const GOSSAMR: ServerInfo<'static> = ServerInfo { name: "gossamr", version: env!("CARGO_PKG_VERSION") };
-
-fn answer(answer: Answer) -> Response {
-    match answer {
-        Answer::Accepted => StatusCode::ACCEPTED.into_response(),
-        Answer::Reply(reply) => Json(reply).into_response(),
     }
 }
 
@@ -957,7 +839,7 @@ mod tests {
 
     #[test]
     fn neither_pips_tools_nor_the_agents_can_trust_a_folder() {
-        for tool in tool_list().iter().chain(agent_tools::tools().iter()) {
+        for tool in tool_list().iter().chain(super::super::agent_tools::tools().iter()) {
             let name = tool["name"].as_str().unwrap();
             assert!(!name.to_lowercase().contains("trust"), "{name}");
             assert!(!tool["description"].as_str().unwrap_or_default().to_lowercase().contains("hastrustdialogaccepted"), "{name}");

@@ -22,7 +22,6 @@ async fn on_gemini(script: &str) -> (tempfile::TempDir, Served, Git, Rig) {
 fn a_gemini_run_opens_on_the_harnesss_gemini_driver() {
     assert_eq!(provider_for("claude", Driver::Gemini), "gemini");
     assert_eq!(provider_for(MOCK, Driver::Gemini), MOCK);
-    assert!(Driver::ALL.into_iter().all(runs_on_harness));
 }
 
 /// agy's capabilities: the `ask` call returns before agy's cut, so the answer comes as the next prompt.

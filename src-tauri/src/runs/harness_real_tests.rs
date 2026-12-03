@@ -41,7 +41,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::env::RunEnv;
-use super::index::RunIndex;
 use super::link::Link;
 use super::on_harness::{OnHarness, ViaSidecar};
 use super::service::RunService;
@@ -371,20 +370,20 @@ async fn chain_on(fixed: &str, branch: &str, snapshot: Snapshot, driver: crate::
     let tools = match driver {
         crate::connections::Driver::Claude => FixedToolchain(Ok(Toolchain::new(Arc::new(super::cli::SystemCli::new(binary, env.clone())), env.clone()))),
         crate::connections::Driver::Codex => {
-            let backend = super::codex::CodexBackend::new(binary, env.clone(), env.clone(), fx.dir.join("codex-runs"), "Codex".into(), false).with_home(Some(work_home.clone()));
+            let program = super::toolchain::Program::Codex { binary, login_env: env.clone() };
             let id = crate::connections::DEFAULT_CLAUDE.to_owned();
-            FixedToolchain(Ok(Toolchain { backend: Arc::new(backend), env: env.clone(), instance_id: id, instance_name: "Codex".into(), driver, login: None }))
+            FixedToolchain(Ok(Toolchain { program, env: env.clone(), instance_id: id, instance_name: "Codex".into(), driver, login: None }))
         }
         crate::connections::Driver::Gemini => {
-            let backend = super::gemini::GeminiBackend::new(binary);
+            let program = super::toolchain::Program::Gemini { binary };
             let id = crate::connections::DEFAULT_CLAUDE.to_owned();
-            FixedToolchain(Ok(Toolchain { backend: Arc::new(backend), env: env.clone(), instance_id: id, instance_name: "Gemini".into(), driver, login: None }))
+            FixedToolchain(Ok(Toolchain { program, env: env.clone(), instance_id: id, instance_name: "Gemini".into(), driver, login: None }))
         }
     };
     let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
     let reads = Arc::new(crate::agent::agent_tools::HarnessReads(fx.core.clone()));
     let link = Arc::new(Link::start(fx.core.clone(), Arc::new(ViaSidecar(sidecar.clone())), reads, Arc::new(super::rig::Notices::default()), changed.clone()));
-    let svc = RunService::new(fx.core.clone(), Arc::new(tools), RunIndex::load(&fx.dir.join("index")), changed)
+    let svc = RunService::new(fx.core.clone(), Arc::new(tools), changed)
         .with_home(work_home.clone())
         .with_harness(OnHarness { link: link.clone(), provider: "claude".into() });
     let svc = Arc::new(svc);

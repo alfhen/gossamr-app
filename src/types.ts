@@ -569,7 +569,8 @@ export type RunState = "queued" | "launching" | "working" | "needsAnswer" | "nee
 /**
  * Why a run failed, for the failures the person can fix. `Run.error` has the full text. `signingNeedsYou`: a commit the
  * person's signing agent refused ended the run. `interrupted`: an agent an earlier release started was stopped when
- * Gossamr moved its runs to the harness; its worktree stays, and Clean up removes it.
+ * Gossamr moved its runs to the harness; its worktree stays, and Clean up removes it. `untrustedFolder` and `modeRefused`
+ * are only on runs an earlier release stored: they get no help, and a retry starts them on the harness.
  */
 export type RunFailure =
   | { type: "untrustedFolder"; path: string }
@@ -652,8 +653,6 @@ export interface Run {
   passes?: number;
   /** Sessions this run left behind when it carried on under a new id. */
   earlierSessions?: { shortId: string; sessionId?: string | null; removed?: boolean }[];
-  /** Listed sessions that may be this run carried on, offered when Gossamr can't be sure which one. */
-  possibleContinuations?: { shortId: string; sessionId?: string | null; startedAt?: string | null }[];
   /** The ticket made from this run's draft once the person approved it. */
   createdItem?: ItemRef | null;
   /** Set while an approved run stays queued only because the most agents allowed are running; it starts by itself once a slot frees. */

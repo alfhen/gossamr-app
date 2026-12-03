@@ -199,21 +199,15 @@ describe("runs and drafts in a mock workstream", () => {
   });
 
   it("records the person retrying a failed launch of a workstream run, and nothing for a retry it refuses", async () => {
-    vi.useFakeTimers();
-    try {
-      const backend = new MockBackend({ runs: { seed: "empty", untrusted: true } });
-      const ws = await backend.workstreamsOpen(CA401);
-      const run = backend.runs.start(spec({ workstream: ws.id }), CA401);
-      await expect(backend.runsRetryLaunch(run.id)).rejects.toThrow("This run is queued and has nothing to retry.");
-      vi.advanceTimersByTime(1_000);
-      expect((await backend.runs.get(run.id))?.state).toBe("failed");
-      expect((await backend.workstreamsEvents(ws.id)).filter((e) => e.action === "run_retried")).toHaveLength(0);
-      await backend.runsTrustFolder(run.id);
-      expect((await backend.runsRetryLaunch(run.id)).state).toBe("queued");
-      expect((await backend.workstreamsEvents(ws.id)).slice(-1)[0]).toMatchObject({ actor: "person", action: "run_retried", runId: run.id });
-    } finally {
-      vi.useRealTimers();
-    }
+    const backend = new MockBackend({ runs: { seed: "empty" } });
+    const ws = await backend.workstreamsOpen(CA401);
+    const run = backend.runs.start(spec({ workstream: ws.id }), CA401);
+    await expect(backend.runsRetryLaunch(run.id)).rejects.toThrow("This run is queued and has nothing to retry.");
+    const inner = backend.runs as unknown as { runs: Run[] };
+    inner.runs = inner.runs.map((r) => (r.id === run.id ? { ...r, state: "failed", error: "boom", failure: { type: "capReached" } } : r));
+    expect((await backend.workstreamsEvents(ws.id)).filter((e) => e.action === "run_retried")).toHaveLength(0);
+    expect((await backend.runsRetryLaunch(run.id)).state).toBe("queued");
+    expect((await backend.workstreamsEvents(ws.id)).slice(-1)[0]).toMatchObject({ actor: "person", action: "run_retried", runId: run.id });
   });
 
   it("refuses to stop or retry a finished run with the backend's words", async () => {

@@ -1,18 +1,16 @@
-//! Removing the worktree of a finished run with `claude rm`, which refuses work that was never pushed. A run whose
-//! instance was removed has no `claude` to ask, so git removes the worktree and branch, just as unwilling to lose work.
+//! Removing the worktree of a finished run. The harness removes a session's, and refuses work that was never pushed.
+//! A run an earlier release started has no session there: its agent is stopped if Claude still runs it, and git removes
+//! its worktree and branch, just as unwilling to lose work.
 
 use chrono::Utc;
 use serde::Serialize;
 
-use super::backend::RemoveOutcome;
-use super::cli::ShortId;
 use std::path::Path;
 
 use super::repo::{remove_with_git, Git, Worktree};
 use super::service::RunService;
 use crate::domain::{Run, RunState};
 use crate::error::{Error, Result};
-use crate::inbox::Lookup;
 
 /// The run's worktree and branch, removed through git alone: see `repo::remove_with_git`.
 pub(crate) async fn remove_run_with_git(git: &Git, home: Option<&Path>, run: &Run) -> std::result::Result<Option<String>, String> {
@@ -29,7 +27,7 @@ pub(crate) async fn remove_run_with_git(git: &Git, home: Option<&Path>, run: &Ru
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Cleanup {
     Removed,
-    /// Claude's own explanation, unchanged.
+    /// The harness's or git's own explanation, unchanged.
     Refused { message: String },
 }
 
@@ -63,24 +61,27 @@ impl Drop for Cleaning<'_> {
 }
 
 impl RunService {
-    /// Whether the login the run launched on is gone from the providers. A login that is off or broken, or a list that
-    /// can't be read, is not gone: cleaning up must work while a login is off.
-    async fn instance_removed(&self, run: &Run) -> bool {
-        match &run.runs_on {
-            Some(choice) => matches!(self.core.lookup_provider(&choice.instance_id).await, Lookup::Missing),
-            None => false,
-        }
-    }
-
-    /// The run's worktree and branch through git alone, for a run whose instance is gone.
+    /// The run's worktree and branch through git alone, for a run an earlier release started.
     async fn remove_with_git(&self, run: &Run) -> Result<Option<String>> {
         let git: Git = self.git().await?;
         remove_run_with_git(&git, self.home.as_deref(), run).await.map_err(refuse)
     }
 
-    /// Removes the run's worktree and branch, and the earlier sessions it left behind. Never forces: unpushed work stays,
-    /// and Claude says so. An earlier session that couldn't be removed is remembered, and cleaning up again retries just
-    /// that one. A run whose instance was removed is cleaned up with git alone and its sessions stay in that login's folder.
+    /// Stops what Claude still runs of a run an earlier release started: a `--bg` session stays open after its run
+    /// finished, and nothing else in the app reaches it now. A run whose instance was removed has no login to reach it
+    /// through; a Codex run's `codex exec` ended with its turn.
+    async fn stop_old_agent(&self, run: &Run) -> Result<()> {
+        let tc = match self.observing_toolchain_of(run).await {
+            Ok(tc) => tc,
+            Err(super::toolchain::ToolchainError::UnknownInstance(_)) => return Ok(()),
+            Err(e) => return Err(refuse(format!("Gossamr couldn't check that this run's agent stopped: {}", super::failure::Failure::from(e)))),
+        };
+        let Some(claude) = tc.claude() else { return Ok(()) };
+        super::on_harness::stop_old_sessions(claude.as_ref(), run).await.map(drop).map_err(|e| refuse(format!("Gossamr couldn't stop this run's agent, so its worktree stays: {e}")))
+    }
+
+    /// Removes the run's worktree and branch. Never forces: unpushed work stays, and the harness or git says so. A run
+    /// an earlier release started is cleaned up with git alone, and its sessions stay in its login's folder.
     pub async fn cleanup(&self, run_id: &str) -> Result<Cleanup> {
         if !self.cleaning.lock().expect("cleaning lock poisoned").insert(run_id.to_owned()) {
             return Err(refuse("This run is already being cleaned up."));
@@ -88,8 +89,7 @@ impl RunService {
         let _one_at_a_time = Cleaning(self, run_id.to_owned());
         let run = self.load(run_id).await?;
         let worktree_pending = run.worktree_removed_at.is_none();
-        let leftovers = run.leftover_sessions();
-        if !worktree_pending && leftovers.is_empty() {
+        if !worktree_pending && run.leftover_sessions().is_empty() {
             return Err(refuse("This run's worktree is already removed."));
         }
         if run.harness_session.is_some() && terminal_works_in(&run) {
@@ -104,35 +104,21 @@ impl RunService {
         if let Some(cleaned) = self.cleanup_on_harness(&run).await {
             return match cleaned? {
                 Some(message) => Ok(Cleanup::Refused { message }),
-                None => self.settle_cleanup(&run, true, Vec::new(), None, false).await,
+                None => self.settle_cleanup(&run, true, false).await,
             };
         }
-        // An agent the move to the harness stopped is cleaned up with git alone, as the old path's tools are no longer used.
-        let interrupted = run.failure == Some(crate::domain::RunFailure::Interrupted);
-        if interrupted || self.instance_removed(&run).await {
-            if worktree_pending {
-                if let Some(message) = self.remove_with_git(&run).await? {
-                    return Ok(Cleanup::Refused { message });
-                }
-            }
-            return self.settle_cleanup(&run, worktree_pending, leftovers, None, true).await;
-        }
-        let tc = self.observing_toolchain(&run).await?;
-        let (gone, kept) = match tc.backend.remove(&run, &leftovers, &self.timing.waits()).await? {
-            RemoveOutcome::Refused(message) => return Ok(Cleanup::Refused { message }),
-            RemoveOutcome::Removed { gone, kept } => (gone, kept),
-        };
-        if !worktree_pending && gone.is_empty() {
-            if let Some(message) = kept {
+        self.stop_old_agent(&run).await?;
+        if worktree_pending {
+            if let Some(message) = self.remove_with_git(&run).await? {
                 return Ok(Cleanup::Refused { message });
             }
         }
-        self.settle_cleanup(&run, worktree_pending, gone, kept, false).await
+        self.settle_cleanup(&run, worktree_pending, true).await
     }
 
-    /// Records what was removed. `gone` are the earlier sessions that no longer exist or, with `left`, will never be
-    /// reached because their login's folder is out of Gossamr's hands.
-    async fn settle_cleanup(&self, run: &Run, worktree_pending: bool, gone: Vec<ShortId>, kept: Option<String>, left: bool) -> Result<Cleanup> {
+    /// Records what was removed. With `left`, the run's earlier sessions will never be reached: they stay in their
+    /// login's folder, out of Gossamr's hands.
+    async fn settle_cleanup(&self, run: &Run, worktree_pending: bool, left: bool) -> Result<Cleanup> {
         let _turn = self.launching.lock().await;
         let mut run = self.load(&run.id).await?;
         if worktree_pending {
@@ -144,20 +130,11 @@ impl RunService {
             }
         }
         run.sessions_left |= left;
-        for earlier in run.earlier_sessions.iter_mut().filter(|e| left || gone.contains(&e.short_id)) {
-            earlier.removed = true;
+        if left {
+            run.earlier_sessions.iter_mut().for_each(|earlier| earlier.removed = true);
         }
-        run.last_detail = Some(match &kept {
-            Some(message) => format!("Worktree removed. An earlier session was kept: {message}"),
-            None => "Worktree removed".into(),
-        });
+        run.last_detail = Some("Worktree removed".into());
         self.store(&run).await?;
-        if worktree_pending {
-            if let Err(e) = self.index.forget(&run.id) {
-                eprintln!("couldn't update the run index: {e}");
-            }
-            self.forget_tools(&run.id).await;
-        }
         Ok(Cleanup::Removed)
     }
 }

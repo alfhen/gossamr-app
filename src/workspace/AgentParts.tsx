@@ -128,49 +128,34 @@ export interface FailureActions {
   copied(): void;
 }
 
-/** Where trusting the run's clone stands: under way, or why Gossamr wouldn't. */
-export interface TrustState {
-  trusting: boolean;
-  refused: string | null;
-}
-
 export interface FailureState {
   /** Terminal was opened for this run, or its command copied. */
   opened: boolean;
-  trust?: TrustState;
   on: FailureActions;
 }
 
 const RETRY_WAITS = "Do the step above first, then retry";
 
 export function FailureNext({ run, failure }: { run: Run; failure: FailureState }) {
-  const { trusting = false, refused = null } = failure.trust ?? {};
-  const help = failureHelp(run, refused, useRunInstance(run));
+  const help = failureHelp(run, useRunInstance(run));
   if (!help) return null;
   const ready = retryEnabled(help, failure.opened);
   const next = help.primary && !(help.retryNeedsTerminal && failure.opened);
   const why = `retry-waits-${run.id}`;
   return (
-    <div className="grid gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        {help.kind === "outsideWorkFolder" && <CloneActions run={run} />}
-        {[help.primary, help.secondary].map((step, i) => step && <FailureStep key={step.act} run={run} step={step} primary={i === 0 && !!next} size="sm" trusting={trusting} onAct={failure.on.act} />)}
-        {help.retry && (
-          <Button variant={ready && !next ? "primary" : "secondary"} size="sm" disabled={!ready} aria-describedby={ready ? undefined : why} onClick={(ev) => (ev.stopPropagation(), failure.on.retry())}>
-            <Icon name="retry" />
-            Retry
-          </Button>
-        )}
-        {!ready && (
-          <span id={why} className="text-xs text-ws-ink2">
-            {RETRY_WAITS}
-          </span>
-        )}
-      </div>
-      {help.refusal && (
-        <p role="status" className="m-0 text-xs text-ws-blocked">
-          {help.refusal}
-        </p>
+    <div className="flex flex-wrap items-center gap-2">
+      {help.kind === "outsideWorkFolder" && <CloneActions run={run} />}
+      {[help.primary, help.secondary].map((step, i) => step && <FailureStep key={step.act} run={run} step={step} primary={i === 0 && !!next} size="sm" onAct={failure.on.act} />)}
+      {help.retry && (
+        <Button variant={ready && !next ? "primary" : "secondary"} size="sm" disabled={!ready} aria-describedby={ready ? undefined : why} onClick={(ev) => (ev.stopPropagation(), failure.on.retry())}>
+          <Icon name="retry" />
+          Retry
+        </Button>
+      )}
+      {!ready && (
+        <span id={why} className="text-xs text-ws-ink2">
+          {RETRY_WAITS}
+        </span>
       )}
     </div>
   );
@@ -243,15 +228,13 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
         </div>
       );
     case "failed": {
-      const help = failureHelp(run, failure.trust?.refused ?? null, instance);
-      const offersTrust = [help?.primary, help?.secondary].some((step) => step?.act === "trust");
+      const help = failureHelp(run, instance);
       return (
         <div className="grid gap-2">
           <p className="m-0 flex items-start gap-1.5 text-ws-blocked">
             <Icon name="alert" className="mt-0.5 size-3.5" />
             <span className={`${clamp(3)} min-w-0 [overflow-wrap:anywhere]`}>{help?.summary ?? (run.error?.trim() || "It didn't start")}</span>
           </p>
-          {offersTrust && <p data-trust-detail className="m-0 text-xs text-ws-ink2">{help?.detail}</p>}
           {help && <FailureNext run={run} failure={failure} />}
         </div>
       );
@@ -317,7 +300,7 @@ export function rowText(run: Run, now: number, runs?: readonly Run[], instance: 
     case "unknown":
       return unclearHint(instance ?? { driver: "claude" });
     case "failed":
-      return failureHelp(run, null, instance)?.summary ?? (run.error?.trim() || "It didn't start");
+      return failureHelp(run, instance)?.summary ?? (run.error?.trim() || "It didn't start");
     case "done":
       return createdFrom(run) ?? resultHeadline(run.summary ?? run.result) ?? "Finished";
     case "stopped":
