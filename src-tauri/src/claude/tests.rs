@@ -8,7 +8,7 @@ use crate::agent::mcp::PipRun;
 use crate::agent::runs::testing::FakePlanner;
 use crate::agent::sandbox::Sandbox;
 use crate::inbox::testing::{fixture, Fixture};
-use crate::runs::link::served::{Direct, Served, WAIT};
+use crate::runs::link::served::{Direct, OnServer, Served, WAIT};
 
 /// A turn that streams a block, looks a ticket up, says more and ends.
 const LOOKS_UP: &str = r#"{"prompt": null}
@@ -32,11 +32,16 @@ fn spec(name: &str) -> ToolSpec {
 
 /// A Pip turn on the mock harness `served` serves, as turn `r1` of the fixture's account, to its end.
 async fn turn(served: &Served) -> Turned {
+    turn_via(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() })).await
+}
+
+/// `turn`, on the harness `connect` reaches.
+async fn turn_via(connect: Arc<dyn Connect>) -> Turned {
     let fx = fixture().await;
     fx.add_item(1).await;
     let tools = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
     tools.runs().lock().unwrap().insert("r1".into(), PipRun::new(fx.scope.clone()));
-    let pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
+    let pip = ClaudeCodeProvider::new(connect, crate::runs::on_harness::MOCK);
     let req = AgentRequest {
         run_id: "r1".into(),
         system: "You are Pip.".into(),
@@ -116,6 +121,21 @@ async fn a_pip_turn_is_a_locked_session_of_its_own_whose_calls_the_app_answers_a
     let sessions = served.client().await.call(Op::Sessions).await.unwrap();
     let [row] = sessions.as_array().unwrap().as_slice() else { panic!("one session: {sessions}") };
     assert_eq!((row["locked"].as_bool(), row["ends_with_client"].as_bool(), row["running"].as_bool()), (Some(true), Some(true), Some(false)), "{row}");
+}
+
+#[tokio::test]
+async fn on_your_server_a_pip_turn_works_in_the_harnesss_own_folder_and_needs_no_claude_on_this_mac() {
+    let served = Served::new(LOOKS_UP, 4);
+    let direct = || Direct { dir: served.dir.clone(), token: served.token.clone() };
+    let shell = crate::runs::env::RunEnv::from_pairs::<&str, &str>([]);
+    assert_eq!(ClaudeCodeProvider::new(Arc::new(direct()), "claude").find(&shell), None, "here, Pip needs a claude on this Mac");
+    assert!(ClaudeCodeProvider::new(Arc::new(OnServer(direct())), "claude").find(&shell).is_some(), "on your server, the server's");
+    let Turned { events, fx } = turn_via(Arc::new(OnServer(direct()))).await;
+    assert_eq!(done(&events), (true, None), "{events:?}");
+    let sessions = served.client().await.call(Op::Sessions).await.unwrap();
+    let [row] = sessions.as_array().unwrap().as_slice() else { panic!("one session: {sessions}") };
+    let theirs = served.dir.join(harness::work::SANDBOX).canonicalize().unwrap();
+    assert_eq!(row["cwd"].as_str(), Some(theirs.to_str().unwrap()), "the harness's own folder, not this Mac's {}", fx.core.data_dir().display());
 }
 
 #[tokio::test]
@@ -214,7 +234,7 @@ async fn pips_session_names_only_its_harness_endpoint_and_no_server_of_the_apps(
         images: Vec::new(),
         launch: Launch { login: Some("~/.claude-work".into()), model: Some("sonnet".into()), effort: Some("medium".into()) },
     };
-    let op = serde_json::to_value(open_op("claude", &req, declared(&tools))).unwrap();
+    let op = serde_json::to_value(open_op("claude", &req, declared(&tools), false)).unwrap();
     let mut keys: Vec<&str> = op.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort();
     assert_eq!(keys, ["continues", "cwd", "effort", "images", "login", "model", "op", "provider", "system", "tools"], "no server, URL, port or token of any kind");

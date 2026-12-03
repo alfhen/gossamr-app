@@ -34,6 +34,7 @@ import type {
   RunText,
   AgentSettings,
   HarnessAction,
+  HarnessServer,
   ModelChoice,
   ModelDefaults,
   Snapshot,
@@ -1699,6 +1700,10 @@ export class MockBackend implements Backend {
 
   async harnessStatus(action?: HarnessAction) {
     return this.harness.act(action);
+  }
+
+  async harnessHome(server: HarnessServer | null, token?: string) {
+    return this.harness.home(server, token);
   }
 
   onHarnessChanged(listener: () => void) {

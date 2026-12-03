@@ -48,6 +48,7 @@ pub enum Topic {
     /// Open items assigned to the person in containers they don't watch; the payload carries them as `strays`.
     AssignedElsewhere,
     /// A macOS display option the page follows, such as Reduce transparency.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Display,
     /// A connection's probe found something new about how it stands; the page re-reads `connections_list`.
     Connections,

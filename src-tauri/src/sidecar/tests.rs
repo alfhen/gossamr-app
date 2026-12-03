@@ -539,7 +539,8 @@ async fn a_data_folder_too_long_for_the_socket_is_refused_before_anything_starts
     let status = sidecar.ensure().await;
     assert_eq!(status.state, State::Failed);
     let message = status.message.unwrap();
-    assert!(message.contains("too long") && message.contains("at most 103"), "{message}");
+    let most = if cfg!(target_os = "macos") { 103 } else { 107 };
+    assert!(message.contains("too long") && message.contains(&format!("at most {most}")), "{message}");
     assert!(!dir.exists(), "no folder made");
     assert!(bed.pids("serving").is_empty());
 }
@@ -622,6 +623,7 @@ fn a_mock_script_is_served_only_when_one_is_given() {
     assert_eq!(args, ["serve", "--data", "data", "--turn-limit", "6", "--mock-script", "/scripts/demo.jsonl"]);
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_data_folder_is_excluded_from_time_machine() {
     let bed = Bed::new();
@@ -695,10 +697,10 @@ async fn stop_while_a_harness_is_stopping_without_its_socket_waits_for_the_folde
 
 #[test]
 fn a_restart_that_finds_a_harness_it_cannot_use_keeps_why_and_still_names_the_agents_left() {
-    let failed = Status { state: State::Failed, build: None, bundled_build: None, update: true, message: Some("Older.".into()), mock: false };
+    let failed = Status { state: State::Failed, build: None, bundled_build: None, update: true, message: Some("Older.".into()), mock: false, server: None };
     let said = restarted(Ok(failed), &["s1".into()]).unwrap().message.unwrap();
     assert!(said.starts_with("Older.") && said.contains("s1"), "{said}");
-    let running = Status { state: State::Running, build: None, bundled_build: None, update: false, message: None, mock: false };
+    let running = Status { state: State::Running, build: None, bundled_build: None, update: false, message: None, mock: false, server: None };
     assert_eq!(restarted(Ok(running), &[]).unwrap().message.as_deref(), Some("Restarted."));
 }
 

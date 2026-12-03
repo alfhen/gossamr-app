@@ -921,6 +921,16 @@ export interface HarnessStatus {
   message: string | null;
   /** A debug build started with `GOSSAMR_MOCK_SCRIPT`: agents run on that mock script, not on Claude. */
   mock?: boolean;
+  /** Agents run on the harness on this server, reached over SSH, not on this Mac. */
+  server?: HarnessServer;
+}
+
+/** Your own server's harness, as `harness_home` takes it. Mirrors `sidecar::server::Server`. */
+export interface HarnessServer {
+  /** What `ssh` connects to: a host, user@host, or a name from your SSH config. */
+  host: string;
+  /** The harness's socket on the server, as `harness serve` prints it. */
+  socket: string;
 }
 
 export type HarnessAction = "start" | "restart" | "stop";

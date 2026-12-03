@@ -481,6 +481,51 @@ async fn a_harness_run_needs_its_login_signed_in() {
     assert_eq!((refused.state, refused.harness_session.is_none()), (RunState::Failed, true), "{:?}", refused.error);
 }
 
+/// A `claude` on the server's PATH, whose `auth status` says whether it is signed in.
+fn server_claude(bin: &std::path::Path, signed_in: bool) {
+    harness::testing::fake_cli(&bin.join("claude"), &format!("[ \"$1\" = \"--version\" ] && {{ echo '2.1.316 (Claude Code)'; exit 0; }}\necho '{{\"loggedIn\":{signed_in}}}'"));
+}
+
+#[tokio::test]
+async fn on_your_server_a_run_launches_on_the_servers_clone_and_login_and_needs_neither_on_this_mac() {
+    let fx = fixture_watching(&["acme/webshop"]).await;
+    let (repo, _, git) = bare_repo();
+    let bin = repo.path().join("server-bin");
+    server_claude(&bin, true);
+    let env: Vec<(String, String)> = git.env.iter().map(|(key, value)| (key.clone(), if key == "PATH" { format!("{}:/usr/bin:/bin", bin.display()) } else { value.clone() })).collect();
+    let setup = harness::work::Setup::new(Some(git.home.clone()), repo.path().join("data")).with_shell_env(crate::runs::env::RunEnv::from_pairs(env));
+    let mut served = Served::idle();
+    served.serve_as(FINISHES, 4, setup, "claude");
+    let on_server = Arc::new(crate::runs::link::served::OnServer(Direct { dir: served.dir.clone(), token: served.token.clone() }));
+    fx.core.set_harness(on_server.clone());
+    let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+    let reads = Arc::new(crate::agent::agent_tools::HarnessReads(fx.core.clone()));
+    let link = Arc::new(Link::start(fx.core.clone(), on_server, reads, Arc::new(Notices::default()), changed));
+    let rig = ready_on(fx, |svc| svc.with_harness(OnHarness { link, provider: "claude".into() }).with_cap(6)).await;
+    // This Mac has no clone of the repository, and its own login is signed out.
+    std::fs::remove_dir_all(&rig.clone).unwrap();
+    rig.cli.with(|s| s.logged_in = false);
+
+    let run = rig.launched(1).await;
+    let done = until_state(&rig, &run, RunState::Done).await;
+    assert!(done.expected_worktree.starts_with(git.home.join("Gossamr/agents/acme/webshop+worktrees")), "the server's clone: {}", done.expected_worktree.display());
+    assert!(!rig.clone.exists(), "nothing was cloned on this Mac");
+    // Terminal here can't open the server's session: refused before anything reaches the server.
+    assert_eq!(rig.svc.attach(&run.id).await.unwrap_err().to_string(), ONLY_THIS_MAC);
+    assert_eq!(rig.svc.resume_command(&run.id).await.unwrap_err().to_string(), ONLY_THIS_MAC);
+    let row = sessions(&served).await.into_iter().find(|s| s["id"] == done.harness_session.as_deref().unwrap()).unwrap();
+    assert_eq!((row["handed_over"].as_bool(), rig.get(&run).await.handed_over, rig.opened.0.lock().unwrap().len()), (Some(false), false, 0), "{row}");
+    assert_eq!(rig.svc.cleanup(&run.id).await.unwrap(), crate::runs::cleanup::Cleanup::Removed, "cleaned up by the server's harness");
+
+    // Signed out on the server, a run fails and says so, whatever this Mac's login says.
+    server_claude(&bin, false);
+    rig.cli.with(|s| s.logged_in = true);
+    let refused = rig.get(&rig.launched(2).await).await;
+    let why = refused.error.clone().unwrap_or_default();
+    assert_eq!((refused.state, refused.harness_session.is_none()), (RunState::Failed, true), "{why}");
+    assert!(why.contains("On build-box: Not signed in"), "{why}");
+}
+
 /// `on_a_bare_repo`, with the home folder the harness clones into and a git to run in it.
 fn bare_repo() -> (tempfile::TempDir, harness::work::Setup, Git) {
     bare_repo_at(None)
@@ -3047,9 +3092,9 @@ async fn naming(provider: &str) -> tokio::process::Child {
     naming_while(provider, "read _").await
 }
 
-/// `naming`, whose shell runs `wait`, a builtin, and ends with it.
+/// `naming`, whose shell runs `wait`, a builtin, and ends with it. Bash, because dash, Linux's `sh`, has no `read -t`.
 async fn naming_while(provider: &str, wait: &str) -> tokio::process::Child {
-    let held = tokio::process::Command::new("/bin/sh").args(["-c", wait, "sh", "--resume", provider]).stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let held = tokio::process::Command::new("/bin/bash").args(["-c", wait, "sh", "--resume", provider]).stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
     let pid = held.id().unwrap();
     tokio::time::timeout(WAIT, async {
         let mut since: Option<std::time::Instant> = None;
