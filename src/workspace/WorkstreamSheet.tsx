@@ -19,6 +19,7 @@ import { useNeedsYou } from "./useNeeds";
 import { focusPip, useWorkstreams } from "./workstreamsStore";
 import { AgentsModelRow } from "./WorkstreamControls";
 import { useWorkspace } from "../workspaceStore";
+import { shownKeyOf } from "../lib/shownKey";
 
 export const WORKSTREAM_SHEET_ID = "workstream-sheet";
 
@@ -82,7 +83,7 @@ function Body({ view }: { view: WorkstreamView }) {
         <span className="flex-1" />
         {ws.itemKey && (
           <Btn tone="ghost" data-workstream-ticket onClick={() => openWorkstreamTicket(ws)}>
-            Open {ws.itemKey}
+            Open {shownKeyOf(ws.itemKey)}
           </Btn>
         )}
         <Btn tone="teal" data-workstream-pip onClick={() => focusPip(ws.id)}>
@@ -145,7 +146,7 @@ function OpenWorkstreamSheet({ id }: { id: string }) {
   if (!view) return null;
   const ws = view.workstream;
   return (
-    <SheetFrame id={WORKSTREAM_SHEET_ID} docked label={`Workstream ${ws.itemKey ?? ws.title}`} title={ws.itemKey ?? "Workstream"} hint={rowTitle(ws)} wide={false} min={420} onClose={() => useWorkView.getState().closeWorkstream()} topOn={id}>
+    <SheetFrame id={WORKSTREAM_SHEET_ID} docked label={`Workstream ${ws.itemKey ? shownKeyOf(ws.itemKey) : ws.title}`} title={ws.itemKey ? shownKeyOf(ws.itemKey) : "Workstream"} hint={rowTitle(ws)} wide={false} min={420} onClose={() => useWorkView.getState().closeWorkstream()} topOn={id}>
       <Body view={view} />
     </SheetFrame>
   );

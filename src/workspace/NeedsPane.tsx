@@ -26,6 +26,7 @@ import { controlActions, PausedBanner } from "./WorkstreamControls";
 import { WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 import { isTypingTarget } from "../lib/keys";
+import { shownKey, shownKeyOf } from "../lib/shownKey";
 import { PipGlyph } from "../components/PipGlyph";
 import { Button } from "../components/Button";
 
@@ -99,7 +100,7 @@ function useAdvance(all: readonly Need[], workstreamId: string | null, onAdvance
 
 /** The line over the pane once it moved on by itself: what was dealt with, and what is open now. */
 export const advancedText = (done: Pick<Need, "title" | "ticketKey" | "workstreamTitle">, next: Pick<Need, "title" | "ticketKey">, posted: boolean | string = false, skipped = false) =>
-  `${doneText(done, posted, skipped)} Now: ${next.ticketKey ? `${next.ticketKey} · ` : ""}${next.title}`;
+  `${doneText(done, posted, skipped)} Now: ${next.ticketKey ? `${shownKeyOf(next.ticketKey)} · ` : ""}${next.title}`;
 
 /** Whether the need was a draft the person skipped, so the line says "Skipped" and not "Done". */
 export const skippedDraft = (done: Pick<Need, "target">, proposals: Readonly<Record<string, Proposal>>) => done.target.type === "draft" && proposals[done.target.id]?.state.type === "skipped";
@@ -122,13 +123,13 @@ export const doneText = (done: Pick<Need, "title" | "ticketKey" | "workstreamTit
   if (typeof posted === "string") return posted;
   // A skipped draft was not dealt with: the line says so, and it is the one thing a screen reader hears of the skip (G6).
   const said = skipped ? "Skipped" : posted ? "Posted to Jira" : "Done";
-  const where = done.ticketKey ?? done.workstreamTitle;
+  const where = done.ticketKey ? shownKeyOf(done.ticketKey) : done.workstreamTitle;
   // A title that already names the ticket is not repeated, and a question is not quoted as if it were what was done.
   const key = done.ticketKey;
   // The title names the ticket only when the key ends there: CA-40 is not the start of "CA-408: …".
   if (key && done.title.startsWith(key) && (done.title.length === key.length || /^[\s:·-]/.test(done.title.slice(key.length)))) {
     const rest = done.title.slice(key.length).replace(/^\s+/, "").replace(/^[:·-]\s*/, "");
-    if (rest.endsWith("?")) return `${said}: decided "${rest}" on ${key}.`;
+    if (rest.endsWith("?")) return `${said}: decided "${rest}" on ${shownKeyOf(key)}.`;
     return `${said}: ${done.title}.`;
   }
   return `${said}: ${done.title}${where ? ` on ${where}` : ""}.`;
@@ -148,8 +149,8 @@ export function postedWhat(done: Pick<Need, "target">, proposals: Readonly<Recor
   // Only a posted draft says what Jira got: one still applying has not created or changed anything yet.
   if (!p || !JIRA_WRITES.has(p.intent.type) || p.state.type !== "applied") return null;
   const { intent } = p;
-  if (intent.type === "rewrite") return `Updated the ${rewriteWhat(intent)} of ${intent.item.key} in Jira.`;
-  if (intent.type === "subtasks") return `Created ${intent.summaries.length} subtask${intent.summaries.length === 1 ? "" : "s"} on ${intent.parent.key} in Jira.`;
+  if (intent.type === "rewrite") return `Updated the ${rewriteWhat(intent)} of ${shownKey(intent.item)} in Jira.`;
+  if (intent.type === "subtasks") return `Created ${intent.summaries.length} subtask${intent.summaries.length === 1 ? "" : "s"} on ${shownKey(intent.parent)} in Jira.`;
   return null;
 }
 
@@ -534,7 +535,7 @@ function BatchDecision({ gid, needs }: { gid: string; needs: readonly Need[] }) 
   const [outcome, setOutcome] = useState<{ text: string; failed: boolean } | null>(null);
   // Comments with the text of an earlier one in the group are not in the batch; the confirm says so.
   const [leftOut] = useState(() => repeatedComments([group?.top, ...(group?.rest ?? [])].flatMap((n) => (n?.target.type === "draft" && proposals[n.target.id] ? [proposals[n.target.id]] : [])).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || (a.id < b.id ? -1 : 1))));
-  const [title] = useState(() => group?.ticketKey ?? group?.title ?? "No workstream");
+  const [title] = useState(() => (group?.ticketKey ? shownKeyOf(group.ticketKey) : (group?.title ?? "No workstream")));
   const root = useRef<HTMLElement>(null);
   const close = () => {
     useWorkView.getState().closeDecision();

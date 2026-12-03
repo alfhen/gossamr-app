@@ -26,6 +26,7 @@ import { PipAvatar } from "./PipAvatar";
 import { PipWorkSlot } from "./PipWork";
 import { useWorkspace } from "../workspaceStore";
 import { primaryConnection } from "./domains";
+import { shownKeyOf } from "../lib/shownKey";
 
 export { PIP_INPUT_ID };
 /** The Pip pane's conversation when no workstream is in focus, and each workstream's own (`ws:<id>`). */
@@ -334,7 +335,8 @@ export function useAnswering(conversation: string): boolean {
 export function workstreamIntro(workstream: Pick<Workstream, "itemKey" | "title"> | null): string {
   const key = workstream?.itemKey ?? null;
   const title = workstream?.title?.trim() || null;
-  const name = title ? (key && !title.startsWith(key) ? `${key} ${title}` : title) : (key ?? "this workstream");
+  const rest = key && (title === key || title?.startsWith(`${key} `)) ? title.slice(key.length).trim() : title;
+  const name = rest ? (key ? `${shownKeyOf(key)} ${rest}` : rest) : key ? shownKeyOf(key) : "this workstream";
   return `Everything for ${name} stays here: its agents, drafts and our conversation.`;
 }
 
@@ -399,7 +401,7 @@ export function ComposerFooter({ text }: { text: string }) {
 export function placeholderFor(s: { images: boolean; quote: boolean; itemKey: string | null; route: Route; runOpen: boolean; workstream?: boolean }): string {
   if (s.images) return "Say what to look at, or just ask…";
   if (s.quote) return "Ask about the selected text…";
-  if (s.itemKey) return `Ask about ${s.itemKey}…`;
+  if (s.itemKey) return `Ask about ${shownKeyOf(s.itemKey)}…`;
   if (s.runOpen) return "Ask about this run…";
   if (s.route === "agents") return s.workstream ? "Ask about this workstream…" : "Ask about your workstreams and agents…";
   return "Ask about what you're looking at…";
