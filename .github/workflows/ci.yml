@@ -6,6 +6,9 @@ on:
     branches: [main, harness]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # A new push to a pull request cancels its older run. Every other run has a group of its own, so none waits for or
 # replaces another: each merge gets its macOS run.
 concurrency:
@@ -45,7 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
       # Pull requests read the cache of the branch they target and don't save their own: one saved per pull request
@@ -84,7 +87,8 @@ jobs:
       - run: sh scripts/ci-release-strings.sh
 
   # What needs a Mac: the cfg(target_os = "macos") code and its tests, and the app's release build for the target it
-  # ships on. macOS runners are scarce and slow to be picked up, so this runs after a merge, not on each pull request.
+  # ships on. macOS runners are scarce and slow to be picked up, so this runs after a merge. A pull request that touches
+  # macOS code gets clippy and the harness's tests on a Mac from macos-pr.yml.
   macos:
     if: github.event_name != 'pull_request'
     runs-on: macos-latest
@@ -94,7 +98,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # Shared with macos-pr.yml, which restores it.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
       - run: TAURI_ENV_DEBUG=true sh scripts/stage-harness.sh && test -x target/sidecar/harness
       - run: mkdir -p dist
       - run: cargo clippy --workspace --all-targets -- -D warnings

@@ -69,7 +69,9 @@ pnpm e2e
 
 - `cargo` needs `dist/` to exist, because `generate_context!` embeds the front end.
 - CI runs the Rust tests with `cargo nextest run --workspace`, which runs the test binaries side by side; `cargo test` checks the same tests. On Linux the app needs `libwebkit2gtk-4.1-dev` and `libdbus-1-dev`.
-- The code under `cfg(target_os = "macos")` and its tests build only on a Mac. CI runs the Rust lines on macOS after a merge to `main` or `harness`, not on pull requests, so run `cargo clippy` and `cargo test` here when you change that code. `scripts/ci-release-strings.sh` checks that the release builds hold no debug-only switch.
+- The code under `cfg(target_os = "macos")` and its tests build only on a Mac. Most of it is in `crates/harness/src/process.rs`, which decides which pids are the harness's own and what a stop kills; the rest is in `display.rs`, `sidecar/` and `runs/`. A pull request that touches those paths, a `Cargo.toml`, `Cargo.lock` or a workflow also gets `cargo clippy` and `cargo test -p harness` on macOS (`.github/workflows/macos-pr.yml`). CI runs all the Rust lines on macOS after every push to `main` or `harness`. When GitHub has no macOS runner for a pull request, the same steps run on your Mac stand in for it.
+- `harness` merges into `main` only when the macOS run of the `harness` head is green.
+- `scripts/ci-release-strings.sh` checks that the release builds hold no debug-only switch. On a pull request it reads the Linux builds.
 - `cargo check -p gossamr --release` builds the app without its dev-dependencies, so app code that calls a test helper of the harness's `testing` feature fails there and nowhere else.
 - `pnpm e2e` starts its own Vite server and runs one worker on purpose, because the mock paces its answers on timers. A full run takes about 11 minutes. Set `E2E_PORT` to run beside another server, and pass `--shard=1/4` for a quarter of it.
 - The tests marked `#[ignore]` start the real `claude` CLI and need Claude Code installed and signed in: `cargo test -p gossamr -- --ignored`. They start real background sessions, so check that none are left afterwards.

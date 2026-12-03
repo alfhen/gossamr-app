@@ -1,0 +1,47 @@
+name: macOS
+
+# The cfg(target_os = "macos") code on a pull request that touches it: the harness's process code (process.rs) decides
+# which pids are its own and what a stop kills. The full macOS suite runs in ci.yml after a merge.
+on:
+  pull_request:
+    paths:
+      - crates/harness/src/process.rs
+      - crates/harness/tests/**
+      - src-tauri/src/**/display.rs
+      - src-tauri/src/sidecar/**
+      - src-tauri/src/runs/**
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macos (pull request)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # The cache ci.yml's macos job saves on the branch this targets.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          save-if: false
+      - run: TAURI_ENV_DEBUG=true sh scripts/stage-harness.sh && test -x target/sidecar/harness
+      - run: mkdir -p dist
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test -p harness
