@@ -1,4 +1,4 @@
-import type { ClearFilter, ClearPreview, DeleteResult, WorktreeInfo } from "../types";
+import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, WorktreeInfo } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -156,6 +156,14 @@ export class JiraBackend implements Backend {
   githubProjectField(connectionId: string, field: string | null) {
     return invoke<void>("github_project_field", { connectionId, field });
   }
+  landingSettings(connectionId: string) {
+    return invoke<RepoLanding[]>("landing_settings", { connectionId });
+  }
+
+  setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null) {
+    return invoke<void>("set_landing_settings", { connectionId, repo, mode, reviewBot });
+  }
+
 
   githubAccounts() {
     return invoke<GhAccounts>("github_gh_accounts");

@@ -8,7 +8,7 @@ import { useWorkspace, workflowOfItem } from "../workspaceStore";
 import { DraftAccount, useHeldNote } from "./draftHold";
 import { draftStatus } from "./boardLogic";
 import { draftSummary, draftTitle, linkSentence, useEditedDraft } from "./DraftCard";
-import { collapsible, draftFacts, isCreate, showDraft } from "./draftTicket";
+import { collapsible, draftFacts, isCreate, projectPlace, showDraft } from "./draftTicket";
 import { showMe } from "./jump";
 import { useRepoReviewAccess, useReviewAccess } from "./reviewAccess";
 import { sameCommit, usePullDiff } from "./reviewDiff";
@@ -23,7 +23,7 @@ import { KeyHint } from "./KeyHint";
 import { RetiredDraft } from "./RetiredDraft";
 import { Button } from "../components/Button";
 
-const ICON: Record<Proposal["intent"]["type"], string> = { comment: "✎", transition: "⇄", subtasks: "☰", create: "＋", update: "✐", rewrite: "✎", link: "↔", startRun: "▶", followUp: "↺", runAnswer: "↩", githubReview: "◎" };
+const ICON: Record<Proposal["intent"]["type"], string> = { comment: "✎", transition: "⇄", subtasks: "☰", create: "＋", update: "✐", convert: "＋", rewrite: "✎", link: "↔", startRun: "▶", followUp: "↺", runAnswer: "↩", githubReview: "◎" };
 
 const STATE: Record<Proposal["state"]["type"], string> = { pending: "Draft", applying: "Working…", applied: "Done", skipped: "Skipped", retired: "Out of date" };
 
@@ -51,7 +51,9 @@ export function draftPreviewBody(p: Proposal, statusName: string | null): string
     case "subtasks":
       return i.summaries.map((s) => `• ${s}`).join("\n");
     case "create":
-      return [i.fields.title, docText(i.fields.body)].filter(Boolean).join("\n");
+      return [i.fields.title, docText(i.fields.body), projectPlace(i)].filter(Boolean).join("\n");
+    case "convert":
+      return `Make ${shownKey(i.item)} an issue in ${i.repo}`;
     case "update":
       return "Change fields";
     case "rewrite":

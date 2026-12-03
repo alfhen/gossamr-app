@@ -471,7 +471,8 @@ async fn an_agent_over_the_cap_waits_for_a_slot_and_the_reply_says_so() {
 /// An agent Pip started in the workstream, working in its harness session.
 async fn working(d: &Drive, request: &str, brief: &str) -> Run {
     let run = d.started(request, "investigator", json!({ "brief": brief })).await;
-    d.rig.until(&run, "worked", |r| r.state == RunState::Working).await
+    // Waits for the agent's last event too, so a state a test sets next is not written over by the consumer.
+    d.rig.until(&run, "worked", |r| r.state == RunState::Working && r.last_detail.as_deref() == Some("Working.")).await
 }
 
 #[tokio::test]

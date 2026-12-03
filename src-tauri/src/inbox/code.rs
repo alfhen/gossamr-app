@@ -109,6 +109,11 @@ impl CodeService {
         self.sessions.lock().expect("session lock poisoned").get(id).cloned().ok_or(Error::NotSignedIn)
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, login: &str) {
+        self.remember(GithubSession { login: login.into(), name: None });
+    }
+
     pub fn connection_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.sessions.lock().expect("session lock poisoned").keys().cloned().collect();
         ids.sort();
@@ -142,6 +147,7 @@ fn info(session: &GithubSession, last_sync_at: Option<String>, error: Option<(St
         rechecking: false,
         held: None,
         field: None,
+        repos: Vec::new(),
     }
 }
 

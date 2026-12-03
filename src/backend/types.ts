@@ -1,6 +1,6 @@
 import type { AuthStatus, TokenSignIn } from "./auth";
 import type { Driver } from "../lib/models";
-import type { ClearFilter, ClearPreview, DeleteResult, WorktreeInfo } from "../types";
+import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, WorktreeInfo } from "../types";
 import type {
   Adoptable,
   AssignedElsewhere,
@@ -109,6 +109,10 @@ export interface Backend {
   githubProjectAdd(login: string, owner: string, number: number): Promise<string>;
   /** Picks the single-select field a project's columns come from, from its next sync; null goes back to Status. */
   githubProjectField(connectionId: string, field: string | null): Promise<void>;
+  /** Each repo's landing settings for a GitHub connection. Repos with none are "I merge". */
+  landingSettings(connectionId: string): Promise<RepoLanding[]>;
+  /** Sets who merges in `repo` and the review bot whose approval counts. Writes nothing to GitHub. */
+  setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null): Promise<void>;
   /** The logins `gh` holds on github.com, asked of `gh` each time. */
   githubAccounts(): Promise<GhAccounts>;
   /** Opens Terminal on `gh auth login`. */

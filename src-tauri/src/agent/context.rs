@@ -258,6 +258,7 @@ fn intent_summary(p: &Proposal) -> String {
             format!("new {:?} in container {}: “{}”", fields.kind, container.external_id, clip(&fields.title))
         }
         Intent::Update { item, .. } => format!("triage update on {}", item.key),
+        Intent::Convert { item, repo } => format!("make draft issue {} an issue in {repo}", item.key),
         Intent::Rewrite { item, title, body, .. } => {
             let parts = [title.as_ref().map(|t| format!("title “{}”", clip(&t.to))), body.as_ref().map(|b| format!("description “{}”", clip(&b.to.plain_text())))];
             format!("rewrite of {}: {}", item.key, parts.into_iter().flatten().collect::<Vec<_>>().join("; "))

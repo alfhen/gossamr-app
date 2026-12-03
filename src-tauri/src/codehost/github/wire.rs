@@ -215,6 +215,8 @@ pub struct PullComment {
 
 #[derive(Debug, Deserialize)]
 pub struct CheckRun {
+    #[serde(default)]
+    pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
 }
@@ -234,6 +236,9 @@ pub struct CombinedStatus {
 #[derive(Debug, Deserialize)]
 pub struct PullFile {
     pub filename: String,
+    /// The path a renamed file had before.
+    #[serde(default)]
+    pub previous_filename: Option<String>,
     pub status: String,
     #[serde(default)]
     pub additions: u64,
@@ -513,7 +518,7 @@ mod tests {
     }
 
     fn run(status: &str, conclusion: Option<&str>) -> CheckRun {
-        CheckRun { status: status.into(), conclusion: conclusion.map(String::from) }
+        CheckRun { name: "ci".into(), status: status.into(), conclusion: conclusion.map(String::from) }
     }
 
     #[test]

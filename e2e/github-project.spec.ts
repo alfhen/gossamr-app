@@ -145,3 +145,24 @@ test("a project item's move waits as a draft until you approve it, and a draft i
   await peek.getByRole("button", { name: "Approve" }).click();
   await expect(board.getByLabel("Done, 3")).toBeVisible();
 });
+
+test("a draft issue becomes an issue in a watched repository once you approve it, and an issue's comments read back", async ({ page }) => {
+  await openApp(page, "runs=empty&mockRepos=3");
+  await addProject(page, "acme/7");
+  await rail(page).getByRole("button", { name: "Roadmap" }).click();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  const board = page.locator('section[aria-label="Roadmap board"]');
+  const peek = peekSheet(page);
+  await board.getByText("Import fails on large files").click();
+  await expect(peek.getByText("Seen it with a 3 MB file too.")).toBeVisible();
+
+  await board.getByText("Sketch the import screen").click();
+  const repo = await peek.getByRole("combobox", { name: "Repository" }).inputValue();
+  await peek.getByRole("button", { name: "Draft it" }).click();
+  await expect(peek.getByRole("status").filter({ hasText: `Drafted: make it an issue in ${repo}.` })).toBeVisible();
+  await expect(peek.getByRole("group", { name: "On GitHub" })).toContainText("Draft issue");
+  await peek.getByRole("button", { name: "Approve" }).click();
+  await expect(peek.getByRole("group", { name: "On GitHub" })).toContainText(`${repo}#`);
+  await expect(peek.getByRole("button", { name: "Draft it" })).toHaveCount(0);
+  await expect(peek.locator("#peek-composer")).toBeVisible();
+});

@@ -93,6 +93,7 @@ fn provider_row(id: String, display_name: String) -> ConnectionInfo {
         rechecking: false,
         held: None,
         field: None,
+        repos: Vec::new(),
     }
 }
 

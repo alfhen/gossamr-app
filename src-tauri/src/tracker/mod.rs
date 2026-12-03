@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod github_project;
+pub(crate) use github_project::hold_retry as project_hold_retry;
 pub use github_project::{no_comments as project_no_comments, redacted as project_redacted, unsupported_write as project_unsupported};
 mod jira;
 
@@ -167,6 +168,11 @@ pub trait WorkTracker: Send + Sync {
 
     async fn item(&self, item: &ItemRef, history_since: &str) -> Result<WorkItem>;
 
+    /// The items this tracker wrote too recently for a read of many to be sure of, which `item` reads one by one.
+    fn settling(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Every container with its workflow.
     async fn containers(&self) -> Result<Vec<Container>>;
 
@@ -204,8 +210,9 @@ pub trait WorkTracker: Send + Sync {
     }
 
     /// `write` as the person approved it in `draft`. A tracker that can check the item against the draft just before
-    /// writing does so here.
-    async fn apply_draft(&self, write: &Write, _draft: &crate::domain::Proposal) -> Result<Applied> {
+    /// writing does so here. `taken` are the external ids of the items other drafts made, which a look for what this
+    /// draft made earlier leaves out.
+    async fn apply_draft(&self, write: &Write, _draft: &crate::domain::Proposal, _taken: &[String]) -> Result<Applied> {
         self.apply(write).await
     }
 
