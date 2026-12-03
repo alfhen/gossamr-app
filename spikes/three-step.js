@@ -1,14 +1,16 @@
 // H21's acceptance on real logins: write, verify from a clean clone, and review, each on a different provider.
-// Run it in a clone of a scratch repo, with the harness serving and signed in to all three:
-//   harness workflow run spikes/three-step.js --args '{"branch": "three-step-1"}' --permissions auto --token-stdin
+// Run it in a clone of a scratch repo, with the harness serving and signed in to all three, giving this file's path in
+// the Gossamr checkout:
+//   harness workflow run <gossamr checkout>/spikes/three-step.js --args '{"branch": "three-step-1"}' --permissions auto --token-stdin
 // The run's journal (`<data>/workflows/<run>/journal.jsonl`) then names three sessions, and `harness sessions` shows
 // them on three providers.
 export const meta = { name: 'three-step', description: 'Write, verify from a clean clone, review: one provider each' }
 
-const providers = args.providers || ['claude', 'codex', 'gemini']
+const given = args || {}
+const providers = given.providers || ['claude', 'codex', 'gemini']
 if (providers.length !== 3 || new Set(providers).size !== 3) throw new Error('give three different providers')
 const [writer, verifier, reviewer] = providers
-const branch = args.branch
+const branch = given.branch
 if (!branch) throw new Error('give a branch name in args')
 
 const wrote = await agent(

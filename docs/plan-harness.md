@@ -325,7 +325,7 @@ Split in two, since it does not fit in one pull request of about 800 lines: H21a
 - **Depends on:** H21a, and P1 for `script()` in `run-wave.js`.
 - **Touches:** `crates/harness` (Claude runs a role as the person's own agent definition, so its tool limits apply: a new flag in rule 4 and its exact-argv tests, kept on resume), a pinned copy of agent-pr-pipeline for the test, the mock (a result taken from the prompt, so each simulated step answers as the simulation says).
 - **Regression test:** agent-pr-pipeline's simulation scenarios pass on this host with the mock provider. A role on Claude gets no throwaway clone and no "limits not enforced".
-- **Acceptance (real, `harness workflow run spikes/three-step.js --args '{"branch": "three-step-1"}' --permissions auto --token-stdin`):** write, verify from a clean clone, review, each on a different provider; the journal shows three sessions on three providers. H21a can already run it, with every session unmarked since it names no role.
+- **Acceptance (real, in a clone of a scratch repo, `harness workflow run <gossamr checkout>/spikes/three-step.js --args '{"branch": "three-step-1"}' --permissions auto --token-stdin`):** write, verify from a clean clone, review, each on a different provider; the journal shows three sessions on three providers. H21a can already run it, with every session unmarked since it names no role.
 
 ### H22. Pipelines, stage 2
 

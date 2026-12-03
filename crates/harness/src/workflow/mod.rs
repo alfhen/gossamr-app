@@ -115,10 +115,11 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
                 return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
             }
             let mut journal = Journal::open(&runs.join(&run)).map_err(|e| Error::Refused(format!("no journal of {run}: {e}")))?;
-            for key in forget {
-                if !journal.calls.get(&key).is_some_and(|call| call.started && call.end.is_none()) {
-                    return Err(Error::Refused(format!("{key} is no call of {run} that started and did not end")));
-                }
+            // All checked before any is written, so a mistyped key forgets none.
+            if let Some(key) = forget.iter().find(|key| !journal.calls.get(*key).is_some_and(|call| call.started && call.end.is_none())) {
+                return Err(Error::Refused(format!("{key} is no call of {run} that started and did not end")));
+            }
+            for key in forget.into_iter().collect::<std::collections::BTreeSet<_>>() {
                 journal.write(&Record::Forget { key: key.clone() })?;
                 journal.calls.remove(&key);
             }
@@ -206,8 +207,9 @@ impl Host {
         let _ = back.replies.send(json!({ "args": self.journal.header.args, "nonce": self.nonce }));
         let mut keys = Keys::default();
         // Calls an earlier start began and did not end, until the workflow asks each again. While one is left, a call
-        // the journal has never seen waits: it may be that call, asked differently.
-        let mut unmatched: HashSet<String> = self.journal.calls.iter().filter(|(key, call)| call.started && call.end.is_none() && !self.repeat.contains(*key)).map(|(key, _)| key.clone()).collect();
+        // the journal has never seen waits: it may be that call, asked differently. A call named in --repeat is one of
+        // them too, so it is run again only as it was asked.
+        let mut unmatched: HashSet<String> = self.journal.calls.iter().filter(|(_, call)| call.started && call.end.is_none()).map(|(key, _)| key.clone()).collect();
         let (mut held, mut answering) = (vec![], 0usize);
         let mut quiet = tokio::time::Instant::now() + SETTLE;
         loop {
@@ -403,11 +405,14 @@ impl Host {
             client.call(send(self.prompt(request)?)).await?;
             return follow(client, session, Followed::default(), false).await.map(Some);
         }
+        // Asked before its events are read: one that ran then and waited for a turn slot still holds its prompt.
+        let sessions = client.call(Op::Sessions).await?;
+        let running = sessions.as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == session && row["running"] == true));
         let (mut followed, mut prompted) = (Followed::default(), false);
         client
             .events(session, 0, |event| {
-                // A session that only waited for a turn slot never had its prompt.
-                prompted |= matches!(event.body, Body::Prompted { .. } | Body::TurnStarted);
+                // A session that waited for a turn slot and no longer runs lost its prompt, which was only queued.
+                prompted |= matches!(event.body, Body::Prompted { .. } | Body::TurnStarted) || (running && event.body == Body::Waiting);
                 followed.see(session, event, false);
             })
             .await?;
@@ -500,7 +505,14 @@ impl Host {
         } else {
             git(&[&into_git[..], &["remove".as_ref(), "origin".as_ref()]].concat()).await?
         };
-        if !set.status.success() {
+        // A push URL of its own, as SSH beside an HTTPS fetch, is where the run's folder pushes.
+        let push = git(&["-C".as_ref(), from.as_os_str(), "remote".as_ref(), "get-url".as_ref(), "--push".as_ref(), "origin".as_ref()]).await?;
+        let push_url = String::from_utf8_lossy(&push.stdout).trim().to_owned();
+        let pushes = match push.status.success() && !push_url.is_empty() && push_url != url && set.status.success() {
+            true => git(&[&into_git[..], &["set-url".as_ref(), "--push".as_ref(), "origin".as_ref(), push_url.as_ref()]].concat()).await?.status.success(),
+            false => true,
+        };
+        if !set.status.success() || !pushes {
             let _ = std::fs::remove_dir_all(&into);
             return Err(Error::Refused("git could not point the throwaway clone away from the run's folder".into()));
         }
