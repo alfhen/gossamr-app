@@ -45,6 +45,8 @@ export function draftPhrase(p: Pick<Proposal, "intent">, runs: readonly (Named &
       return `the status change for ${i.item.key}`;
     case "update":
       return `the change to ${i.item.key}`;
+    case "convert":
+      return `the issue draft for ${i.item.key}`;
     case "link":
       return `the link from ${i.from.key} to ${i.to.key}`;
     case "startRun":

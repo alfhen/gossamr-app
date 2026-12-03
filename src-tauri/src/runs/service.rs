@@ -2,8 +2,8 @@
 //!
 //! Pip's start committed a `Queued` run (`Core::commit_pip_run`); everything here belongs to that run. A launch that
 //! fails leaves the run `Failed` with the reason, and nothing is retried on its own. A run over the cap is not
-//! a failure: it stays `Queued`, waiting for a slot, and `launch_waiting` starts it once one frees. A run is joined to its session by
-//! the worktree path chosen before launch, or by the short id once known, never by name or start time.
+//! a failure: it stays `Queued`, waiting for a slot, and `launch_waiting` starts it once one frees. A launch opens the
+//! run's session on the harness, which binds the run to it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,75 +13,38 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use super::backend::{self, Folders};
-use super::cli::ShortId;
 use super::redact::redact;
 use super::failure::Failure;
-use super::index::{Entry, RunIndex};
 use super::launcher::RunLauncher;
 use super::fresh::is_work_path;
-use super::repo::{origin_matches, random_hex, CommitIdentity, Git};
+use super::repo::{origin_matches, CommitIdentity, Git};
 use super::toolchain::{Toolchain, ToolchainSource};
 use self::choice::{Blocked, Target};
 pub(super) use self::choice::waiting_words;
 use super::control::{MacTerminal, Terminal};
 use super::tracker::{Attention, NoNotices, RunNotifier};
 use crate::config::{AgentSettings, AppConfig};
-use crate::domain::{render_prompt, Actor, Role, Run, RunEvent, RunQuery, RunState, GUARD};
+use crate::domain::{Actor, Run, RunEvent, RunQuery, RunState};
 use crate::error::{Error, Result};
 use crate::inbox::Core;
 
 pub const MAX_CONCURRENT: usize = 3;
 
-#[derive(Clone, Copy, Debug)]
-pub struct Timing {
-    /// How long a run that was launching when the app stopped is looked for.
-    pub recover_window: Duration,
-    /// After a launch whose answer was lost, how long a session may still be on its way: the session is listed at the
-    /// clone root for the first seconds, before its worktree exists.
-    pub worktree_grace: Duration,
-    pub poll: Duration,
-    /// How long `claude agents` is asked for `stopped` after a stop, before an answer is given up on.
-    pub stop_wait: Duration,
-    /// Pause after `stopped` is listed, before waking the session: resumed at once, `claude` sometimes starts a copy
-    /// instead (2 of 3 tries); after 3 s it never did in 5 tries.
-    pub stop_settle: Duration,
-    /// How long `cleanup` waits between tries while Claude still holds its lock on a stopped session's worktree.
-    pub rm_wait: Duration,
-}
-
-impl Default for Timing {
-    fn default() -> Self {
-        Self { recover_window: Duration::from_secs(90), worktree_grace: Duration::from_secs(10), poll: Duration::from_secs(2), stop_wait: Duration::from_secs(10), stop_settle: Duration::from_secs(5), rm_wait: Duration::from_secs(1) }
-    }
-}
-
-impl Timing {
-    pub(super) fn waits(&self) -> backend::Waits {
-        backend::Waits { stop_wait: self.stop_wait, poll: self.poll, stop_settle: self.stop_settle, rm_wait: self.rm_wait }
-    }
-}
-
 pub struct RunService {
     pub(super) core: Arc<Core>,
     pub(super) tools: Arc<dyn ToolchainSource>,
-    pub(super) index: RunIndex,
     /// Held from the cap check to the end of the launch, so two approvals can't both pass the cap. The tracker takes
     /// it while it writes runs, so a poll never overwrites a launch half-recorded. It is `Core`'s lock, which removing a
     /// provider instance also takes.
     pub(super) launching: Arc<tokio::sync::Mutex<()>>,
-    /// Recovery runs at startup and again after sign-in; two passes must not act on the same run. The tracker skips a
-    /// poll while one is running.
+    /// Recovery runs at startup and again after sign-in; two passes must not act on the same run.
     pub(super) recovery: tokio::sync::Mutex<()>,
-    in_flight: Mutex<HashSet<String>>,
-    /// Runs whose worktree is being removed, so two requests can't both call `claude rm` for one.
+    /// Runs whose worktree is being removed, so two requests can't both remove one.
     pub(super) cleaning: Mutex<HashSet<String>>,
     /// One lock per repository (lower case), held while its clone in `~/Gossamr/agents` is made or fetched into.
     repo_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// When each repository was last fetched into, so launches close together fetch once.
     fetched: Mutex<HashMap<String, Instant>>,
-    /// Failed deliveries of a queued message, per run, so a wake that keeps failing is dropped instead of retried forever.
-    pub(super) delivery_failures: Mutex<std::collections::HashMap<String, u8>>,
     pub(super) changed: Arc<dyn Fn(&str) + Send + Sync>,
     pub(super) notifier: Arc<dyn RunNotifier>,
     /// Which workstreams already told the person they wait on them, and the finished runs not yet told.
@@ -89,13 +52,6 @@ pub struct RunService {
     pub(super) terminal: Arc<dyn Terminal>,
     pub(super) home: Option<PathBuf>,
     pub(super) settings: Mutex<AgentSettings>,
-    /// Where Gossamr's tools are served for agents; absent when the server couldn't start.
-    pub(super) agents: Option<Arc<super::agent_config::AgentChannel>>,
-    pub(super) timing: Timing,
-    pub(super) misses: Mutex<std::collections::HashMap<String, u32>>,
-    pub(super) idle_polls: Mutex<std::collections::HashMap<String, u32>>,
-    /// What each instance's backend reported about its session folders, by instance id. Only answers with a folder are kept, so a backend that failed to say is asked again.
-    pub(super) folders: Mutex<HashMap<String, Folders>>,
     /// Wakes the tracker when the window gains focus.
     pub focus: tokio::sync::Notify,
     /// When this service was made, so recovery can tell a slot wait from before a restart from one of this session's.
@@ -113,60 +69,26 @@ pub struct RunService {
     pub(super) terminal_grace: Duration,
 }
 
-pub(super) use super::fresh::real;
-
-/// How a session is titled in Claude's own lists. Only the title carries the prefix: the worktree folder and branch
-/// take `spec.name`, and the spec (and so its digest) is left as approved.
-fn session_name(label: &str, role: &Role) -> String {
-    format!("{SESSION_PREFIX}{label} {}", role.as_str())
-}
-
-/// The title Gossamr gave the run's session when it launched it.
-pub(super) fn title_of(run: &Run) -> String {
-    session_name(run.item.as_ref().map_or("Agent", |i| i.key.as_str()), &run.spec.role)
-}
-
-const SESSION_PREFIX: &str = "Gossamr: ";
-
-fn entry_of(run: &Run) -> Entry {
-    Entry {
-        run_id: run.id.clone(),
-        expected_worktree: run.expected_worktree.clone(),
-        short_id: run.short_id.clone(),
-        terminal: false,
-        instance_id: run.instance_id().to_owned(),
-        process: run.process.clone(),
-    }
-}
-
 fn claude_error(why: Failure) -> Error {
     Error::Claude(why.to_string())
 }
 
 impl RunService {
-    pub fn new(core: Arc<Core>, tools: Arc<dyn ToolchainSource>, index: RunIndex, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+    pub fn new(core: Arc<Core>, tools: Arc<dyn ToolchainSource>, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         Self {
             launching: core.launching.clone(),
             core,
             tools,
-            index,
             recovery: tokio::sync::Mutex::new(()),
-            in_flight: Mutex::new(HashSet::new()),
             cleaning: Mutex::new(HashSet::new()),
             repo_locks: Mutex::new(HashMap::new()),
             fetched: Mutex::new(HashMap::new()),
-            delivery_failures: Mutex::new(Default::default()),
             changed,
             notifier: Arc::new(NoNotices),
             notices: Mutex::new(Default::default()),
             terminal: Arc::new(MacTerminal),
             home: dirs::home_dir(),
             settings: Mutex::new(AgentSettings { max_runs: MAX_CONCURRENT, ..AgentSettings::default() }),
-            agents: None,
-            timing: Timing::default(),
-            misses: Mutex::new(std::collections::HashMap::new()),
-            idle_polls: Mutex::new(std::collections::HashMap::new()),
-            folders: Mutex::new(HashMap::new()),
             focus: tokio::sync::Notify::new(),
             started_at: Utc::now(),
             harness: None,
@@ -216,12 +138,6 @@ impl RunService {
     }
 
     #[cfg(test)]
-    pub fn with_timing(mut self, timing: Timing) -> Self {
-        self.timing = timing;
-        self
-    }
-
-    #[cfg(test)]
     pub fn with_catch_up(mut self, catch_up: Duration) -> Self {
         self.catch_up = catch_up;
         self
@@ -238,7 +154,7 @@ impl RunService {
         self.core.asks().opened().await;
     }
 
-    /// Finds `claude` and reads the shell environment now, so the first approval doesn't wait for it.
+    /// Finds the default CLI and reads the shell environment now, so the first approval doesn't wait for it.
     pub async fn warm(&self) {
         let _ = self.tools.get().await;
     }
@@ -257,19 +173,6 @@ impl RunService {
         Ok(())
     }
 
-    /// Forgets a run's counts of missing processes and idle polls.
-    pub(super) fn reset_counts(&self, run_id: &str) {
-        self.misses.lock().expect("misses lock poisoned").remove(run_id);
-        self.idle_polls.lock().expect("idle polls lock poisoned").remove(run_id);
-    }
-
-    /// The index is a hint, so a failed write is not worth failing a launch over.
-    pub(super) fn remember(&self, run: &Run) {
-        if let Err(e) = self.index.record(entry_of(run)) {
-            eprintln!("couldn't update the run index: {e}");
-        }
-    }
-
     pub(super) async fn fail(&self, run: &mut Run, why: &Failure) -> Result<()> {
         let now = Utc::now();
         run.state = RunState::Failed;
@@ -277,37 +180,20 @@ impl RunService {
         run.failure = Some(why.into());
         run.ended_at = Some(now);
         run.last_progress_at = now;
-        if let Err(e) = self.index.mark_terminal(&run.id) {
-            eprintln!("couldn't update the run index: {e}");
-        }
         self.store(run).await?;
         self.notify_run(run, Attention::Failed);
         Ok(())
     }
 
-    /// The run is its session from here on; the tracker (which reads `claude agents`) takes over the state.
-    async fn adopt(&self, run: &mut Run, session: &backend::Session) -> Result<()> {
-        run.short_id = Some(session.short_id.clone());
-        run.session_id = session.session_id.clone().or(run.session_id.take());
-        run.process = session.process.clone();
-        run.state = RunState::Launching;
-        run.error = None;
-        run.failure = None;
-        run.ended_at = None;
-        run.launched_at.get_or_insert_with(Utc::now);
-        self.remember(run);
-        self.store(run).await
+    /// The runs going on the harness besides `run`.
+    pub(super) async fn live_elsewhere(&self, run: &Run) -> usize {
+        self.going().await.iter().filter(|r| r.id != run.id).count()
     }
 
-    /// The runs going besides `run`: those the index tracks, and those on the harness, which the index does not.
-    pub(super) async fn live_elsewhere(&self, run: &Run) -> usize {
-        let tracked = self.index.live().iter().filter(|e| e.run_id != run.id).count();
-        if self.harness.is_none() {
-            return tracked;
-        }
+    /// The runs whose sessions are going on the harness, in every account.
+    pub(super) async fn going(&self) -> Vec<Run> {
         let going = RunQuery { states: Some(vec![RunState::Launching, RunState::Working, RunState::NeedsAnswer, RunState::NeedsPermission]), ..RunQuery::default() };
-        let on_harness = self.core.runs_list(&going).await.map_or(0, |runs| runs.iter().filter(|r| r.id != run.id && r.harness_session.is_some()).count());
-        tracked + on_harness
+        self.core.runs_list(&going).await.map_or_else(|_| Vec::new(), |runs| runs.into_iter().filter(|r| r.harness_session.is_some()).collect())
     }
 
     /// Everything that can be known to be wrong before a session is spawned. Cheap checks first.
@@ -341,10 +227,7 @@ impl RunService {
             Ok(_) => return Err(Failure::NoClone(format!("{} isn't a clone of {}: its origin is another repository", clone.display(), spec.repo))),
             Err(why) => return Err(Failure::NoClone(format!("Git couldn't read the origin of {} ({why})", clone.display()))),
         }
-        if self.harness.is_some() && super::on_harness::runs_on_harness(tc.driver) {
-            return tc.backend.preflight_on_harness(clone).await;
-        }
-        tc.backend.preflight(clone).await
+        tc.preflight().await
     }
 
     /// On your server the clone and the login are the server's: its harness makes the clone and says how the run's
@@ -356,25 +239,6 @@ impl RunService {
         match seen.state {
             crate::probe::State::Ready => Ok(()),
             _ => Err(Failure::Harness(format!("the login {} isn't ready. {}", tc.instance_name, seen.message))),
-        }
-    }
-
-    /// The run's session, if `claude agents` lists one. After a launch whose answer was lost the session may still be
-    /// listed at the clone root, so this keeps looking until the worktree has had time to appear.
-    async fn find_session(&self, run: &Run) -> std::result::Result<Option<backend::Session>, Failure> {
-        // A login that can't run now has no session to find; the launch that follows waits or fails for it.
-        let Ok(tc) = self.observing_toolchain_of(run).await else { return Ok(None) };
-        let since = run.launched_at.and_then(|at| (Utc::now() - at).to_std().ok()).unwrap_or(Duration::MAX);
-        let deadline = Instant::now() + self.timing.worktree_grace.saturating_sub(since);
-        let dirs = self.folders_of(&tc).await;
-        loop {
-            if let Some(found) = tc.backend.find(run, &dirs).await.map_err(|e| Failure::from_backend(e, &tc.instance_name, tc.driver))? {
-                return Ok(Some(found));
-            }
-            if Instant::now() >= deadline {
-                return Ok(None);
-            }
-            tokio::time::sleep(self.timing.poll).await;
         }
     }
 
@@ -406,70 +270,11 @@ impl RunService {
         run.failure = None;
         run.ended_at = None;
         self.store(run).await?;
-        self.remember(run);
-
-        if self.harness.is_some() && super::on_harness::runs_on_harness(tc.driver) {
-            // The harness keeps its own limit, and a session past it waits there in order, so the run holds no slot here.
-            if let Err(e) = self.index.mark_terminal(&run.id) {
-                eprintln!("couldn't update the run index: {e}");
-            }
-            if let Err(why) = self.open_on_harness(run, model, tc.driver).await? {
-                self.fail(run, &why).await?;
-            }
-            return Ok(true);
-        }
-        let tools = self.offer_tools(run).await;
-        let spec = &run.spec;
-        let fresh_id = match self.fresh_short_id().await {
-            Ok(id) => id,
-            Err(why) => {
-                self.fail(run, &why).await?;
-                return Ok(true);
-            }
-        };
-        let request = backend::LaunchRequest {
-            cwd: spec.clone_path.clone(),
-            name: title_of(run),
-            worktree: spec.name.clone(),
-            guard: GUARD.to_string(),
-            prompt: render_prompt(spec),
-            tools,
-            model,
-            fresh_id,
-            run_id: run.id.clone(),
-            base: spec.base.clone(),
-        };
-        self.in_flight.lock().expect("in-flight lock poisoned").insert(run.id.clone());
-        let outcome = tc.backend.launch(&request).await;
-        self.in_flight.lock().expect("in-flight lock poisoned").remove(&run.id);
-        match outcome {
-            Ok(session) => {
-                run.short_id = Some(session.short_id);
-                if session.session_id.is_some() {
-                    run.session_id = session.session_id;
-                }
-                run.process = session.process;
-                self.remember(run);
-                self.store(run).await?;
-            }
-            Err(why) => self.fail(run, &why).await?,
+        // The harness keeps its own limit, and a session past it waits there in order.
+        if let Err(why) = self.open_on_harness(run, model, tc.driver).await? {
+            self.fail(run, &why).await?;
         }
         Ok(true)
-    }
-
-    /// A short id that no run, of any account or login, has or had.
-    async fn fresh_short_id(&self) -> std::result::Result<ShortId, Failure> {
-        loop {
-            let id = ShortId::parse(&random_hex(8)).expect("eight hex digits");
-            if self.index.has_short_id(&id) {
-                continue;
-            }
-            match self.core.short_id_in_use(&id).await {
-                Ok(false) => return Ok(id),
-                Ok(true) => {}
-                Err(e) => return Err(Failure::Invalid(format!("Gossamr couldn't check the run ids: {e}"))),
-            }
-        }
     }
 
     /// Starts a queued run, or with `retry` a failed one that never got a session. Returns whether it launched: a queued
@@ -503,19 +308,6 @@ impl RunService {
             return Ok((run, false));
         }
         self.record_identity(&mut run, who).await?;
-        if retry {
-            match self.find_session(&run).await {
-                Ok(Some(found)) => {
-                    self.adopt(&mut run, &found).await?;
-                    return Ok((run, true));
-                }
-                Ok(None) => {}
-                Err(why) => {
-                    self.fail(&mut run, &why).await?;
-                    return Ok((run, true));
-                }
-            }
-        }
         if !retry && self.held_for_clone(&mut run).await? {
             return Ok((run, false));
         }
@@ -680,7 +472,7 @@ impl RunService {
         }
     }
 
-    /// Looks for the session of a failed launch and adopts it; only when there is none does it launch again.
+    /// Launches again a run whose launch failed before it got a session.
     pub async fn retry_launch(&self, run_id: &str) -> Result<Run> {
         match self.start(run_id, true).await? {
             (run, launched) if launched || (run.state == RunState::Queued && run.wait_reason.is_some()) => {
@@ -711,58 +503,13 @@ impl RunService {
         }
     }
 
-    /// After a restart: runs that were launching are matched to their sessions for up to the recovery window, adopted
-    /// if found and failed if not. Queued runs stay queued; one in no workstream that was waiting for a slot before the
-    /// restart stops waiting, so it is the person's to start again (a workstream's keeps waiting, and so does a run waiting for its choice). The
-    /// same pass runs again on sign-in; a wait from this session is kept then, so an
-    /// queued run still starts when a slot frees. Live runs missing from the index are put back.
+    /// After a restart, and again on sign-in: a queued run in no workstream that was waiting for a slot before the
+    /// restart stops waiting, so it is the person's to start again (a workstream's keeps waiting, and so does a run
+    /// waiting for its choice). A wait from this session is kept, so a queued run still starts when a slot frees. A run
+    /// the restart left launching is the harness pass's (`sweep_harness`).
     pub async fn recover(&self) {
         let _only_pass = self.recovery.lock().await;
         self.forget_slot_waits().await;
-        let live = vec![RunState::Launching, RunState::Working, RunState::NeedsAnswer, RunState::NeedsPermission, RunState::SystemBlocked, RunState::Unknown];
-        let Ok(mut runs) = self.core.runs_list(&RunQuery { states: Some(live), ..RunQuery::default() }).await else { return };
-        runs.retain(|r| r.harness_session.is_none());
-        runs.iter().filter(|r| !self.index.contains(&r.id)).for_each(|r| self.remember(r));
-        let in_flight = self.in_flight.lock().expect("in-flight lock poisoned").clone();
-        let mut waiting: Vec<Run> = runs.into_iter().filter(|r| r.state == RunState::Launching && !in_flight.contains(&r.id)).collect();
-        let deadline = Instant::now() + self.timing.recover_window;
-        while !waiting.is_empty() {
-            let mut unmatched = Vec::new();
-            let mut by_instance: std::collections::BTreeMap<String, Vec<Run>> = Default::default();
-            for run in waiting {
-                by_instance.entry(run.instance_id().to_owned()).or_default().push(run);
-            }
-            for (_, group) in by_instance {
-                let tc = match self.observing_toolchain_of(&group[0]).await {
-                    Ok(tc) => tc,
-                    Err(e) => {
-                        let why: Failure = e.into();
-                        for mut run in group {
-                            let _ = self.fail(&mut run, &why).await;
-                        }
-                        continue;
-                    }
-                };
-                let dirs = self.folders_of(&tc).await;
-                for mut run in group {
-                    match tc.backend.find(&run, &dirs).await {
-                        Ok(Some(found)) => {
-                            let _ = self.adopt(&mut run, &found).await;
-                        }
-                        Ok(None) | Err(_) => unmatched.push(run),
-                    }
-                }
-            }
-            waiting = unmatched;
-            if waiting.is_empty() || Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(self.timing.poll).await;
-        }
-        for mut run in waiting {
-            let _ = self.fail(&mut run, &Failure::Interrupted).await;
-        }
-        self.sweep_agent_files().await;
     }
 
     /// Queued runs in no workstream that were waiting for a slot when the app stopped wait no longer. A wait that began
@@ -781,18 +528,6 @@ impl RunService {
                 eprintln!("couldn't clear the slot wait of run {}: {e}", run.id);
             }
         }
-    }
-
-    /// The session folders of the instance `tc` runs, asked of its backend once.
-    pub(super) async fn folders_of(&self, tc: &Toolchain) -> Folders {
-        if let Some(known) = self.folders.lock().expect("folders lock poisoned").get(&tc.instance_id) {
-            return known.clone();
-        }
-        let found = tc.backend.folders().await;
-        if !found.is_empty() {
-            self.folders.lock().expect("folders lock poisoned").insert(tc.instance_id.clone(), found.clone());
-        }
-        found
     }
 
     pub(super) async fn git(&self) -> Result<Git> {
@@ -817,7 +552,6 @@ impl RunLauncher for RunService {
 
 mod choice;
 pub(super) mod fresh;
-mod trust;
 
 #[cfg(test)]
 mod tests;

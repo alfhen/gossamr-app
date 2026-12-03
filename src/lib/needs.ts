@@ -185,6 +185,7 @@ const DRAFT_TEXT: Record<Drafted, string> = {
   create: "Draft ticket",
   link: "Draft link",
   update: "Draft change",
+  convert: "Draft issue",
   rewrite: "Draft rewrite",
   githubReview: "Draft review",
 };
@@ -197,6 +198,7 @@ const DRAFT_WHAT: Record<Drafted, (key: string | undefined) => string> = {
   create: () => "a new ticket",
   link: (k) => (k ? `a link on ${k}` : "a link"),
   update: (k) => (k ? `a change to ${k}` : "a change"),
+  convert: (k) => (k ? `an issue from ${k}` : "an issue"),
   rewrite: (k) => (k ? `a new description for ${k}` : "a new description"),
   githubReview: () => "a GitHub review",
 };
@@ -448,16 +450,15 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         batchable: false,
       });
     } else if (run.state === "failed" && !dismissed.has(run.id) && latest.has(run.id)) {
-      const help = failureHelp(run, null, instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE));
-      const trust = help?.kind === "untrustedFolder";
+      const help = failureHelp(run, instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE));
       out.push({
         ...base,
         group: "unblock",
         kind: "failure",
-        title: trust ? `${name} needs its clone trusted` : `${name} failed`,
-        why: `${name} ${trust ? "can't start until its clone is trusted" : "failed"}: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
+        title: `${name} failed`,
+        why: `${name} failed: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
         ifYouWait: "Nothing retries by itself; it stays here until you retry or dismiss it.",
-        primary: help?.primary ? action("open", help.primary.act === "trust" ? "Review and trust" : help.primary.label) : help?.retry === false || run.harnessSession ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
+        primary: help?.primary ? action("open", help.primary.label) : help?.retry === false || run.harnessSession ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
         secondary: [action("dismiss", "Dismiss")],
         batchable: false,
       });

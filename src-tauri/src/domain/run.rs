@@ -294,7 +294,8 @@ fn pr_checkout(spec: &RunSpec) -> &str {
 /// Where an agent's worktree comes from, which the brief's first step follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
-    /// `claude --bg --worktree` and Codex: a worktree at the clone's HEAD, which the agent moves onto its branch.
+    /// A worktree at the clone's HEAD, which the agent moves onto its branch, as the first agents had. An approval's
+    /// digest is taken over this brief, so it stays as it was.
     OwnCheckout,
     /// The harness made the worktree on the run's branch `<name>` from the fetched `origin/<base>`.
     HarnessWorktree,
@@ -410,7 +411,8 @@ pub use harness::process::Process as RunProcess;
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RunFailure {
     UntrustedFolder { path: PathBuf },
-    /// `--bg` refused the person's permission mode until they accept it once in Terminal.
+    /// An earlier release's background launch refused the person's permission mode until they accepted it once in
+    /// Terminal.
     ModeRefused { mode: RefusedMode },
     NotSignedIn,
     ClaudeMissing,
@@ -431,7 +433,7 @@ pub enum RunFailure {
     Other,
 }
 
-/// A permission mode `--bg` refuses to start in until the person has opted in.
+/// A permission mode an earlier release's background launch refused to start in until the person had opted in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RefusedMode {
@@ -439,31 +441,11 @@ pub enum RefusedMode {
     Bypass,
 }
 
-impl RefusedMode {
-    /// The refusal, as `claude --bg` words it, which stands as the run's reason.
-    pub fn reads(message: &str) -> Option<Self> {
-        let rest = message.trim().strip_prefix("--bg with ")?;
-        if rest.starts_with("auto mode requires") {
-            Some(RefusedMode::Auto)
-        } else if rest.starts_with("bypassPermissions requires") {
-            Some(RefusedMode::Bypass)
-        } else {
-            None
-        }
-    }
-}
-
 impl RunFailure {
     /// The kind of a failure recorded before `Run::failure` existed, from the text stored then. Only the messages with
     /// fixed wording are recognised; anything else reads as `Other`.
     pub fn from_message(message: &str) -> Self {
-        let trusted = message.split_once(" doesn't trust ").and_then(|(_, rest)| rest.split_once(" yet. Open Terminal"));
-        if let Some((path, _)) = trusted {
-            return RunFailure::UntrustedFolder { path: PathBuf::from(path) };
-        }
-        if let Some(mode) = RefusedMode::reads(message) {
-            RunFailure::ModeRefused { mode }
-        } else if message.contains(" isn't signed in. Run `claude` in Terminal") || message.contains(" isn't signed in. Sign in with Gossamr's Open Terminal button") {
+        if message.contains(" isn't signed in. Run `claude` in Terminal") || message.contains(" isn't signed in. Sign in with Gossamr's Open Terminal button") {
             RunFailure::NotSignedIn
         } else if message.starts_with("Claude Code isn't installed") {
             RunFailure::ClaudeMissing
@@ -483,7 +465,7 @@ pub struct EarlierSession {
     pub short_id: ShortId,
     #[serde(default)]
     pub session_id: Option<String>,
-    /// `claude rm` removed it, or found it already gone, or it was left in the folder of a login that was removed (see
+    /// An earlier release removed it, or found it already gone, or it was left in its login's folder (see
     /// `Run::sessions_left`). One that is not stays listed so a later clean up retries it.
     #[serde(default)]
     pub removed: bool,
@@ -547,7 +529,7 @@ pub struct Run {
     pub launched_at: Option<DateTime<Utc>>,
     pub last_progress_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
-    /// Set when `claude rm` took the worktree away; the run is kept for its result.
+    /// Set when the worktree was removed; the run is kept for its result.
     #[serde(default)]
     pub worktree_removed_at: Option<DateTime<Utc>>,
     /// Set when the worktree was removed with git because the run's instance is gone: its sessions stay in that login's folder.
@@ -675,7 +657,7 @@ impl Run {
         self.runs_on.as_ref().map_or(crate::connections::DEFAULT_CLAUDE, |c| c.instance_id.as_str())
     }
 
-    /// Earlier sessions `claude rm` has not yet removed.
+    /// Earlier sessions not yet removed.
     pub fn leftover_sessions(&self) -> Vec<ShortId> {
         self.earlier_sessions.iter().filter(|e| !e.removed).map(|e| e.short_id.clone()).collect()
     }

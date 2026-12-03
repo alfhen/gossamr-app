@@ -37,6 +37,11 @@ pub struct ReportView {
     pub last_at: Option<chrono::DateTime<Utc>>,
 }
 
+/// How many calls, and refused calls, the report tool of an earlier release took before it stopped recording a run's
+/// report. A result is kept whole, so a run on the harness is never locked.
+const OLD_TOOL_CALLS: u32 = 12;
+const OLD_TOOL_REJECTIONS: u32 = 5;
+
 fn report_view(run: &Run, stored: Option<&StoredReport>, resolved: &Resolved) -> Option<ReportView> {
     if stored.is_none() && !run.spec.report {
         return None;
@@ -50,7 +55,7 @@ fn report_view(run: &Run, stored: Option<&StoredReport>, resolved: &Resolved) ->
         calls: row.calls,
         rejections: row.rejections,
         stale: row.stale && row.report.is_some(),
-        locked: row.calls >= crate::runs::report::MAX_CALLS || row.rejections >= crate::runs::report::MAX_REJECTIONS,
+        locked: row.calls >= OLD_TOOL_CALLS || row.rejections >= OLD_TOOL_REJECTIONS,
         first_at: row.first_at,
         last_at: row.last_at,
     })

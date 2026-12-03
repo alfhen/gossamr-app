@@ -18,6 +18,7 @@ use crate::domain::{
     ReviewInfo, TreeEntry,
 };
 use crate::error::Result;
+use crate::inbox::landing::Cleared;
 
 /// The account a token signs in as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +112,71 @@ pub struct Notices {
     pub poll_interval: Option<u64>,
 }
 
+/// A pull request as landing reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PullHead {
+    pub head_sha: String,
+    /// The branch it merges into.
+    pub base: String,
+    /// Open and not merged.
+    pub open: bool,
+    pub draft: bool,
+    /// How many files GitHub says the pull request changes.
+    pub changed_files: Option<u64>,
+}
+
+/// What came of a merge request that GitHub didn't refuse.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Merge {
+    /// Merged, as this commit.
+    Merged(String),
+    /// The answer was lost or unclear, so the pull request may have merged. Nothing sends it again.
+    Unknown(String),
+}
+
+/// Every path a pull request touches: each file's path and, for a rename, the one it had. `listed` counts files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangedPaths {
+    pub paths: Vec<String>,
+    pub listed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckRunResult {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusResult {
+    pub context: String,
+    pub state: String,
+}
+
+/// Every check run and commit status on one commit, and GitHub's combined state of the statuses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checks {
+    pub runs: Vec<CheckRunResult>,
+    pub statuses: Vec<StatusResult>,
+    pub combined: String,
+}
+
+/// A review as submitted: whose account, GitHub's word for its state, and the commit it was left on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubmittedReview {
+    pub author: Option<String>,
+    pub state: String,
+    pub commit_id: Option<String>,
+}
+
+/// A file on the default branch; `text` is `None` when the branch has no such file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DefaultBranchFile {
+    pub branch: String,
+    pub text: Option<String>,
+}
+
 #[async_trait]
 pub trait CodeHost: Send + Sync {
     async fn me(&self) -> Result<CodeAccount>;
@@ -179,8 +245,19 @@ pub trait CodeHost: Send + Sync {
     /// already submitted, if any: how a post whose outcome was unknown is found to have gone through. Reads only.
     async fn posted_review(&self, repo: &str, number: u64, commit_sha: &str, summary: &str) -> Result<Option<PostedReview>>;
 
-    /// The one write a code host has: posts a plain comment review of pull request `number` at `commit_sha`, once,
+    /// Posts a plain comment review of pull request `number` at `commit_sha`, once,
     /// never an approval or a request for changes. Only the person's approval of a review draft calls it
     /// (`Core::post_review_draft`); Pip, agents and the supervisor have no path to it.
     async fn post_review(&self, repo: &str, number: u64, commit_sha: &str, summary: &str, comments: &[ReviewComment]) -> Result<PostedReview>;
+
+    /// Landing's reads. Each fails rather than return less than all there is.
+    async fn pull_head(&self, repo: &str, number: u64) -> Result<PullHead>;
+    async fn changed_paths(&self, repo: &str, number: u64) -> Result<ChangedPaths>;
+    async fn checks_at(&self, repo: &str, sha: &str) -> Result<Checks>;
+    async fn submitted_reviews(&self, repo: &str, number: u64) -> Result<Vec<SubmittedReview>>;
+    async fn default_branch_file(&self, repo: &str, path: &str) -> Result<DefaultBranchFile>;
+
+    /// Merges the pull request at the commit `cleared` names. Only `inbox::landing` can make a `Cleared`, so nothing
+    /// else, Pip and agent tools included, can reach this.
+    async fn merge(&self, cleared: &Cleared) -> Result<Merge>;
 }

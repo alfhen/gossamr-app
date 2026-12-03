@@ -28,6 +28,7 @@ mod drafts;
 #[cfg(test)]
 mod fan_out;
 mod instances;
+pub(crate) mod landing;
 mod models;
 mod probes;
 mod projects;
@@ -187,6 +188,9 @@ pub struct ConnectionInfo {
     /// The field a GitHub Project's columns come from, when you picked one instead of Status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
+    /// The repositories a GitHub Project's new issue can go in: those its login's GitHub connection watches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
 }
 
 #[derive(Default)]
@@ -697,7 +701,7 @@ impl Core {
         self.update_sync(&connection_id, |state| (state.held, state.slow_until) = (pulled.held.clone(), pulled.slow_until));
 
         self.with_db_for(scope, |db| {
-            let stored = sync::store(db, &connection_id, &me.account_id, &pulled, plan, started, &unread_after)?;
+            let stored = sync::store(db, &connection_id, &me.account_id, &pulled, &tracker.settling(), plan, started, &unread_after)?;
             db.set_meta(LAST_SYNC, &stamp(started))?;
             let containers_changed = pulled.containers.is_some();
             // A draft that can't be re-judged must not stop the items from syncing, but it keeps the connection's drafts held.
@@ -955,6 +959,7 @@ impl Core {
             let last_sync_at = self.with_db_for(&scope, |db| db.meta(LAST_SYNC)).await?;
             let sync = self.sync_state(&connection.id);
             let field = connections::project_field(&config, &connection.id);
+            let repos = self.project_repos(&connection);
             out.push(ConnectionInfo {
                 instance_id: connection.id.clone(),
                 display_name: site.name.clone(),
@@ -975,6 +980,7 @@ impl Core {
                 rechecking: false,
                 held: sync.held,
                 field,
+                repos,
             });
         }
         out.extend(self.code_connections());
@@ -2119,11 +2125,6 @@ pub(crate) mod testing {
         /// Stores `run` as it is, without a draft or an approval.
         pub async fn insert_run(&self, run: &crate::domain::Run) {
             self.core.with_db_for(&self.scope, |db| db.insert_run(run)).await.unwrap();
-        }
-
-        /// Takes `connection_id` out of the registry while its token stays in the vault, as a launch that registered only the bound sessions leaves it.
-        pub fn unregister(&self, connection_id: &str) {
-            self.core.registry.remove(connection_id);
         }
 
         /// Stores `ws` as it is, whatever its connection.

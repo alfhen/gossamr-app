@@ -65,7 +65,7 @@ describe("Gemini runs", () => {
     const rows = await b.connectionsList();
     const gemini = rows.find((r) => r.instanceId === "gemini")!;
     expect([gemini.status?.state, gemini.status?.message, gemini.status?.account]).toEqual(["ready", GEMINI_UNCHECKED, null]);
-    const help = failureHelp(runOf(b, "WEB-100"), null, instanceOf(rows, "gemini"))!;
+    const help = failureHelp(runOf(b, "WEB-100"), instanceOf(rows, "gemini"))!;
     expect([help.summary, help.command]).toEqual(["Gemini isn't signed in.", { text: "agy", note: null }]);
     await b.connectionOpenTerminal("gemini");
   });
@@ -96,8 +96,8 @@ describe("a provider this build doesn't know", () => {
 describe("a Gemini run's Terminal", () => {
   const NOW = Date.parse("2026-11-29T12:00:00Z");
   const asking = (over: Partial<Run> = {}): Run => ({ ...runOf(backend(), "CA-407"), ...over });
-  const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), adoptSession: vi.fn(() => Promise.resolve()), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
-  const sheet = (run: Run) => renderToStaticMarkup(<RunSheetView run={run} now={NOW} ticketTitle={null} place={null} wide={false} onWide={vi.fn()} events={[]} disk={null} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} />);
+  const actions = (): RunSheetActions => ({ close: vi.fn(), attach: vi.fn(), askStop: vi.fn(), cancelStop: vi.fn(), stop: vi.fn(), startNow: vi.fn(), answer: vi.fn(), retry: vi.fn(), fix: vi.fn(), copied: vi.fn(), openTicket: vi.fn(), reveal: vi.fn(), askPip: vi.fn(), openChange: vi.fn() });
+  const sheet = (run: Run) => renderToStaticMarkup(<RunSheetView run={run} now={NOW} ticketTitle={null} place={null} wide={false} onWide={vi.fn()} events={[]} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} />);
   const on = (instanceId: string, run: Run): Run => ({ ...run, runsOn: { instanceId, model: "default" } });
 
   beforeEach(async () => {

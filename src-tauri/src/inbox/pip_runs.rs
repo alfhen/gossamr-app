@@ -169,36 +169,6 @@ impl Core {
         .await
     }
 
-    /// Keeps `text`, written by `by`, for the run until its next `ask` call or the end of its turn. A message already waiting is replaced.
-    pub async fn queue_run_message(&self, run_id: &str, text: &str, by: Actor) -> Result<()> {
-        let at = Utc::now();
-        self.with_proposals(|db| db.put_run_message(run_id, text, by, at)).await
-    }
-
-    pub async fn restore_run_message(&self, run_id: &str, text: &str, by: Actor) -> Result<()> {
-        let at = Utc::now();
-        self.with_proposals(|db| db.restore_run_message(run_id, text, by, at)).await
-    }
-
-    /// The message waiting for the run and who wrote it, removed as it is taken.
-    pub async fn take_run_message(&self, run_id: &str) -> Result<Option<(String, Actor)>> {
-        self.with_proposals(|db| db.take_run_message(run_id)).await
-    }
-
-    pub async fn run_message_author(&self, run_id: &str) -> Result<Option<Actor>> {
-        self.with_proposals(|db| db.run_message_author(run_id)).await
-    }
-
-    #[cfg(test)]
-    pub async fn run_message(&self, run_id: &str) -> Result<Option<String>> {
-        self.with_proposals(|db| db.run_message(run_id)).await
-    }
-
-    /// The runs with a message waiting, oldest first.
-    pub async fn runs_with_messages(&self) -> Result<Vec<String>> {
-        self.with_proposals(|db| db.run_messages_waiting()).await
-    }
-
     /// The run already started under `key`, if any.
     pub(crate) async fn run_started_as(&self, scope: &Scope, key: &str) -> Result<Option<Run>> {
         let connection_id = scope.connection_id.clone();

@@ -5,7 +5,7 @@ import { HANDED_OVER_ASK, RESUMED_HERE, type CleanupResult, type ClearFilter, ty
 import { useWorkspace } from "../workspaceStore";
 import { clearSentence } from "../lib/archiveRuns";
 import { providerKind } from "../lib/providerKinds";
-import { STILL_UNTRUSTED, failureHelp, installUrl, type FailureAct } from "./failureHelp";
+import { failureHelp, installUrl, type FailureAct } from "./failureHelp";
 import { NO_FILTERS, agentGroups, stepRun, stopAllText, type AgentFilters, type NeedsScope } from "./agentsLogic";
 import { openTicket, showMe } from "./jump";
 import { forgetSettledAnswers } from "./keptAnswers";
@@ -71,10 +71,6 @@ interface RunsState {
   dismissed: ReadonlySet<string>;
   /** Ids of failed runs the person has taken the step in Terminal for, or copied its command; Retry waits for this. */
   terminalOpened: ReadonlySet<string>;
-  /** Failed runs Gossamr is trusting the clone of right now. */
-  trusting: ReadonlySet<string>;
-  /** Why Gossamr didn't trust the clone of a failed run, in its own words, by run id; Terminal comes first for these. */
-  trustRefused: ReadonlyMap<string, string>;
   /** Stop all is under way. */
   stopping: boolean;
   /** The run a draft is being made from, so its buttons wait. */
@@ -144,17 +140,13 @@ interface RunsState {
   answer(id: string, text: string, options?: { tookBack?: boolean }): Promise<boolean>;
   /** Allows or denies one open permission request of a run, once: a second answer while one is on its way does nothing. */
   answerPermission(id: string, request: string, decision: "allow" | "deny"): Promise<boolean>;
-  /** Takes a listed session over as the continuation of a stopped or finished run, after the person chose it. */
-  adoptSession(id: string, session: string): Promise<void>;
-  /** With `trust`, Gossamr first trusts the run's own clone for its login; a refusal is kept for the run's card. */
-  retryLaunch(id: string, options?: { trust?: boolean }): Promise<void>;
-  /** The step a failed launch needs the person for: trusting the clone, Terminal to sign in or trust the folder, or the install page. */
+  retryLaunch(id: string): Promise<void>;
+  /** The step a failed run needs the person for: Terminal to sign in or take over, or the install page. */
   fix(id: string, act: Exclude<FailureAct, "pip" | "cleanup">): Promise<void>;
   /** Notes that the person copied the command to run it themselves, which is as good as opening Terminal. */
   noteCopied(id: string): void;
   /**
-   * Takes run `id` out of Needs you: the person's explicit Dismiss of its failure, unclear state or possible
-   * continuation. It is local (nothing reaches the run), so it offers Undo; `undismiss` is what Undo calls.
+   * Takes run `id` out of Needs you: the person's explicit Dismiss of its failure or unclear state. It is local (nothing reaches the run), so it offers Undo; `undismiss` is what Undo calls.
    */
   dismiss(id: string): void;
   /** Puts run `id` back in Needs you if it is dismissed, leaving every other dismissal as it is. */
@@ -241,7 +233,7 @@ function announceFailedLaunches(get: () => RunsState, set: (patch: Partial<RunsS
       continue;
     }
     if (run.state !== "failed") continue;
-    const reason = failureHelp(run, null, instanceOf(useWorkspace.getState().connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE))?.summary ?? run.error ?? "no reason was given";
+    const reason = failureHelp(run, instanceOf(useWorkspace.getState().connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE))?.summary ?? run.error ?? "no reason was given";
     const where = run.item?.key ? ` on ${run.item.key}` : "";
     useToasts.getState().push(`The agent${where} didn't start. ${reason}`, "error", { label: "Fix it", run: () => get().openRun(id) });
   }
@@ -277,8 +269,6 @@ export const useRuns = create<RunsState>((set, get) => ({
   filters: NO_FILTERS,
   dismissed: loadDismissed(),
   terminalOpened: new Set<string>(),
-  trusting: new Set<string>(),
-  trustRefused: new Map<string, string>(),
   archivedOpen: false,
   stopping: false,
   drafting: null,
@@ -482,52 +472,24 @@ export const useRuns = create<RunsState>((set, get) => ({
     }
   },
 
-  async adoptSession(id, session) {
+  async retryLaunch(id) {
     const { backend } = get();
     if (!backend) return;
-    try {
-      await backend.runsAdoptSession(id, session);
-      useToasts.getState().push(`Adopted session ${session.slice(0, 8)}. Gossamr follows that session from here.`, "info");
-    } catch (e) {
-      useToasts.getState().push(`Couldn't adopt the session: ${messageOf(e)}`);
-    }
-    void get().reload();
-  },
-
-  async retryLaunch(id, options) {
-    const { backend } = get();
-    if (!backend) return;
-    const trust = !!options?.trust;
-    if (trust) set({ trusting: new Set([...get().trusting, id]) });
-    const refuse = (why: string | null) => {
-      const refused = new Map(get().trustRefused);
-      if (why) refused.set(id, why);
-      else refused.delete(id);
-      set({ trustRefused: refused });
-    };
     try {
       const before = get().runs.find((r) => r.id === id);
-      const after = await backend.runsRetryLaunch(id, trust ? { trust: true } : undefined);
-      const help = after.state === "failed" ? failureHelp(after, null, instanceOf(useWorkspace.getState().connections, after.runsOn?.instanceId ?? DEFAULT_INSTANCE)) : null;
+      const after = await backend.runsRetryLaunch(id);
+      const help = after.state === "failed" ? failureHelp(after, instanceOf(useWorkspace.getState().connections, after.runsOn?.instanceId ?? DEFAULT_INSTANCE)) : null;
       const again = !!help?.retryNeedsTerminal && help.kind === before?.failure?.type;
-      if (trust) refuse(again ? STILL_UNTRUSTED : null);
       if (!again && get().terminalOpened.has(id)) {
         const opened = new Set(get().terminalOpened);
         opened.delete(id);
         set({ terminalOpened: opened });
       }
-      if (after.state === "failed" && !(trust && again)) {
+      if (after.state === "failed") {
         useToasts.getState().push(again ? `Still blocked: ${help.summary} Finish the step in Terminal, then retry.` : `It failed again: ${after.error ?? "no reason was given"}`);
       }
     } catch (e) {
-      if (trust) refuse(messageOf(e));
-      else useToasts.getState().push(`Couldn't retry the launch: ${messageOf(e)}`);
-    } finally {
-      if (trust) {
-        const trusting = new Set(get().trusting);
-        trusting.delete(id);
-        set({ trusting });
-      }
+      useToasts.getState().push(`Couldn't retry the launch: ${messageOf(e)}`);
     }
     void get().reload();
   },
@@ -540,17 +502,15 @@ export const useRuns = create<RunsState>((set, get) => ({
         const on = get().runs.find((r) => r.id === id)?.runsOn?.instanceId ?? DEFAULT_INSTANCE;
         return await backend.openUrl(installUrl(instanceOf(useWorkspace.getState().connections, on)));
       }
-      if (act === "trust") return await get().retryLaunch(id, { trust: true });
       const run = get().runs.find((r) => r.id === id);
       const failure = run?.failure;
       const instanceId = run?.runsOn?.instanceId ?? DEFAULT_INSTANCE;
       // Take over may mark the run handed over with no event of its own: the store reads it again either way.
       if (failure?.type === "versionNotSupported") await backend.runsTakeOver(id).finally(() => void get().reload());
-      else if (failure?.type === "modeRefused") await backend.runsAcceptMode(id, failure.mode);
       else if (failure?.type === "notSignedIn")
         // A CLI that signs in from inside a session (Claude's /login) opens in the run's own folder; another signs in with its own command.
         await (providerKind(instanceOf(useWorkspace.getState().connections, instanceId).driver)?.signInInSession ? backend.runsSignIn(id) : backend.connectionOpenTerminal(instanceId));
-      else await backend.runsTrustFolder(id);
+      else return;
       get().noteCopied(id);
     } catch (e) {
       useToasts.getState().push(`Couldn't open ${act === "install" ? "the install page" : "Terminal"}: ${messageOf(e)}`);

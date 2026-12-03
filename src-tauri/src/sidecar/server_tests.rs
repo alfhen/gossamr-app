@@ -133,6 +133,37 @@ const ON_THE_SERVER: &str = r#"{"prompt": null}
 {"end": "done"}
 {"prompt": null}"#;
 
+/// On this Mac: a turn whose call the app is still answering when agents move.
+const ON_THIS_MAC: &str = r#"{"prompt": null}
+{"call": {"name": "read_ticket", "input": {"key": "T-held"}}}
+{"say": "Went on here."}
+{"end": "done"}
+{"prompt": null}"#;
+
+/// Opens a mock session in `cwd` that offers the app's `read_ticket`.
+fn open_in(cwd: &Path) -> Op {
+    let tools = vec![harness::tools::ToolSpec { name: "read_ticket".into(), description: String::new(), input_schema: json!({ "type": "object" }) }];
+    Op::Open { provider: "mock".into(), cwd: Some(cwd.to_path_buf()), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools, result_schema: None }
+}
+
+/// Once the app took a call of `session`'s and is still answering it.
+async fn until_held(rig: &crate::runs::rig::Rig, session: &str) {
+    let held = tokio::time::timeout(WAIT, async {
+        while rig.fx.core.session_run(session).await.unwrap().unwrap().1.calls.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    held.await.expect("the app took the call");
+}
+
+/// The results of `session`'s calls of the app's tools, as the harness stored them.
+async fn results(client: &mut Client, session: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    client.events(session, 0, |event| events.push(serde_json::to_value(event).unwrap())).await.unwrap();
+    let calls: Vec<Value> = events.iter().filter(|e| e["type"] == "client_tool_call").map(|e| e["id"].clone()).collect();
+    events.into_iter().filter(|e| e["type"] == "tool_result" && calls.contains(&e["id"])).collect()
+}
+
 async fn last_seq(client: &mut Client, session: &str) -> Option<u64> {
     let listed = client.call(Op::Sessions).await.unwrap();
     listed.as_array().unwrap().iter().find(|row| row["id"] == session).map(|row| row["last_seq"].as_u64().unwrap())
@@ -169,7 +200,7 @@ async fn applied_up_to(link: &Link, rig: &crate::runs::rig::Rig, session: &str, 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_app_moves_agents_to_a_second_harness_through_a_forward_and_back() {
-    let (mut here, mut there) = (Served::new(r#"{"prompt": null}"#, 4), Served::new(ON_THE_SERVER, 4));
+    let (mut here, mut there) = (Served::new(ON_THIS_MAC, 4), Served::new(ON_THE_SERVER, 4));
     let vault_file = here._tmp.path().join("vault.json");
     let vault = || Vault::new(Box::new(FileVault::new(vault_file.clone())));
     vault().save(TOKEN_ACCOUNT, &here.token.hex()).unwrap();
@@ -184,15 +215,24 @@ async fn the_app_moves_agents_to_a_second_harness_through_a_forward_and_back() {
     let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
     let link = Link::start(rig.fx.core.clone(), Arc::new(ViaSidecar(sidecar.clone())), tickets.clone(), rig.notices.clone(), changed);
     link.answers().await;
+    // An agent here waits on a call the app is still answering.
+    let run_here = rig.set(&rig.queued(2).await, |r| r.state = RunState::Launching).await;
+    let session_here = link.open(&run_here.id, open_in(here._tmp.path())).await.unwrap();
+    link.call(Op::Send { permissions: None, session: session_here.clone(), text: "the brief".into() }).await.unwrap();
+    until_held(&rig, &session_here).await;
 
-    // A token the server's harness does not hold moves nothing.
+    // A token the server's harness does not hold moves nothing, and fails no call here.
     let server = Server { host: "build-box".into(), socket: there.dir.join(SOCKET).display().to_string() };
     let refused = manager.choose(Some((server.clone(), Some(harness::auth::Token::random().hex())))).await.unwrap_err();
     assert!(refused.contains("doesn't know this token"), "{refused}");
     assert_eq!(manager.status().server, None);
     assert!(super::server::load(&here.dir).is_none(), "nothing kept");
+    assert!(results(&mut here.client().await, &session_here).await.is_empty(), "the agent here still waits on its call");
 
     let moved = manager.choose(Some((server.clone(), Some(there.token.hex())))).await.unwrap();
+    // Once the server took the token, the call here fails at once: no answer would reach this Mac's harness now.
+    let failed = results(&mut here.client().await, &session_here).await;
+    assert_eq!(failed.iter().map(|r| (r["error"].clone(), r["output"].clone())).collect::<Vec<_>>(), [(json!(true), json!(crate::runs::link::MOVED_AWAY))]);
     assert_eq!((moved.state, moved.server.as_ref()), (State::Running, Some(&server)), "{moved:?}");
     assert_eq!(vault().load::<String>(super::server::SERVER_TOKEN_ACCOUNT).unwrap(), Some(there.token.hex()), "the server's token is kept apart");
     assert_eq!(super::server::load(&here.dir), Some(server.clone()), "the choice outlives the app");
@@ -200,9 +240,7 @@ async fn the_app_moves_agents_to_a_second_harness_through_a_forward_and_back() {
     // A run opened now runs there, through the forward, and not here.
     let run = rig.queued(1).await;
     let run = rig.set(&run, |r| r.state = RunState::Launching).await;
-    let tools = vec![harness::tools::ToolSpec { name: "read_ticket".into(), description: String::new(), input_schema: json!({ "type": "object" }) }];
-    let open = Op::Open { provider: "mock".into(), cwd: Some(there._tmp.path().to_path_buf()), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools, result_schema: None };
-    let session = link.open(&run.id, open).await.unwrap();
+    let session = link.open(&run.id, open_in(there._tmp.path())).await.unwrap();
     link.call(Op::Send { permissions: None, session: session.clone(), text: "the brief".into() }).await.unwrap();
     let mut direct = there.client().await;
     assert!(last_seq(&mut here.client().await, &session).await.is_none(), "not on the harness here");
@@ -230,12 +268,7 @@ async fn the_app_moves_agents_to_a_second_harness_through_a_forward_and_back() {
     // A call the app is still answering when agents move back fails at once on the server: its answer could only reach
     // the harness here.
     direct.call(Op::Send { permissions: None, session: session.clone(), text: "once more".into() }).await.unwrap();
-    let held = tokio::time::timeout(WAIT, async {
-        while rig.fx.core.session_run(&session).await.unwrap().unwrap().1.calls.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    });
-    held.await.expect("the app took the call");
+    until_held(&rig, &session).await;
 
     // And back to this Mac: the forward stops, and the app's connections go to the harness here again.
     let back = manager.choose(None).await.unwrap();

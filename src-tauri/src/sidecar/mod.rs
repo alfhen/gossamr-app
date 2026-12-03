@@ -190,8 +190,11 @@ pub struct Sidecar {
     status: Mutex<Status>,
     /// Counts the harnesses this app started, so the runs a start cut are carried on once per start.
     starts: tokio::sync::watch::Sender<u64>,
-    /// Counts the times agents set off for another harness, so a connection to the last one is let go.
+    /// Counts the times agents moved to another harness, so a connection to the last one is let go.
     moves: tokio::sync::watch::Sender<u64>,
+    /// Counts the times the server may change, a move that is still being tried included: a forward to the one before
+    /// is given up, and a caller that read it starts none.
+    tries: tokio::sync::watch::Sender<u64>,
     /// Told by the link once it has answered, on the harness agents leave, the calls they wait on.
     left: tokio::sync::Notify,
     forwarder: Box<dyn server::Forwarder>,
@@ -218,6 +221,7 @@ impl Sidecar {
             status: Mutex::new(status),
             starts: tokio::sync::watch::channel(0).0,
             moves: tokio::sync::watch::channel(0).0,
+            tries: tokio::sync::watch::channel(0).0,
             left: tokio::sync::Notify::new(),
             forwarder: Box::new(server::Ssh(server::SSH.into())),
             forward: tokio::sync::Mutex::new(None),
@@ -336,8 +340,7 @@ impl Sidecar {
         server::stop_left(&self.dir);
     }
 
-    /// Changes each time agents set off for another harness, whether or not they get there: a connection to the one
-    /// before is then let go.
+    /// Changes each time agents move to another harness: a connection to the one before is then let go.
     pub fn moved(&self) -> tokio::sync::watch::Receiver<u64> {
         self.moves.subscribe()
     }
@@ -367,6 +370,7 @@ impl Sidecar {
         let Some((chosen, token)) = choice else {
             server::keep(&self.dir, None).map_err(|e| format!("Gossamr couldn't forget the server: {e}"))?;
             if inner.server.is_some() {
+                self.tries.send_modify(|n| *n += 1);
                 self.leave().await;
             }
             (inner.server, inner.server_token) = (None, None);
@@ -389,11 +393,12 @@ impl Sidecar {
         };
         let kept = found.ok().flatten();
         // A new token for the server agents run on now moves no one.
-        if inner.server.as_ref() != Some(&chosen) {
-            self.leave().await;
+        let moving = inner.server.as_ref() != Some(&chosen);
+        if moving {
+            self.tries.send_modify(|n| *n += 1);
         }
         let before = (inner.server.replace(chosen.clone()), inner.server_token.replace(token.clone()));
-        let away = Away { server: chosen.clone(), token: Ok(token.clone()), epoch: *self.moves.borrow() };
+        let away = Away { server: chosen.clone(), token: Ok(token.clone()), epoch: *self.tries.borrow() };
         let kept = self.connect_away(away).await.and_then(|client| {
             self.keep.save_server(&token.hex()).map_err(|e| format!("Gossamr couldn't keep the server's token in the Keychain: {e}"))?;
             if let Err(e) = server::keep(&self.dir, Some(&chosen)) {
@@ -407,6 +412,10 @@ impl Sidecar {
         });
         match kept {
             Ok(client) => {
+                // Only now, as the server proved the token: a move that fails costs the agents nothing.
+                if moving {
+                    self.leave().await;
+                }
                 let status = Status { build: Some(client.hello.build), server: Some(chosen), ..Status::new(State::Running, None) };
                 self.set(status.clone());
                 Ok(status)
@@ -423,7 +432,7 @@ impl Sidecar {
     fn away(&self, inner: &mut Inner) -> Option<Away> {
         let server = inner.server.clone()?;
         let token = self.server_token(inner).and_then(|token| token.ok_or_else(|| format!("Gossamr has no token for the harness on {}. Give it in Settings > Harness.", server.host)));
-        Some(Away { server, token, epoch: *self.moves.borrow() })
+        Some(Away { server, token, epoch: *self.tries.borrow() })
     }
 
     /// Reaches the server and says how it stands, unless agents moved meanwhile.
@@ -434,7 +443,7 @@ impl Sidecar {
             Err(why) => Status::new(State::Failed, Some(why)),
         };
         let status = Status { server: Some(server), ..status };
-        if *self.moves.borrow() == epoch {
+        if *self.tries.borrow() == epoch {
             self.set(status.clone());
         }
         status
@@ -457,8 +466,8 @@ impl Sidecar {
         connect_server(&near, &token, &away.server.host, self.limits.prove_within).await
     }
 
-    /// The forward to `server`, started if it isn't going: its near end. Refused once agents moved after `epoch`, so a
-    /// caller that read the server before a move never starts a forward to the one they left.
+    /// The forward to `server`, started if it isn't going: its near end. Refused once the server may have changed after
+    /// `epoch`, so a caller that read it before a move never starts a forward to the one agents leave.
     async fn forward(&self, server: &server::Server, epoch: u64) -> Result<PathBuf, String> {
         let near = server::near(&self.dir);
         if !server::forwardable(&near.to_string_lossy()) {
@@ -468,7 +477,7 @@ impl Sidecar {
             return Err(format!("Another Gossamr on this Mac runs agents on {}. Choose the same server there, or quit it first.", other.host));
         }
         let mut held = self.forward.lock().await;
-        if *self.moves.borrow() != epoch {
+        if *self.tries.borrow() != epoch {
             return Err("Agents moved to another harness meanwhile.".into());
         }
         let going = held.as_mut().is_some_and(|(to, forward)| to == server && forward.alive());
@@ -479,10 +488,10 @@ impl Sidecar {
             server::stop_left(&self.dir);
             let mut forward = self.forwarder.start(server, &near).map_err(|e| format!("Gossamr couldn't start ssh: {e}"))?;
             // A move gives up a forward still signing in, so moving back never waits on a server that doesn't answer.
-            let mut moves = self.moves.subscribe();
+            let mut tries = self.tries.subscribe();
             tokio::select! {
                 ready = server::ready(forward.as_mut(), &near, server::SIGN_IN_WITHIN) => ready?,
-                _ = moves.wait_for(|now| *now != epoch) => return Err("Agents moved to another harness meanwhile.".into()),
+                _ = tries.wait_for(|now| *now != epoch) => return Err("Agents moved to another harness meanwhile.".into()),
             }
             *held = Some((server.clone(), forward));
         }

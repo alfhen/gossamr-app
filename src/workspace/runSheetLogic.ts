@@ -94,21 +94,8 @@ export const answerSentText = (run: Partial<Pick<Run, "answerWaits" | "state">>)
 /** What Claude suggested answering, offered beside the box for the person to take, never put in it for them. */
 export const suggestedAnswer = (run: Pick<Run, "suggestedReply" | "unsentAnswer">) => (run.unsentAnswer ? null : run.suggestedReply?.trim() || null);
 
-/** Stopped or finished runs that may have carried on in a session Gossamr could not be sure of. A stopped run holding an answer to send stays with its own session until that is sent. */
-export const offeredSessions = (run: Pick<Run, "state" | "possibleContinuations" | "unsentAnswer">) => (run.state === "done" || (run.state === "stopped" && !run.unsentAnswer) ? (run.possibleContinuations ?? []) : []);
-
 /** A queued run the person starts; one waiting for a slot starts on its own when one frees, so it has no Start now. */
 export const canStartNow = (run: Pick<Run, "state"> & Partial<Pick<Run, "slotWaitSince">>) => run.state === "queued" && !run.slotWaitSince;
-
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) (value /= 1024), unit++;
-  return `${value >= 10 || Number.isInteger(value) ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
-}
 
 const TIMELINE_ICON: Record<string, IconName> = {
   start: "branch",

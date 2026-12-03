@@ -226,3 +226,36 @@ describe("the key hint's live region", () => {
     expect(visible).not.toContain("aria-live");
   });
 });
+
+describe("a GitHub Project's new item on the draft card", () => {
+  beforeEach(() => {
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+  });
+  const card = (p: Proposal) => renderToStaticMarkup(<DraftCard proposal={p} statusName={null} people={[]} working={false} error={null} onApprove={vi.fn()} onSkip={vi.fn()} />);
+  const created = (repo?: string): Proposal => ({
+    ...commentDraft("np1"),
+    intent: {
+      type: "create",
+      container: { connectionId: "ghproject:acme/7:ann", externalId: "acme/7" },
+      fields: { title: "Sketch the import", body: docFromText("First pass"), kind: "task", assignee: null, parent: null, priority: null, labels: [], repo },
+      link: null,
+    },
+  });
+
+  it("says before you approve whether it is an issue in a repository or a draft issue", () => {
+    const issue = card(created("acme/shop"));
+    expect(issue).toContain("New issue");
+    expect(issue).toContain("An issue in acme/shop");
+    expect(issue).not.toContain("New task");
+    const drafted = card(created());
+    expect(drafted).toContain("New draft issue");
+    expect(drafted).toContain("A draft issue");
+    expect(draftPreviewBody(created("acme/shop"), null)).toContain("An issue in acme/shop");
+  });
+
+  it("names the repository a draft issue is made an issue in, on the full card too", () => {
+    const item = { connectionId: "ghproject:acme/7:ann", externalId: "PVTI_lADOx9k", key: "PVTI_lADOx9k" };
+    const out = card({ ...commentDraft("cv1"), intent: { type: "convert", item, repo: "acme/shop" } });
+    expect(out).toMatch(/an issue in <b>acme\/shop<\/b>/);
+  });
+});

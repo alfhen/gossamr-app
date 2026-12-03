@@ -1,4 +1,4 @@
-//! `start_agent`, `message_agent` and `stop_agent` as Pip calls them, over the real run service with a scripted `claude`.
+//! `start_agent`, `message_agent` and `stop_agent` as Pip calls them, over the real run service on a mock harness.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -10,15 +10,14 @@ use crate::codehost::github::testserver::{draft_pull_reply, pull_reply_at};
 use crate::domain::workstream::PauseReason;
 use crate::domain::{Actor, ContainerRef, CreatedBy, Origin, Proposal, ProposalQuery, RunSpec};
 use crate::inbox::testing::fixture_watching_with;
-use crate::runs::rig::{ready_on, Rig};
-use crate::runs::service::Timing;
-
-const FAST: Timing = Timing { recover_window: Duration::from_millis(300), worktree_grace: Duration::from_millis(300), poll: Duration::from_millis(10), stop_wait: Duration::from_millis(200), stop_settle: Duration::ZERO, rm_wait: Duration::from_millis(5) };
+use crate::runs::link::served::Served;
+use crate::runs::rig::{mock_harness, ready_on, sessions_on, Rig, WORKS_UNTIL_STOPPED};
 
 const FORK_SHA: &str = "c0ffee1234567";
 
 struct Drive {
     rig: Rig,
+    served: Served,
     st: McpState,
     changes: Arc<AtomicUsize>,
     ws: String,
@@ -37,7 +36,9 @@ async fn drive_with(cap: usize) -> Drive {
     let fx = fixture_watching_with(&["acme/webshop"], pulls).await;
     fx.add_item(2).await;
     let ws = fx.core.open_workstream(&fx.scope, Some(fx.item("CA-1")), None).await.unwrap().id;
-    let rig = ready_on(fx, move |svc| svc.with_cap(cap).with_timing(FAST)).await;
+    let served = Served::new(WORKS_UNTIL_STOPPED, 10);
+    let harness = mock_harness(&fx.core, &served);
+    let rig = ready_on(fx, move |svc| svc.with_harness(harness).with_cap(cap)).await;
     let runs: PipRuns = Arc::default();
     let changes = Arc::new(AtomicUsize::new(0));
     let counter = changes.clone();
@@ -51,7 +52,7 @@ async fn drive_with(cap: usize) -> Drive {
         runs,
         driver: rig.svc.clone(),
     };
-    let d = Drive { rig, st, changes, ws };
+    let d = Drive { rig, served, st, changes, ws };
     d.join("in-ws");
     d
 }
@@ -117,14 +118,12 @@ impl Drive {
 
     /// The run once it has left the queue, as the launcher it was handed to moves it.
     async fn launched(&self, run: &Run) -> Run {
-        for _ in 0..400 {
-            let now = self.run_by_id(&run.id).await;
-            if now.state != RunState::Queued && (now.short_id.is_some() || now.state == RunState::Failed) {
-                return now;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("run {} was never launched", run.id);
+        self.rig.until(run, "launched", |r| r.state != RunState::Queued && (r.harness_session.is_some() || r.state == RunState::Failed)).await
+    }
+
+    /// How many sessions the harness opened.
+    async fn launches(&self) -> usize {
+        sessions_on(&self.served).await
     }
 
     async fn runs(&self) -> Vec<Run> {
@@ -183,11 +182,9 @@ async fn start_agent_starts_a_run_with_pips_role_and_brief_and_no_draft_and_hand
     assert!(d.changes.load(Ordering::SeqCst) >= 1, "the page hears of the workstream");
 
     let launched = d.launched(&run).await;
-    assert_eq!(launched.state, RunState::Launching);
-    assert!(launched.short_id.is_some() && d.rig.cli.launches() == 1);
-    let request = d.rig.cli.0.lock().unwrap().launches[0].clone();
-    assert!(request.name.ends_with("CA-1 investigator"), "{}", request.name);
-    assert!(request.prompt.starts_with("You are working as an investigator on CA-1 (on Acme).") && request.prompt.contains("Put the full key, CA-1, in the title") && request.prompt.contains("Look at the retry loop"), "{}", request.prompt);
+    assert!(launched.harness_session.is_some() && d.launches().await == 1);
+    let prompt = crate::runs::on_harness::first_prompt(&launched);
+    assert!(prompt.starts_with("You are working as an investigator on CA-1 (on Acme).") && prompt.contains("Put the full key, CA-1, in the title") && prompt.contains("Look at the retry loop"), "{prompt}");
 }
 
 #[tokio::test]
@@ -221,8 +218,7 @@ async fn a_pull_request_is_pinned_to_its_head_for_any_role_and_a_fork_is_refused
         let run = d.started(&request, role, json!({ "pr": 12 })).await;
         let spec = spec_of(&run);
         assert_eq!((spec.pr, spec.pr_sha.as_deref(), spec.base.as_str()), (Some(12), Some("a1b2c3d4e5f6"), "main"), "{role}");
-        d.launched(&run).await;
-        let prompt = d.rig.cli.0.lock().unwrap().launches.last().unwrap().prompt.clone();
+        let prompt = crate::runs::on_harness::first_prompt(&d.launched(&run).await);
         assert!(prompt.contains("`git fetch origin pull/12/head` then `git checkout --detach a1b2c3d4e5f6`"), "{prompt}");
     }
 
@@ -252,12 +248,7 @@ async fn a_run_in_a_workstream_with_no_ticket_takes_a_watched_repository_and_the
     let run = d.run_named(&reply).await;
     assert_eq!((run.item.clone(), spec_of(&run).brief.as_str(), spec_of(&run).workstream.as_deref()), (None, "Why does the cart take 4 s to load?", Some(open.as_str())));
     assert!(spec_of(&run).ticket.is_none() && !spec_of(&run).ends_as_ticket());
-    d.launched(&run).await;
-    let (prompt, name) = {
-        let launch = d.rig.cli.0.lock().unwrap().launches[0].clone();
-        (launch.prompt, launch.name)
-    };
-    assert_eq!(name, "Gossamr: Agent investigator", "no ticket, no key in the session name");
+    let prompt = crate::runs::on_harness::first_prompt(&d.launched(&run).await);
     assert!(prompt.starts_with("You are working as an investigator on the task below.") && !prompt.contains("<<<TICKET"), "{prompt}");
 
     let planned = d.ok("g", "start_agent", args(json!({ "role": "planner", "repo": "acme/webshop", "brief": "Plan the cache." }))).await;
@@ -284,7 +275,7 @@ async fn start_agent_refuses_what_pip_may_not_do_and_starts_nothing() {
     assert!(go(json!({ "role": "plan", "brief": "x" })).await.contains("workstream is required"));
     assert!(go(json!({ "workstream": "nope", "role": "plan", "brief": "x" })).await.contains("There is no workstream nope"));
     assert!(go(d.start_args("planner", json!({ "repo": "acme/other" }))).await.contains("isn't a repository the user watches"));
-    assert!(d.runs().await.is_empty() && d.rig.cli.launches() == 0);
+    assert!(d.runs().await.is_empty() && d.launches().await == 0);
 
     d.rig.fx.core.pause_workstream(&d.rig.fx.scope, &d.ws, PauseReason::Person, Actor::Person).await.unwrap();
     assert!(go(d.start_args("planner", json!({}))).await.contains("is paused; only the person resumes it"));
@@ -365,7 +356,7 @@ async fn a_repeated_identical_call_in_one_turn_returns_the_run_it_already_starte
     assert_eq!(again, format!("Already started: R1 (run {id})."));
     assert_eq!(d.runs().await.len(), 1);
     d.launched(&d.run_by_id(&id).await).await;
-    assert_eq!(d.rig.cli.launches(), 1, "it was handed to the launcher once");
+    assert_eq!(d.launches().await, 1, "it was handed to the launcher once");
     assert_eq!(d.audit().await.iter().filter(|(_, action, _)| action == "agent_started").count(), 1);
 
     // Other words in the same turn are another start, and so is the same call in another turn.
@@ -425,7 +416,7 @@ async fn simultaneous_reworded_starts_in_one_wake_launch_and_count_once() {
     assert_eq!(d.runs().await.len(), 1);
     assert_eq!(d.st.runs.lock().unwrap().get("wake").unwrap().starts, 1);
     d.launched(&run).await;
-    assert_eq!(d.rig.cli.launches(), 1);
+    assert_eq!(d.launches().await, 1);
 }
 
 #[tokio::test]
@@ -437,6 +428,7 @@ async fn closing_a_workstream_is_refused_while_an_agent_in_it_is_still_going() {
     assert!(d.rig.fx.core.workstream(&d.rig.fx.scope, &d.ws).await.unwrap().unwrap().workstream.closed_at.is_none());
 
     d.ok("in-ws", "stop_agent", json!({ "id": run.id })).await;
+    d.rig.until(&run, "stopped", |r| r.state == RunState::Stopped).await;
     assert!(d.ok("in-ws", "close_workstream", json!({ "workstream": d.ws })).await.starts_with("Closed"));
 }
 
@@ -448,11 +440,6 @@ async fn waking_agents_counts_against_the_turns_three() {
         let request = format!("s{n}");
         d.join(&request);
         let run = working(&d, &request, &format!("look {n}")).await;
-        d.rig.session(&run, |e| {
-            e.state = Some("done".into());
-            e.status = None;
-            e.pid = None;
-        });
         d.rig.set(&run, |r| (r.state, r.ended_at) = (RunState::Done, Some(chrono::Utc::now()))).await;
         std::fs::create_dir_all(&run.expected_worktree).unwrap();
         finished.push(run);
@@ -478,17 +465,14 @@ async fn an_agent_over_the_cap_waits_for_a_slot_and_the_reply_says_so() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let waiting = d.run_by_id(&run.id).await;
     assert_eq!(waiting.state, RunState::Queued);
-    assert!(waiting.slot_wait_since.is_some() && d.rig.cli.launches() == 0);
+    assert!(waiting.slot_wait_since.is_some() && d.launches().await == 0);
 }
 
-/// An agent Pip started in the workstream, listed as working and seen so by the tracker.
+/// An agent Pip started in the workstream, working in its harness session.
 async fn working(d: &Drive, request: &str, brief: &str) -> Run {
     let run = d.started(request, "investigator", json!({ "brief": brief })).await;
-    let run = d.launched(&run).await;
-    d.rig.poll().await;
-    let run = d.run_by_id(&run.id).await;
-    assert_eq!(run.state, RunState::Working);
-    run
+    // Waits for the agent's last event too, so a state a test sets next is not written over by the consumer.
+    d.rig.until(&run, "worked", |r| r.state == RunState::Working && r.last_detail.as_deref() == Some("Working.")).await
 }
 
 #[tokio::test]
@@ -497,36 +481,19 @@ async fn message_agent_says_what_became_of_the_message() {
     let run = working(&d, "in-ws", "the cart").await;
     let id = run.id.clone();
     let say = |text: &str| json!({ "id": id, "text": text });
-
-    let waiting = d.rig.fx.core.asks().open(&run.id, "Which database?").unwrap();
-    assert_eq!(d.ok("in-ws", "message_agent", say("Use staging.")).await, "Answered R1's question.");
-    assert_eq!(waiting.until(Duration::from_secs(1)).await, crate::runs::ask::Outcome::Answered("Use staging.".into()));
-
-    assert_eq!(d.ok("in-ws", "message_agent", say("Also the refund path.")).await, "Queued for R1: it gets it at its next question, or when its turn ends.");
-    assert_eq!(d.rig.fx.core.run_message(&run.id).await.unwrap().as_deref(), Some("Also the refund path."));
-
-    d.rig.set(&run, |r| r.state = RunState::NeedsPermission).await;
-    let refused = d.err("in-ws", "message_agent", say("Go on.")).await;
-    assert!(refused.contains("permission prompt; the person answers it in Terminal"), "{refused}");
+    let queued = d.ok("in-ws", "message_agent", say("Also the refund path.")).await;
+    assert!(queued.starts_with("Queued for R1"), "{queued}");
     assert!(d.err("in-ws", "message_agent", json!({ "id": run.id })).await.contains("text is required"));
     assert!(d.err("in-ws", "message_agent", json!({ "id": "nope", "text": "Hi" })).await.contains("There is no run nope"));
 }
 
 #[tokio::test]
-async fn message_agent_wakes_a_finished_agent() {
+async fn message_agent_refuses_a_run_an_earlier_release_started() {
     let d = drive().await;
-    let run = working(&d, "in-ws", "the cart").await;
-    d.rig.session(&run, |e| {
-        e.state = Some("done".into());
-        e.status = None;
-        e.pid = None;
-    });
-    d.rig.set(&run, |r| (r.state, r.ended_at) = (RunState::Done, Some(chrono::Utc::now()))).await;
-    std::fs::create_dir_all(&run.expected_worktree).unwrap();
-    assert_eq!(d.ok("in-ws", "message_agent", json!({ "id": run.id, "text": "One more thing." })).await, "Sent it to R1, which is working on it again.");
-    let after = d.run_by_id(&run.id).await;
-    assert_eq!((after.state, after.passes), (RunState::Working, 2));
-    assert_eq!(d.audit().await.last(), Some(&(Actor::Pip, "run_resumed".to_string(), Some("15".to_string()))));
+    let run = d.started("in-ws", "investigator", json!({})).await;
+    let old = d.rig.set(&d.launched(&run).await, |r| (r.state, r.harness_session, r.short_id) = (RunState::Done, None, crate::runs::cli::ShortId::parse("0123abcd"))).await;
+    let refused = d.err("in-ws", "message_agent", json!({ "id": old.id, "text": "Again." })).await;
+    assert!(refused.contains("stopped when agents moved to the harness"), "{refused}");
 }
 
 #[tokio::test]
@@ -538,10 +505,10 @@ async fn stop_agent_stops_it_as_pip_and_a_run_waiting_for_the_slot_takes_the_slo
     let second = d.run_named(&reply).await;
 
     assert_eq!(d.ok("in-ws", "stop_agent", json!({ "id": first.id })).await, "Stopped R1.");
-    assert_eq!(d.run_by_id(&first.id).await.state, RunState::Stopped);
+    d.rig.until(&first, "stopped", |r| r.state == RunState::Stopped).await;
     assert!(d.audit().await.contains(&(Actor::Pip, "run_stopped".to_string(), None)));
     assert!(d.audit().await.iter().all(|(actor, action, _)| *actor != Actor::Person || action == "opened"), "nothing is recorded as the person's");
-    assert!(d.launched(&second).await.short_id.is_some(), "the freed slot went to the waiting agent");
+    assert!(d.launched(&second).await.harness_session.is_some(), "the freed slot went to the waiting agent");
 
     let again = d.err("in-ws", "stop_agent", json!({ "id": first.id })).await;
     assert!(again.contains("is stopped, so there is nothing to stop"), "{again}");
@@ -570,11 +537,11 @@ async fn an_agent_queued_for_a_workstream_that_is_paused_is_not_launched_until_i
     let queued = d.rig.fx.core.queue_test_run(spec, Some(d.rig.fx.item("CA-1"))).await.unwrap();
     d.rig.fx.core.pause_workstream(&d.rig.fx.scope, &d.ws, PauseReason::Person, Actor::Person).await.unwrap();
     d.rig.svc.launch(&queued.id).await.unwrap();
-    assert_eq!((d.run_by_id(&queued.id).await.state, d.rig.cli.launches()), (RunState::Queued, 0));
+    assert_eq!((d.run_by_id(&queued.id).await.state, d.launches().await), (RunState::Queued, 0));
 
     d.rig.fx.core.resume_workstream(&d.rig.fx.scope, &d.ws).await.unwrap();
     d.rig.svc.launch_waiting().await.unwrap();
-    assert_eq!(d.rig.cli.launches(), 1);
+    assert_eq!(d.launches().await, 1);
 }
 
 /// Takes every message as the harness takes one to a finished run's session still open: as its next prompt, which
@@ -608,11 +575,6 @@ async fn a_message_that_starts_a_turn_in_a_finished_runs_open_session_counts_aga
         let request = format!("q{n}");
         d.join(&request);
         let run = working(&d, &request, &format!("look {n}")).await;
-        d.rig.session(&run, |e| {
-            e.state = Some("done".into());
-            e.status = None;
-            e.pid = None;
-        });
         d.rig.set(&run, |r| (r.state, r.ended_at) = (RunState::Done, Some(chrono::Utc::now()))).await;
         finished.push(run);
     }
