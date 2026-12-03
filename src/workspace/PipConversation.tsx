@@ -517,6 +517,16 @@ export function Composer({ conversation, attached, looking, scene, footer = null
                 ask(input);
                 return;
               }
+              // Chromium inserts nothing on Option+Enter, so the break goes in by hand, where the caret is.
+              if (e.key === "Enter" && e.altKey && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                const el = e.currentTarget;
+                const at = el.selectionStart;
+                const next = `${input.slice(0, at)}\n${input.slice(el.selectionEnd)}`;
+                setInput(next);
+                requestAnimationFrame(() => el.setSelectionRange(at + 1, at + 1));
+                return;
+              }
               upToNewestDraft(e, input, e.currentTarget.closest(PIP_ROOT) ?? document) || upToTimeline(e, input, e.currentTarget.closest(PIP_ROOT) ?? document);
             }}
             onPaste={(e) => {

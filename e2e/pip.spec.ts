@@ -89,7 +89,7 @@ test("a long question grows the input over several lines: Shift+Enter breaks a l
   await input.pressSequentially("First line");
   await input.press("Shift+Enter");
   await input.pressSequentially("second line");
-  await input.press("Shift+Enter");
+  await input.press("Alt+Enter");
   await input.pressSequentially("third line");
   await expect(input).toHaveValue("First line\nsecond line\nthird line");
   // All three lines show at once: the box grew and has nothing hidden to scroll to. A height in pixels would depend on the fonts.
