@@ -30,6 +30,8 @@ describe("waves in Needs you", () => {
     const [proposed] = of([wave("proposed")]);
     expect(proposed).toMatchObject({ key: "wave:w-proposed", group: "decide", kind: "wave", workstreamId: "ws-1", primary: { id: "approve", label: "Start wave" }, secondary: [{ id: "dismiss", label: "Decline" }] });
     expect(proposed.ifYouWait).toContain("Nothing runs until you start it");
+    expect(proposed.ifYouWait).toContain("only branch protection makes that certain");
+    expect(proposed.ifYouWait).not.toContain("nothing merges by itself");
     const [cut] = of([wave("interrupted")]);
     expect(cut).toMatchObject({ group: "unblock", kind: "waveCut", primary: { id: "resume", label: "Resume wave" } });
     expect(cut.ifYouWait).toBe("Nothing is sent to it until you resume it.");

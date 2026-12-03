@@ -198,6 +198,23 @@ async fn an_agent_that_is_no_waves_is_stopped_on_sight_when_it_begins_a_workflow
     }
 }
 
+const RUNS_A_WORKFLOW_LATER: &str = r#"{"prompt": null}
+{"sleep": 800}
+{"tool": {"id": "w1", "name": "Workflow", "input": {"name": "run-wave"}}}
+{"sleep": 600000}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_wave_whose_run_cant_be_looked_up_is_stopped_when_it_begins_a_workflow() {
+    let served = Served::new(RUNS_A_WORKFLOW_LATER, 4);
+    let rig = on_harness(&served).await;
+    let (run, _) = started_wave(&rig).await;
+    rig.fx.core.with_app_db(|db| db.lose_waves()).await.unwrap();
+    until_state(&rig, &run, RunState::Stopped).await;
+    assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == NOT_A_WAVE), "a run not known to be a wave's runs no workflow");
+}
+
 const SERVES_IN_THE_BACKGROUND: &str = r#"{"prompt": null}
 {"background": true}
 {"say": "The dev server runs in the background."}

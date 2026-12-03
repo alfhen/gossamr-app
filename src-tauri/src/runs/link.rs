@@ -957,9 +957,11 @@ impl Inner {
             self.core.keep_shown(&applied.run.id, copy);
         }
         self.after(&applied.before, &applied.run);
-        if let (true, Some(seen)) = (fresh, super::guard::seen(&event.body)) {
-            let wave = self.core.is_wave_run(&applied.run.id).await;
-            if let Some(why) = super::guard::refusal(seen, wave) {
+        let seen = super::guard::seen(&event.body);
+        if fresh && !seen.is_empty() {
+            // Only a run with the wave's role that the waves table names is a wave; one whose lookup failed is neither.
+            let wave = if consumer::is_wave(&applied.run) { self.core.wave_run(&applied.run.id).await } else { Some(false) };
+            if let Some(why) = seen.into_iter().find_map(|seen| super::guard::refusal(seen, wave)) {
                 self.stop_on_sight(session, why).await;
             }
         }

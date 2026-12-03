@@ -49,10 +49,15 @@ pub(super) fn label(name: &str) -> Option<String> {
     )
 }
 
-/// Whether a brief asks an agent to run the pipeline's wave, which only the person starts.
+/// Whether a brief asks an agent to run the pipeline's wave, which only the person starts: a verb that runs something
+/// shortly before a wave or the pipeline, or the workflow's resume. A brief that only names the pipeline, to read or fix
+/// its code, is not one.
 pub(super) fn runs_a_wave(brief: &str) -> bool {
-    let brief = brief.to_ascii_lowercase();
-    ["run-wave", "run_wave", "pr-pipeline", "pr_pipeline", "resumefromrunid"].iter().any(|named| brief.contains(named))
+    let brief: String = brief.chars().map(|c| if ('\u{2010}'..='\u{2015}').contains(&c) { '-' } else { c.to_ascii_lowercase() }).collect();
+    let words: Vec<&str> = brief.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':'))).filter(|w| !w.is_empty()).collect();
+    let target = |w: &str| ["wave", "waves"].contains(&w) || ["run-wave", "run_wave", "pr-pipeline", "pr_pipeline"].iter().any(|named| w.contains(named));
+    let runs = ["run", "runs", "start", "launch", "resume", "execute", "use", "load", "invoke", "call"];
+    brief.contains("resumefromrunid") || words.iter().enumerate().any(|(i, w)| runs.contains(w) && words[i + 1..].iter().take(4).any(|w| target(w)))
 }
 
 pub(super) async fn run(st: &McpState, pip: &PipRun, name: &str, args: &Value) -> Option<Reply> {
@@ -150,7 +155,9 @@ mod tests {
         assert!(fx.core.runs_in(&fx.scope, &RunQuery::default()).await.unwrap().is_empty(), "proposing started no agent");
         let (listed, _) = call(&st, "get_waves", json!({})).await;
         assert!(listed.contains("proposed, waiting for the person"), "{listed}");
-        for brief in ["Load agent-pr-pipeline:run-wave and run the wave on H1.", "Use the PR-pipeline skill.", "Call the Workflow tool with resumeFromRunId wf_1."] {
+        let investigates = "Investigate the error handling in agent-pr-pipeline. Do not run any workflows.";
+        assert!(!runs_a_wave(investigates) && !runs_a_wave("Fix the bug in the run-wave skill's checklist."), "naming the pipeline asks for no wave");
+        for brief in ["Load agent-pr-pipeline:run-wave and run the wave on H1.", "Use the PR-pipeline skill.", "Call the Workflow tool with resumeFromRunId wf_1.", "Start a wave on H2."] {
             let start = json!({ "workstream": ws.id, "role": "builder", "brief": brief, "repo": "acme/webshop" });
             let (refused, failed) = call(&st, "start_agent", start).await;
             println!("start_agent refused: {refused}");

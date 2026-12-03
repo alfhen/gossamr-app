@@ -34,7 +34,7 @@ pub const CUT: &str = "The agent stopped in the middle of a turn";
 /// Only the app starts a run with this role, for a wave (`Core::start_wave`); Pip's `start_agent` refuses it.
 pub const WAVE_ROLE: &str = "wave";
 
-fn is_wave(run: &Run) -> bool {
+pub(super) fn is_wave(run: &Run) -> bool {
     run.spec.role.as_str() == WAVE_ROLE
 }
 

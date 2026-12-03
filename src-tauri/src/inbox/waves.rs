@@ -84,10 +84,11 @@ impl Core {
                     Some(id) => db.run(id)?,
                     None => None,
                 };
+                // A run stopped before it had a session was cancelled while it queued: nothing was cut.
                 let on_purpose = |session: &Option<String>| -> Result<bool> {
                     Ok(match session {
                         Some(session) => db.session_run(session)?.is_some_and(|(_, follow)| follow.stop_asked),
-                        None => false,
+                        None => true,
                     })
                 };
                 w.state = match run {
@@ -188,10 +189,15 @@ impl Core {
         }
     }
 
-    /// Whether run `run_id` is a wave's agent, which nothing carries on by itself. One that can't be told counts as one,
-    /// so a wave is never sent "carry on".
+    /// Whether run `run_id` is a wave's agent, which nothing carries on by itself and no question of which wakes Pip. One
+    /// that can't be told counts as one, so a wave is never sent "carry on".
     pub async fn is_wave_run(&self, run_id: &str) -> bool {
-        self.with_app_db(|db| db.is_wave_run(run_id)).await.unwrap_or(true)
+        self.wave_run(run_id).await.unwrap_or(true)
+    }
+
+    /// Whether run `run_id` is a wave's agent, or none when the waves can't be read.
+    pub async fn wave_run(&self, run_id: &str) -> Option<bool> {
+        self.with_app_db(|db| db.is_wave_run(run_id)).await.ok()
     }
 }
 
@@ -261,10 +267,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wave_cancelled_while_it_queued_reads_stopped_and_offers_no_resume() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], "Ready.").await.unwrap();
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let plan = ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };
+        let mut run = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap();
+        assert_eq!(run.harness_session, None);
+        run.state = crate::domain::RunState::Stopped;
+        fx.core.with_app_db(|db| db.save_run(&run)).await.unwrap();
+        assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Stopped);
+        assert!(fx.core.wave_to_resume(&fx.scope, &wave.id).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_run_that_cant_be_told_from_a_waves_counts_as_one_so_it_is_never_carried_on() {
         let fx = fixture_watching(&["acme/webshop"]).await;
         assert!(!fx.core.is_wave_run("r-1").await);
         fx.core.with_app_db(|db| db.lose_waves()).await.unwrap();
         assert!(fx.core.is_wave_run("r-1").await);
+        assert_eq!(fx.core.wave_run("r-1").await, None, "the guard reads it as unknown, which runs no workflow");
     }
 }
