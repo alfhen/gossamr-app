@@ -212,6 +212,9 @@ impl RunService {
         if live >= self.cap() {
             return Err(Failure::CapReached(live));
         }
+        if let Some(host) = self.core.agents_server().filter(|_| self.harness.is_some()) {
+            return self.ready_on_server(run, tc, &host).await;
+        }
         let clone = &spec.clone_path;
         if !(clone.is_dir() && clone.join(".git").exists()) {
             return Err(Failure::NoClone(format!("{} isn't a git clone any more", clone.display())));
@@ -225,6 +228,18 @@ impl RunService {
             Err(why) => return Err(Failure::NoClone(format!("Git couldn't read the origin of {} ({why})", clone.display()))),
         }
         tc.preflight().await
+    }
+
+    /// On your server the clone and the login are the server's: its harness makes the clone and says how the run's
+    /// login stands there, and nothing of this Mac is checked.
+    async fn ready_on_server(&self, run: &Run, tc: &Toolchain, host: &str) -> std::result::Result<(), Failure> {
+        let config = crate::config::AppConfig::load(&self.core.data_dir());
+        let login = config.providers.iter().find(|p| p.id == run.instance_id()).and_then(|p| p.config.config_dir.clone());
+        let seen = self.core.server_standing(tc.driver, login.as_deref(), host).await;
+        match seen.state {
+            crate::probe::State::Ready => Ok(()),
+            _ => Err(Failure::Harness(format!("the login {} isn't ready. {}", tc.instance_name, seen.message))),
+        }
     }
 
     /// Runs the launch for a run that has been checked eligible. Returns with the run `Launching` or `Failed`, and no

@@ -21,6 +21,7 @@ import type {
   RunText,
   AgentSettings,
   HarnessAction,
+  HarnessServer,
   HarnessStatus,
   WorkFolderGit,
   ModelChoice,
@@ -307,6 +308,11 @@ export interface Backend {
   openUrl(url: string): Promise<void>;
   /** Starts or adopts the harness unless it was stopped here, and says how it stands; or starts, restarts or stops it. */
   harnessStatus(action?: HarnessAction): Promise<HarnessStatus>;
+  /**
+   * Moves agents to the harness on `server`, with its client token when it is new, or back to this Mac with null. A
+   * server is chosen only once its harness proved the token; otherwise it rejects with why, and agents stay where they ran.
+   */
+  harnessHome(server: HarnessServer | null, token?: string): Promise<HarnessStatus>;
   /** Called when how the harness stands changed by itself, as when the app's start of it finished. */
   onHarnessChanged(listener: () => void): () => void;
 }

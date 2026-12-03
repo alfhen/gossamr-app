@@ -195,7 +195,9 @@ impl SystemToolchain {
     async fn build(&self, id: &str, name: &str, driver: Driver, login: Option<ProviderEnv>, shell: Result<Arc<RunEnv>, String>) -> Result<Toolchain, ToolchainError> {
         let env = shell.map_err(ToolchainError::NoEnvironment)?;
         let (find, on) = (self.find, env.clone());
-        let Some(binary) = tokio::task::spawn_blocking(move || find(driver, &on)).await.ok().flatten() else {
+        let found = tokio::task::spawn_blocking(move || find(driver, &on)).await.ok().flatten();
+        // On your server agents run the server's CLI, which its harness finds: this Mac needs none.
+        let Some(binary) = found.or_else(|| self.core.agents_server().map(|_| PathBuf::from(driver.binary()))) else {
             self.core.shell().forget().await;
             return Err(ToolchainError::ClaudeMissing { instance: name.into(), driver });
         };
@@ -218,7 +220,10 @@ impl ToolchainSource for SystemToolchain {
         let name = AppConfig::load(&self.core.data_dir()).providers.into_iter().find(|p| p.id == connections::DEFAULT_CLAUDE).map_or_else(|| "Claude".to_owned(), |p| p.display_name);
         let shell = self.core.shell().get().await.map_err(|e| e.to_string());
         let t = self.build(connections::DEFAULT_CLAUDE, &name, Driver::Claude, None, shell).await?;
-        *found = Some(t.clone());
+        // One built for your server may name a CLI this Mac lacks, so it is not kept past a move back.
+        if self.core.agents_server().is_none() {
+            *found = Some(t.clone());
+        }
         Ok(t)
     }
 
@@ -322,6 +327,17 @@ mod tests {
         let fx = fixture_with_shell(shell_printing(fakes.path(), &claude)).await;
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(the_fake);
         (fx, tools, fakes)
+    }
+
+    #[tokio::test]
+    async fn on_your_server_an_instance_needs_no_cli_on_this_mac() {
+        let (fx, _) = rig("away").await;
+        let tools = SystemToolchain::new(fx.core.clone()).with_finder(|_, _| None);
+        assert!(matches!(tools.for_instance(connections::DEFAULT_CLAUDE).await, Err(ToolchainError::ClaudeMissing { .. })), "here it does");
+        let served = crate::runs::link::served::Served::new(r#"{"prompt": null}"#, 4);
+        fx.core.set_harness(Arc::new(crate::runs::link::served::OnServer(crate::runs::link::served::Direct { dir: served.dir.clone(), token: served.token.clone() })));
+        let tc = tools.for_instance(connections::DEFAULT_CLAUDE).await.unwrap();
+        assert_eq!((tc.instance_id.as_str(), tc.driver), (connections::DEFAULT_CLAUDE, Driver::Claude));
     }
 
     #[tokio::test]

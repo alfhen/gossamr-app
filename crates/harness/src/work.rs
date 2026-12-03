@@ -2,6 +2,7 @@
 //! names, and the clone and worktree of a session that names a repo.
 
 use std::ffi::OsString;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,9 @@ use crate::provider::{Login, Provider};
 use crate::provider_env::{ProviderState, states};
 use crate::provider_folder::{Places, expand};
 use crate::repo::{Git, Worktree, remove_with_git};
+
+/// In the data folder: where a locked session with no folder of its own works.
+pub const SANDBOX: &str = "pip-sandbox";
 
 /// The clone and branch of a session that named a repo. Its `cwd` is the worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +72,26 @@ impl Setup {
     /// The home the work root, `~/Gossamr/agents`, is under.
     fn work_root_home(&self) -> Option<&Path> {
         self.work_home.as_deref().or(self.home.as_deref())
+    }
+
+    /// `dir` as the harness's data folder, unless the setup names one already.
+    pub fn in_folder(self, dir: &Path) -> Setup {
+        match self.data_dir.as_os_str().is_empty() {
+            true => Setup { data_dir: dir.to_owned(), ..self },
+            false => self,
+        }
+    }
+
+    /// The folder of a locked session that names none: `pip-sandbox` in the data folder, empty, only you can open it,
+    /// made when first asked. A fixed place, so a provider that keys its sessions by folder can go on from one.
+    pub fn sandbox(&self) -> Result<PathBuf> {
+        if self.data_dir.as_os_str().is_empty() {
+            return Err(Error::Refused("the harness has no data folder for a locked session to work in: give cwd".into()));
+        }
+        let dir = self.data_dir.join(SANDBOX);
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(dir.canonicalize()?)
     }
 
     pub fn with_shell_program(self, program: &str) -> Setup {

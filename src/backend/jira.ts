@@ -22,6 +22,7 @@ import type {
   RunText,
   AgentSettings,
   HarnessAction,
+  HarnessServer,
   HarnessStatus,
   WorkFolderGit,
   ModelChoice,
@@ -506,6 +507,10 @@ export class JiraBackend implements Backend {
 
   harnessStatus(action?: HarnessAction) {
     return invoke<HarnessStatus>("harness_status", { action: action ?? null });
+  }
+
+  harnessHome(server: HarnessServer | null, token?: string) {
+    return invoke<HarnessStatus>("harness_home", { server, token: token ?? null });
   }
 
   onHarnessChanged(listener: () => void) {

@@ -1,5 +1,7 @@
 //! The client API: JSON text messages on a WebSocket, over a Unix socket in the data folder. The harness speaks
-//! first with a [`Hello`]; the client answers it ([`Proof`]) and then sends [`Call`]s. The harness answers each call
+//! first with a [`Hello`]; the client answers it ([`Proof`]) and then sends [`Call`]s. A client on another machine
+//! starts TLS first (`tls`): its proof is then bound to the channel, and the answer to it is `{"harness": <proof>}`,
+//! the harness's own proof back (`auth`), in place of `true`. The harness answers each call
 //! by its id, and pushes the events of the sessions the client opened or watches.
 //!
 //! Limits: a message is at most [`MAX_MESSAGE`] each way, and at most [`BEFORE_PROOF_MAX`] until the proof holds. The
@@ -163,10 +165,13 @@ pub enum Op {
     /// tools are served under, so the client can check the `tools` event against its own. `system` is added to the
     /// agent's system prompt, `images` go with the first prompt, and `continues` names a provider session of an
     /// earlier locked session to go on from. Refused, as `open` is, and also: a provider with no locked profile, an
-    /// image that is not PNG, JPEG, GIF or WebP in base64, and a `continues` that is not a provider session id.
+    /// image that is not PNG, JPEG, GIF or WebP in base64, and a `continues` that is not a provider session id. With no
+    /// `cwd`, the session works in `pip-sandbox` in the harness's data folder, empty and private, as a client on another
+    /// machine knows no folder here.
     OpenLocked {
         provider: String,
-        cwd: PathBuf,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]

@@ -24,10 +24,12 @@ use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, coding::CloseC
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
 
 use crate::api::{BEFORE_PROOF_MAX, Call, DESCRIPTOR, Descriptor, Hello, MAX_MESSAGE, Op, PAGE_BYTES, PROTOCOL, Proof, Reply, socket_path};
-use crate::auth::{Token, decode, encode, verify};
+use crate::auth::{Token, decode, encode, harness_proof, verify_bound};
 use crate::driver::Driver;
 use crate::error::{Error, Result};
 use crate::event::{Body, Event};
+use crate::tls::{Binding, Io};
+use tokio_rustls::TlsAcceptor;
 use crate::driver::random_hex;
 use crate::providers::{check, with_usual};
 use crate::session::{Feed, Harness, Open, Settings};
@@ -91,6 +93,8 @@ pub struct Server {
     stops: (Signal, Signal),
     limits: Limits,
     sweep_every: Duration,
+    /// For a client that starts TLS, as one through a forward does: a key of this start's own.
+    tls: TlsAcceptor,
 }
 
 /// Why `serve` does not start when the token on stdin is not one the store knows. `serve` then exits with
@@ -122,7 +126,7 @@ impl Server {
         } else if first_token().is_some_and(|token| !tokens.iter().any(|known| known.stored_key == token.stored_key())) {
             return Err(Error::Refused(UNKNOWN_TOKEN.into()));
         }
-        let harness = Harness::with_setup(store, drivers, settings, Arc::new(setup));
+        let harness = Harness::with_setup(store, drivers, settings, Arc::new(setup.in_folder(dir)));
         // The store's lock is ours, so a socket or a descriptor left here is a dead harness's.
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket)?;
@@ -136,7 +140,8 @@ impl Server {
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
         file.write_all(serde_json::to_string(&descriptor)?.as_bytes())?;
         let stops = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
-        Ok(Server { harness, listener, dir: dir.to_owned(), stops, limits: Limits::default(), sweep_every: SWEEP_EVERY })
+        let tls = crate::tls::acceptor()?;
+        Ok(Server { harness, listener, dir: dir.to_owned(), stops, limits: Limits::default(), sweep_every: SWEEP_EVERY, tls })
     }
 
     pub fn limits(mut self, limits: Limits) -> Server {
@@ -158,7 +163,7 @@ impl Server {
     /// Serves until a client asks for `shutdown` or the process is told to stop; then every session has stopped, the
     /// data folder is free, and the socket and the descriptor are gone.
     pub async fn run(self) -> Result<()> {
-        let Server { harness, listener, dir, stops: (mut term, mut int), limits, sweep_every } = self;
+        let Server { harness, listener, dir, stops: (mut term, mut int), limits, sweep_every, tls } = self;
         // Aborted with `run` too, so a server dropped mid-run holds no harness, and no data folder, through it.
         let _sweeper = AbortOnDrop(harness.sweep_on_timer(sweep_every).0);
         let (queue, mut asked) = mpsc::unbounded_channel::<ShutdownAsk>();
@@ -172,12 +177,12 @@ impl Server {
                     Ok((stream, _)) if same_user(&stream) => {
                         match Counted::take(&proving, limits.proving) {
                             Some(slot) => {
-                                connections.spawn(connection(harness.clone(), stream, limits, slot, proven.clone(), asks.clone()));
+                                connections.spawn(connection(harness.clone(), stream, tls.clone(), limits, slot, proven.clone(), asks.clone()));
                             }
                             // As many are told why as may prove; any more are dropped at once.
                             None => {
                                 if let Some(slot) = Counted::take(&turning, limits.proving) {
-                                    tokio::spawn(turn_away(stream, limits.proving, slot));
+                                    tokio::spawn(turn_away(stream, tls.clone(), limits.proving, slot));
                                 }
                             }
                         }
@@ -250,8 +255,9 @@ fn same_user(stream: &UnixStream) -> bool {
 }
 
 /// Tells a connection past the cap of those proving why it is closed, within a second.
-async fn turn_away(stream: UnixStream, proving: usize, _slot: Counted) {
+async fn turn_away(stream: UnixStream, tls: TlsAcceptor, proving: usize, _slot: Counted) {
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let (stream, _) = open(stream, &tls).await.ok()?;
         let mut ws = accept_async_with_config(stream, Some(config())).await.ok()?;
         let error = format!("the harness has {proving} connections still proving a token: try again");
         let _ = send(&mut ws, &Reply { error: Some(error), ..Reply::default() }).await;
@@ -265,7 +271,15 @@ pub(crate) fn config() -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE))
 }
 
-type Ws = WebSocketStream<UnixStream>;
+type Ws = WebSocketStream<Box<dyn Io>>;
+
+/// The connection as the client began it: TLS, with the channel's binding, or the plain socket.
+async fn open(stream: UnixStream, tls: &TlsAcceptor) -> std::io::Result<(Box<dyn Io>, Option<Binding>)> {
+    match crate::tls::first_byte(&stream).await? {
+        Some(crate::tls::HANDSHAKE) => crate::tls::accept(tls, stream).await.map(|(stream, binding)| (stream, Some(binding))),
+        _ => Ok((Box::new(stream), None)),
+    }
+}
 
 async fn send(ws: &mut Ws, reply: &Reply) -> Result<()> {
     let mut text = serde_json::to_string(reply)?;
@@ -276,17 +290,18 @@ async fn send(ws: &mut Ws, reply: &Reply) -> Result<()> {
     ws.send(Message::text(text)).await.map_err(|e| Error::Protocol(e.to_string()))
 }
 
-async fn connection(harness: Harness, stream: UnixStream, limits: Limits, proving: Counted, proven: Arc<AtomicUsize>, asks: Asks) {
+async fn connection(harness: Harness, stream: UnixStream, tls: TlsAcceptor, limits: Limits, proving: Counted, proven: Arc<AtomicUsize>, asks: Asks) {
     // Before the proof, so a revoke during it is heard too.
     let mut revoked = harness.revocations();
     let checked = tokio::time::timeout(limits.proof_within, async {
+        let (stream, binding) = open(stream, &tls).await.ok()?;
         let mut ws = accept_async_with_config(stream, Some(config())).await.ok()?;
-        let proof = prove(&harness, &mut ws).await;
+        let proof = prove(&harness, &mut ws, binding.as_ref()).await;
         Some((ws, proof))
     });
     let checked = checked.await;
     drop(proving);
-    let (mut ws, slot, key) = match checked {
+    let (mut ws, slot, (key, back)) = match checked {
         Ok(Some((mut ws, proof))) => match proof.and_then(|key| Ok((key, Counted::take(&proven, limits.proven).ok_or(Error::Refused(format!("the harness has {} clients already", limits.proven)))?))) {
             Ok((key, slot)) => (ws, slot, key),
             Err(e) => {
@@ -298,7 +313,9 @@ async fn connection(harness: Harness, stream: UnixStream, limits: Limits, provin
         Ok(None) | Err(_) => return,
     };
     let _slot = slot;
-    if send(&mut ws, &Reply { ok: Some(json!(true)), ..Reply::default() }).await.is_err() {
+    // Over TLS the client takes the connection only with the harness's own proof.
+    let ok = back.map_or(json!(true), |back| json!({ "harness": encode(&back) }));
+    if send(&mut ws, &Reply { ok: Some(ok), ..Reply::default() }).await.is_err() {
         return;
     }
     let (out, mut pushes) = mpsc::channel(PUSH_QUEUE);
@@ -368,9 +385,10 @@ fn revoked_for(harness: &Harness, key: &[u8; 32], heard: std::result::Result<[u8
     }
 }
 
-/// The client's answer to a fresh challenge, over the whole hello, must prove a stored token. Nothing else is read
-/// before it. The hello lives only in this call, so an answer is good for this connection once.
-async fn prove(harness: &Harness, ws: &mut Ws) -> Result<[u8; 32]> {
+/// The client's answer to a fresh challenge, over the whole hello and the channel's `binding` when there is one, must
+/// prove a stored token. Nothing else is read before it. The hello lives only in this call, so an answer is good for
+/// this connection once. Gives the stored key it proved, and on a channel the harness's proof back.
+async fn prove(harness: &Harness, ws: &mut Ws, binding: Option<&Binding>) -> Result<([u8; 32], Option<[u8; 32]>)> {
     let mut challenge = [0u8; 32];
     getrandom::fill(&mut challenge).expect("the operating system has a secure random source");
     let hello = serde_json::to_string(&Hello { protocol: PROTOCOL, build: crate::BUILD_ID.into(), challenge: encode(&challenge) })?;
@@ -383,7 +401,8 @@ async fn prove(harness: &Harness, ws: &mut Ws) -> Result<[u8; 32]> {
     let proof: Proof = serde_json::from_str(text.as_str()).map_err(|_| refused())?;
     let answer = decode(&proof.proof).ok_or_else(refused)?;
     let keys: Vec<[u8; 32]> = harness.client_tokens()?.into_iter().map(|token| token.stored_key).collect();
-    verify(&keys, hello.as_bytes(), &answer).map(|at| keys[at]).ok_or_else(refused)
+    let key = verify_bound(&keys, hello.as_bytes(), binding, &answer).map(|at| keys[at]).ok_or_else(refused)?;
+    Ok((key, binding.map(|binding| harness_proof(&key, binding, hello.as_bytes(), &answer))))
 }
 
 struct Client {
@@ -497,6 +516,10 @@ impl Client {
                 crate::tools::check_tools(&tools, None)?;
                 let brief = crate::driver::Brief { system, images };
                 crate::session::check_brief(&brief, continues.as_deref())?;
+                let cwd = match cwd {
+                    Some(cwd) => cwd,
+                    None => harness.setup().sandbox()?,
+                };
                 let spec = Open { provider, cwd, locked: true, model, ends_with_client: true, login, effort, tools, brief, continues, client_tools_only: true, ..Open::default() };
                 let proven = harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key))?;
                 if !proven {

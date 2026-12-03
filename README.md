@@ -98,6 +98,23 @@ Claude asks once per folder whether to trust it, because a cloned repository's o
 
 A queued run on a Claude login that is signed out waits, with "Waits until <name> is signed in", and starts once Gossamr sees that login signed in. Failure help and the signed-out banner name that login and its sign-in command. For a Codex login that is `codex login`, and a Codex run that can't find `codex` links to Codex's install page. If you remove a Claude login, its finished runs can still be cleaned up. Gossamr then removes the worktree and branch with git alone, never forcing, so unpushed work stays. The run's Claude session is left behind in that login's folder, and the clean-up sheet says so.
 
+### Agents on your own server
+
+Agents can run on a Linux machine of yours instead of this Mac, so they keep working with the laptop closed. Pip's turns run there too, in a folder of the harness's own. One harness at a time: while a server is chosen, agents started on this Mac wait there until you move back. The server clones each repository itself and uses its own logins: a login with a folder, such as `~/.claude-work`, names that folder on the server (Gossamr still checks the name against its folder rules on this Mac), and Settings shows how each login stands there. Claude keeps a conversation on the machine that ran it, so Pip starts each conversation afresh after a move.
+
+On the server, install the `harness` binary (built in CI for Linux; `cargo build -p harness --release`), sign in once per provider you use (`claude setup-token`, `codex login --device-auth`, `agy acp --login`), then:
+
+```bash
+harness token first      # prints a client token once; copy it
+harness serve            # prints the socket path, e.g. /home/you/.local/share/gossamr-harness/harness.sock
+```
+
+Keep `harness serve` running after you log out, for example as a systemd user service with `loginctl enable-linger`. In Gossamr, open **Settings > Harness > Where agents run**, choose **Use your own server**, and give the SSH host, the socket path and the token. Gossamr keeps the token in the Keychain.
+
+Gossamr reaches the server with `ssh -N -L`, forwarding the harness's Unix socket to one in the local harness's folder. No port is opened. `ssh` runs with `BatchMode=yes`, so the host must take your key or agent without a prompt. Gossamr starts the forward when it needs it and stops it when you move back or quit. Through the forward it speaks TLS 1.3, and both sides prove the token bound to that TLS session (the `tls-exporter` value of RFC 9266), so a program relaying between them can't pass the proof on, and one posing as the harness is refused. The harness's TLS key is new at each start and never pinned: the token alone is what the app trusts, so whoever holds it, or the server's store, can pose as the harness. If the token leaks, on the server make a new one with `harness token new --token-stdin` (given a token it holds), give the new one in Settings, then revoke the old one with `harness token revoke <id> --token-stdin` (`harness token list --token-stdin` shows the ids).
+
+What an agent was given and what it wrote stay in the harness's store on the server until clean-up. The harness holds no Jira or GitHub secret: git and `gh` there use that machine's own credentials. While no Gossamr is connected, a call to one of the app's tools (such as `read_ticket`) fails at once with "the client is away", and the app reads the events it missed when it reconnects. A call an agent waits on fails at once when you move agents from this Mac to your server (once its harness has taken the token) or back to this Mac.
+
 ## Development
 
 ```bash

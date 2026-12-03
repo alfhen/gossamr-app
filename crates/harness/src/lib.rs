@@ -36,6 +36,7 @@ pub mod session;
 pub mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod tls;
 pub mod tools;
 pub mod work;
 
@@ -100,6 +101,8 @@ pub const USAGE: &str = "usage: harness --version
        harness answer <session> <request> allow|deny [--message <text>]
        harness answer <session> <question> --text <answer>
        harness token new
+  On a server, before its first serve, the token a client on another machine proves:
+       harness token first [--data <folder>]
   One place to keep the token is a Keychain item that trusts no app; check that reading it asks you first:
        security add-generic-password -s gossamr-harness -a client -T \"\" -w     (paste the token when asked)
        security find-generic-password -s gossamr-harness -a client -w | harness sessions --token-stdin";

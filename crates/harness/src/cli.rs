@@ -29,6 +29,9 @@ pub enum Command {
     Run { provider: String, answers: Vec<Decision>, prompt: String, ends_with_client: bool },
     /// Makes a token, adds it with a valid one, and prints it.
     TokenNew,
+    /// Makes the first token of a data folder that has none and no harness serving it, keeps its hash, and prints it:
+    /// how a server's harness gets the token a client on another machine proves.
+    TokenFirst,
     /// Prints how each login stands, one line each: the usual setup of every provider, then each of `logins`. With
     /// a token it asks the harness serving the data folder; without one it asks the CLIs itself.
     Providers { logins: Vec<Asked> },
@@ -73,6 +76,7 @@ pub fn parse(command: &str, args: &[&str], data: &mut Option<PathBuf>, token_std
         }
         ("shutdown", []) if known(&[]) => call(Op::Shutdown { no_carry_on: None }),
         ("token", [new]) if new == "new" && known(&[]) => Some(Command::TokenNew),
+        ("token", [first]) if first == "first" && known(&[]) => Some(Command::TokenFirst),
         ("token", [list]) if list == "list" && known(&[]) => call(Op::TokenList),
         ("token", [revoke, id]) if revoke == "revoke" && known(&[]) => call(Op::TokenRevoke { token: id.parse().ok()? }),
         ("events", [session]) if known(&["--after", "--follow"]) => {
@@ -110,6 +114,17 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
         check(&setup, setup.places(), &with_usual(logins.clone())).await.iter().for_each(|standing| println!("{}", line(standing)));
         return Ok(true);
     }
+    if command == Command::TokenFirst {
+        // The store's lock keeps a serving harness out, and its check of the folder holds here too.
+        let store = crate::store::Store::open(&dir)?;
+        if !store.client_tokens()?.is_empty() {
+            return Err(Error::Refused("this data folder has a client token already: make another with `harness token new`".into()));
+        }
+        let first = Token::random();
+        store.add_client_token(&first.stored_key())?;
+        println!("{}", first.hex());
+        return Ok(true);
+    }
     let token = read_token(token_stdin)?;
     let mut client = Client::connect(&dir, &token).await?;
     match command {
@@ -121,6 +136,7 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
             }
             Ok(true)
         }
+        Command::TokenFirst => unreachable!("handled before connecting"),
         Command::TokenNew => {
             let new = Token::random();
             client.call(Op::TokenNew { stored_key: encode(&new.stored_key()) }).await?;
