@@ -13,6 +13,7 @@ import { openNeed } from "./needsActions";
 import { usePopover } from "./Popover";
 import { useRuns } from "./runsStore";
 import { useNeedsYou } from "./useNeeds";
+import { WaveList } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 import { useModelOptions } from "./useModelOptions";
 
@@ -280,7 +281,12 @@ export function WorkstreamControls({ view }: { view: WorkstreamView }) {
   const confirmingClose = useWorkstreams((s) => s.confirmingClose === id);
   const next = useMemo(() => nextStep(view, runs, needs), [view, runs, needs]);
   const openDrafts = useMemo(() => Object.values(proposals).filter((p) => p.state.type === "pending" && inWorkstreamPane(p, view.workstream)).length, [proposals, view.workstream]);
-  return <WorkstreamControlsView view={view} actions={actions} confirmingStop={confirmingStop} onConfirmStop={setConfirmingStop} confirmingClose={confirmingClose} onConfirmClose={(on) => useWorkstreams.getState().askClose(on ? id : null)} openDrafts={openDrafts} next={next} />;
+  return (
+    <>
+      <WorkstreamControlsView view={view} actions={actions} confirmingStop={confirmingStop} onConfirmStop={setConfirmingStop} confirmingClose={confirmingClose} onConfirmClose={(on) => useWorkstreams.getState().askClose(on ? id : null)} openDrafts={openDrafts} next={next} />
+      <WaveList id={id} />
+    </>
+  );
 }
 
 /** "New agents use": the Claude and model agents queued in this workstream run on. It follows the Settings default until the person picks one here. */

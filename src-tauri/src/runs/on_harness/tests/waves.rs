@@ -1,0 +1,115 @@
+//! H20's waves on the mock provider and the fake GitHub: an escalation waits for the person and their answer reaches the
+//! agent; a harness restart leaves a wave interrupted and sends it nothing until "Resume wave"; and a workflow the agent
+//! runs in the background ends in a turn it starts by itself, which the app reads.
+
+use super::*;
+use crate::domain::wave::{Wave, WaveState, RESUME_WAVE};
+use crate::domain::{Actor, ClonePlan};
+use crate::inbox::waves_testing::repo_files;
+
+/// A wave Pip proposed and the person started, its agent opened on the harness.
+async fn started_wave(rig: &Rig) -> (Run, Wave) {
+    let fx = &rig.fx;
+    repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+    let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".into()], "Ready to build.").await.unwrap();
+    let wave = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap();
+    let plan = ClonePlan { path: rig.clone.clone(), base: "main".into(), name: "wave-h1-0001".into() };
+    let queued = fx.core.start_wave(&fx.scope, &wave, plan.clone()).await.unwrap();
+    let again = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap();
+    assert_eq!(again.id, queued.id, "a second start queues no second agent");
+    (rig.svc.start_now(&queued.id).await.unwrap(), wave)
+}
+
+async fn wave_state(rig: &Rig, wave: &Wave) -> WaveState {
+    rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap().state
+}
+
+async fn prompts(served: &Served, session: &str) -> Vec<String> {
+    let events: Vec<Event> = serde_json::from_value(served.client().await.call(Op::Events { session: session.into(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    events
+        .into_iter()
+        .filter_map(|e| match e.body {
+            Body::Prompted { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+const ESCALATES: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
+{"prompt": null}
+{"call": {"name": "ask", "input": {"question": "Build H2 before H1? I recommend yes: H1 needs its API."}}}
+{"say": "Building H2 first, as you said."}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_waves_escalation_waits_for_you_and_your_answer_reaches_its_agent() {
+    let served = Served::new(ESCALATES, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    assert!(run.spec.brief.contains("agent-pr-pipeline:run-wave") && run.spec.workstream.as_deref() == Some(wave.workstream.as_str()));
+    let asking = until_state(&rig, &run, RunState::NeedsAnswer).await;
+    println!("waits for you: {}", asking.needs.as_deref().unwrap_or_default());
+    assert_eq!(asking.needs.as_deref(), Some("Build H2 before H1? I recommend yes: H1 needs its API."));
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Running, "a wave that asks is still running; its question is in Needs you");
+    rig.svc.answer(&run.id, "Yes, H2 first.").await.unwrap();
+    let done = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!(done.last_detail.as_deref(), Some("Building H2 first, as you said."), "the agent went on with the answer");
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Done);
+}
+
+#[tokio::test]
+async fn a_harness_restart_leaves_a_wave_interrupted_sends_it_nothing_and_resume_wave_sends_the_pipelines_resume() {
+    let mut served = Served::new(BUILDS_ON, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    until_detail(&rig, &run, "Starting a long build.").await;
+    served.shut_down().await;
+    served.serve_again(4).await;
+    let cut = until_detail(&rig, &run, crate::runs::consumer::CUT).await;
+    let session = cut.harness_session.clone().unwrap();
+    rig.svc.carry_on_after_restart().await;
+    let sent = prompts(&served, &session).await;
+    assert_eq!(sent.len(), 1, "only the brief: no carry on after the restart, {sent:?}");
+    let rows = rig.fx.core.run_events(&run.id).await.unwrap();
+    assert!(!rows.iter().any(|e| e.text.contains("Carried on")), "nothing was carried on");
+    println!("wave after the restart: {:?}", wave_state(&rig, &wave).await);
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Interrupted);
+    let resumed = rig.fx.core.wave_to_resume(&rig.fx.scope, &wave.id).await.unwrap();
+    rig.svc.message_agent(&resumed, RESUME_WAVE, Actor::Person).await.unwrap();
+    let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
+    tokio::time::timeout(WAIT, async {
+        while !prompts(&served, &session).await.iter().any(|p| p == RESUME_WAVE) {
+            applied.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Resume wave reached the agent");
+    until_state(&rig, &run, RunState::Working).await;
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Running);
+}
+
+/// H0's tiny workflow, as a wave runs one: the Workflow tool starts it in the background, the turn ends, and when the
+/// workflow ends the agent starts a turn by itself to report it.
+const RUNS_A_WORKFLOW: &str = r#"{"prompt": null}
+{"tool": {"id": "w1", "name": "Workflow", "input": {"name": "run-wave"}}}
+{"tool_result": {"id": "w1", "output": "Workflow started in the background."}}
+{"say": "The wave workflow is running."}
+{"end": "done"}
+"turn"
+{"say": "The wave finished: pull request 7 is open at c0ffee1."}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_wave_whose_workflow_ends_in_a_turn_the_agent_starts_by_itself_is_read_to_its_end() {
+    let served = Served::new(RUNS_A_WORKFLOW, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    let done = until_detail(&rig, &run, "The wave finished: pull request 7 is open at c0ffee1.").await;
+    println!("seen in the stream: {}", done.last_detail.as_deref().unwrap_or_default());
+    assert_eq!(done.state, RunState::Done);
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Done);
+    assert_eq!(prompts(&served, done.harness_session.as_deref().unwrap()).await.len(), 1, "the second turn needed no prompt");
+}

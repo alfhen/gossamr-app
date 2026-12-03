@@ -485,6 +485,46 @@ async fn set_landing_settings(core: State<'_, CoreState>, connection_id: String,
     core.set_landing_settings(&connection_id, &repo, mode, review_bot.as_deref()).await
 }
 
+/// Every account's waves, newest first. A started wave's state is its agent run's.
+#[tauri::command]
+async fn waves_list(core: State<'_, CoreState>) -> Result<Vec<domain::wave::Wave>> {
+    core.all_waves().await
+}
+
+/// The person decides a wave Pip proposed, or resumes one a restart or a stop cut. Only the person reaches this: Pip
+/// can only propose a wave. Start checks the goals document and gates file again; Resume sends the pipeline's own
+/// resume, never "carry on".
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum WaveAction {
+    Start,
+    Decline,
+    Resume,
+}
+
+#[tauri::command]
+async fn waves_act(app: AppHandle, core: State<'_, CoreState>, runs: State<'_, RunsState>, id: String, action: WaveAction) -> Result<()> {
+    use agent::AgentDriver;
+    let scope = core.wave_scope(&id).await?;
+    match action {
+        WaveAction::Start => {
+            let wave = core.wave_to_start(&scope, &id).await?;
+            let plan = runs.plan(&wave.repo, "", &format!("wave {}", wave.entries.join(" "))).await.map_err(error::Error::Proposal)?;
+            let run = core.start_wave(&scope, &wave, plan).await?;
+            runs.inner().clone().begin(run.id).await?;
+            runs_changed(&app, &scope.connection_id);
+        }
+        WaveAction::Decline => core.decline_wave(&scope, &id).await?,
+        WaveAction::Resume => {
+            let run = core.wave_to_resume(&scope, &id).await?;
+            runs.message_agent(&run, domain::wave::RESUME_WAVE, domain::Actor::Person).await?;
+            runs_changed(&app, &scope.connection_id);
+        }
+    }
+    workstreams_changed(&app, &scope.connection_id);
+    Ok(())
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -1219,6 +1259,8 @@ pub fn run() {
             github_project_add,
             github_project_field,
             landing_settings,
+            waves_list,
+            waves_act,
             set_landing_settings,
             github_gh_accounts,
             github_open_login,

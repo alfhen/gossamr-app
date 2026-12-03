@@ -467,6 +467,9 @@ async fn start(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> R
     let ws_id = required(args, "workstream")?;
     let role = Role::parse(required(args, "role")?)?;
     let brief = valid_brief(required(args, "brief")?)?;
+    if super::waves::runs_a_wave(&brief) {
+        return Err(super::waves::NOT_BY_START.into());
+    }
     let (repo, pr) = (opt(args, "repo"), pull_number(args)?);
     let start_id = match &args["start_id"] {
         Value::Null => None,
@@ -565,7 +568,7 @@ async fn start_checked(st: &McpState, pip: &PipRun, request_id: &str, key: &str,
 }
 
 /// A workstream's conversation, and a wake in it, drive only that workstream's agents. General drives any.
-fn in_reach_of_conversation(pip: &PipRun, workstream: Option<&str>) -> std::result::Result<(), String> {
+pub(super) fn in_reach_of_conversation(pip: &PipRun, workstream: Option<&str>) -> std::result::Result<(), String> {
     match (pip.workstream.as_deref(), workstream) {
         (Some(own), other) if other != Some(own) => Err(format!("This conversation drives the agents of workstream {own} only.")),
         _ => Ok(()),

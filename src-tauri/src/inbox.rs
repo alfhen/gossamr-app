@@ -53,6 +53,9 @@ pub use ticket_context::TicketRead;
 pub use workstreams::{Adoptable, WorkstreamUndo, WorkstreamView, NOTES_CLOSE, NOTES_LIMIT, NOTES_OPEN};
 pub use rewrites::TextSeen;
 mod watch;
+mod waves;
+#[cfg(test)]
+pub(crate) use waves::testing as waves_testing;
 
 pub use code::{CodeRef, CodeService};
 pub use drafts::Edit;

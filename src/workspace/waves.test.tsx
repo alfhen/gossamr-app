@@ -1,0 +1,84 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { MockBackend } from "../backend/mock";
+import { needs } from "../lib/needs";
+import type { Run, Wave, WaveState, WorkstreamView } from "../types";
+import { keyPlan } from "./needsActions";
+import { WaveRows } from "./WaveList";
+import { useWorkstreams } from "./workstreamsStore";
+
+const base = new MockBackend().runs.list()[0];
+const VIEW = { workstream: { id: "ws-1", connectionId: "mock", itemKey: null, repo: null, title: "Release 2", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-12-01T08:00:00Z", closedAt: null, basis: null }, stage: "intake", runs: [], labels: [], waitingForPr: null } as unknown as WorkstreamView;
+const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
+  id: `w-${state}`,
+  connectionId: "mock",
+  workstream: "ws-1",
+  repo: "acme/webshop",
+  plan: "docs/plan.md",
+  entries: ["H1. Cart", "H2. Pay"],
+  why: "Both entries are planned.",
+  state,
+  runId: state === "proposed" || state === "declined" ? null : "r-wave",
+  proposedAt: "2026-12-01T09:00:00Z",
+  decidedAt: state === "proposed" ? null : "2026-12-01T09:05:00Z",
+  ...over,
+});
+const of = (waves: Wave[], runs: Run[] = []) => needs({ workstreams: [VIEW], runs, proposals: [], dismissed: new Set(), waves });
+
+describe("waves in Needs you", () => {
+  it("ask you to start or decline a proposed wave, and to resume one cut short, and nothing else", () => {
+    const [proposed] = of([wave("proposed")]);
+    expect(proposed).toMatchObject({ key: "wave:w-proposed", group: "decide", kind: "wave", workstreamId: "ws-1", primary: { id: "approve", label: "Start wave" }, secondary: [{ id: "dismiss", label: "Decline" }] });
+    expect(proposed.ifYouWait).toContain("Nothing runs until you start it");
+    const [cut] = of([wave("interrupted")]);
+    expect(cut).toMatchObject({ group: "unblock", kind: "waveCut", primary: { id: "resume", label: "Resume wave" } });
+    expect(cut.ifYouWait).toBe("Nothing is sent to it until you resume it.");
+    expect(of(["running", "done", "failed", "declined"].map((s) => wave(s as WaveState)))).toEqual([]);
+  });
+
+  it("show a running wave's escalation as its agent's question, answered like any other", () => {
+    const asking = { ...base, id: "r-wave", state: "needsAnswer", needs: "Build H2 before H1? I recommend yes.", item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null } as Run;
+    const listed = of([wave("running")], [asking]);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ kind: "question", runId: "r-wave", workstreamId: "ws-1", primary: { id: "answer" } });
+    expect(listed[0].why).toContain("Build H2 before H1? I recommend yes.");
+  });
+
+  it("start, decline and resume only through your own keys, each asking for Enter but the decline", () => {
+    const act = vi.spyOn(useWorkstreams.getState(), "actOnWave").mockResolvedValue(true);
+    useWorkstreams.setState({ actOnWave: act });
+    const [proposed] = of([wave("proposed")]);
+    const start = keyPlan(proposed, "approve");
+    expect(start).toMatchObject({ type: "ask", text: "start this wave" });
+    expect(act).not.toHaveBeenCalled();
+    (start as { run(): void }).run();
+    (keyPlan(proposed, "dismiss") as { run(): void }).run();
+    const [cut] = of([wave("interrupted")]);
+    const resume = keyPlan(cut, "approve");
+    expect(resume).toMatchObject({ type: "ask", text: "resume this wave" });
+    (resume as { run(): void }).run();
+    expect(act.mock.calls).toEqual([
+      ["w-proposed", "start"],
+      ["w-proposed", "decline"],
+      ["w-interrupted", "resume"],
+    ]);
+  });
+});
+
+describe("the wave list", () => {
+  it("offers Start and Decline on a proposed wave, Resume on a cut one, and no button on the rest", () => {
+    const html = renderToStaticMarkup(<WaveRows waves={["proposed", "interrupted", "running", "done"].map((s) => wave(s as WaveState))} onAct={vi.fn()} />);
+    expect(html.match(/<button/g)).toHaveLength(3);
+    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
+  });
+
+  it("is kept by the mock, which starts or declines a wave once and resumes only one cut short", async () => {
+    const b = new MockBackend();
+    b.waves = [wave("proposed"), wave("interrupted")];
+    await expect(b.wavesAct("w-interrupted", "start")).rejects.toThrow("already started or declined");
+    await b.wavesAct("w-proposed", "decline");
+    await expect(b.wavesAct("w-proposed", "start")).rejects.toThrow("already started or declined");
+    await b.wavesAct("w-interrupted", "resume");
+    expect((await b.wavesList()).map((w) => w.state)).toEqual(["declined", "running"]);
+  });
+});

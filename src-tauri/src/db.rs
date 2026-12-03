@@ -23,6 +23,7 @@ mod run_sessions;
 mod runs;
 mod schema;
 mod watch;
+mod waves;
 mod workstreams;
 
 pub use cache::{stamp, SyncState, Upserted};

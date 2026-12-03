@@ -147,6 +147,11 @@ const FILTER_HELP: &str = "A filter object, e.g. {\"type\":\"and\",\"filters\":[
 Types: needsMe, mine, unassigned, blocked, open, status{name}, category{category: todo|active|done}, stale{days}, label{label}, \
 text{text}, container{container:{connectionId,externalId}}, parent{item}, assignee{person}, items{items}, and{filters}.";
 
+#[cfg(test)]
+pub(super) fn tool_names() -> Vec<String> {
+    tool_list().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+}
+
 fn tool_list() -> Vec<Value> {
     let key = json!({ "type": "string", "description": "Item key, e.g. CA-412" });
     let id = json!({ "type": "string", "description": "A draft id from list_proposals" });
@@ -264,6 +269,7 @@ fn tool_list() -> Vec<Value> {
     .chain(super::github::tools())
     .chain(super::runs::tools())
     .chain(super::workstream::tools())
+    .chain(super::waves::tools())
     .collect()
 }
 
@@ -684,7 +690,10 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
                 Some(reply) => reply,
                 None => match super::workstream::run(st, run, other, args).await {
                     Some(reply) => reply,
-                    None => Err(format!("Unknown tool {other}")),
+                    None => match super::waves::run(st, run, other, args).await {
+                        Some(reply) => reply,
+                        None => Err(format!("Unknown tool {other}")),
+                    },
                 },
             },
         },
@@ -782,7 +791,7 @@ pub fn tool_label(name: &str, input: &Value) -> Option<String> {
         "propose_description_edit" => format!("Drafted a text edit for {}", s("key")),
         "revise_proposal" => "Updated a draft".into(),
         "retire_proposal" => "Withdrew a draft".into(),
-        _ => return super::runs::label(name).or_else(|| super::workstream::label(name)).or_else(|| super::github::label(name, input)),
+        _ => return super::runs::label(name).or_else(|| super::workstream::label(name)).or_else(|| super::waves::label(name)).or_else(|| super::github::label(name, input)),
     })
 }
 
@@ -958,10 +967,11 @@ mod tests {
         .chain(crate::agent::github::NAMES.map(String::from))
         .chain(crate::agent::runs::NAMES.map(String::from))
         .chain(crate::agent::workstream::NAMES.map(String::from))
+        .chain(crate::agent::waves::NAMES.map(String::from))
         .collect::<Vec<_>>();
         want.sort();
         assert_eq!(names, want);
-        for forbidden in ["start_run", "stop_run", "answer_run", "attach_run", "rm_run", "approve_run", "launch_run"] {
+        for forbidden in ["start_run", "stop_run", "answer_run", "attach_run", "rm_run", "approve_run", "launch_run", "start_wave", "resume_wave"] {
             assert!(!names.iter().any(|n| n == forbidden), "{forbidden}");
         }
         assert!(names.iter().any(|n| n == "list_review_comments"), "Pip reads a pull request's review comments");

@@ -3114,6 +3114,7 @@ async fn hand_over_resume_here_after_a_take_back_the_app_missed_follows_the_sess
 
 mod codex;
 mod gemini;
+mod waves;
 
 #[tokio::test]
 async fn once_both_moves_are_done_the_files_the_old_paths_wrote_go_and_nothing_else() {

@@ -3,7 +3,7 @@ import type { Backend } from "../backend/types";
 import { generalOn, workstreamConversation, workstreamOfConversation } from "../lib/conversations";
 import { ofItem, runWorkstream } from "../lib/workstreamStage";
 import { adoptCount, adoptedText, adoptUndoneText } from "../lib/workstreamAdopt";
-import type { ItemRef, ModelChoice, Run, ScreenContext, Workstream, WorkstreamEvent, WorkstreamUndo, WorkstreamView } from "../types";
+import type { ItemRef, ModelChoice, Run, ScreenContext, Wave, WaveAction, Workstream, WorkstreamEvent, WorkstreamUndo, WorkstreamView } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { drawerConnectionOf, primaryConnection } from "./domains";
 import { currentContext, useScreen } from "./pipHooks";
@@ -26,6 +26,10 @@ interface WorkstreamsState {
   loaded: boolean;
   /** The closed workstreams, as the Agents view lists them read-only once asked; empty until `loadClosed` read them. */
   closed: WorkstreamView[];
+  /** Every wave, newest first, read with the list. */
+  waves: Wave[];
+  /** You start, decline or resume wave `id`. False when it couldn't, with a toast saying why. */
+  actOnWave(id: string, action: WaveAction): Promise<boolean>;
   init(backend: Backend): void;
   dispose(): void;
   refresh(): Promise<void>;
@@ -128,6 +132,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
     list: [],
     loaded: false,
     closed: [],
+    waves: [],
     events: {},
     confirmingClose: null,
 
@@ -153,7 +158,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       seq++;
       closedSeq++;
       eventsSeq.clear();
-      set({ backend: null, list: [], loaded: false, closed: [], events: {}, confirmingClose: null });
+      set({ backend: null, list: [], loaded: false, closed: [], waves: [], events: {}, confirmingClose: null });
       useWorkView.getState().reset();
     },
 
@@ -161,9 +166,9 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       const { backend } = get();
       if (!backend) return;
       const mine = ++seq;
-      const list = await backend.workstreamsList().catch(() => null);
+      const [list, waves] = await Promise.all([backend.workstreamsList().catch(() => null), backend.wavesList().catch(() => null)]);
       if (!list || mine !== seq || get().backend !== backend) return;
-      set({ list, loaded: true });
+      set({ list, loaded: true, ...(waves ? { waves } : {}) });
       settleAdoptions(list);
       keepSelectionOpen(list.filter((v) => v.workstream.closedAt === null).map((v) => v.workstream.id));
       // What the Agents view lists as closed follows the open list: one closed meanwhile moves across.
@@ -267,6 +272,11 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
     },
 
     resume: (id) => ok("Couldn't resume the workstream", (b) => b.workstreamsResume(id)),
+
+    async actOnWave(id, action) {
+      const failed = { start: "Couldn't start the wave", decline: "Couldn't decline the wave", resume: "Couldn't resume the wave" }[action];
+      return (await act(failed, (b) => b.wavesAct(id, action))).ok;
+    },
 
     async dismissAsk(id) {
       return (await act("Couldn't dismiss the question", (b) => b.workstreamsDismissAsk(id))).ok;

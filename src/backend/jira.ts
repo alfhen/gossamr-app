@@ -1,4 +1,4 @@
-import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, WorktreeInfo } from "../types";
+import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, Wave, WaveAction, WorktreeInfo } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -158,6 +158,14 @@ export class JiraBackend implements Backend {
   }
   landingSettings(connectionId: string) {
     return invoke<RepoLanding[]>("landing_settings", { connectionId });
+  }
+
+  wavesList() {
+    return invoke<Wave[]>("waves_list");
+  }
+
+  wavesAct(id: string, action: WaveAction) {
+    return invoke<void>("waves_act", { id, action });
   }
 
   setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null) {

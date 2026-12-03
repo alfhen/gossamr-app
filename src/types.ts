@@ -1323,6 +1323,25 @@ export interface DevLinksChanged {
 /** Who merges a wave's pull requests in a repo: you ("person"), or Gossamr when all five landing conditions hold. */
 export type LandingMode = "person" | "allFive";
 
+/** A wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Pip proposes; only you start one. */
+export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "done" | "failed";
+export type WaveAction = "start" | "decline" | "resume";
+
+export interface Wave {
+  id: string;
+  connectionId: string;
+  workstream: string;
+  repo: string;
+  plan: string;
+  entries: string[];
+  /** Why Pip proposed it, in Pip's words. */
+  why: string;
+  state: WaveState;
+  runId: string | null;
+  proposedAt: string;
+  decidedAt: string | null;
+}
+
 /** A repo's landing settings. Waves wait for you there until `personLandedAt` is set. */
 export interface RepoLanding {
   repo: string;
