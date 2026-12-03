@@ -21,6 +21,8 @@ test("a GitHub Project added in Settings lists under Tickets with its columns, a
   await expect(detail).toContainText("acme/7");
   await expect(detail).toContainText("From Status, plus No Status");
   await expect(detail).toContainText("Drafts post as ada via GitHub. Gossamr changes the project only when you approve one.");
+  await expect(page.getByRole("listitem", { name: "Roadmap connection" })).toContainText("Last synced just now");
+  await expect(page.getByRole("listitem", { name: "Roadmap connection" })).not.toContainText("Not checked yet");
 
   await rail(page).getByRole("button", { name: "Roadmap" }).click();
   await page.getByRole("button", { name: "Board", exact: true }).click();

@@ -30,6 +30,8 @@ export class MockProject {
   /** The token has `read:project` alone, so drafts wait for the `project` scope. */
   readOnly = false;
   private readonly items: WorkItem[];
+  /** Adding reads the project once, which is its one sync in the mock. */
+  private readonly syncedAt = new Date().toISOString();
 
   constructor(
     readonly login: string,
@@ -118,7 +120,7 @@ export class MockProject {
       workspace: this.container.name,
       url: "",
       account: this.login,
-      lastSyncAt: new Date().toISOString(),
+      lastSyncAt: this.syncedAt,
       syncing: false,
       error: null,
       transient: false,

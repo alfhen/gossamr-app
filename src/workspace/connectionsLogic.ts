@@ -84,13 +84,18 @@ export const isUnreadableProviders = (c: Pick<ConnectionInfo, "kind"> & Partial<
 export const canSwitch = (c: Pick<ConnectionInfo, "id" | "instanceId" | "kind"> & Partial<Pick<ConnectionInfo, "driver" | "error">>) =>
   (c.kind === "provider" && !isUnreadableProviders(c) && !!providerKind(c.driver)) || (c.kind !== "mock" && c.kind !== "provider" && c.instanceId !== c.id);
 
-/** The one line a connection's row in the list shows. */
-export function statusLine(c: Pick<ConnectionInfo, "kind" | "account" | "status" | "enabled"> & Partial<Pick<ConnectionInfo, "driver" | "error">>, checking: boolean): { text: string; tone: LineTone } {
+/** The one line a connection's row in the list shows. With no check yet, a connection that synced shows its last good sync. */
+export function statusLine(
+  c: Pick<ConnectionInfo, "kind" | "account" | "status" | "enabled"> & Partial<Pick<ConnectionInfo, "driver" | "error" | "lastSyncAt">>,
+  checking: boolean,
+  now = new Date(),
+): { text: string; tone: LineTone } {
   if (isUnreadableProviders(c)) return { text: c.error!, tone: "error" };
   if (c.kind === "mock" && !c.status) return { text: "Sample tickets · nothing is sent anywhere", tone: "quiet" };
   if (!c.enabled || c.status?.state === "off") return { text: "Off", tone: "quiet" };
   const s = c.status;
   if (checking) return { text: "Checking…", tone: "busy" };
+  if (!s && c.lastSyncAt) return { text: `Last synced ${agoText(c.lastSyncAt, now)}`, tone: c.error ? "unsure" : "ok" };
   if (!s) return { text: "Not checked yet", tone: "quiet" };
   switch (s.state) {
     case "ready":
