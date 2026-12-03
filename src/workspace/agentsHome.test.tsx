@@ -76,6 +76,25 @@ describe("a workstream in the Agents list", () => {
     expect(html).not.toContain("No agents yet");
   });
 
+  it("puts its title on a line of its own, above where it stands, so two that stand the same still read apart", () => {
+    const waiting = (id: string, key: string, title: string) => ({ ...view(id, key, { title, pausedReason: "ceiling" }), waitingForPr: `${id}-build` }) as WorkstreamView;
+    const html = screen([waiting("ws-1", "CA-401", "Fix login"), waiting("ws-2", "CA-402", "Add export")]);
+    for (const [key, title] of [["CA-401", "Fix login"], ["CA-402", "Add export"]]) {
+      expect(html).toMatch(new RegExp(`data-workstream-title-row[^>]*>(?:(?!data-workstream-status-row).)*<h3 title="${key} ${title}"[^>]*><b[^>]*>${key}</b><span[^>]*>${title}</span></h3>`));
+    }
+    const rows = html.split("data-workstream-status-row").slice(1);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.split("</div>")[0]).toContain("data-waiting-for-pr");
+      expect(row.split("</div>")[0]).not.toContain("<h3");
+    }
+  });
+
+  it("starts the status line with its count when nothing stands before it", () => {
+    const loose = { id: "r-loose", state: "working", spec: { workstream: null, repo: "acme/web", role: "plan", brief: "Plan it." }, queuedAt: "2026-09-30T11:00:00Z", lastProgressAt: "2026-09-30T11:59:00Z" } as unknown as Run;
+    expect(screen([], [loose])).toMatch(/data-workstream-status-row[^>]*><span[^>]*>1 agent<\/span>/);
+  });
+
   it("marks the one whose detail is open", () => {
     expect(screen([view("ws-1", "CA-401"), view("ws-2", "CA-402")], [], { openWorkstream: "ws-2" }).match(/aria-current="true"/g)).toHaveLength(1);
   });
