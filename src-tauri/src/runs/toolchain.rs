@@ -331,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn on_your_server_an_instance_needs_no_cli_on_this_mac() {
-        let (fx, _) = rig("away").await;
+        let (fx, _, _fakes) = rig().await;
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(|_, _| None);
         assert!(matches!(tools.for_instance(connections::DEFAULT_CLAUDE).await, Err(ToolchainError::ClaudeMissing { .. })), "here it does");
         let served = crate::runs::link::served::Served::new(r#"{"prompt": null}"#, 4);
