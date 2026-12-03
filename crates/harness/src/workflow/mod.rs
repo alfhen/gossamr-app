@@ -406,7 +406,8 @@ impl Host {
         let (mut followed, mut prompted) = (Followed::default(), false);
         client
             .events(session, 0, |event| {
-                prompted |= matches!(event.body, Body::Prompted { .. } | Body::Waiting | Body::TurnStarted);
+                // A session that only waited for a turn slot never had its prompt.
+                prompted |= matches!(event.body, Body::Prompted { .. } | Body::TurnStarted);
                 followed.see(session, event, false);
             })
             .await?;

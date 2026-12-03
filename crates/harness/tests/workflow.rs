@@ -105,11 +105,22 @@ impl Serving {
         child
     }
 
+    /// Kills the command if it runs past two minutes, so a host that hangs fails the test rather than stall the run.
     fn output(&self, args: &[&str]) -> Output {
         let child = self.spawn(args);
-        let started = Instant::now();
+        let pid = child.id();
+        let (done, deadline) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let late = deadline.recv_timeout(Duration::from_secs(120)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            if late {
+                // SAFETY: a signal to the child this test started, which is not yet reaped: wait_with_output holds it.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+            late
+        });
         let output = child.wait_with_output().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(120));
+        let _ = done.send(());
+        assert!(!watchdog.join().unwrap(), "harness {args:?} ran past two minutes and was killed");
         output
     }
 
@@ -613,6 +624,39 @@ fn a_session_written_down_whose_prompt_a_restart_kept_from_it_is_opened_again_an
     assert_eq!(opened.len(), 2, "{opened:?}");
     assert_ne!(opened[1], unprompted, "a new session did the call");
     assert!(!serving.events(&unprompted).iter().any(|event| event["type"] == "prompted"));
+}
+
+#[test]
+fn a_session_that_only_waited_for_a_turn_when_the_harness_restarted_is_opened_again_rather_than_told_to_carry_on() {
+    let slow = "{\"prompt\": null}\n{\"sleep\": 5000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let mut serving = serve(slow, &["--turn-limit", "1"]);
+    let script = serving.write("workflow.js", "return await parallel(['a', 'b'].map(name => () => agent(name, { label: name })))");
+    let host = serving.spawn(&["workflow", "run", script.to_str().unwrap(), "--provider", "mock"]);
+    let started = Instant::now();
+    let (running, waiting) = loop {
+        assert!(started.elapsed() < Duration::from_secs(60), "no session waited for the other's turn");
+        let ids: Vec<String> = serving.sessions().into_iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect();
+        let had = |id: &String, what: &str| serving.events(id).iter().any(|event| event["type"] == what);
+        let running = ids.iter().find(|id| had(id, "prompted"));
+        let waiting = ids.iter().find(|id| had(id, "waiting") && !had(id, "prompted"));
+        if let (Some(running), Some(waiting)) = (running, waiting) {
+            break (running.clone(), waiting.clone());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    serving.restart();
+    let out = host.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = run_name(&out);
+    assert!(!serving.events(&waiting).iter().any(|event| event["type"] == "prompted"), "the restart came before its turn");
+
+    // The mock cannot resume a session an earlier process started, so the call whose turn the restart cut starts again.
+    let cut = serving.journal(&run).into_iter().find_map(|record| (record["session"]["id"] == running).then(|| record["session"]["key"].as_str().unwrap().to_owned())).unwrap();
+    let out = serving.output(&["workflow", "resume", &run, "--forget", &cut]);
+    assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }]));
+    let opened: Vec<String> = serving.journal(&run).into_iter().filter_map(|record| record["session"]["id"].as_str().map(str::to_owned)).collect();
+    assert_eq!(opened.len(), 4, "{opened:?}");
+    assert!(!serving.events(&waiting).iter().any(|event| event["type"] == "prompted"), "no \"carry on\" to the session that waited");
 }
 
 #[test]
