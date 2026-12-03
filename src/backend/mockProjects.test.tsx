@@ -7,7 +7,7 @@ import { shownKey } from "../lib/shownKey";
 import { ProjectFacts, ProjectTag } from "../workspace/ProjectBits";
 import { MockBackend } from "./mock";
 import { bulkMoves, bulkTargets } from "../workspace/boardLogic";
-import { NO_COMMENTS, REDACTED_REFUSAL, UNSUPPORTED, waitingForWrite } from "./mockProject";
+import { NO_COMMENTS, ONLY_DRAFT_ISSUES, REDACTED_REFUSAL, UNSUPPORTED, unwatchedRepo, waitingForWrite } from "./mockProject";
 
 const ID = "ghproject:acme/7:ada";
 const all: WorkFilter = { type: "and", filters: [] };
@@ -79,6 +79,43 @@ describe("the mock's GitHub Projects", () => {
     expect(skipped).toEqual([items[3]]);
     for (const m of moves) await b.proposalsCreate({ type: "transition", item: m.item.item, to: m.to.id });
     expect(moves.map((m) => m.item.item.key)).toEqual([items[0].item.key, items[4].item.key]);
+  });
+
+  it("makes a draft issue or an issue in a repository its login watches, and turns a draft issue into an issue that keeps its key", async () => {
+    const b = new MockBackend({ githubRepos: 3 });
+    await b.githubProjectAdd("ada", "acme", 7);
+    const repos = (await b.connectionsList()).find((c) => c.id === ID)!.repos!;
+    expect(repos.length).toBeGreaterThan(0);
+    const [container] = (await b.cacheContainers()).filter((c) => c.ref.connectionId === ID);
+    const fields = (repo: string | null) => ({ title: "Sketch the export", body: docFromText(""), kind: "task" as const, assignee: null, parent: null, priority: null, labels: [], repo });
+    await expect(b.proposalsCreate({ type: "create", container: container.ref, fields: fields("acme/elsewhere"), link: null })).rejects.toThrow(unwatchedRepo("acme/elsewhere", "ada"));
+    await expect(b.proposalsCreate({ type: "create", container: container.ref, fields: { ...fields(null), labels: ["bug"] }, link: null })).rejects.toThrow(UNSUPPORTED);
+
+    const draft = await b.proposalsCreate({ type: "create", container: container.ref, fields: fields(null), link: null });
+    await expect(b.proposalsEdit(draft.id, { type: "create", repo: "acme/elsewhere" })).rejects.toThrow(unwatchedRepo("acme/elsewhere", "ada"));
+    const [made] = (await b.proposalsApprove(draft.id)).created;
+    expect((await b.cacheItem(made))?.project?.content).toBe("draftIssue");
+    const issue = await b.proposalsCreate({ type: "create", container: container.ref, fields: fields(repos[0]), link: null });
+    expect((await b.cacheItem((await b.proposalsApprove(issue.id)).created[0]))?.project?.reference).toMatch(new RegExp(`^${repos[0]}#`));
+
+    const items = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
+    const issueItem = items.find((i) => i.project?.content === "issue")!;
+    await expect(b.proposalsCreate({ type: "convert", item: issueItem.item, repo: repos[0] })).rejects.toThrow(ONLY_DRAFT_ISSUES);
+    await expect(b.proposalsCreate({ type: "convert", item: made, repo: "" })).rejects.toThrow(unwatchedRepo("", "ada"));
+    const convert = await b.proposalsCreate({ type: "convert", item: made, repo: repos[0] });
+    expect((await b.cacheItem(made))?.project?.content).toBe("draftIssue");
+    await b.proposalsApprove(convert.id);
+    const now = await b.cacheItem(made);
+    expect([now?.item.key, now?.project?.content]).toEqual([made.key, "issue"]);
+  });
+
+  it("reads back the comments on an item's issue, the one it had and the one you approved", async () => {
+    const b = new MockBackend();
+    await b.githubProjectAdd("ada", "acme", 7);
+    const [, issue] = (await b.cacheSearch(all)).filter((i) => i.item.connectionId === ID);
+    expect(await b.cacheComments(issue.item)).toHaveLength(1);
+    await b.proposalsApprove((await b.proposalsCreate({ type: "comment", item: issue.item, body: docFromText("On it") })).id);
+    expect((await b.cacheComments(issue.item)).map((c) => [c.author.accountId, c.body.blocks.length > 0])).toEqual([["ann", true], ["ada", true]]);
   });
 
   it("adds a project under the id the desktop makes, and refuses it twice", async () => {

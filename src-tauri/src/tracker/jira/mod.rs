@@ -358,6 +358,7 @@ impl WorkTracker for JiraTracker {
                 };
                 Ok(Applied { created: vec![created], error })
             }
+            Write::Convert { .. } => Err(Error::Proposal("A Jira ticket has no draft issue to make an issue of.".into())),
         }
     }
 

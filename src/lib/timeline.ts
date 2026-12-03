@@ -108,6 +108,7 @@ const DRAFT_WORDS: Record<Intent["type"], string> = {
   transition: "a move",
   create: "a ticket",
   update: "a change",
+  convert: "an issue",
   link: "a link",
   subtasks: "subtasks",
   rewrite: "a description update",

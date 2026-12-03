@@ -737,6 +737,7 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
                 parent: opt(args, "parent").map(|k| item_ref(scope, k)),
                 priority: None,
                 labels: vec![],
+                repo: None,
             };
             propose(st, run, run_id, Intent::Create { container: found, fields, link: None }, None).await
         }
@@ -1511,7 +1512,7 @@ mod tests {
 
     async fn new_ticket_from(r: &Rig, origin: Origin, by: CreatedBy) -> Proposal {
         let container = r.fx.core.containers_in(&r.fx.scope).await.unwrap()[0].container_ref.clone();
-        let fields = NewItem { title: "Backoff".into(), body: Doc::from_text("It loops.", &[]), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] };
+        let fields = NewItem { title: "Backoff".into(), body: Doc::from_text("It loops.", &[]), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
         let draft = Draft { origin, created_by: by, intent: Intent::Create { container, fields, link: None }, label: None, basis: None };
         r.fx.core.propose(&r.fx.scope, draft).await.unwrap()
     }
@@ -1547,7 +1548,7 @@ mod tests {
         let by_hand = new_ticket_from(&r, Origin::Board, CreatedBy::User).await;
         let before = r.stored(&by_hand.id).await;
         assert!(r.err("revise_proposal", json!({ "id": by_hand.id, "title": "hijacked" })).await.contains("wasn't made by Pip"));
-        let intent = Intent::Create { container: ContainerRef { connection_id: "c".into(), external_id: "x".into() }, fields: NewItem { title: "x".into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] }, link: None };
+        let intent = Intent::Create { container: ContainerRef { connection_id: "c".into(), external_id: "x".into() }, fields: NewItem { title: "x".into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None }, link: None };
         assert!(r.fx.core.revise_as_pip(&r.fx.scope, None, &by_hand.id, intent).await.is_err(), "the rule lives in Core too");
         assert_eq!(r.stored(&by_hand.id).await, before);
     }

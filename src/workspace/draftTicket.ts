@@ -1,4 +1,5 @@
 import { docText } from "../lib/docs";
+import { isProjectRef } from "../lib/shownKey";
 import { containerKey, itemKey } from "../lib/filter";
 import { liveMentions, type Mention } from "../lib/mentions";
 import type { ContainerRef, ItemRef, Proposal, ProposalEdit, WorkBlock, WorkDoc, WorkItem, WorkItemKind } from "../types";
@@ -64,6 +65,8 @@ export interface DraftFields {
   mentions: Mention[];
   kind: WorkItemKind;
   container: ContainerRef;
+  /** A GitHub Project's new item's repository; "" makes a draft issue. */
+  repo: string;
 }
 
 /** The people a description mentions, so editing the text keeps them as mentions. */
@@ -81,7 +84,7 @@ export function docMentions(doc: WorkDoc): Mention[] {
 
 export function fieldsOf(p: Proposal & { intent: Created }): DraftFields {
   const { fields, container } = p.intent;
-  return { title: fields.title, body: docText(fields.body), mentions: docMentions(fields.body), kind: fields.kind, container };
+  return { title: fields.title, body: docText(fields.body), mentions: docMentions(fields.body), kind: fields.kind, container, repo: fields.repo ?? "" };
 }
 
 /** The edit that turns the draft into `next`, naming only what changed; null when nothing did. */
@@ -96,6 +99,7 @@ export function editFor(p: Proposal & { intent: Created }, next: DraftFields): P
   }
   if (next.kind !== was.kind) edit.kind = next.kind;
   if (containerKey(next.container) !== containerKey(was.container)) edit.container = next.container;
+  if (next.repo !== was.repo) edit.repo = next.repo;
   return Object.keys(edit).length > 1 ? edit : null;
 }
 
@@ -131,8 +135,16 @@ export const draftAfter = (ids: readonly string[], id: string): string | null =>
 };
 
 /** The one-line facts a new-ticket draft carries, such as `Task · Parent CA-114 · Priority high`. */
+/** Where a GitHub Project's new item goes, said on every card that approves it; null for a Jira ticket. */
+export function projectPlace(i: Created): string | null {
+  if (!isProjectRef(i.container)) return null;
+  return i.fields.repo ? `An issue in ${i.fields.repo}` : "A draft issue";
+}
+
 export function draftFacts(p: Proposal & { intent: Created }): string[] {
   const { fields, container } = p.intent;
+  const place = projectPlace(p.intent);
+  if (place) return [place, `in ${container.externalId}`];
   return [
     fields.kind[0].toUpperCase() + fields.kind.slice(1),
     ...(fields.parent ? [`Parent ${fields.parent.key}`] : []),

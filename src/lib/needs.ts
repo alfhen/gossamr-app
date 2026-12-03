@@ -185,6 +185,7 @@ const DRAFT_TEXT: Record<Drafted, string> = {
   create: "Draft ticket",
   link: "Draft link",
   update: "Draft change",
+  convert: "Draft issue",
   rewrite: "Draft rewrite",
   githubReview: "Draft review",
 };
@@ -197,6 +198,7 @@ const DRAFT_WHAT: Record<Drafted, (key: string | undefined) => string> = {
   create: () => "a new ticket",
   link: (k) => (k ? `a link on ${k}` : "a link"),
   update: (k) => (k ? `a change to ${k}` : "a change"),
+  convert: (k) => (k ? `an issue from ${k}` : "an issue"),
   rewrite: (k) => (k ? `a new description for ${k}` : "a new description"),
   githubReview: () => "a GitHub review",
 };
