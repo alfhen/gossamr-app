@@ -3047,9 +3047,9 @@ async fn naming(provider: &str) -> tokio::process::Child {
     naming_while(provider, "read _").await
 }
 
-/// `naming`, whose shell runs `wait`, a builtin, and ends with it.
+/// `naming`, whose shell runs `wait`, a builtin, and ends with it. Bash, because dash, Linux's `sh`, has no `read -t`.
 async fn naming_while(provider: &str, wait: &str) -> tokio::process::Child {
-    let held = tokio::process::Command::new("/bin/sh").args(["-c", wait, "sh", "--resume", provider]).stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let held = tokio::process::Command::new("/bin/bash").args(["-c", wait, "sh", "--resume", provider]).stdin(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
     let pid = held.id().unwrap();
     tokio::time::timeout(WAIT, async {
         let mut since: Option<std::time::Instant> = None;

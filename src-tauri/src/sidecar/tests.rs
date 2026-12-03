@@ -539,7 +539,8 @@ async fn a_data_folder_too_long_for_the_socket_is_refused_before_anything_starts
     let status = sidecar.ensure().await;
     assert_eq!(status.state, State::Failed);
     let message = status.message.unwrap();
-    assert!(message.contains("too long") && message.contains("at most 103"), "{message}");
+    let most = if cfg!(target_os = "macos") { 103 } else { 107 };
+    assert!(message.contains("too long") && message.contains(&format!("at most {most}")), "{message}");
     assert!(!dir.exists(), "no folder made");
     assert!(bed.pids("serving").is_empty());
 }
@@ -622,6 +623,7 @@ fn a_mock_script_is_served_only_when_one_is_given() {
     assert_eq!(args, ["serve", "--data", "data", "--turn-limit", "6", "--mock-script", "/scripts/demo.jsonl"]);
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_data_folder_is_excluded_from_time_machine() {
     let bed = Bed::new();
