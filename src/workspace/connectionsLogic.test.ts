@@ -23,6 +23,23 @@ describe("a connection's line in the list", () => {
     expect(statusLine(base, false)).toEqual({ text: "Not checked yet", tone: "quiet" });
   });
 
+  it("shows the last good sync instead of Not checked yet for a connection that synced but has no check", () => {
+    const now = new Date("2026-10-30T12:00:00Z");
+    const project: ConnectionInfo = { ...base, id: "ghproject:acme/7:ada", instanceId: "ghproject-acme-7-ada", kind: "githubProject", lastSyncAt: "2026-10-30T11:57:00Z" };
+    expect(statusLine(project, false, now)).toEqual({ text: "Last synced 3m ago", tone: "ok" });
+    expect(statusLine({ ...project, error: "gh timed out" }, false, now)).toEqual({ text: "Last synced 3m ago", tone: "unsure" });
+    expect(statusLine(project, true, now).text).toBe("Checking…");
+    expect(statusLine({ ...project, enabled: false }, false, now).text).toBe("Off");
+  });
+
+  it("keeps Not checked yet for a Jira or GitHub connection that synced, until its own check answers", () => {
+    expect(statusLine({ ...base, lastSyncAt: "2026-10-30T11:57:00Z" }, false).text).toBe("Not checked yet");
+  });
+
+  it("lets a check's answer win over the last sync", () => {
+    expect(statusLine({ ...github("notSignedIn"), lastSyncAt: CHECKED }, false).text).toBe("Not signed in");
+  });
+
   it("says Not signed in and Not found as an error for Jira", () => {
     expect(statusLine(jira({ status: jiraSnapshot("notSignedIn", CHECKED) }), false)).toEqual({ text: "Not signed in", tone: "error" });
     expect(statusLine(jira({ status: { ...githubSnapshot("notFound", "x", CHECKED) } }), false)).toEqual({ text: "Not found · jira", tone: "error" });
