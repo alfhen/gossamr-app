@@ -280,7 +280,9 @@ impl ClaudeDriver {
             // `--setting-sources` does not cover auto memory, which Claude would otherwise put in its prompt.
             command.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
         } else {
-            // `-p` stops background tasks (a wave's workflow) ten minutes after the last turn; 0 is no limit (2.1.182).
+            // `-p` stops background subagents and workflows (a wave's) ten minutes after the last turn; 0 is no limit
+            // (2.1.182). A background command is never cut by it, so a dev server is no different; and only a wave's
+            // agent may run a workflow (the app's guard).
             command.env(BACKGROUND_WAIT, "0");
         }
         // Its own group, so a stop reaches the commands and background tasks it starts. Its stdin is the driver's own
@@ -411,8 +413,8 @@ pub struct Stream {
     /// Other threads' blocks (a subagent's) that came while the main thread streamed: they go after its block, so
     /// no other text comes between a block's pieces and its own text.
     aside: std::cell::RefCell<Vec<Body>>,
-    /// The background tasks running (a workflow, a background command), by Claude's task id: while one runs the
-    /// session's work is not finished, though its turn ended.
+    /// The workflows running in the background, by Claude's task id: while one runs the session's work is not
+    /// finished, though its turn ended.
     tasks: std::collections::HashSet<String>,
 }
 
@@ -793,9 +795,10 @@ impl Stream {
                 }
                 self.begin();
             }
-            // A background task began, or ended (`task_notification`, whatever its status): the first to begin and the
-            // last to end are said, so a turn's end with one running is no end of the work.
-            Some("system") if line["subtype"] == "task_started" => {
+            // A workflow began in the background, or ended (`task_notification`, whatever its status): the first to
+            // begin and the last to end are said, so a turn's end with one running is no end of the work. A background
+            // command (`local_bash`), such as a dev server, may never end, so it is no part of that.
+            Some("system") if line["subtype"] == "task_started" && line["task_type"] == "local_workflow" => {
                 if let Some(task) = line["task_id"].as_str()
                     && self.tasks.insert(task.to_owned())
                     && self.tasks.len() == 1
@@ -1011,19 +1014,20 @@ mod tests {
     }
 
     #[test]
-    fn a_background_task_is_said_when_the_first_begins_and_the_last_ends_and_starts_no_turn() {
+    fn a_background_workflow_is_said_when_the_first_begins_and_the_last_ends_and_a_background_command_is_not() {
         let mut w = wire();
         w.stream.prompt("go".into());
         w.agent(init());
         w.said();
-        let task = |subtype: &str, id: &str| json!({"type": "system", "subtype": subtype, "task_id": id, "status": "completed"});
-        w.agent(task("task_started", "w1"));
-        w.agent(task("task_started", "b2"));
+        let task = |subtype: &str, id: &str, kind: &str| json!({"type": "system", "subtype": subtype, "task_id": id, "task_type": kind, "status": "completed"});
+        w.agent(task("task_started", "w1", "local_workflow"));
+        w.agent(task("task_started", "w2", "local_workflow"));
+        w.agent(task("task_started", "server", "local_bash"));
         w.agent(result());
-        w.agent(task("task_notification", "w1"));
-        w.agent(task("task_notification", "w1"));
-        w.agent(task("task_notification", "b2"));
-        assert_eq!(w.said(), vec![Body::Background { running: true }, Body::TurnEnded { how: TurnEnd::Done }, Body::Background { running: false }]);
+        w.agent(task("task_notification", "w1", "local_workflow"));
+        w.agent(task("task_notification", "w1", "local_workflow"));
+        w.agent(task("task_notification", "w2", "local_workflow"));
+        assert_eq!(w.said(), vec![Body::Background { running: true }, Body::TurnEnded { how: TurnEnd::Done }, Body::Background { running: false }], "a background command that never ends holds nothing");
     }
 
     #[test]

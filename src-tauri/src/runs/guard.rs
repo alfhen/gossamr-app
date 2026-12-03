@@ -1,21 +1,21 @@
-//! What Gossamr stops an agent for on sight, whatever its permission mode: a workflow, or the pipeline's wave, from an
-//! agent that isn't a wave's (only the person starts a wave), and a merge from a wave's agent (landing is Gossamr's).
-//! It acts on the tool call or permission request the stream shows. A request that waits on an answer never runs; a call
-//! the provider allowed by itself may have begun before the stop reaches it, and a workflow's own agents may run
-//! commands the stream never shows. Branch protection for admins is what closes that (rule 1).
+//! What Gossamr stops an agent for on sight, whatever its permission mode: a workflow, the pipeline's wave or a child
+//! agent CLI from an agent that isn't a wave's (only the person starts a wave), and a merge from a wave's agent
+//! (landing is Gossamr's). It acts on the tool call or permission request the stream shows, and only while the app
+//! runs. It is a first line, never a promise: a call the provider allowed by itself may have begun before the stop
+//! reaches it, a workflow's own agents and a child process run commands the stream never shows, and nothing is watched
+//! while the app is closed. Only branch protection on the repo makes "nothing merges without you" certain (rule 1).
 
 use harness::event::Body;
 use serde_json::Value;
 
-pub const NOT_A_WAVE: &str = "Gossamr stopped this agent: it began to run a workflow or the pipeline's wave, which only a wave you start may do.";
+pub const NOT_A_WAVE: &str = "Gossamr stopped this agent: it began to run a workflow, the pipeline's wave or another agent, which only a wave you start may do.";
 pub const WAVE_MERGES: &str = "Gossamr stopped this wave: its agent began to merge a pull request, and a wave goes only as far as open pull requests. Landing is Gossamr's, once you allow it.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
-    /// The Workflow tool, or the pipeline's `run-wave` skill.
+    /// The Workflow tool, the pipeline's `run-wave` skill, or a command that starts an agent CLI with work to do.
     Workflow,
-    /// A command that merges a pull request: `gh pr merge`, the merge endpoint through `gh api`, or the pipeline's
-    /// merge or land scripts.
+    /// A command that merges a pull request.
     Merge,
 }
 
@@ -24,16 +24,49 @@ fn bare(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric() || *c == '/').flat_map(char::to_lowercase).collect()
 }
 
+/// A command as a shell reads its words: lower case, any dash a `-`, hidden characters gone.
+fn words_of(command: &str) -> String {
+    command
+        .chars()
+        .filter_map(|c| match c {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => Some('-'),
+            c if c.is_whitespace() => Some(' '),
+            c if c.is_alphanumeric() || c.is_ascii_punctuation() => Some(c.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `command` starts `claude`, `codex` or `agy` with anything but a look at its version or help: a child agent
+/// whose stream the app never reads.
+fn starts_an_agent(command: &str) -> bool {
+    let words = words_of(command);
+    words.split([';', '|', '&', '(', ')', '`', '$', '\n']).any(|part| {
+        let mut words = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']));
+        let mut program = words.next();
+        while program.is_some_and(|w| w.contains('=') || ["env", "exec", "nohup", "command", "time", "sudo"].contains(&w)) {
+            program = words.next();
+        }
+        let named = program.and_then(|p| p.rsplit('/').next()).is_some_and(|p| ["claude", "codex", "agy"].contains(&p));
+        named && words.any(|arg| !["--version", "-v", "--help", "-h"].contains(&arg))
+    })
+}
+
+fn merges(command: &str) -> bool {
+    let bare = bare(command);
+    bare.contains("ghprmerge")
+        || bare.contains("mergepullrequest")
+        || ["mergeprsh", "mergewavesh", "landwavesh"].iter().any(|script| bare.contains(script))
+        || (bare.contains("pulls/") && bare.contains("/merge"))
+}
+
 fn seen_in(tool: &str, input: &Value) -> Option<Seen> {
-    let text = |k: &str| bare(input[k].as_str().unwrap_or_default());
+    let text = |k: &str| input[k].as_str().unwrap_or_default();
     match tool {
         "Workflow" => Some(Seen::Workflow),
-        "Skill" if text("skill").contains("runwave") => Some(Seen::Workflow),
-        "Bash" => {
-            let command = text("command");
-            let merges = command.contains("ghprmerge") || command.contains("mergepr") || command.contains("landcommits") || (command.contains("ghapi") && command.contains("/merge"));
-            merges.then_some(Seen::Merge)
-        }
+        "Skill" if bare(text("skill")).contains("runwave") => Some(Seen::Workflow),
+        "Bash" if merges(text("command")) => Some(Seen::Merge),
+        "Bash" if starts_an_agent(text("command")) => Some(Seen::Workflow),
         _ => None,
     }
 }
@@ -47,7 +80,7 @@ pub fn seen(body: &Body) -> Option<Seen> {
     }
 }
 
-/// Why the run is stopped for `seen`, when it is: a workflow off a wave, or a merge on one.
+/// Why the run is stopped for `seen`, when it is: a workflow or child agent off a wave, or a merge on one.
 pub fn refusal(seen: Seen, wave: bool) -> Option<&'static str> {
     match (seen, wave) {
         (Seen::Workflow, false) => Some(NOT_A_WAVE),
@@ -66,6 +99,10 @@ mod tests {
         Body::ToolCall { id: "t1".into(), name: name.into(), input }
     }
 
+    fn bash(command: &str) -> Body {
+        call("Bash", json!({ "command": command }))
+    }
+
     #[test]
     fn a_workflow_or_the_wave_skill_is_seen_however_it_is_spelled_and_only_off_a_wave_refused() {
         for body in [call("Workflow", json!({})), call("Skill", json!({ "skill": "agent-pr-pipeline:run\u{2011}wave" })), call("Skill", json!({ "skill": "run - \u{200b}wave" }))] {
@@ -77,13 +114,40 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_is_seen_in_a_command_or_a_permission_request_and_only_on_a_wave_refused() {
-        let ask = |command: &str| Body::Permission { id: "p1".into(), kind: harness::event::PermissionKind::Command, tool: "Bash".into(), input: json!({ "command": command }) };
-        for command in ["gh pr merge 7 --squash", "GH  PR\tMERGE 7", "gh p\u{200b}r merge 7", "bash scripts/merge-pr.sh 7", "./land-commits.sh", "gh api -X PUT repos/acme/webshop/pulls/7/merge"] {
-            assert_eq!(seen(&ask(command)), Some(Seen::Merge), "{command}");
-            assert_eq!(seen(&call("Bash", json!({ "command": command }))), Some(Seen::Merge), "{command}");
+    fn a_child_agent_cli_with_work_to_do_is_seen_as_a_wave_start() {
+        for command in [
+            "claude -p 'run the wave on H3'",
+            "cd /tmp && CLAUDE_CONFIG_DIR=x /usr/local/bin/claude --print go",
+            "codex exec 'merge it'",
+            "nohup agy -p go &",
+            "echo hi; c\u{200b}laude \u{2011}p go",
+            "(codex e go)",
+        ] {
+            assert_eq!(seen(&bash(command)), Some(Seen::Workflow), "{command}");
         }
-        for command in ["gh pr create --fill", "git push origin wave-h1", "gh pr view 7"] {
+        for command in ["claude --version", "codex --help", "grep claude notes.md", "git log --author codex", "ls claude-files"] {
+            assert_eq!(seen(&bash(command)), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_merge_is_seen_in_a_command_or_a_permission_request_by_any_path_and_only_on_a_wave_refused() {
+        let ask = |command: &str| Body::Permission { id: "p1".into(), kind: harness::event::PermissionKind::Command, tool: "Bash".into(), input: json!({ "command": command }) };
+        for command in [
+            "gh pr merge 7 --squash",
+            "GH  PR\tMERGE 7",
+            "gh p\u{200b}r merge 7",
+            "bash scripts/merge-pr.sh 7",
+            "bash scripts/merge-wave.sh",
+            "./scripts/land-wave.sh 7",
+            "gh api -X PUT repos/acme/webshop/pulls/7/merge",
+            "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/acme/webshop/pulls/7/merge",
+            "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
+        ] {
+            assert_eq!(seen(&ask(command)), Some(Seen::Merge), "{command}");
+            assert_eq!(seen(&bash(command)), Some(Seen::Merge), "{command}");
+        }
+        for command in ["gh pr create --fill", "git push origin wave-h1", "gh pr view 7", "git merge pr-7-base", "./land-commits.sh"] {
             assert_eq!(seen(&ask(command)), None, "{command}");
         }
         assert_eq!(refusal(Seen::Merge, true), Some(WAVE_MERGES));

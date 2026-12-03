@@ -31,6 +31,13 @@ pub const AGENT_LOST: &str = "The harness lost this run's agent: it stopped with
 /// What a Stop that found the agent lost says: the run is over, so no message starts it again.
 pub const LOST_AT_STOP: &str = "Stopped. The harness had already lost its agent.";
 pub const CUT: &str = "The agent stopped in the middle of a turn";
+/// Only the app starts a run with this role, for a wave (`Core::start_wave`); Pip's `start_agent` refuses it.
+pub const WAVE_ROLE: &str = "wave";
+
+fn is_wave(run: &Run) -> bool {
+    run.spec.role.as_str() == WAVE_ROLE
+}
+
 /// A turn ended while work the agent started in the background runs on.
 pub const BACKGROUND_RUNS: &str = "Its turn ended; work it started in the background runs on";
 pub const CUT_AGAIN: &str = "Its turn was cut short again after Gossamr carried on three times in a row. Message the agent to start it again.";
@@ -361,8 +368,10 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         Body::Withheld { .. } => {}
         // Streamed text is the page's alone (`link`), and never moves a run.
         Body::TextDelta { .. } => {}
-        // Work the agent runs in the background: while it runs, a turn's end leaves the run working, and its end with no
-        // turn under way finishes the run. A turn the agent starts by itself about it ends it as any turn does.
+        // A wave's workflow, run in the background: while it runs, a turn's end leaves the run working, and its end with
+        // no turn under way finishes the run. Any other agent's background work, a dev server among it, never holds
+        // its run open.
+        Body::Background { .. } if !is_wave(run) => {}
         Body::Background { running } => {
             follow.background = running;
             if running && run.state == RunState::Done && follow.question.is_none() {

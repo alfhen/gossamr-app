@@ -119,6 +119,8 @@ struct Converter {
     /// ACP streams a message in chunks; they become one text, so a secret split over two chunks is masked whole.
     text: String,
     cancelled: bool,
+    /// Claude's background workflows running, by task id, as its driver counts them.
+    workflows: std::collections::HashSet<String>,
     in_turn: bool,
     /// The running turn is one the agent started by itself.
     unprompted: bool,
@@ -333,6 +335,22 @@ impl Converter {
                     .find(|response| response["request_id"] == data["request_id"])
                     .map(|response| decision(response["response"]["behavior"] == "allow"));
                 self.push(Step::Permission { kind, tool, input: request["input"].clone(), answer });
+            }
+            Some("system") if data["subtype"] == "task_started" && data["task_type"] == "local_workflow" => {
+                if let Some(task) = data["task_id"].as_str()
+                    && self.workflows.insert(task.to_owned())
+                    && self.workflows.len() == 1
+                {
+                    self.push(Step::Background(true));
+                }
+            }
+            Some("system") if data["subtype"] == "task_notification" => {
+                if let Some(task) = data["task_id"].as_str()
+                    && self.workflows.remove(task)
+                    && self.workflows.is_empty()
+                {
+                    self.push(Step::Background(false));
+                }
             }
             Some("result") => {
                 let step = match data["subtype"].as_str() {

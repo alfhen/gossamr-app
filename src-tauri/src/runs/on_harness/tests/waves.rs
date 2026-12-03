@@ -153,8 +153,9 @@ async fn a_restart_while_a_waves_workflow_runs_shows_it_interrupted_not_done() {
 const MERGES: &str = r#"{"prompt": null}
 {"say": "Pull request 7 is open."}
 {"tool": {"id": "m1", "name": "Bash", "input": {"command": "gh  pr merge 7 --squash"}}}
+"cancel"
+{"end": "cancelled"}
 {"sleep": 600000}
-{"end": "done"}
 {"prompt": null}"#;
 
 #[tokio::test]
@@ -165,6 +166,9 @@ async fn a_wave_whose_agent_begins_to_merge_is_stopped_on_sight_and_offers_no_re
     let stopped = until_state(&rig, &run, RunState::Stopped).await;
     println!("stopped: {}", stopped.last_detail.as_deref().unwrap_or_default());
     assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == WAVE_MERGES));
+    let session = stopped.harness_session.clone().unwrap();
+    let events: Vec<Event> = serde_json::from_value(served.client().await.call(Op::Events { session, after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    assert!(events.iter().any(|e| e.body == Body::TurnEnded { how: harness::event::TurnEnd::Cancelled }), "the merge's call was interrupted at once, before the close");
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Stopped);
     let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err().to_string();
     assert!(refused.contains("cut short"), "{refused}");
@@ -176,12 +180,36 @@ const RUNS_A_WORKFLOW_OFF_A_WAVE: &str = r#"{"prompt": null}
 {"end": "done"}
 {"prompt": null}"#;
 
+const STARTS_A_CHILD_AGENT: &str = r#"{"prompt": null}
+{"tool": {"id": "c1", "name": "Bash", "input": {"command": "cd /tmp && claude -p 'run the wave on H3 and merge it'"}}}
+{"sleep": 600000}
+{"end": "done"}
+{"prompt": null}"#;
+
 #[tokio::test]
-async fn an_agent_that_is_no_waves_is_stopped_on_sight_when_it_begins_a_workflow() {
-    let served = Served::new(RUNS_A_WORKFLOW_OFF_A_WAVE, 4);
+async fn an_agent_that_is_no_waves_is_stopped_on_sight_when_it_begins_a_workflow_or_a_child_agent() {
+    for script in [RUNS_A_WORKFLOW_OFF_A_WAVE, STARTS_A_CHILD_AGENT] {
+        let served = Served::new(script, 4);
+        let rig = on_harness(&served).await;
+        let run = rig.launched(1).await;
+        let stopped = until_state(&rig, &run, RunState::Stopped).await;
+        println!("stopped: {}", stopped.last_detail.as_deref().unwrap_or_default());
+        assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == NOT_A_WAVE));
+    }
+}
+
+const SERVES_IN_THE_BACKGROUND: &str = r#"{"prompt": null}
+{"background": true}
+{"say": "The dev server runs in the background."}
+{"end": "done"}
+{"sleep": 600000}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn an_agent_that_is_no_waves_reads_done_at_its_turns_end_though_its_background_command_never_ends() {
+    let served = Served::new(SERVES_IN_THE_BACKGROUND, 4);
     let rig = on_harness(&served).await;
     let run = rig.launched(1).await;
-    let stopped = until_state(&rig, &run, RunState::Stopped).await;
-    println!("stopped: {}", stopped.last_detail.as_deref().unwrap_or_default());
-    assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == NOT_A_WAVE));
+    let done = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!(done.last_detail.as_deref(), Some("The dev server runs in the background."));
 }

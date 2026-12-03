@@ -466,6 +466,9 @@ async fn start(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> R
     let scope = &pip.scope;
     let ws_id = required(args, "workstream")?;
     let role = Role::parse(required(args, "role")?)?;
+    if role.as_str().eq_ignore_ascii_case(crate::runs::consumer::WAVE_ROLE) {
+        return Err(super::waves::NOT_BY_START.into());
+    }
     let brief = valid_brief(required(args, "brief")?)?;
     if super::waves::runs_a_wave(&brief) {
         return Err(super::waves::NOT_BY_START.into());

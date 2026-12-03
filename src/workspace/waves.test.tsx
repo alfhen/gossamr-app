@@ -69,7 +69,7 @@ describe("the wave list", () => {
   it("offers Start and Decline on a proposed wave, Resume on a cut one, and no button on the rest", () => {
     const html = renderToStaticMarkup(<WaveRows waves={["proposed", "interrupted", "running", "stopped", "done"].map((s) => wave(s as WaveState))} onAct={vi.fn()} />);
     expect(html.match(/<button/g)).toHaveLength(3);
-    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only branch protection on the default branch makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
+    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only while the app runs and only for what it can see", "only branch protection with a required review makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
   });
 
   it("is kept by the mock, which starts or declines a wave once and resumes only one cut short", async () => {

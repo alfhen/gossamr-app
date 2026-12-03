@@ -139,7 +139,7 @@ impl Core {
     /// The person starts a proposed wave: its agent is queued in the wave's workstream, on the clone `plan` found.
     /// Starting it twice queues one agent.
     pub async fn start_wave(&self, scope: &Scope, wave: &Wave, plan: ClonePlan) -> Result<Run> {
-        let ask = super::PipRunAsk { role: Role::parse("wave").map_err(refuse)?, brief: wave_brief(&wave.repo, &wave.plan, &wave.entries), pr: None };
+        let ask = super::PipRunAsk { role: Role::parse(crate::runs::consumer::WAVE_ROLE).map_err(refuse)?, brief: wave_brief(&wave.repo, &wave.plan, &wave.entries), pr: None };
         let (spec, _) = self.build_pip_run(scope, &wave.workstream, None, ask, wave.repo.clone(), plan).await?;
         let now = Utc::now();
         let run = Run::queued(proposals::new_id()?, String::new(), scope.connection_id.clone(), None, spec, now);

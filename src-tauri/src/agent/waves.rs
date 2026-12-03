@@ -156,6 +156,8 @@ mod tests {
             println!("start_agent refused: {refused}");
             assert!(failed && refused == NOT_BY_START, "{refused}");
         }
+        let (refused, failed) = call(&st, "start_agent", json!({ "workstream": ws.id, "role": "Wave", "brief": "Build the cart.", "repo": "acme/webshop" })).await;
+        assert!(failed && refused == NOT_BY_START, "the wave role is the app's alone: {refused}");
         assert!(fx.core.runs_in(&fx.scope, &RunQuery::default()).await.unwrap().is_empty());
         let wave = &fx.core.waves_in(&fx.scope).await.unwrap()[0];
         let clone = fx.home.join("Gossamr/agents/acme/webshop");

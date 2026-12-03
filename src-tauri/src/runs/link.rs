@@ -935,8 +935,12 @@ impl Inner {
         if let Err(e) = noted.await {
             eprintln!("couldn't note the stop of session {session}: {e}");
         }
+        // The running call is interrupted at once, before the close and its grace.
         let closed = match self.connect.connect().await {
-            Ok(mut client) => client.call(Op::Close { session: session.to_owned() }).await.map(drop).map_err(|e| e.to_string()),
+            Ok(mut client) => {
+                let _ = client.call(Op::Cancel { session: session.to_owned() }).await;
+                client.call(Op::Close { session: session.to_owned() }).await.map(drop).map_err(|e| e.to_string())
+            }
             Err(why) => Err(why),
         };
         if let Err(e) = closed {
