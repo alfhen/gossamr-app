@@ -448,6 +448,14 @@ export function Composer({ conversation, attached, looking, scene, footer = null
   const [input, setInput] = useState(() => unsentInputOf(conversation));
   const field = useRef<HTMLTextAreaElement>(null);
   useAutoHeight(field, input);
+  // Where the caret goes once a line break typed by hand is drawn. Set as the render commits, before the next key is
+  // handled: set any later, keys typed after the break would land at the end and the caret would jump back before them.
+  const caretAfterBreak = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (caretAfterBreak.current === null) return;
+    field.current?.setSelectionRange(caretAfterBreak.current, caretAfterBreak.current);
+    caretAfterBreak.current = null;
+  }, [input]);
   // What the input holds as last drawn on screen: set after the render commits, so a render React throws away saves nothing.
   const inputNow = useRef(input);
   useEffect(() => {
@@ -532,8 +540,8 @@ export function Composer({ conversation, attached, looking, scene, footer = null
                 const el = e.currentTarget;
                 const at = el.selectionStart;
                 const next = `${input.slice(0, at)}\n${input.slice(el.selectionEnd)}`;
+                caretAfterBreak.current = at + 1;
                 setInput(next);
-                requestAnimationFrame(() => el.setSelectionRange(at + 1, at + 1));
                 return;
               }
               upToNewestDraft(e, input, e.currentTarget.closest(PIP_ROOT) ?? document) || upToTimeline(e, input, e.currentTarget.closest(PIP_ROOT) ?? document);
