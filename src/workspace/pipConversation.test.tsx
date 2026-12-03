@@ -7,7 +7,7 @@ import type { ConnectionInfo, Intent, Proposal, RunSpec, WorkstreamView, Run, Wo
 import { useWorkspace } from "../workspaceStore";
 import { draftDecisions } from "./DraftPreview";
 import { DRAFT_CARD, onDraftCardKey, stepDraftCards, upToNewestDraft } from "./draftKeys";
-import { Composer, ComposerFooter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro, generalIntro, talksOfTickets } from "./PipConversation";
+import { Composer, ComposerFooter, sendsOnEnter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro, generalIntro, talksOfTickets } from "./PipConversation";
 import { useWorkView } from "./workViewStore";
 import { useTabs } from "./tabsStore";
 import { useRuns } from "./runsStore";
@@ -313,7 +313,7 @@ describe("PipConversation", () => {
     const render = (conversation: string) => renderToStaticMarkup(<Composer conversation={conversation} attached={attached} looking="the board" scene={{ itemKey: null, route: "agents", runOpen: false, workstream: true }} />);
     try {
       keepUnsentInput(a, "half a thought about A");
-      expect(render(a)).toContain('value="half a thought about A"');
+      expect(render(a)).toContain(">half a thought about A</textarea>");
       expect(render(b)).not.toContain("half a thought");
       expect(unsentInputOf(b)).toBe("");
       keepUnsentInput(b, "B's own");
@@ -325,6 +325,39 @@ describe("PipConversation", () => {
       keepUnsentInput(a, "");
       keepUnsentInput(b, "");
     }
+  });
+
+  it("writes a question in a text box that starts one line high, so a long one can grow to several", () => {
+    const attached = { images: [], add: async () => {}, remove: () => {}, take: () => [] } as unknown as Parameters<typeof Composer>[0]["attached"];
+    const html = renderToStaticMarkup(<Composer conversation={GENERAL_CONVERSATION} attached={attached} looking="the board" scene={{ itemKey: null, route: "workspace", runOpen: false }} />);
+    expect(html).toMatch(/<textarea[^>]*id="pip-input"/);
+    expect(html).toMatch(/<textarea[^>]*rows="1"/);
+    expect(html).toMatch(/<textarea[^>]*class="[^"]*max-h-40[^"]*resize-none/);
+    expect(html).not.toMatch(/<input[^>]*id="pip-input"/);
+  });
+
+  describe("Enter in the composer", () => {
+    const key = (over: Partial<Parameters<typeof sendsOnEnter>[0]> = {}) => ({ key: "Enter", shiftKey: false, altKey: false, keyCode: 13, nativeEvent: { isComposing: false }, ...over });
+
+    it("sends on Enter alone, or with Cmd or Ctrl", () => {
+      expect(sendsOnEnter(key())).toBe(true);
+      expect(sendsOnEnter({ ...key(), metaKey: true } as Parameters<typeof sendsOnEnter>[0])).toBe(true);
+    });
+
+    it("makes a new line on Shift+Enter or Option+Enter", () => {
+      expect(sendsOnEnter(key({ shiftKey: true }))).toBe(false);
+      expect(sendsOnEnter(key({ altKey: true }))).toBe(false);
+    });
+
+    it("leaves an Enter that ends an input method's composition to commit the characters", () => {
+      expect(sendsOnEnter(key({ nativeEvent: { isComposing: true } }))).toBe(false);
+      expect(sendsOnEnter(key({ keyCode: 229 }))).toBe(false);
+    });
+
+    it("ignores every other key", () => {
+      expect(sendsOnEnter(key({ key: "a", keyCode: 65 }))).toBe(false);
+      expect(sendsOnEnter(key({ key: "ArrowUp", keyCode: 38 }))).toBe(false);
+    });
   });
 
   it("has no commands: the composer takes only questions for Pip", () => {
