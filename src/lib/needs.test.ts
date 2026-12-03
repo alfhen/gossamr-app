@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { ConnectionInfo, Intent, ItemRef, PauseReason, Proposal, ProposalState, Run, RunState, WorkstreamStage, WorkstreamView } from "../types";
 import { docFromText } from "./docs";
-import { BATCHABLE, GROUP_RANK, chipLabel, byRank, higherPriority, needAfter, needGroups, needs, needsIn, leftOutLabel, repeatedComments, safeToBatch, titleFromTicketBlock, type Need, type NeedKind, type NeedsInput } from "./needs";
+import { BATCHABLE, GROUP_RANK, chipLabel, byRank, higherPriority, needAfter, needGroups, needs, needsIn, leftOutLabel, repeatedComments, safeToBatch, titleFromTicketBlock, unfinishedKey, type Need, type NeedKind, type NeedsInput } from "./needs";
 
 const NOW = Date.parse("2026-09-30T12:00:00Z");
 const iso = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -296,6 +296,31 @@ describe("needs: folding", () => {
       ["run:r1", null],
       ["draft:d", null],
     ]);
+  });
+});
+
+describe("needs: a run that finished with loose ends", () => {
+  const ws = view("ws-1", "CA-401", { runs: ["r1"] });
+  const blocked = run("r1", "build", "done", { endedAt: iso(20), looseEnds: { blocked: true, unpushed: 2 } });
+
+  it("waits to be unblocked, saying what it left, until that finish is dismissed", () => {
+    const [n] = needs(input({ workstreams: [ws], runs: [blocked] }));
+    expect(n).toMatchObject({ kind: "unfinished", group: "unblock", title: "R1 finished blocked", primary: { id: "open", label: "Open the run" }, secondary: [{ id: "dismiss", label: "Dismiss" }] });
+    expect(n.why).toBe("R1 finished, but its report says it is blocked; 2 commits are not pushed.");
+    expect(needs(input({ workstreams: [ws], runs: [blocked], dismissed: new Set([unfinishedKey(blocked)]) }))).toEqual([]);
+    expect(needs(input({ workstreams: [ws], runs: [blocked], dismissed: new Set(["r1"]) })).map((x) => x.kind)).toEqual(["unfinished"]);
+  });
+
+  it("is back once the run finishes again with loose ends after it was dismissed", () => {
+    const again = { ...blocked, endedAt: iso(2), looseEnds: { unpushed: 1 } };
+    const [n] = needs(input({ workstreams: [ws], runs: [again], dismissed: new Set([unfinishedKey(blocked)]) }));
+    expect(n.title).toBe("R1 finished with a commit not pushed");
+  });
+
+  it("names a finish without a report, and a finish with nothing left is no need", () => {
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, looseEnds: { unreported: true } }] }))[0].title).toBe("R1 finished without its report");
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, looseEnds: undefined }] }))).toEqual([]);
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, state: "working" }] }))).toEqual([]);
   });
 });
 

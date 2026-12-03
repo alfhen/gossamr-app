@@ -9,11 +9,12 @@
 //! connection's cache has its workstreams' tickets checked for drift. A run the person or Pip stopped wakes nobody.
 //!
 //! A wake is Pip's ordinary turn in the workstream's conversation, asked with a prompt Rust writes from ids, roles,
-//! states and counts only (`event_line`), never an agent's words. Each `(workstream, run, state)` wakes
-//! Pip at most once: it is recorded as a `wake` line in the workstream's audit, which is also what a restart rebuilds
-//! from. A paused workstream gets no wakes. Too many wakes pause it (`Core::admit_wake`). A wake the subscription
-//! refused, or that couldn't start, gives its facts back and holds the workstream's wakes off for a backoff; when it
-//! ends the workstream is checked again and Pip woken for them.
+//! states, flags and counts only (`event_line`), never an agent's words. Each `(workstream, run, state)` wakes
+//! Pip at most once, where a finish after the run went back to work is a state of its own: it is recorded as a `wake`
+//! line in the workstream's audit, which is also what a restart rebuilds from. A paused workstream gets no wakes. Too
+//! many wakes pause it (`Core::admit_wake`). A wake the subscription refused, or that couldn't start, gives its facts
+//! back and holds the workstream's wakes off for a backoff; when it ends the workstream is checked again and Pip woken
+//! for them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AgentEvent, AgentService, Update, WakeSink, REMOVED, WAKE_NOT_STARTED, WAKE_PAUSED};
 use crate::auth::Scope;
-use crate::domain::{Actor, Origin, ProposalQuery, Role, Run, RunState, StateKind, Workstream, WorkstreamEvent};
+use crate::domain::{Actor, LooseEnds, Origin, ProposalQuery, Role, Run, RunState, StateKind, Workstream, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::inbox::Core;
 use crate::runs::tracker::{Attention, RunNotifier};
@@ -125,12 +126,15 @@ pub struct WakeFact {
     pub mark: String,
     #[serde(default)]
     pub drafts: u32,
+    /// What a finish left undone, as flags and a count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loose_ends: Option<LooseEnds>,
 }
 
 impl WakeFact {
     /// The fact `state` of `run` with no flags yet; its mark tells a finish after a continuation from the first one.
     pub fn new(run: &Run, state: WakeState) -> Self {
-        WakeFact { run: run.id.clone(), role: run.spec.role.clone(), state, mark: mark(run, state), drafts: 0 }
+        WakeFact { run: run.id.clone(), role: run.spec.role.clone(), state, mark: mark(run, state), drafts: 0, loose_ends: None }
     }
 
     /// The state part of `(workstream, run, state)`.
@@ -144,14 +148,17 @@ impl WakeFact {
 }
 
 /// `done`, or `done@<when it was carried on>` for a run that finished again; a question is keyed by when it was asked.
+/// A failure is keyed so only on the harness: a run from before it kept its plain key, so a restart wakes no one for it.
 fn mark(run: &Run, state: WakeState) -> String {
     let base = state.as_str();
+    let again = |at: Option<DateTime<Utc>>| match at {
+        Some(at) => format!("{base}@{}", at.timestamp()),
+        None => base.to_string(),
+    };
     match state {
-        WakeState::Done | WakeState::Stopped => match run.continued_at {
-            Some(at) => format!("{base}@{}", at.timestamp()),
-            None => base.to_string(),
-        },
-        WakeState::Failed | WakeState::PullRequest => base.to_string(),
+        WakeState::Done | WakeState::Stopped => again(run.continued_at),
+        WakeState::Failed => again(run.continued_at.filter(|_| run.harness_session.is_some())),
+        WakeState::PullRequest => base.to_string(),
         WakeState::NeedsAnswer | WakeState::NeedsPermission | WakeState::SystemBlocked => format!("{base}@{}", run.last_progress_at.timestamp()),
     }
 }
@@ -185,13 +192,26 @@ fn plural(n: u32, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// `[Event] run abc12345 (triager) Done; 2 drafts`
+/// `[Event] run abc12345 (builder) Done, unfinished: its report says blocked, 2 commits not pushed; 2 drafts`
 fn fact_line(f: &WakeFact) -> String {
     let run = match shown_id(&f.run) {
         Some(id) => format!("run {id}"),
         None => "a run".to_string(),
     };
     let mut line = format!("[Event] {run} ({}) {}", f.role.as_str(), f.state.words());
+    if let Some(ends) = f.loose_ends.as_ref().filter(|ends| ends.any()) {
+        let mut said = Vec::new();
+        if ends.blocked {
+            said.push("its report says blocked".to_string());
+        }
+        if ends.unreported {
+            said.push("it gave no report".to_string());
+        }
+        if ends.unpushed > 0 {
+            said.push(plural(ends.unpushed, "commit not pushed", "commits not pushed"));
+        }
+        line.push_str(&format!(", unfinished: {}", said.join(", ")));
+    }
     if f.drafts > 0 {
         line.push_str(&format!("; {}", plural(f.drafts, "draft", "drafts")));
     }
@@ -454,6 +474,7 @@ impl Supervisor {
         if state != WakeState::Done {
             return fact;
         }
+        fact.loose_ends = run.loose_ends.clone();
         let open = ProposalQuery { states: Some(vec![StateKind::Pending]), workstream: run.spec.workstream.clone(), ..Default::default() };
         if let Ok(drafts) = self.core.proposals_in(scope, &open).await {
             fact.drafts = drafts.iter().filter(|p| matches!(&p.origin, Origin::Run { run_id, .. } if *run_id == run.id)).count() as u32;

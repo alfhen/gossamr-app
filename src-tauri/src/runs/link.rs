@@ -105,6 +105,8 @@ struct Inner {
     runtime: tokio::runtime::Handle,
     /// Where a working run's streamed text goes.
     live: std::sync::OnceLock<LiveSink>,
+    /// Counts the commits a worktree has that no remote branch has, for a run that finishes.
+    unpushed: std::sync::OnceLock<CountUnpushed>,
     /// The block each session streams: its run, the run's connection and the text so far.
     streaming: std::sync::Mutex<std::collections::HashMap<String, Stream>>,
     /// How many of the next follows fail, for a test of what a failed follow leaves.
@@ -113,6 +115,9 @@ struct Inner {
 }
 
 pub type LiveSink = Arc<dyn Fn(&LiveBlock) + Send + Sync>;
+
+/// The commits of a branch in a worktree that no remote branch has; none when git can't say.
+pub type CountUnpushed = Arc<dyn Fn(std::path::PathBuf, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<u32>> + Send>> + Send + Sync>;
 
 /// A working run's block as far as it has streamed, for the page.
 pub struct LiveBlock<'a> {
@@ -134,7 +139,7 @@ impl Link {
     /// Starts the watching task, which follows every session the app's runs still follow.
     pub fn start(core: Arc<Core>, connect: Arc<dyn Connect>, tools: Arc<dyn ClientTools>, notifier: Arc<dyn RunNotifier>, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Link {
         let (commands, received) = mpsc::unbounded_channel();
-        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default() });
+        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), unpushed: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default() });
         tokio::spawn(watching(Arc::downgrade(&inner), received));
         Link { inner }
     }
@@ -142,6 +147,11 @@ impl Link {
     /// Sends each run's streamed text to `sink` from now on.
     pub fn on_live_text(&self, sink: LiveSink) {
         let _ = self.inner.live.set(sink);
+    }
+
+    /// Asks `count` how many commits a run's branch has that no remote branch has, each time a run finishes as done.
+    pub fn count_unpushed_with(&self, count: CountUnpushed) {
+        let _ = self.inner.unpushed.set(count);
     }
 
     /// Makes a call on a connection of its own and waits for its answer. A call that can start a session again has the
@@ -882,6 +892,7 @@ impl Inner {
             Body::ClientToolCall { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
             _ => None,
         };
+        let unpushed = self.unpushed_at_end(session, &event.body).await;
         let now = Utc::now();
         let mut fresh = false;
         let applied = self
@@ -890,6 +901,9 @@ impl Inner {
                 fresh = event.seq == 0 || event.seq > follow.seq;
                 let report = fresh.then(|| consumer::report_of(&event.body)).flatten();
                 let rows = consumer::fold(run, follow, &event, now);
+                if let (true, Some(unpushed), RunState::Done) = (fresh, unpushed, run.state) {
+                    run.loose_ends.get_or_insert_with(Default::default).unpushed = unpushed;
+                }
                 // The version is the app's to know, from the instance's last probe: the harness's check can't read it.
                 if let (true, Some(crate::domain::RunFailure::VersionNotSupported { version: None }), Body::Failed { reason, .. }) = (fresh, &run.failure, &event.body) {
                     let version = self.core.provider_version(run.instance_id());
@@ -917,6 +931,15 @@ impl Inner {
             self.answer_tool(session, applied.run, id, name, input);
         }
         Ok(())
+    }
+
+    /// The commits the worktree of `session`'s run has that no remote branch has, read when its turn ends as done, so
+    /// the end and what it left are stored together, before Pip and the page are told.
+    async fn unpushed_at_end(&self, session: &str, body: &Body) -> Option<u32> {
+        let count = self.unpushed.get().filter(|_| matches!(body, Body::TurnEnded { how: harness::event::TurnEnd::Done }))?;
+        let (run_id, _) = self.core.session_run(session).await.ok()??;
+        let run = self.core.run(&run_id).await.ok()??;
+        count(run.expected_worktree, run.branch?).await.filter(|n| *n > 0)
     }
 
     fn answer_tool(&self, session: &str, run: Run, call: String, name: String, input: Value) {

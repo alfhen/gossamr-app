@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::redact::redact;
 use super::tracker::cleaned_answer;
-use crate::domain::{PermissionRequest, Run, RunEvent, RunFailure, RunState, SessionFollow};
+use crate::domain::{LooseEnds, PermissionRequest, Run, RunEvent, RunFailure, RunState, SessionFollow};
 
 const TEXT_KEPT: usize = 500;
 const DETAIL_KEPT: usize = 2_048;
@@ -62,13 +62,13 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             (follow.taken_back, follow.resuming) = (false, false);
             run.handed_over = false;
             // Resume here starts it with no prompt: it waits at rest for a message, which starts its turn.
-            follow.before_resume = Some(crate::domain::BeforeResume { state: run.state, ended_at: run.ended_at, error: run.error.clone(), failure: run.failure.clone() });
+            follow.before_resume = Some(crate::domain::BeforeResume { state: run.state, ended_at: run.ended_at, error: run.error.clone(), failure: run.failure.clone(), continued_at: run.continued_at, loose_ends: run.loose_ends.clone() });
             if taken_back && follow.answered.is_none() {
                 follow.resumed_here = true;
                 run.resumed_here = true;
                 run.last_detail = Some(RESUMED_HERE.into());
             } else {
-                reopen(run);
+                reopen(run, at);
             }
             if follow.answered.is_some() {
                 run.last_detail = Some(ANSWER_WAITS.into());
@@ -107,7 +107,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.resumed_here = false;
             run.resumed_here = false;
             follow.cut = None;
-            reopen(run);
+            reopen(run, at);
             if run.last_detail.as_deref() == Some(SLOT_WAIT) {
                 run.last_detail = None;
             }
@@ -199,8 +199,12 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             }
         }
         // A withheld result kept nothing to show; the run keeps what it had.
-        Body::Result { data: Value::Null } => rows.add("done", "Gave its result", None),
+        Body::Result { data: Value::Null } => {
+            follow.report_blocked.get_or_insert(false);
+            rows.add("done", "Gave its result", None);
+        }
         Body::Result { data } => {
+            follow.report_blocked = Some(data.get("status").and_then(Value::as_str) == Some("blocked"));
             run.result = cleaned_answer(&result_text(&data));
             run.result_complete = run.result.is_some();
             rows.add("done", "Gave its result", None);
@@ -231,6 +235,10 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
                 run.state = RunState::Failed;
                 run.error = Some(SIGNING_NEEDS_YOU.into());
                 run.failure = Some(RunFailure::SigningNeedsYou);
+            }
+            if run.state == RunState::Done {
+                let ends = LooseEnds { blocked: follow.report_blocked == Some(true), unreported: follow.report_blocked.is_none() && run.result.is_none(), unpushed: 0 };
+                run.loose_ends = ends.any().then_some(ends);
             }
         }
         Body::Failed { kind: FailKind::AgentStopped, .. } if follow.stop_asked => {
@@ -294,6 +302,8 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
                 run.ended_at = before.ended_at;
                 run.error = before.error;
                 run.failure = before.failure;
+                run.continued_at = before.continued_at;
+                run.loose_ends = before.loose_ends;
                 follow.waits_for_terminal = true;
             }
             run.last_detail = Some(cut(&redact(&text), DETAIL_KEPT));
@@ -551,13 +561,16 @@ fn runs_git_commit(input: &Value) -> bool {
     })
 }
 
-/// A run its session takes up again, after a failed turn, a stop or a close: no longer over.
-fn reopen(run: &mut Run) {
+/// A run its session takes up again at `at`, after a finish, a failed turn, a stop or a close: no longer over, and
+/// its next end is a new one.
+fn reopen(run: &mut Run, at: DateTime<Utc>) {
     run.ended_at = None;
     if matches!(run.state, RunState::Failed | RunState::Stopped | RunState::Done) {
         run.state = RunState::Working;
         run.error = None;
         run.failure = None;
+        run.continued_at = Some(at);
+        run.loose_ends = None;
     }
 }
 

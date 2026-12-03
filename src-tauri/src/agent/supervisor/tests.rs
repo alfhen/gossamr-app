@@ -229,7 +229,7 @@ fn fixtures() -> Value {
 
 #[test]
 fn merged_facts_give_one_line_each_and_the_request_names_no_ticket() {
-    let fact = |run: &str, kind: &str, state| WakeFact { run: run.into(), role: Role::parse(kind).unwrap(), state, mark: String::new(), drafts: 0 };
+    let fact = |run: &str, kind: &str, state| WakeFact { run: run.into(), role: Role::parse(kind).unwrap(), state, mark: String::new(), drafts: 0, loose_ends: None };
     let mut facts = WakeFacts { workstream: "w1".into(), facts: vec![fact("r1", "investigate", WakeState::Done)] };
     facts.merge(&WakeFacts { workstream: "w1".into(), facts: vec![fact("r1", "investigate", WakeState::Done), fact("r2", "triage", WakeState::Failed)] });
     assert_eq!(event_line(&facts), "[Event] run r1 (investigate) Done\n[Event] run r2 (triage) Failed");
@@ -243,6 +243,18 @@ fn old_structured_wake_metadata_is_ignored_instead_of_becoming_a_verdict() {
         "planRecommended": true, "openQuestions": 2, "waitingForPr": true
     })).unwrap();
     assert_eq!(event_line(&WakeFacts { workstream: "w1".into(), facts: vec![fact] }), "[Event] run r1 (reviewer) Done");
+}
+
+#[tokio::test]
+async fn a_run_on_the_harness_that_fails_again_after_it_went_back_to_work_is_a_new_failure_and_one_from_before_it_is_not() {
+    let t = setup().await;
+    let failed = t.run("r1", "builder", RunState::Failed, |r| r.harness_session = Some("hs-r1".into())).await;
+    assert_eq!(WakeFact::new(&failed, WakeState::Failed).key(), "failed");
+    let at = Utc::now();
+    let again = Run { continued_at: Some(at), ..failed.clone() };
+    assert_eq!(WakeFact::new(&again, WakeState::Failed).key(), format!("failed@{}", at.timestamp()));
+    let before_the_harness = Run { harness_session: None, ..again };
+    assert_eq!(WakeFact::new(&before_the_harness, WakeState::Failed).key(), "failed", "its key from before stays, so no restart wakes Pip for it");
 }
 
 #[tokio::test]
@@ -1331,3 +1343,96 @@ async fn a_stop_from_outside_wakes_pip_from_its_runs_event_and_one_the_person_ma
     assert_eq!(t.wake_turns().await.len(), 1, "the person's own stop wakes nobody");
 }
 
+
+// Runs on the mock harness, told to the supervisor by the link and the run service as the app wires them.
+
+struct OnMock {
+    rig: crate::runs::rig::Rig,
+    sup: Arc<Supervisor>,
+    _pip: Arc<AgentService>,
+    _served: crate::runs::link::served::Served,
+}
+
+async fn on_mock(script: &str) -> OnMock {
+    use crate::runs::link::served::{Direct, Served};
+    let fx = crate::inbox::testing::fixture_watching(&["acme/webshop"]).await;
+    let svc = service(&fx, &Fake::default()).await;
+    let sup = supervisor(&fx, &svc, &Arc::default());
+    let served = Served::new(script, 4);
+    let direct = Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() });
+    let notifier: Arc<dyn RunNotifier> = sup.clone();
+    let reads = Arc::new(crate::agent::agent_tools::HarnessReads(fx.core.clone()));
+    let link = Arc::new(crate::runs::link::Link::start(fx.core.clone(), direct, reads, notifier.clone(), Arc::new(|_| {})));
+    let on = crate::runs::on_harness::OnHarness { link, provider: crate::runs::on_harness::MOCK.into() };
+    let rig = crate::runs::rig::ready_on(fx, |svc| svc.with_harness(on).with_notifier(notifier)).await;
+    OnMock { rig, sup, _pip: svc, _served: served }
+}
+
+impl OnMock {
+    async fn wake_turns(&self, ws: &str) -> Vec<PipTurn> {
+        self.rig.fx.core.pip_turns(&format!("ws:{ws}")).await.unwrap().into_iter().filter(|t| t.kind == "wake").collect()
+    }
+
+    /// The wake turns of `ws` once there are `n`.
+    async fn woken(&self, ws: &str, n: usize) -> Vec<PipTurn> {
+        for _ in 0..1000 {
+            let turns = self.wake_turns(ws).await;
+            if turns.len() >= n {
+                return turns;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("Pip was not woken {n} times: {:?}", self.wake_turns(ws).await.iter().map(|t| &t.prompt).collect::<Vec<_>>());
+    }
+}
+
+const FINISHES_TWICE: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
+{"prompt": null}
+{"call": {"name": "result", "input": {"status": "done", "note": "Committed."}}}
+{"end": "done"}
+{"prompt": null}
+{"call": {"name": "result", "input": {"status": "done", "note": "Pushed."}}}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_run_pip_messages_after_it_finished_wakes_pip_again_when_it_finishes_again_and_only_once() {
+    let m = on_mock(FINISHES_TWICE).await;
+    let (run, ws) = m.rig.launched_in_workstream(1).await;
+    m.rig.until(&run, "finished", |r| r.state == RunState::Done).await;
+    m.woken(&ws, 1).await;
+    crate::agent::AgentDriver::message(&*m.rig.svc, &run.id, "Push it, then report the sha.").await.unwrap();
+    m.rig.until(&run, "worked again", |r| r.state != RunState::Done).await;
+    let again = m.rig.until(&run, "finished again", |r| r.state == RunState::Done).await;
+    let turns = m.woken(&ws, 2).await;
+    assert!(turns[1].prompt.contains("Done"), "{}", turns[1].prompt);
+    assert!(again.continued_at.is_some(), "its second finish is told from its first");
+    m.sup.sweep_at(Utc::now()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(m.wake_turns(&ws).await.len(), 2, "each finish wakes Pip once");
+}
+
+const BLOCKED_WITH_A_COMMIT: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
+{"prompt": null}
+{"call": {"name": "ask", "input": {"question": "Commit now?"}}}
+{"call": {"name": "result", "input": {"status": "blocked", "note": "Signing fails, so nothing is pushed."}}}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_run_that_finishes_blocked_with_commits_not_pushed_says_so_on_the_run_and_in_pips_wake() {
+    let m = on_mock(BLOCKED_WITH_A_COMMIT).await;
+    let (run, ws) = m.rig.launched_in_workstream(1).await;
+    let asking = m.rig.until(&run, "asked", |r| r.state == RunState::NeedsAnswer).await;
+    // The mock provider opens no worktree, so the run is given the branch a real one would have.
+    let asking = m.rig.set(&asking, |r| r.branch = Some("fix-cart".into())).await;
+    std::fs::create_dir_all(&asking.expected_worktree).unwrap();
+    std::fs::write(asking.expected_worktree.join(".fake-unpushed"), "2\n").unwrap();
+    m.rig.svc.answer(&run.id, "Yes.").await.unwrap();
+    let done = m.rig.until(&run, "finished", |r| r.state == RunState::Done).await;
+    assert_eq!(done.loose_ends, Some(LooseEnds { blocked: true, unreported: false, unpushed: 2 }));
+    let turns = m.woken(&ws, 2).await;
+    let finished = turns.iter().find(|t| t.prompt.contains(") Done")).expect("a wake for the finish");
+    assert!(finished.prompt.contains("Done, unfinished: its report says blocked, 2 commits not pushed"), "{}", finished.prompt);
+    assert!(!finished.prompt.contains("Signing fails"), "the agent's words stay out of the wake");
+}

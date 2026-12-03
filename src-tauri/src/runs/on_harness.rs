@@ -422,6 +422,11 @@ pub fn first_prompt(run: &Run) -> String {
 impl RunService {
     pub fn with_harness(mut self, on: OnHarness) -> Self {
         on.link.set_permissions(self.settings().permissions);
+        let tools = self.tools.clone();
+        on.link.count_unpushed_with(Arc::new(move |worktree, branch| {
+            let tools = tools.clone();
+            Box::pin(async move { super::toolchain::git(tools.get().await.ok()?.env).unpushed(&worktree, &branch).await })
+        }));
         self.harness = Some(on);
         self
     }

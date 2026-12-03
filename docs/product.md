@@ -6,7 +6,7 @@ Inbox shows mentions, comments, status changes and assignments on watched ticket
 
 ## Workstreams and agents
 
-A workstream holds one ticket or one ticketless task, its conversation with Pip, notes, agents and drafts. Tell Pip what you want done. It starts, messages and stops Claude Code agents within that workstream and wakes when an agent has something to report. You can pause a workstream or stop an agent yourself. Pip's conversations stay when you sign out, remove a connection or sign in to another Jira site.
+A workstream holds one ticket or one ticketless task, its conversation with Pip, notes, agents and drafts. Tell Pip what you want done. It starts, messages and stops Claude Code agents within that workstream and wakes when an agent has something to report, once for each time it finishes, including after Pip messaged it. You can pause a workstream or stop an agent yourself. Pip's conversations stay when you sign out, remove a connection or sign in to another Jira site.
 
 Roles such as planner, builder and reviewer are labels Pip chooses, not different permission tiers. Every agent uses your Claude Code setup, with Gossamr's report, ask, read-workstream and wait tools added. Gossamr never answers Claude's folder-trust question: an agent runs Claude in print mode, which does not ask it. It changes no Claude setting. Permission prompts belong in Terminal.
 
@@ -20,11 +20,12 @@ An item belongs in Needs you when it is:
 
 - an agent's question, permission prompt or sign-in request;
 - a failed agent that has not been dismissed or superseded by a newer run of the same role on the same work;
+- an agent that finished with loose ends: its report said blocked, it gave no report, or its branch has commits no remote branch has. Dismissing it dismisses that finish only, and Pip's wake for the finish says the same;
 - a pending draft that has not been replaced;
 - a question Pip asked with `ask_person`;
 - a paused workstream.
 
-A finished agent, an unread activity event, a quiet agent and a workstream's age do not add a need. Looking at a failed run does not dismiss it. A run or draft leaves when it is dealt with, dismissed or replaced.
+Any other finished agent, an unread activity event, a quiet agent and a workstream's age do not add a need. Looking at a failed run does not dismiss it. A run or draft leaves when it is dealt with, dismissed or replaced.
 
 Needs are grouped by workstream and General. The count is the number of items, including every pending draft. A workstream with any need says **Needs you**. Otherwise its status says **Failed** for a failed agent, **Running** for an active or queued agent, **Done** for a closed or done workstream, or **Idle**.
 
