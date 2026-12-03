@@ -39,6 +39,7 @@ pub mod testing;
 pub mod tls;
 pub mod tools;
 pub mod work;
+pub mod workflow;
 
 use event::Decision;
 use run::RunArgs;
@@ -84,6 +85,7 @@ pub enum Request {
     /// `turn_limit`: how many turns run at once, past which a session waits; left out, the harness's own.
     Serve { data: Option<PathBuf>, mock_script: Option<PathBuf>, turn_limit: Option<usize> },
     Client { command: cli::Command, data: Option<PathBuf>, token_stdin: bool },
+    Workflow { command: workflow::Command, data: Option<PathBuf>, token_stdin: bool },
     /// Anything else, which gets the usage line and a failing exit code.
     Usage,
 }
@@ -101,6 +103,8 @@ pub const USAGE: &str = "usage: harness --version
        harness answer <session> <request> allow|deny [--message <text>]
        harness answer <session> <question> --text <answer>
        harness token new
+       harness workflow run <script.js> [--args <json>] [--provider <name>] [--permissions ask|auto] [--repo <owner/name>] [--roles <folder>] [--scripts <folder>]
+       harness workflow resume <run> [--repeat <call>]...
   On a server, before its first serve, the token a client on another machine proves:
        harness token first [--data <folder>]
   One place to keep the token is a Keychain item that trusts no app; check that reading it asks you first:
@@ -113,6 +117,10 @@ pub fn request(args: &[OsString]) -> Request {
         [only] if only == "--version" || only == "-V" => Request::Version,
         [first, rest @ ..] if first == "run" && rest.iter().any(|arg| arg == "--script") => run_args(rest).map_or(Request::Usage, Request::Run),
         [first, rest @ ..] if first == "serve" => serve_args(rest).unwrap_or(Request::Usage),
+        [first, rest @ ..] if first == "workflow" => {
+            let Some(rest) = rest.iter().map(|arg| arg.to_str()).collect::<Option<Vec<_>>>() else { return Request::Usage };
+            workflow::parse(&rest).map_or(Request::Usage, |(command, data, token_stdin)| Request::Workflow { command, data, token_stdin })
+        }
         [first, rest @ ..] => {
             let (Some(first), Some(rest)) = (first.to_str(), rest.iter().map(|arg| arg.to_str()).collect::<Option<Vec<_>>>()) else { return Request::Usage };
             let (mut data, mut token_stdin) = (None, false);

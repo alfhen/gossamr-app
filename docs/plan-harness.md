@@ -310,11 +310,22 @@ T1b doesn't fit in 800 lines, so it lands as two pull requests. The entry below 
 
 ### H21. Harness: the workflow host
 
-- **Touches:** `crates/harness` (a `workflow` module and a small Node runner).
-- **Does:** runs a workflow script with `args`, `agent()`, `parallel()`, `log()` and `script()`. `agent()` opens a session from a role file; on Claude the role runs as the person's own agent definition, so its tool limits apply; on a provider that cannot enforce a role's limits the session gets a throwaway clone and is marked "limits not enforced". Script steps run a pinned script with no model. Fan-out respects the harness's limit.
-- **The journal.** A call is written down before it starts and again when it ends. After a restart a finished call is replayed from the journal. An agent call that had started resumes its own session. A script step that had started but not ended may already have written to GitHub: it is run again only if the workflow marked it safe to repeat; otherwise the workflow stops and asks the person.
-- **Regression test:** agent-pr-pipeline's simulation scenarios pass on this host with the mock provider. A killed workflow resumes and repeats no finished call. A harness stopped between a script's effect and its journal entry does not repeat the effect.
-- **Acceptance (real, `harness workflow run spikes/three-step.js`):** write, verify from a clean clone, review, each on a different provider; the journal shows three sessions on three providers.
+Split in two, since it does not fit in one pull request of about 800 lines: H21a is the host, H21b holds a session to its role on Claude and runs agent-pr-pipeline's simulation on the host.
+
+#### H21a. The host
+
+- **Touches:** `crates/harness` (a `workflow` module, a small Node runner, `harness workflow run` and `resume`).
+- **Does:** runs a workflow script with `args`, `agent()`, `parallel()`, `log()` and `script()`. The host is a client of the harness serving the data folder, so each `agent()` is a session there and fan-out waits for the harness's limit on turns. `agent()` opens a session from a role file (`--roles`, `<name>.md`, its text without the front matter before the task); no provider holds a session to its role's tools yet, so a role's session works in a throwaway clone of the run's folder and the journal marks it "limits not enforced". The clone keeps the run's folder from its writes; it pushes where that folder pushes. A call without a role works in the folder the command runs in, as `harness run` does. Script steps run a file of the run's `--scripts` folder with no model, their output masked as events are.
+- **The journal.** `<data>/workflows/<run>/journal.jsonl`. A call is written down before it starts and again when it ends. A call is matched by what it asks and the `parallel()` branch it is in, not by its place, since `parallel()` asks in the order answers come. One host at a time holds a run's journal. An agent call's session is written down before its prompt is sent, and a turn the harness cut (a stop, a shutdown, a killed agent) is no end: the call fails and is followed again on resume. `harness workflow resume <run>` replays a finished call from the journal. An agent call that had started is followed in its own session, resumed with "carry on" if it no longer runs. A script step that had started but not ended may already have written to GitHub: it runs again only if the workflow marked it `safeToRepeat`, or the person names it with `--repeat`; otherwise the workflow stops and says so.
+- **Regression test (`tests/workflow.rs`, on the mock provider):** a killed workflow resumes and repeats no finished call; a host killed between a script's effect and its journal entry does not repeat the effect, and repeats it on `--repeat`; an agent call killed mid-turn is followed in its own session; a role works in a throwaway clone marked "limits not enforced"; a fan-out waits for a turn limit of one; `Date.now`, `Math.random`, an argless `new Date` and a script outside `--scripts` are refused; a script's token-shaped output is masked in the journal.
+- **Not checked here:** real providers, and a harness restart that resumes the agent (the mock cannot resume a session an earlier harness process started; the test sees the resume reach that session). The journal is not swept; a run's folder stays until the person removes it. The runner refuses `Date.now`, `Math.random` and an argless `new Date` only; a script that reads other changing values asks something new on resume, and that call runs again.
+
+#### H21b. Roles on Claude, and the pipeline's simulation
+
+- **Depends on:** H21a, and P1 for `script()` in `run-wave.js`.
+- **Touches:** `crates/harness` (Claude runs a role as the person's own agent definition, so its tool limits apply: a new flag in rule 4 and its exact-argv tests, kept on resume), a pinned copy of agent-pr-pipeline for the test, the mock (a result taken from the prompt, so each simulated step answers as the simulation says).
+- **Regression test:** agent-pr-pipeline's simulation scenarios pass on this host with the mock provider. A role on Claude gets no throwaway clone and no "limits not enforced".
+- **Acceptance (real, `harness workflow run spikes/three-step.js`):** write, verify from a clean clone, review, each on a different provider; the journal shows three sessions on three providers. H21a can already run it, with every session unmarked since it names no role.
 
 ### H22. Pipelines, stage 2
 
@@ -341,7 +352,7 @@ T1b doesn't fit in 800 lines, so it lands as two pull requests. The entry below 
 | 6 | H17 | H19 beside it |
 | 7 | H18 | |
 | 8 | H20, P1 | Parallel: two repos |
-| 9 | H21, H22 | One after the other |
+| 9 | H21a, H21b, H22 | One after the other |
 | 10 | H23 | |
 
 The owner has something usable after wave 4: all three providers, live state, and permission answers in the app. Each later wave adds one thing.
@@ -366,7 +377,7 @@ The owner has something usable after wave 4: all three providers, live state, an
 - **Same user.** Agents run as the owner, like the harness. The controls stop accidents and simple injection, not a program that sets out to read the harness's store (proposal section 8).
 - **Provider terms** are the owner's decision (proposal section 8).
 - **One GitHub account.** Landing is checked in code, but an agent can still call `gh`. Branch protection and a second account are the owner's to set up.
-- **Stage 2 of pipelines** (P1, H21, H22) is the largest and least certain part. It is built last and can be left out without touching the rest.
+- **Stage 2 of pipelines** (P1, H21a, H21b, H22) is the largest and least certain part. It is built last and can be left out without touching the rest.
 - **The window** is checked by building and starting the app and by tests on the page, not by a person's eye.
 - **H20 needs a scratch GitHub repo.** The orchestrator asks before creating one.
 - **Sessions can only be started on a turn the owner began, or one that follows a finished session.** If that chain breaks, the orchestrator needs one word from the owner to go on.

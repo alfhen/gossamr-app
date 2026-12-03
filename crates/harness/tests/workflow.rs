@@ -1,0 +1,368 @@
+//! `harness workflow` against `harness serve` on the mock provider, each in its own temp folders. The scripts that kill
+//! the workflow host do it with SIGKILL, so nothing of the host's runs after: what a crash leaves.
+
+use std::io::{BufRead, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const HARNESS: &str = env!("CARGO_BIN_EXE_harness");
+
+/// An agent that gives `{"ok": true}` as its result on every prompt.
+const ANSWERS: &str = "{\"prompt\": null}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+
+struct Serving {
+    tmp: tempfile::TempDir,
+    dir: PathBuf,
+    token: String,
+    child: std::process::Child,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn serve(script: &str, extra: &[&str]) -> Serving {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, path) = (tmp.path().join("d"), tmp.path().join("script.jsonl"));
+    std::fs::write(&path, script).unwrap();
+    std::fs::create_dir(tmp.path().join("work")).unwrap();
+    std::fs::create_dir(tmp.path().join("scripts")).unwrap();
+    let token = harness::auth::Token::random().hex();
+    let mut child = Command::new(HARNESS)
+        .args(["serve".as_ref(), "--data".as_ref(), dir.as_os_str(), "--mock-script".as_ref(), path.as_os_str()])
+        .args(extra)
+        .env_remove("HARNESS_DATA")
+        .env_remove(harness::cli::TOKEN_VARIABLE)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{token}").unwrap();
+    let mut said = String::new();
+    std::io::BufReader::new(child.stderr.take().unwrap()).read_line(&mut said).unwrap();
+    assert!(said.starts_with("harness: serving "), "serve says where it serves");
+    Serving { tmp, dir, token, child }
+}
+
+impl Serving {
+    /// Stops this harness as the person would and starts it again on the same data folder and script.
+    fn restart(&mut self) {
+        let stopped = self.output(&["shutdown"]);
+        assert!(stopped.status.success(), "{stopped:?}");
+        self.child.wait().unwrap();
+        let script = self.tmp.path().join("script.jsonl");
+        let mut child = Command::new(HARNESS)
+            .args(["serve".as_ref(), "--data".as_ref(), self.dir.as_os_str(), "--mock-script".as_ref(), script.as_os_str()])
+            .env_remove("HARNESS_DATA")
+            .env_remove(harness::cli::TOKEN_VARIABLE)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(child.stderr.take().unwrap()).read_line(&mut said).unwrap();
+        assert!(said.starts_with("harness: serving "), "{said}");
+        self.child = child;
+    }
+}
+
+impl Serving {
+    /// The folder a workflow runs in.
+    fn work(&self) -> PathBuf {
+        self.tmp.path().join("work")
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.tmp.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A pinned script, in the run's --scripts folder.
+    fn script(&self, name: &str, body: &str) {
+        let path = self.tmp.path().join("scripts").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(HARNESS);
+        command.args(args).arg("--data").arg(&self.dir).arg("--token-stdin").current_dir(self.work()).env_remove("HARNESS_DATA");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    }
+
+    fn spawn(&self, args: &[&str]) -> std::process::Child {
+        let mut child = self.command(args).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", self.token).unwrap();
+        child
+    }
+
+    fn output(&self, args: &[&str]) -> Output {
+        let child = self.spawn(args);
+        let started = Instant::now();
+        let output = child.wait_with_output().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(120));
+        output
+    }
+
+    /// `workflow run` of a script with the run's --scripts folder.
+    fn run(&self, workflow: &str, extra: &[&str]) -> Output {
+        let script = self.write("workflow.js", workflow);
+        let scripts = self.tmp.path().join("scripts");
+        let mut args = vec!["workflow", "run", script.to_str().unwrap(), "--provider", "mock", "--scripts", scripts.to_str().unwrap()];
+        args.extend(extra);
+        self.output(&args)
+    }
+
+    fn journal(&self, run: &str) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.dir.join("workflows").join(run).join("journal.jsonl")).unwrap();
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    fn sessions(&self) -> Vec<Value> {
+        let out = self.output(&["sessions"]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    fn effects(&self) -> usize {
+        std::fs::read_to_string(self.work().join("effects")).map_or(0, |text| text.lines().count())
+    }
+}
+
+fn run_name(out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr.lines().find_map(|line| line.strip_prefix("harness: workflow ")).unwrap_or_else(|| panic!("no run named: {stderr}"));
+    line.split_whitespace().next().unwrap().to_owned()
+}
+
+fn printed(out: &Output) -> Value {
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap()
+}
+
+/// The host is gone by a signal, not by an exit of its own.
+fn killed(out: &Output) {
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+const KILL_ONCE: &str = "if [ ! -e stopped ]; then touch stopped; kill -9 $PPID; exit 0; fi";
+
+#[test]
+fn a_killed_workflow_resumes_and_repeats_no_finished_call() {
+    let serving = serve(ANSWERS, &[]);
+    serving.script("count.sh", "echo counted >> effects");
+    serving.script("stop-once.sh", KILL_ONCE);
+    let workflow = "
+        const first = await agent('first', { label: 'first' })
+        const counted = await script('count.sh', [], { label: 'count', safeToRepeat: true })
+        await script('stop-once.sh', [], { label: 'stop', safeToRepeat: true })
+        const second = await agent('second', { label: 'second' })
+        log('both done')
+        return { first, counted: counted.exitCode, second }";
+    let out = serving.run(workflow, &[]);
+    killed(&out);
+    let run = run_name(&out);
+    assert_eq!((serving.effects(), serving.sessions().len()), (1, 1), "the first agent and the count finished before the kill");
+
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "first": { "ok": true }, "counted": 0, "second": { "ok": true } }));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("2 calls replayed from its journal") && stderr.contains("harness: log: both done"), "{stderr}");
+    assert_eq!(serving.effects(), 1, "the finished script step ran once");
+    assert_eq!(serving.sessions().len(), 2, "the finished agent call opened no second session");
+
+    let again = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&again), printed(&out), "a finished run prints what it returned and runs nothing");
+    assert_eq!((serving.effects(), serving.sessions().len()), (1, 2));
+}
+
+#[test]
+fn a_host_stopped_between_a_scripts_effect_and_its_journal_entry_does_not_repeat_the_effect() {
+    let serving = serve(ANSWERS, &[]);
+    serving.script("comment.sh", &format!("echo posted >> effects\n{KILL_ONCE}"));
+    let out = serving.run("return (await script('comment.sh', ['42'], { label: 'post the comment' })).exitCode", &[]);
+    killed(&out);
+    let run = run_name(&out);
+    assert_eq!(serving.effects(), 1);
+
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("the step post the comment (script comment.sh) started in an earlier start of this run and did not finish, so it may already have written to GitHub"), "{stderr}");
+    assert_eq!(serving.effects(), 1, "not run again by itself");
+
+    let key = stderr.split("--repeat ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap().to_owned();
+    let out = serving.output(&["workflow", "resume", &run, "--repeat", &key]);
+    assert_eq!(printed(&out), json!(0));
+    assert_eq!(serving.effects(), 2, "run again on the person's word");
+}
+
+#[test]
+fn an_agent_call_that_had_started_is_followed_in_its_own_session_after_the_host_is_killed() {
+    let slow = "{\"prompt\": null}\n{\"sleep\": 1500}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let serving = serve(slow, &[]);
+    let script = serving.write("workflow.js", "return await agent('slow', { label: 'slow' })");
+    let mut child = serving.spawn(&["workflow", "run", script.to_str().unwrap(), "--provider", "mock"]);
+    let runs = serving.dir.join("workflows");
+    let started = Instant::now();
+    let run = loop {
+        assert!(started.elapsed() < Duration::from_secs(60), "the host wrote no session");
+        let journals = std::fs::read_dir(&runs).into_iter().flatten().flatten().map(|run| run.path().join("journal.jsonl"));
+        if let Some(run) = journals.into_iter().find(|journal| std::fs::read_to_string(journal).is_ok_and(|text| text.contains("{\"session\":"))) {
+            assert!(!std::fs::read_to_string(&run).unwrap().contains("{\"end\":"), "killed before the call ended");
+            break run.parent().unwrap().file_name().unwrap().to_str().unwrap().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }));
+    assert_eq!(serving.sessions().len(), 1, "no second session");
+    assert_eq!(serving.journal(&run).iter().filter(|record| record.get("session").is_some()).count(), 1, "followed, not opened again");
+}
+
+#[test]
+fn a_role_on_a_provider_that_cannot_hold_it_to_its_limits_works_in_a_throwaway_clone_marked_so() {
+    let serving = serve(ANSWERS, &[]);
+    let work = serving.work();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&work).output().unwrap().status.success(), "git {args:?}");
+    git(&["init", "--quiet"]);
+    git(&["remote", "add", "origin", "https://example.invalid/o/r.git"]);
+    std::fs::create_dir(serving.tmp.path().join("roles")).unwrap();
+    serving.write("roles/reviewer.md", "---\nname: reviewer\ntools: Read\n---\n\nYou review. You change nothing.\n");
+    let roles = serving.tmp.path().join("roles");
+    let out = serving.run("return await agent('review the branch', { agentType: 'agent-pr-pipeline:reviewer', label: 'review' })", &["--roles", roles.to_str().unwrap()]);
+    assert_eq!(printed(&out), json!({ "ok": true }));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("limits not enforced"));
+
+    let session = serving.journal(&run_name(&out)).into_iter().find_map(|record| record.get("session").cloned()).unwrap();
+    assert_eq!(session["limits_not_enforced"], true);
+    let clone = PathBuf::from(session["clone"].as_str().unwrap());
+    assert!(clone.starts_with(std::env::temp_dir()), "{clone:?}");
+    assert!(!clone.exists(), "removed when the call ended");
+
+    let id = session["id"].as_str().unwrap();
+    let events = serving.output(&["events", id]);
+    let prompted: Value = String::from_utf8_lossy(&events.stdout).lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|event| event["type"] == "prompted").unwrap();
+    assert_eq!(prompted["text"], "You review. You change nothing.\n\n---\n\nreview the branch", "the role's text without its front matter, then the task");
+}
+
+#[test]
+fn a_fan_out_waits_for_the_harnesss_limit_on_turns() {
+    let slow = "{\"prompt\": null}\n{\"sleep\": 1500}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let serving = serve(slow, &["--turn-limit", "1"]);
+    let out = serving.run("return await parallel(['a', 'b', 'c'].map(name => () => agent(name, { label: name })))", &[]);
+    assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }, { "ok": true }]));
+    let waited = serving.sessions().iter().filter(|row| {
+        let events = serving.output(&["events", row["id"].as_str().unwrap()]);
+        String::from_utf8_lossy(&events.stdout).contains("\"type\":\"waiting\"")
+    }).count();
+    assert!(waited >= 1, "one turn at a time, so the others waited");
+}
+
+#[test]
+fn a_workflow_is_refused_what_would_break_its_replay_and_a_script_outside_its_folder() {
+    let serving = serve(ANSWERS, &[]);
+    serving.write("outside.sh", "#!/bin/sh\necho outside >> effects\n");
+    std::fs::set_permissions(serving.tmp.path().join("outside.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let workflow = "
+        const said = []
+        for (const step of [() => Date.now(), () => Math.random(), () => new Date(), () => script('../outside.sh')]) {
+          try { await step(); said.push('ran') } catch (e) { said.push(e.message) }
+        }
+        said.push(new Date(0).toISOString())
+        return said";
+    let out = serving.run(workflow, &[]);
+    let forbidden = "is forbidden in a workflow";
+    assert_eq!(printed(&out), json!([
+        format!("Date.now {forbidden}"), format!("Math.random {forbidden}"), format!("argless new Date {forbidden}"),
+        "refused: script() runs only a file inside the run's --scripts folder", "1970-01-01T00:00:00.000Z",
+    ]));
+    assert_eq!(serving.effects(), 0);
+    assert!(!serving.journal(&run_name(&out)).iter().any(|record| record.get("start").is_some()), "a refused step is never written down as started");
+}
+
+#[test]
+fn a_scripts_output_is_masked_before_the_workflow_or_the_journal_gets_it() {
+    let serving = serve(ANSWERS, &[]);
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    serving.script("print.sh", &format!("echo \"token {token}\""));
+    let out = serving.run("return (await script('print.sh')).output", &[]);
+    assert_eq!(printed(&out), json!("token <redacted>\n"));
+    let journal = std::fs::read_to_string(serving.dir.join("workflows").join(run_name(&out)).join("journal.jsonl")).unwrap();
+    assert!(!journal.contains(&token) && journal.contains("token <redacted>"));
+}
+
+#[test]
+fn a_workflow_that_throws_fails_and_once_changed_resumes_from_what_finished() {
+    let serving = serve(ANSWERS, &[]);
+    serving.script("count.sh", "echo counted >> effects");
+    let out = serving.run("await script('count.sh')\nthrow new Error('not yet')", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Error: not yet"));
+    serving.write("workflow.js", "const counted = await script('count.sh')\nreturn counted.exitCode");
+    let out = serving.output(&["workflow", "resume", &run_name(&out)]);
+    assert_eq!(printed(&out), json!(0));
+    assert_eq!(serving.effects(), 1, "the step that finished before the failure is replayed");
+}
+
+#[test]
+fn a_turn_the_harness_cut_is_no_answer_and_the_resume_carries_on_in_the_same_session() {
+    let slow = "{\"prompt\": null}\n{\"sleep\": 3000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let mut serving = serve(slow, &[]);
+    let script = serving.write("workflow.js", "return await agent('slow', { label: 'slow' })");
+    let host = serving.spawn(&["workflow", "run", script.to_str().unwrap(), "--provider", "mock"]);
+    let started = Instant::now();
+    while serving.sessions().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(60), "no session opened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    serving.restart();
+    let out = host.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "the call failed, so the workflow did: {}", String::from_utf8_lossy(&out.stderr));
+    let run = run_name(&out);
+    assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some()), "a cut turn is not written down as the call's end");
+
+    // The mock keeps its plays in memory, so a harness started again cannot resume one: the resume's "carry on"
+    // reaches that session and the mock refuses it, which shows the call went on in its own session.
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("the mock has no session"), "{stderr}");
+    assert_eq!(serving.sessions().len(), 1, "no second session");
+    assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some()));
+}
+
+#[test]
+fn two_branches_that_ask_the_same_each_get_their_own_answer_back_on_resume() {
+    let serving = serve(ANSWERS, &[]);
+    serving.script("slow.sh", "sleep 1");
+    serving.script("next.sh", "n=$(($(cat counter 2>/dev/null || echo 0) + 1)); echo $n > counter; echo $n");
+    serving.script("stop-once.sh", KILL_ONCE);
+    let workflow = "
+        const [a, b] = await parallel([
+          async () => { await script('slow.sh', ['a']); return (await script('next.sh')).output.trim() },
+          async () => { await script('slow.sh', ['b']).then(() => null, () => null); return (await script('next.sh')).output.trim() },
+        ])
+        await script('stop-once.sh', [], { safeToRepeat: true })
+        return [a, b]";
+    // The second branch's first step is refused (no args differ the slow one), so it asks for `next.sh` first.
+    serving.script("slow.sh", "[ \"$1\" = a ] && sleep 1; true");
+    let out = serving.run(workflow, &[]);
+    killed(&out);
+    let out = serving.output(&["workflow", "resume", &run_name(&out)]);
+    assert_eq!(printed(&out), json!(["2", "1"]), "the slow branch asked second and keeps the second answer");
+    assert_eq!(std::fs::read_to_string(serving.work().join("counter")).unwrap().trim(), "2", "neither ran again");
+}
