@@ -447,6 +447,9 @@ impl Supervisor {
         let mut facts = Vec::new();
         for run in &runs {
             let Some(state) = WakeState::of_run(run) else { continue };
+            if self.persons_alone(run, state).await {
+                continue;
+            }
             if state == WakeState::Stopped && stopped_on_purpose(&events, run) {
                 continue;
             }
@@ -459,6 +462,12 @@ impl Supervisor {
             }
         }
         self.handle(scope, &ws.id, facts, now).await;
+    }
+
+    /// Whether `state` of `run` is the person's alone: a wave's question, permission request, sign-in or stop goes to
+    /// Needs you and never wakes Pip, which has no way to drive a wave. Its end does.
+    async fn persons_alone(&self, run: &Run, state: WakeState) -> bool {
+        !matches!(state, WakeState::Done | WakeState::Failed) && self.core.is_wave_run(&run.id).await
     }
 
     /// Whether `run` stopped just after a resume, within this supervisor's settle window. A resume that reads as later
@@ -489,12 +498,18 @@ impl Supervisor {
         let Some(ws) = run.spec.workstream.clone() else { return };
         let Ok(scope) = self.core.scope_of(&run.connection_id).await else { return };
         let state = WakeState::of_attention(&run, why);
+        if self.persons_alone(&run, state).await {
+            return;
+        }
         let fact = self.fact_of(&scope, &run, state).await;
         self.handle(&scope, &ws, vec![fact], Utc::now()).await;
     }
 
     async fn on_stopped(self: Arc<Self>, run: Run) {
         let Some(ws) = run.spec.workstream.clone() else { return };
+        if self.persons_alone(&run, WakeState::Stopped).await {
+            return;
+        }
         let Ok(scope) = self.core.scope_of(&run.connection_id).await else { return };
         let fact = WakeFact::new(&run, WakeState::Stopped);
         self.handle(&scope, &ws, vec![fact], Utc::now()).await;

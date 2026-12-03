@@ -161,3 +161,20 @@ fn pull_reply_drafted(number: u64, state: &str, head_repo: Option<&str>, base: &
         "{{\"number\":{number},\"state\":\"{state}\",\"draft\":{draft},\"title\":\"Fix the cart\",\"body\":null,\"created_at\":\"2026-09-25T08:00:00Z\",\"updated_at\":\"2026-09-29T09:30:00Z\",\"merged_at\":null,\"html_url\":\"https://github.com/acme/webshop/pull/{number}\",\"user\":{{\"login\":\"ann\"}},\"head\":{{\"ref\":\"fix-cart\",\"sha\":\"{sha}\",\"repo\":{head_repo}}},\"base\":{{\"ref\":\"{base}\",\"sha\":\"bbb\"}}}}"
     ))
 }
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A contents reply holding `text`, base64-encoded as GitHub sends it.
+pub fn file_reply(text: &str) -> Reply {
+    Reply::ok(&serde_json::json!({ "type": "file", "size": text.len(), "encoding": "base64", "content": base64(text.as_bytes()) }).to_string())
+}

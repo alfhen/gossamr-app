@@ -12,6 +12,7 @@ pub mod queue;
 pub(crate) mod runs;
 pub mod sandbox;
 pub mod supervisor;
+mod waves;
 pub mod workstream;
 
 #[cfg(test)]

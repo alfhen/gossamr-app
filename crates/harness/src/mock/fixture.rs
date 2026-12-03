@@ -119,6 +119,8 @@ struct Converter {
     /// ACP streams a message in chunks; they become one text, so a secret split over two chunks is masked whole.
     text: String,
     cancelled: bool,
+    /// Claude's background workflows running, by task id, as its driver counts them.
+    workflows: std::collections::HashSet<String>,
     in_turn: bool,
     /// The running turn is one the agent started by itself.
     unprompted: bool,
@@ -180,7 +182,8 @@ impl Converter {
     }
 
     fn turn_for(&mut self, step: &Step) {
-        if !self.in_turn && !matches!(step, Step::Prompt(_) | Step::Cancel | Step::Fail(_) | Step::ToolResult { .. }) {
+        // A workflow's end can come after the turn's `result`, and Claude starts no turn for it.
+        if !self.in_turn && !matches!(step, Step::Prompt(_) | Step::Cancel | Step::Fail(_) | Step::ToolResult { .. } | Step::Background(_)) {
             self.steps.push(Step::Turn);
             self.in_turn = true;
             self.unprompted = true;
@@ -333,6 +336,22 @@ impl Converter {
                     .find(|response| response["request_id"] == data["request_id"])
                     .map(|response| decision(response["response"]["behavior"] == "allow"));
                 self.push(Step::Permission { kind, tool, input: request["input"].clone(), answer });
+            }
+            Some("system") if data["subtype"] == "task_started" && data["task_type"] == "local_workflow" => {
+                if let Some(task) = data["task_id"].as_str()
+                    && self.workflows.insert(task.to_owned())
+                    && self.workflows.len() == 1
+                {
+                    self.push(Step::Background(true));
+                }
+            }
+            Some("system") if data["subtype"] == "task_notification" => {
+                if let Some(task) = data["task_id"].as_str()
+                    && self.workflows.remove(task)
+                    && self.workflows.is_empty()
+                {
+                    self.push(Step::Background(false));
+                }
             }
             Some("result") => {
                 let step = match data["subtype"].as_str() {
@@ -613,5 +632,27 @@ fn collect(value: &Value, key: &str, driver: bool, out: &mut Vec<(String, Record
         (Value::Number(n), Some(Recorded::Pid)) => out.push((n.to_string(), Recorded::Pid)),
         (Value::String(s), _) if driver || key == "url" => out.extend(PORT.find_iter(s).map(|port| (port.as_str().to_owned(), Recorded::Port))),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_workflow_that_ends_after_its_turns_result_starts_no_turn_of_its_own() {
+        let line = |seq: usize, dir: &str, data: Value| (seq, json!({ "seq": seq, "ms": seq, "dir": dir, "data": data }));
+        let lines = [
+            line(1, "to_agent", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": "go" }] } })),
+            line(2, "from_agent", json!({ "type": "system", "subtype": "task_started", "task_id": "t1", "task_type": "local_workflow" })),
+            line(3, "from_agent", json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok" })),
+            line(4, "from_agent", json!({ "type": "system", "subtype": "task_notification", "task_id": "t1" })),
+        ];
+        let steps = convert(&lines).unwrap().steps;
+        let after_end: Vec<&Step> = steps.iter().skip_while(|s| !matches!(s, Step::End(_))).collect();
+        assert!(after_end.iter().any(|s| matches!(s, Step::Background(false))), "{steps:?}");
+        assert!(!after_end.iter().any(|s| matches!(s, Step::Turn)), "{steps:?}");
     }
 }

@@ -574,7 +574,25 @@ CREATE TABLE landing_candidates (
   PRIMARY KEY (connection_id, repo, number)
 ) WITHOUT ROWID;";
 
-const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS];
+/// The waves Pip proposed, per account. `state` is `proposed`, `declined` or `started`; a started wave's progress is its
+/// run's. `entries` is a JSON list.
+const WAVES: &str = "
+CREATE TABLE waves (
+  id TEXT PRIMARY KEY,
+  connection_id TEXT NOT NULL,
+  workstream TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  entries TEXT NOT NULL,
+  why TEXT NOT NULL,
+  state TEXT NOT NULL,
+  run_id TEXT,
+  proposed_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX waves_by_run ON waves(run_id);";
+
+const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS, WAVES];
 
 const APP_TABLES: &[&str] = &["proposals", "runs", "run_events", "run_messages", "run_reports", "run_report_tokens", "pip_turns", "workstreams", "workstream_events"];
 

@@ -1,6 +1,6 @@
 import type { AuthStatus, TokenSignIn } from "./auth";
 import type { Driver } from "../lib/models";
-import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, WorktreeInfo } from "../types";
+import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, Wave, WaveAction, WorktreeInfo } from "../types";
 import type {
   Adoptable,
   AssignedElsewhere,
@@ -112,6 +112,10 @@ export interface Backend {
   githubProjectField(connectionId: string, field: string | null): Promise<void>;
   /** Each repo's landing settings for a GitHub connection. Repos with none are "I merge". */
   landingSettings(connectionId: string): Promise<RepoLanding[]>;
+  /** Every account's waves, newest first; re-read when workstreams change. */
+  wavesList(): Promise<Wave[]>;
+  /** You start or decline a wave Pip proposed, or resume one that was cut short. Pip has no way to start one. */
+  wavesAct(id: string, action: WaveAction): Promise<void>;
   /** Sets who merges in `repo` and the review bot whose approval counts. Writes nothing to GitHub. */
   setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null): Promise<void>;
   /** The logins `gh` holds on github.com, asked of `gh` each time. */

@@ -534,8 +534,8 @@ impl RunService {
         }.await)
     }
 
-    /// After the harness restarted: resumes each run whose turn an end nobody asked for cut, with "carry on", unless its
-    /// session waits on the person (a question), the app stopped it, or it was carried on `CARRY_ONS` times in a row
+    /// After the harness restarted: resumes each run whose turn an end nobody asked for cut, with "carry on", unless it is
+    /// a wave's agent, its session waits on the person (a question), the app stopped it, or it was carried on `CARRY_ONS` times in a row
     /// with no turn ending by itself between. What the harness refuses, and why, goes on the run's timeline.
     pub async fn carry_on_after_restart(&self) {
         let Some(on) = &self.harness else { return };
@@ -547,6 +547,10 @@ impl RunService {
         let Ok(runs) = self.core.runs_list(&stopped).await else { return };
         for run in runs {
             let Some(session) = run.harness_session.clone() else { continue };
+            // A wave waits, interrupted, for the person's "Resume wave", which uses the pipeline's own resume.
+            if self.core.is_wave_run(&run.id).await {
+                continue;
+            }
             // As a message holds it for its resume, and read again under it: a message, or another pass, that resumed
             // the session meanwhile has taken its cut, so only one of them sends.
             let _turn = self.launching.lock().await;

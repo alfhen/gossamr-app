@@ -269,6 +269,9 @@ impl Driver for ClaudeDriver {
     }
 }
 
+/// How long `claude -p` waits for background work after its last turn before it stops it.
+pub const BACKGROUND_WAIT: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+
 impl ClaudeDriver {
     fn start(&self, launch: Launch, end: Option<EndReport>) -> Result<Link, OpenError> {
         let mut command = tokio::process::Command::new(self.binary(&launch)?);
@@ -276,6 +279,11 @@ impl ClaudeDriver {
         if launch.locked {
             // `--setting-sources` does not cover auto memory, which Claude would otherwise put in its prompt.
             command.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        } else {
+            // `-p` stops background subagents and workflows (a wave's) ten minutes after the last turn; 0 is no limit
+            // (2.1.182). A background command is never cut by it, so a dev server is no different; and only a wave's
+            // agent may run a workflow (the app's guard).
+            command.env(BACKGROUND_WAIT, "0");
         }
         // Its own group, so a stop reaches the commands and background tasks it starts. Its stdin is the driver's own
         // pipe, never the harness's. A driver dropped without a stop, as when its runtime ends, still kills the agent.
@@ -405,6 +413,9 @@ pub struct Stream {
     /// Other threads' blocks (a subagent's) that came while the main thread streamed: they go after its block, so
     /// no other text comes between a block's pieces and its own text.
     aside: std::cell::RefCell<Vec<Body>>,
+    /// The workflows running in the background, by Claude's task id: while one runs the session's work is not
+    /// finished, though its turn ended.
+    tasks: std::collections::HashSet<String>,
 }
 
 impl Agent {
@@ -530,7 +541,8 @@ impl Stream {
         let (permissions, unchecked, switches, confirmed, confirmed_mode, taken) = (None, None, VecDeque::new(), None, None, 0);
         let (streaming, aside) = (Default::default(), Default::default());
         let images = Vec::new();
-        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside }
+        let tasks = Default::default();
+        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside, tasks }
     }
 
     /// Closes stdin, which is how Claude is told to go.
@@ -783,6 +795,25 @@ impl Stream {
                 }
                 self.begin();
             }
+            // A workflow began in the background, or ended (`task_notification`, whatever its status): the first to
+            // begin and the last to end are said, so a turn's end with one running is no end of the work. A background
+            // command (`local_bash`), such as a dev server, may never end, so it is no part of that.
+            Some("system") if line["subtype"] == "task_started" && line["task_type"] == "local_workflow" => {
+                if let Some(task) = line["task_id"].as_str()
+                    && self.tasks.insert(task.to_owned())
+                    && self.tasks.len() == 1
+                {
+                    self.emit(Body::Background { running: true });
+                }
+            }
+            Some("system") if line["subtype"] == "task_notification" => {
+                if let Some(task) = line["task_id"].as_str()
+                    && self.tasks.remove(task)
+                    && self.tasks.is_empty()
+                {
+                    self.emit(Body::Background { running: false });
+                }
+            }
             // A piece of the main thread's text as it streams; its whole block follows as `assistant`.
             Some("stream_event")
                 if line["parent_tool_use_id"].is_null()
@@ -980,6 +1011,23 @@ mod tests {
         assert_eq!(sent[0]["message"]["content"][0]["text"], "two");
         let turns: Vec<String> = w.said().iter().map(Body::type_name).filter(|kind| kind.starts_with("turn_")).collect();
         assert_eq!(turns, ["turn_started", "turn_ended", "turn_started", "turn_ended", "turn_started"], "one prompt, two results, then the held prompt");
+    }
+
+    #[test]
+    fn a_background_workflow_is_said_when_the_first_begins_and_the_last_ends_and_a_background_command_is_not() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let task = |subtype: &str, id: &str, kind: &str| json!({"type": "system", "subtype": subtype, "task_id": id, "task_type": kind, "status": "completed"});
+        w.agent(task("task_started", "w1", "local_workflow"));
+        w.agent(task("task_started", "w2", "local_workflow"));
+        w.agent(task("task_started", "server", "local_bash"));
+        w.agent(result());
+        w.agent(task("task_notification", "w1", "local_workflow"));
+        w.agent(task("task_notification", "w1", "local_workflow"));
+        w.agent(task("task_notification", "w2", "local_workflow"));
+        assert_eq!(w.said(), vec![Body::Background { running: true }, Body::TurnEnded { how: TurnEnd::Done }, Body::Background { running: false }], "a background command that never ends holds nothing");
     }
 
     #[test]

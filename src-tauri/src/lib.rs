@@ -500,6 +500,22 @@ async fn set_landing_settings(core: State<'_, CoreState>, connection_id: String,
     core.set_landing_settings(&connection_id, &repo, mode, review_bot.as_deref()).await
 }
 
+/// Every account's waves, newest first. A started wave's state is its agent run's.
+#[tauri::command]
+async fn waves_list(core: State<'_, CoreState>) -> Result<Vec<domain::wave::Wave>> {
+    core.all_waves().await
+}
+
+/// The person decides a wave Pip proposed, or resumes one a restart cut. Only the person reaches this: Pip can only
+/// propose a wave (`runs::waves::act`).
+#[tauri::command]
+async fn waves_act(app: AppHandle, core: State<'_, CoreState>, runs: State<'_, RunsState>, id: String, action: runs::waves::WaveAction) -> Result<()> {
+    let connection = runs::waves::act(&core, runs.inner(), &id, action).await?;
+    runs_changed(&app, &connection);
+    workstreams_changed(&app, &connection);
+    Ok(())
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -1235,6 +1251,8 @@ pub fn run() {
             github_project_add,
             github_project_field,
             landing_settings,
+            waves_list,
+            waves_act,
             set_landing_settings,
             github_gh_accounts,
             github_open_login,

@@ -8,6 +8,7 @@ pub mod cli;
 pub mod consumer;
 pub mod control;
 pub mod failure;
+pub mod guard;
 pub mod message;
 mod finder;
 pub mod launcher;
@@ -24,6 +25,7 @@ pub mod service;
 mod terminal_open;
 pub mod toolchain;
 pub mod tracker;
+pub mod waves;
 
 /// Clones, git, the shell environment and the provider logins belong to the harness; the app reaches them by these paths.
 pub use harness::{ask, binary, codex_models, env, fresh, provider_env, provider_folder, repo};

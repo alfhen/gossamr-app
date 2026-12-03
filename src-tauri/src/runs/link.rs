@@ -957,11 +957,42 @@ impl Inner {
             self.core.keep_shown(&applied.run.id, copy);
         }
         self.after(&applied.before, &applied.run);
+        let seen = super::guard::seen(&event.body);
+        if fresh && !seen.is_empty() {
+            // Only a run with the wave's role that the waves table names is a wave; one whose lookup failed is neither.
+            let wave = if consumer::is_wave(&applied.run) { self.core.wave_run(&applied.run.id).await } else { Some(false) };
+            if let Some(why) = seen.into_iter().find_map(|seen| super::guard::refusal(seen, wave)) {
+                self.stop_on_sight(session, why).await;
+            }
+        }
         // A call read again after a reconnect was answered the first time.
         if let (Some((id, name, input)), true) = (call, fresh) {
             self.answer_tool(session, applied.run, id, name, input);
         }
         Ok(())
+    }
+
+    /// Stops `session` for what it began, as a Stop does, and says why on the run.
+    async fn stop_on_sight(&self, session: &str, why: &str) {
+        let noted = self.core.apply_session(session, |run, follow| {
+            follow.stop_asked = true;
+            run.last_detail = Some(why.to_owned());
+            vec![crate::domain::RunEvent { run_id: run.id.clone(), seq: 0, at: Utc::now(), kind: "error".into(), text: why.to_owned(), detail: None }]
+        });
+        if let Err(e) = noted.await {
+            eprintln!("couldn't note the stop of session {session}: {e}");
+        }
+        // The running call is interrupted at once, before the close and its grace.
+        let closed = match self.connect.connect().await {
+            Ok(mut client) => {
+                let _ = client.call(Op::Cancel { session: session.to_owned() }).await;
+                client.call(Op::Close { session: session.to_owned() }).await.map(drop).map_err(|e| e.to_string())
+            }
+            Err(why) => Err(why),
+        };
+        if let Err(e) = closed {
+            eprintln!("couldn't stop session {session} for what it began: {e}");
+        }
     }
 
     /// The commits the branch of `session`'s run has that no remote branch has, read when its turn ends as done, so

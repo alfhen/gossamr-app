@@ -1,4 +1,4 @@
-import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type WorkstreamView } from "../types";
+import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type Wave, type WorkstreamView } from "../types";
 import { leftUnfinished, looseEndsSaid, permissionRequest } from "../workspace/agentsLogic";
 import { openPermissions, permissionWants, requestOrdinal, subjectLine } from "../workspace/permissionLogic";
 import { failureHelp } from "../workspace/failureHelp";
@@ -30,7 +30,9 @@ export type NeedKind =
   | "paused"
   | "draft"
   | "review"
-  | "pipAsk";
+  | "pipAsk"
+  | "wave"
+  | "waveCut";
 
 /** What the person can do about a need, as the keys and the pane's buttons name it. */
 export type NeedActionId = "approve" | "dismiss" | "edit" | "retry" | "resume" | "answer" | "reply" | "open";
@@ -43,7 +45,7 @@ export interface ActionSpec {
 /**
  * What a need brings into view in its workstream's detail: a draft's card, a run's card, or the workstream's own controls.
  */
-export type NeedTarget = { type: "draft"; id: string } | { type: "run"; id: string } | { type: "workstream" };
+export type NeedTarget = { type: "draft"; id: string } | { type: "run"; id: string } | { type: "workstream" } | { type: "wave"; id: string };
 
 /** One thing waiting on the person. `workstreamId` null is General. */
 export interface Need {
@@ -94,6 +96,8 @@ export interface NeedsInput {
   titleOf?(ref: TicketRef): string | null | undefined;
   /** The connections, so a draft for one that is off is left out of "Approve N safe drafts". */
   connections?: readonly ConnectionInfo[];
+  /** Waves: one Pip proposed waits for you to start or decline it, and one cut short for you to resume it. */
+  waves?: readonly Wave[];
 }
 
 /** One workstream's needs, or General's: what its row shows, and what expanding it lists. */
@@ -312,7 +316,7 @@ export function latestRuns(runs: readonly Pick<Run, "id" | "item" | "spec" | "qu
  * fix, or a Dismiss (`dismissed`); looking at it clears nothing. A finished run is a state, not a need, unless it finished
  * with loose ends (blocked, commits not pushed, no report): that finish is one until the run works again or it is dismissed.
  */
-export function needs({ workstreams, runs, proposals, dismissed, pausedAt, titleOf, connections = [] }: NeedsInput): Need[] {
+export function needs({ workstreams, runs, proposals, dismissed, pausedAt, titleOf, connections = [], waves = [] }: NeedsInput): Need[] {
   const kept = workstreamTitles(workstreams);
   const snapped = snapshotTitles(runs);
   const titleFor = (ref: TicketRef | undefined) => (ref ? titleOf?.(ref)?.trim() || kept.get(atTicket(ref)) || snapped.get(atTicket(ref)) : undefined);
@@ -521,6 +525,18 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
       target: { type: "workstream" },
       batchable: false,
     });
+  }
+
+  for (const w of waves) {
+    if (w.state !== "proposed" && w.state !== "interrupted") continue;
+    const id = byId.has(w.workstream) ? w.workstream : null;
+    const what = `${w.entries.join(", ")} in ${w.repo}`;
+    const base = { key: `wave:${w.id}`, ...where(id, null), target: { type: "wave", id: w.id } as const, secondary: [], batchable: false };
+    out.push(
+      w.state === "proposed"
+        ? { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: "Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge it sees, and only branch protection makes that certain.", at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
+        : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.`, ifYouWait: "Nothing is sent to it until you resume it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave") },
+    );
   }
 
   return out.sort(byRank);

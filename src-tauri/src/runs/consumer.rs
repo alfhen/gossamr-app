@@ -31,6 +31,15 @@ pub const AGENT_LOST: &str = "The harness lost this run's agent: it stopped with
 /// What a Stop that found the agent lost says: the run is over, so no message starts it again.
 pub const LOST_AT_STOP: &str = "Stopped. The harness had already lost its agent.";
 pub const CUT: &str = "The agent stopped in the middle of a turn";
+/// Only the app starts a run with this role, for a wave (`Core::start_wave`); Pip's `start_agent` refuses it.
+pub const WAVE_ROLE: &str = "wave";
+
+pub(super) fn is_wave(run: &Run) -> bool {
+    run.spec.role.as_str() == WAVE_ROLE
+}
+
+/// A turn ended while work the agent started in the background runs on.
+pub const BACKGROUND_RUNS: &str = "Its turn ended; work it started in the background runs on";
 pub const CUT_AGAIN: &str = "Its turn was cut short again after Gossamr carried on three times in a row. Message the agent to start it again.";
 /// How many times in a row the app carries a cut run on, with no turn ending by itself between.
 pub const CARRY_ONS: u32 = 3;
@@ -227,7 +236,9 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
                 TurnEnd::Denied => rows.add("stop", STOPPED_AFTER_DENY, None),
                 TurnEnd::Other => rows.add("stop", "Its turn ended", None),
             }
-            if follow.question.is_none() {
+            if follow.question.is_none() && how == TurnEnd::Done && follow.background {
+                rows.add("update", BACKGROUND_RUNS, None);
+            } else if follow.question.is_none() {
                 run.state = if how == TurnEnd::Done { RunState::Done } else { RunState::Stopped };
                 run.last_detail = (how == TurnEnd::Denied).then(|| STOPPED_AFTER_DENY.into()).or(run.last_detail.take());
                 run.ended_at = Some(now);
@@ -240,8 +251,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
                 run.failure = Some(RunFailure::SigningNeedsYou);
             }
             if run.state == RunState::Done {
-                let ends = LooseEnds { blocked: follow.report_blocked == Some(true), unreported: follow.report_blocked.is_none() && run.result.is_none(), unpushed: 0 };
-                run.loose_ends = ends.any().then_some(ends);
+                note_loose_ends(run, follow);
             }
         }
         Body::Failed { kind: FailKind::AgentStopped, .. } if follow.stop_asked => {
@@ -351,6 +361,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.closed = true;
             follow.ended = follow.stop_asked;
             follow.in_turn = false;
+            follow.background = false;
             follow.permissions.clear();
             follow.calls.clear();
             if follow.ended {
@@ -369,8 +380,22 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         Body::Withheld { .. } => {}
         // Streamed text is the page's alone (`link`), and never moves a run.
         Body::TextDelta { .. } => {}
-        // Only the Gemini driver sends it, and Gemini runs reach the app with H13.
-        Body::Background { .. } | Body::Tools { .. } => {}
+        // A wave's workflow, run in the background: while it runs, a turn's end leaves the run working, and its end with
+        // no turn under way finishes the run. Any other agent's background work, a dev server among it, never holds
+        // its run open.
+        Body::Background { .. } if !is_wave(run) => {}
+        Body::Background { running } => {
+            follow.background = running;
+            if running && run.state == RunState::Done && follow.question.is_none() {
+                reopen(run, at);
+            }
+            if !running && !follow.in_turn && run.state == RunState::Working && follow.question.is_none() {
+                run.state = RunState::Done;
+                run.ended_at = Some(now);
+                note_loose_ends(run, follow);
+            }
+        }
+        Body::Tools { .. } => {}
     }
     waits(run, follow);
     if let Some(text) = announce_permissions(run) {
@@ -562,6 +587,12 @@ fn runs_git_commit(input: &Value) -> bool {
         }
         false
     })
+}
+
+/// What a turn that ended as done left undone, as far as its report tells: `link` adds the commits not pushed.
+fn note_loose_ends(run: &mut Run, follow: &SessionFollow) {
+    let ends = LooseEnds { blocked: follow.report_blocked == Some(true), unreported: follow.report_blocked.is_none() && run.result.is_none(), unpushed: 0 };
+    run.loose_ends = ends.any().then_some(ends);
 }
 
 /// A run its session takes up again at `at`, after a finish, a failed turn, a stop or a close: no longer over, and
