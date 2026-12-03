@@ -4,12 +4,13 @@
 //! `<data>/workflows/<run>`. `harness workflow resume <run>` replays each call that finished, follows each agent call
 //! that had started in its own session, and runs a script step that had started but not ended again only if the
 //! workflow marked it safe to repeat (`safeToRepeat`) or the person says so (`--repeat`): such a step may already have
-//! written to GitHub.
+//! written to GitHub. The workflow and its scripts are the person's own code, run with their credentials: `--scripts`
+//! keeps the journal's script steps to known files and is no boundary.
 
 pub mod journal;
 
-use std::collections::HashSet;
-use std::os::unix::fs::DirBuilderExt;
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -25,7 +27,7 @@ use crate::auth::Token;
 use crate::client::{Client, Push};
 use crate::driver::Permissions;
 use crate::error::{Error, Result};
-use crate::event::{Body, FailKind, TurnEnd};
+use crate::event::{Body, Event, FailKind, TurnEnd};
 use crate::repo::{PINNED, random_hex};
 use journal::{Call, Header, Journal, Keys, Record};
 
@@ -43,11 +45,12 @@ pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Run { script: PathBuf, args: Value, provider: String, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf> },
-    Resume { run: String, repeat: Vec<String> },
+    Resume { run: String, repeat: Vec<String>, forget: Vec<String> },
 }
 
 /// `workflow run <script> [--args <json>] [--provider <name>] [--permissions ask|auto] [--repo <owner/name>] [--roles
-/// <folder>] [--scripts <folder>]` or `workflow resume <run> [--repeat <call>]...`, each with `--data` and `--token-stdin`.
+/// <folder>] [--scripts <folder>]` or `workflow resume <run> [--repeat <call>]... [--forget <call>]...`, each with `--data`
+/// and `--token-stdin`.
 pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
     let (mut data, mut token_stdin, mut flags, mut rest) = (None, false, vec![], vec![]);
     let mut words = words.iter().copied();
@@ -80,7 +83,10 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
             roles: once("--roles")?.map(PathBuf::from),
             scripts: once("--scripts")?.map(PathBuf::from),
         },
-        ["resume", run] if known(&["--repeat"]) => Command::Resume { run: (*run).to_owned(), repeat: flags.iter().map(|(_, call)| (*call).to_owned()).collect() },
+        ["resume", run] if known(&["--repeat", "--forget"]) => {
+            let named = |name: &str| flags.iter().filter(|(flag, _)| *flag == name).map(|(_, call)| (*call).to_owned()).collect();
+            Command::Resume { run: (*run).to_owned(), repeat: named("--repeat"), forget: named("--forget") }
+        }
         _ => return None,
     };
     Some((command, data, token_stdin))
@@ -104,11 +110,18 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
             std::fs::DirBuilder::new().mode(0o700).create(runs.join(&run))?;
             (run.clone(), Journal::create(&runs.join(&run), header)?, HashSet::new())
         }
-        Command::Resume { run, repeat } => {
+        Command::Resume { run, repeat, forget } => {
             if !run.strip_prefix("wf-").is_some_and(|hex| hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit())) {
                 return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
             }
-            let journal = Journal::open(&runs.join(&run)).map_err(|e| Error::Refused(format!("no journal of {run}: {e}")))?;
+            let mut journal = Journal::open(&runs.join(&run)).map_err(|e| Error::Refused(format!("no journal of {run}: {e}")))?;
+            for key in forget {
+                if !journal.calls.get(&key).is_some_and(|call| call.started && call.end.is_none()) {
+                    return Err(Error::Refused(format!("{key} is no call of {run} that started and did not end")));
+                }
+                journal.write(&Record::Forget { key: key.clone() })?;
+                journal.calls.remove(&key);
+            }
             (run, journal, repeat.into_iter().collect())
         }
     };
@@ -118,7 +131,8 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
         return Ok(true);
     }
     let folder = runs.join(&run);
-    let host = Arc::new(Host { dir, token, run, journal, repeat, agents: Semaphore::new(AGENTS_AT_ONCE), replayed: AtomicUsize::new(0) });
+    let nonce = random_hex(16);
+    let host = Arc::new(Host { dir, token, run, journal, repeat, nonce, agents: Semaphore::new(AGENTS_AT_ONCE), replayed: AtomicUsize::new(0) });
     host.run(&folder).await
 }
 
@@ -128,6 +142,9 @@ struct Host {
     run: String,
     journal: Journal,
     repeat: HashSet<String>,
+    /// On every line the runner writes, so a line a program the script started writes to the same stdout is never
+    /// taken for the runner's.
+    nonce: String,
     agents: Semaphore,
     replayed: AtomicUsize,
 }
@@ -138,6 +155,14 @@ enum Answer {
     Stop(String),
 }
 
+/// Where an answered call's reply, a stop, and the end of each call go.
+#[derive(Clone)]
+struct Back {
+    replies: mpsc::UnboundedSender<Value>,
+    stops: mpsc::UnboundedSender<String>,
+    finished: mpsc::UnboundedSender<()>,
+}
+
 impl Host {
     async fn run(self: Arc<Self>, folder: &Path) -> Result<bool> {
         let runner = folder.join("runner.mjs");
@@ -146,29 +171,64 @@ impl Host {
             .arg(&runner)
             .arg(&self.journal.header.script)
             .current_dir(&self.journal.header.cwd)
+            .env_remove(crate::cli::TOKEN_VARIABLE)
+            .env_remove(crate::process::SESSION_VARIABLE)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Its own, copied through: Node makes a stderr it shares non-blocking, and the host's own writes would fail.
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| Error::Refused(format!("the workflow host runs scripts with Node.js, and `node` did not start: {e}")))?;
+        let mut stderr = child.stderr.take().expect("piped");
+        tokio::spawn(async move {
+            let mut chunk = vec![0; 1 << 16];
+            while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), &chunk[..read]);
+            }
+        });
         let mut stdin = child.stdin.take().expect("piped");
         let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
         let (replies, mut replied) = mpsc::unbounded_channel::<Value>();
+        // Written apart from the reading, so a large reply never keeps the host from reading what the runner writes.
+        tokio::spawn(async move {
+            while let Some(reply) = replied.recv().await {
+                let mut line = serde_json::to_vec(&reply).unwrap_or_default();
+                line.push(b'\n');
+                if stdin.write_all(&line).await.is_err() {
+                    break;
+                }
+            }
+        });
         let (stops, mut stopped) = mpsc::unbounded_channel::<String>();
-        let _ = replies.send(json!({ "args": self.journal.header.args }));
+        let (finished, mut ended) = mpsc::unbounded_channel::<()>();
+        let back = Back { replies, stops, finished };
+        let _ = back.replies.send(json!({ "args": self.journal.header.args, "nonce": self.nonce }));
         let mut keys = Keys::default();
+        // Calls an earlier start began and did not end, until the workflow asks each again. While one is left, a call
+        // the journal has never seen waits: it may be that call, asked differently.
+        let mut unmatched: HashSet<String> = self.journal.calls.iter().filter(|(key, call)| call.started && call.end.is_none() && !self.repeat.contains(*key)).map(|(key, _)| key.clone()).collect();
+        let (mut held, mut answering) = (vec![], 0usize);
+        let mut quiet = tokio::time::Instant::now() + SETTLE;
         loop {
+            let waiting = !unmatched.is_empty() && !held.is_empty() && answering == 0;
             tokio::select! {
                 line = lines.next_line() => {
+                    quiet = tokio::time::Instant::now() + SETTLE;
                     let Some(line) = line? else { return Err(Error::Said("the workflow's runner stopped before the workflow ended".into())) };
-                    // A program the script started may write to the runner's stdout too: what is not the runner's is shown.
-                    let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
-                        eprintln!("{line}");
-                        continue;
+                    let mut message = match serde_json::from_str::<Value>(&line) {
+                        Ok(message) if message["nonce"] == self.nonce => message,
+                        _ => {
+                            eprintln!("{line}");
+                            continue;
+                        }
                     };
                     if let Some(text) = message["log"].as_str() {
                         eprintln!("harness: log: {text}");
                     } else if let Some(value) = message.get("done") {
+                        if !unmatched.is_empty() {
+                            return Ok(self.unasked(&unmatched));
+                        }
                         self.journal.write(&Record::Done { value: value.clone() })?;
                         eprintln!("harness: workflow {} done, {} calls replayed from its journal", self.run, self.replayed.load(Ordering::Relaxed));
                         println!("{value}");
@@ -177,33 +237,61 @@ impl Host {
                         eprintln!("harness: workflow {} failed: {why}\nharness: what finished is kept; `harness workflow resume {}` runs it again from there", self.run, self.run);
                         return Ok(false);
                     } else if let Some(id) = message.as_object_mut().and_then(|fields| fields.remove("call")) {
-                        let key = keys.next(&message);
-                        tokio::spawn(self.clone().answer(id, key, message, replies.clone(), stops.clone()));
+                        let key = keys.next(&what_it_does(&message));
+                        let seen = self.journal.calls.get(&key).is_some_and(|call| call.started);
+                        unmatched.remove(&key);
+                        if !seen && !unmatched.is_empty() {
+                            held.push((id, key, message));
+                            continue;
+                        }
+                        for (id, key, message) in std::iter::once((id, key, message)).chain(unmatched.is_empty().then(|| std::mem::take(&mut held)).into_iter().flatten()) {
+                            answering += 1;
+                            let (host, back) = (self.clone(), back.clone());
+                            tokio::spawn(async move {
+                                host.answer(id, key, message, &back).await;
+                                let _ = back.finished.send(());
+                            });
+                        }
                     }
                 }
-                Some(reply) = replied.recv() => {
-                    let mut line = serde_json::to_vec(&reply)?;
-                    line.push(b'\n');
-                    stdin.write_all(&line).await?;
+                Some(()) = ended.recv() => {
+                    answering -= 1;
+                    quiet = tokio::time::Instant::now() + SETTLE;
                 }
                 Some(why) = stopped.recv() => {
                     eprintln!("harness: workflow {} stopped: {why}", self.run);
                     return Ok(false);
                 }
+                // Nothing is being answered and the runner has said nothing for a while: it waits on a call that waits.
+                () = tokio::time::sleep_until(quiet), if waiting => return Ok(self.unasked(&unmatched)),
             }
         }
     }
 
-    async fn answer(self: Arc<Self>, id: Value, key: String, request: Value, replies: mpsc::UnboundedSender<Value>, stops: mpsc::UnboundedSender<String>) {
+    /// Stops the workflow over calls an earlier start began and it no longer asks.
+    fn unasked(&self, unmatched: &HashSet<String>) -> bool {
+        let mut calls: Vec<String> = unmatched.iter().map(|key| self.journal.calls[key].label.as_ref().map_or_else(|| key.clone(), |label| format!("{label} ({key})"))).collect();
+        calls.sort();
+        let run = &self.run;
+        eprintln!(
+            "harness: workflow {run} stopped: it no longer asks {}, which started in an earlier start of this run and did not end. \
+             An agent's session may still run, and a script step may already have written to GitHub. Check what each did; to go on \
+             without it, `harness workflow resume {run} --forget <call> --token-stdin`",
+            calls.join(", ")
+        );
+        false
+    }
+
+    async fn answer(self: Arc<Self>, id: Value, key: String, request: Value, back: &Back) {
         let reply = match self.call(&key, &request).await {
             Ok(Answer::Value(value)) => json!({ "reply": id, "value": value }),
             Ok(Answer::Stop(why)) => {
-                let _ = stops.send(why);
+                let _ = back.stops.send(why);
                 return;
             }
             Err(e) => json!({ "reply": id, "error": e.to_string() }),
         };
-        let _ = replies.send(reply);
+        let _ = back.replies.send(reply);
     }
 
     async fn call(&self, key: &str, request: &Value) -> Result<Answer> {
@@ -214,20 +302,27 @@ impl Host {
         }
         let opts = &request["opts"];
         let label = opts["label"].as_str().map(str::to_owned);
-        let start = |kind: &str| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone() });
+        let start = |kind: &str, digest: Option<String>| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest });
         match request["kind"].as_str() {
-            Some("agent") => self.agent(key, request, known, start).await.map(Answer::Value),
+            Some("agent") => self.agent(key, request, known, |kind| start(kind, None)).await,
             Some("script") => {
+                let (run, shown) = (&self.run, request["path"].as_str().unwrap_or_default());
+                let step = label.clone().map_or_else(|| format!("script {shown}"), |label| format!("{label} (script {shown})"));
                 if known.started && opts["safeToRepeat"] != true && !self.repeat.contains(key) {
-                    let (run, path) = (&self.run, request["path"].as_str().unwrap_or_default());
-                    let step = label.clone().map_or_else(|| format!("script {path}"), |label| format!("{label} (script {path})"));
                     return Ok(Answer::Stop(format!(
                         "the step {step} started in an earlier start of this run and did not finish, so it may already have written to GitHub. \
                          Check what it did; to run it again, `harness workflow resume {run} --repeat {key} --token-stdin`"
                     )));
                 }
                 let path = self.pinned(request)?;
-                start("script")?;
+                let digest = Sha256::digest(std::fs::read(&path)?).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                if known.started && known.digest.as_ref().is_some_and(|was| *was != digest) {
+                    return Ok(Answer::Stop(format!(
+                        "the file of the step {step} changed since it started in an earlier start of this run, so running it again would not \
+                         repeat that step. Put it back, or run the changed one as a new step with `harness workflow resume {run} --forget {key} --token-stdin`"
+                    )));
+                }
+                start("script", Some(digest))?;
                 let value = self.script(&path, request).await?;
                 self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
                 Ok(Answer::Value(value))
@@ -237,52 +332,83 @@ impl Host {
     }
 
     /// Opens the call's session, or follows the one it opened in an earlier start, until its turn ends with no question
-    /// open, and answers the last `result` the agent gave, or null.
-    async fn agent(&self, key: &str, request: &Value, known: Call, start: impl FnOnce(&str) -> Result<()>) -> Result<Value> {
+    /// open, and answers the last `result` the agent gave, or null. Once the session is written down, what keeps the
+    /// call from its end stops the workflow rather than reach the script, which could catch it and end with no answer:
+    /// a resume follows that session again.
+    async fn agent(&self, key: &str, request: &Value, known: Call, start: impl FnOnce(&str) -> Result<()>) -> Result<Answer> {
         let _slot = self.agents.acquire().await.map_err(|_| Error::ShutDown)?;
         let mut client = Client::connect(&self.dir, &self.token).await?;
-        let (session, clone, resumed) = match known.session {
+        let (session, clone, fresh) = match known.session {
             Some(session) => {
-                // Written down before its prompt was sent: a session that never got it gets it now.
-                let mut prompted = false;
-                client.events(&session, 0, |event| prompted |= matches!(event.body, Body::Prompted { .. } | Body::Waiting | Body::TurnStarted)).await?;
-                client.call(Op::Watch { session: session.clone(), after: 0 }).await?;
-                if !prompted {
-                    client.call(Op::Send { session: session.clone(), text: self.prompt(request)?, permissions: None }).await?;
+                if known.limits_not_enforced {
+                    limits_not_enforced(&session);
                 }
-                (session, known.clone, prompted)
+                (session, known.clone, false)
             }
             None => {
                 start("agent")?;
-                let (open, clone) = self.open(request).await?;
-                let opened = async {
-                    let prompt = self.prompt(request)?;
-                    let opened = client.call(open).await?;
-                    let session = opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned();
-                    Ok::<_, Error>((session, prompt))
-                };
-                let (session, prompt) = match opened.await {
-                    Ok(opened) => opened,
-                    Err(e) => {
-                        clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
-                        return Err(e);
-                    }
-                };
-                // Before the prompt, so a later start follows this session rather than open a second agent beside it.
-                let limits_not_enforced = clone.is_some();
-                self.journal.write(&Record::Session { key: key.to_owned(), id: session.clone(), clone: clone.clone(), limits_not_enforced })?;
-                if limits_not_enforced {
-                    eprintln!("harness: session {session}: {LIMITS_NOT_ENFORCED}: its provider cannot hold it to its role's tools, so it works in a throwaway clone");
-                }
-                client.call(Op::Send { session: session.clone(), text: prompt, permissions: None }).await?;
-                (session, clone, false)
+                let (session, clone) = self.open(&mut client, key, request).await?;
+                (session, clone, true)
             }
         };
-        let value = follow(&mut client, &session, resumed).await?;
-        self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
-        let _ = client.call(Op::Close { session }).await;
-        clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
-        Ok(value)
+        match self.carry(&mut client, &session, request, fresh).await {
+            Ok(value) => {
+                self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
+                let _ = client.call(Op::Close { session }).await;
+                clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
+                Ok(Answer::Value(value))
+            }
+            Err(e) => Ok(Answer::Stop(format!("{e}; `harness workflow resume {} --token-stdin` carries on in session {session}", self.run))),
+        }
+    }
+
+    /// Opens the call's session and writes it down, before its prompt is sent, so a later start follows this session
+    /// rather than open a second agent beside it.
+    async fn open(&self, client: &mut Client, key: &str, request: &Value) -> Result<(String, Option<PathBuf>)> {
+        self.prompt(request)?;
+        let (open, clone) = self.open_op(key, request).await?;
+        let opened = async {
+            let opened = client.call(open).await?;
+            Ok::<_, Error>(opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned())
+        };
+        let session = match opened.await {
+            Ok(session) => session,
+            Err(e) => {
+                clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
+                return Err(e);
+            }
+        };
+        let limits = clone.is_some();
+        self.journal.write(&Record::Session { key: key.to_owned(), id: session.clone(), clone: clone.clone(), limits_not_enforced: limits })?;
+        if limits {
+            limits_not_enforced(&session);
+        }
+        Ok((session, clone))
+    }
+
+    /// Sends a fresh session its prompt and follows it. A session an earlier start opened is read from its first event:
+    /// one that never got its prompt gets it now, and one whose last turn failed carries on, resumed if it no longer runs.
+    async fn carry(&self, client: &mut Client, session: &str, request: &Value, fresh: bool) -> Result<Value> {
+        let send = |text: String| Op::Send { session: session.to_owned(), text, permissions: None };
+        if fresh {
+            client.call(send(self.prompt(request)?)).await?;
+            return follow(client, session, Followed::default(), false).await;
+        }
+        let (mut followed, mut prompted) = (Followed::default(), false);
+        client
+            .events(session, 0, |event| {
+                prompted |= matches!(event.body, Body::Prompted { .. } | Body::Waiting | Body::TurnStarted);
+                followed.see(session, event, false);
+            })
+            .await?;
+        followed.asks.values().for_each(|(_, line)| eprintln!("{line}"));
+        client.call(Op::Watch { session: session.to_owned(), after: followed.seen }).await?;
+        if !prompted {
+            client.call(send(self.prompt(request)?)).await?;
+        } else if followed.failed.take().is_some() && client.call(send(CARRY_ON.into())).await.is_ok() {
+            return follow(client, session, followed, false).await;
+        }
+        follow(client, session, followed, prompted).await
     }
 
     /// The call's first prompt: its role's text, if it names one, then its task.
@@ -295,7 +421,7 @@ impl Host {
     }
 
     /// The session an agent call opens, and the throwaway clone it works in, if it has one.
-    async fn open(&self, request: &Value) -> Result<(Op, Option<PathBuf>)> {
+    async fn open_op(&self, key: &str, request: &Value) -> Result<(Op, Option<PathBuf>)> {
         let (opts, header) = (&request["opts"], &self.journal.header);
         let text = |name: &str| opts[name].as_str().map(str::to_owned);
         let (mut cwd, mut repo, mut clone) = (Some(header.cwd.clone()), None, None);
@@ -303,7 +429,7 @@ impl Host {
             self.role(&role)?;
             // No provider holds a session to its role's tools yet (H21b), so each role works in a throwaway clone,
             // where what it writes touches neither the run's folder nor another call's work.
-            let made = self.throwaway().await?;
+            let made = self.throwaway(key).await?;
             (cwd, clone) = (Some(made.clone()), Some(made));
         } else if text("isolation").as_deref() == Some("worktree") {
             let named = header.repo.clone().ok_or_else(|| Error::Refused("`isolation: 'worktree'` needs the run's --repo".into()))?;
@@ -341,10 +467,12 @@ impl Host {
         Ok(body.trim().to_owned())
     }
 
-    /// A clone of the run's folder in the temp folder, which pushes where the run's folder pushes.
-    async fn throwaway(&self) -> Result<PathBuf> {
+    /// A clone of the run's folder in the temp folder, which pushes where the run's folder pushes. Its path is the run's
+    /// and the call's, so a clone a killed host made before it wrote down the session is found and made again.
+    async fn throwaway(&self, key: &str) -> Result<PathBuf> {
         let from = &self.journal.header.cwd;
-        let into = std::env::temp_dir().join(format!("harness-{}-{}", self.run, random_hex(8)));
+        let into = std::env::temp_dir().join(format!("harness-{}-{key}", self.run));
+        let _ = std::fs::remove_dir_all(&into);
         let git = |args: &[&std::ffi::OsStr]| tokio::process::Command::new("git").args(PINNED).args(args).stdin(Stdio::null()).output();
         let cloned = git(&["clone".as_ref(), "--quiet".as_ref(), "--no-hardlinks".as_ref(), "--".as_ref(), from.as_os_str(), into.as_os_str()]).await?;
         if !cloned.status.success() {
@@ -366,12 +494,14 @@ impl Host {
         Ok(into)
     }
 
-    /// The script's file, which must be inside the run's --scripts folder, checked before the step is written down.
+    /// The script's file, which must be a program inside the run's --scripts folder, checked before the step is written
+    /// down.
     fn pinned(&self, request: &Value) -> Result<PathBuf> {
-        let refused = || Error::Refused("script() runs only a file inside the run's --scripts folder".into());
+        let refused = || Error::Refused("script() runs only a program inside the run's --scripts folder".into());
         let root = self.journal.header.scripts.as_ref().ok_or_else(refused)?.canonicalize().map_err(|_| refused())?;
         let path = root.join(request["path"].as_str().unwrap_or_default()).canonicalize().map_err(|_| refused())?;
-        if !path.starts_with(&root) || !path.is_file() {
+        let runnable = path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+        if !path.starts_with(&root) || !runnable {
             return Err(refused());
         }
         Ok(path)
@@ -389,6 +519,8 @@ impl Host {
         let mut child = tokio::process::Command::new(path)
             .args(&args)
             .current_dir(&header.cwd)
+            .env_remove(crate::cli::TOKEN_VARIABLE)
+            .env_remove(crate::process::SESSION_VARIABLE)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -419,27 +551,101 @@ async fn capped(stream: impl AsyncRead + Unpin) -> String {
     let mut kept = vec![];
     let mut stream = stream;
     let _ = (&mut stream).take(OUTPUT_MAX).read_to_end(&mut kept).await;
-    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+    if tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.is_ok_and(|more| more > 0) {
+        // What the cut leaves of a token can be too short for its shape, so it would not be masked: the cut word goes.
+        kept.truncate(kept.iter().rposition(u8::is_ascii_whitespace).map_or(0, |at| at + 1));
+    }
     String::from_utf8_lossy(&kept).into_owned()
 }
 
+/// What keys a call: what it does, and the `parallel()` branch it is in. Its label, schema and limits are left out,
+/// so editing them between a crash and its resume makes no new call of one that started.
+fn what_it_does(request: &Value) -> Value {
+    let opts = &request["opts"];
+    match request["kind"].as_str() {
+        Some("script") => json!(["script", request["path"], request["args"], request["branch"]]),
+        kind => json!([kind, request["prompt"], opts["agentType"], opts["provider"], opts["isolation"], request["branch"]]),
+    }
+}
+
+fn limits_not_enforced(session: &str) {
+    eprintln!("harness: session {session}: {LIMITS_NOT_ENFORCED}: its provider cannot hold it to its role's tools, so it works in a throwaway clone");
+}
+
 /// How long the end of a turn waits for what may still follow it: a background task a driver reports on a later tick,
-/// or a turn the agent starts by itself.
+/// or a turn the agent starts by itself. Also how long a call held for one an earlier start began waits once nothing
+/// else is answered and the runner says nothing.
 const SETTLE: Duration = Duration::from_secs(2);
 
-/// Follows the session's events until a turn the agent or its provider ended has settled with no question open and no
-/// background task running, and answers the last `result`, or null. A turn the harness cut, by a stop, a shutdown or a
-/// killed agent, is no end: the call fails unanswered and is followed again on resume. `resumable`: the session was
-/// prompted in an earlier start; if it no longer runs and has not ended, it is resumed once with "carry on".
-async fn follow(client: &mut Client, session: &str, mut resumable: bool) -> Result<Value> {
-    let (mut value, mut questions, mut background, mut ended, mut seen) = (Value::Null, HashSet::new(), false, false, 0);
+/// What a session's events have said, as `follow` reads them.
+#[derive(Default)]
+struct Followed {
+    value: Value,
+    /// Open questions and permission requests, by id: whether it is a question, and what the person is told of it.
+    asks: BTreeMap<String, (bool, String)>,
+    background: bool,
+    /// The agent ended its turn: a stop or a shutdown cancels a turn or cuts it with a failure of its own kind instead.
+    ended: bool,
+    /// The provider failed the turn, by a usage limit or a sign-out say: no answer, and the call goes on once it is fixed.
+    failed: Option<String>,
+    seen: u64,
+}
+
+impl Followed {
+    /// `say`: tell the person of a question or permission request as it comes; a session's past events say nothing.
+    fn see(&mut self, session: &str, event: Event, say: bool) {
+        self.seen = self.seen.max(event.seq);
+        let mut ask = |id: String, question: bool, line: String| {
+            if say {
+                eprintln!("{line}");
+            }
+            self.asks.insert(id, (question, line));
+        };
+        match event.body {
+            Body::Result { data } => self.value = data,
+            Body::Question { id, text } => {
+                let line = format!("harness: session {session} asks: {text}\nharness: answer with `harness answer {session} {id} --text <answer> --token-stdin`");
+                ask(id, true, line);
+            }
+            Body::Permission { id, tool, .. } => {
+                let line = format!("harness: session {session} asks to use {tool}: `harness answer {session} {id} allow|deny --token-stdin`");
+                ask(id, false, line);
+            }
+            // An answer comes as the next prompt, and any other close ends this start of the session.
+            Body::QuestionClosed { id, .. } => {
+                self.asks.remove(&id);
+                self.ended = false;
+            }
+            Body::PermissionClosed { id } | Body::Answered { id, .. } => drop(self.asks.remove(&id)),
+            Body::Background { running } => self.background = running,
+            Body::TurnEnded { how } => self.ended = how != TurnEnd::Cancelled,
+            Body::Failed { kind, reason } => {
+                self.ended = false;
+                if !matches!(kind, FailKind::AgentStopped | FailKind::Stuck | FailKind::Harness) {
+                    self.failed = Some(format!("{reason} ({kind:?})"));
+                }
+            }
+            Body::Started { .. } | Body::Prompted { .. } | Body::TurnStarted => (self.ended, self.failed) = (false, None),
+            _ => {}
+        }
+    }
+}
+
+/// Follows the session's events until a turn the agent ended has settled with no question open and no background task
+/// running, and answers the last `result`, or null. A turn the provider failed or the harness cut (a stop, a shutdown,
+/// a killed agent) is no end: the call fails unanswered. `resumable`: the session was prompted in an earlier start; if
+/// it no longer runs and has not ended, it is resumed once with "carry on".
+async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut resumable: bool) -> Result<Value> {
     let mut refused = String::new();
     loop {
-        let settled = ended && questions.is_empty() && !background;
+        if let Some(why) = &followed.failed {
+            return Err(Error::Said(format!("the turn of session {session} failed: {why}")));
+        }
+        let settled = followed.ended && !followed.asks.values().any(|(question, _)| *question) && !followed.background;
         let push = if settled {
             match tokio::time::timeout(SETTLE, client.push()).await {
                 Ok(push) => push?,
-                Err(_) => return Ok(value),
+                Err(_) => return Ok(followed.value),
             }
         } else {
             client.push().await?
@@ -447,41 +653,21 @@ async fn follow(client: &mut Client, session: &str, mut resumable: bool) -> Resu
         let event = match push {
             Some(Push::Event { session: of, event }) if of == session => event,
             Some(Push::Event { .. }) => continue,
-            Some(Push::Lost { reason, .. }) => return Err(Error::Said(format!("the events of session {session} were lost ({reason}); resume the workflow to follow it again"))),
-            Some(Push::End { .. }) | None if settled => return Ok(value),
+            Some(Push::Lost { reason, .. }) => return Err(Error::Said(format!("the events of session {session} were lost ({reason})"))),
+            Some(Push::End { .. }) | None if settled => return Ok(followed.value),
             Some(Push::End { .. }) | None if resumable => {
                 resumable = false;
                 // The harness may have resumed it itself since: then it is watched again from where it was left.
                 let resumed = client.call(Op::Resume { session: session.to_owned(), carry_on: Some(CARRY_ON.into()), permissions: None }).await;
                 if let Err(e) = resumed {
                     refused = format!(", and it could not be resumed: {e}");
-                    client.call(Op::Watch { session: session.to_owned(), after: seen }).await?;
+                    client.call(Op::Watch { session: session.to_owned(), after: followed.seen }).await?;
                 }
                 continue;
             }
-            Some(Push::End { .. }) | None => return Err(Error::Said(format!("session {session} stopped before its work ended{refused}; resume the workflow to follow it again"))),
+            Some(Push::End { .. }) | None => return Err(Error::Said(format!("session {session} stopped before its work ended{refused}"))),
         };
-        seen = seen.max(event.seq);
-        match event.body {
-            Body::Result { data } => value = data,
-            Body::Question { id, text } => {
-                eprintln!("harness: session {session} asks: {text}\nharness: answer with `harness answer {session} {id} --text <answer> --token-stdin`");
-                questions.insert(id);
-            }
-            // An answer comes as the next prompt, and any other close ends this start of the session.
-            Body::QuestionClosed { id, .. } => {
-                questions.remove(&id);
-                ended = false;
-            }
-            Body::Permission { id, tool, .. } => eprintln!("harness: session {session} asks to use {tool}: `harness answer {session} {id} allow|deny --token-stdin`"),
-            Body::Background { running } => background = running,
-            // A stop or a shutdown cancels the turn or cuts it with one of these failures; the agent's own end is the
-            // work's.
-            Body::TurnEnded { how } => ended = how != TurnEnd::Cancelled,
-            Body::Failed { kind, .. } => ended = !matches!(kind, FailKind::AgentStopped | FailKind::Stuck | FailKind::Harness),
-            Body::Started { .. } | Body::Prompted { .. } | Body::TurnStarted => ended = false,
-            _ => {}
-        }
+        followed.see(session, event, true);
     }
 }
 
@@ -494,8 +680,8 @@ mod tests {
         let (command, data, token) = parse(&["run", "w.js", "--args", "{\"a\":1}", "--provider", "mock", "--scripts", "s", "--data", "d", "--token-stdin"]).unwrap();
         let expected = Command::Run { script: "w.js".into(), args: json!({"a": 1}), provider: "mock".into(), permissions: Permissions::Ask, repo: None, roles: None, scripts: Some("s".into()) };
         assert_eq!((command, data, token), (expected, Some("d".into()), true));
-        let (command, ..) = parse(&["resume", "wf-0123abcd", "--repeat", "k-1", "--repeat", "k-2"]).unwrap();
-        assert_eq!(command, Command::Resume { run: "wf-0123abcd".into(), repeat: vec!["k-1".into(), "k-2".into()] });
+        let (command, ..) = parse(&["resume", "wf-0123abcd", "--repeat", "k-1", "--forget", "k-3", "--repeat", "k-2"]).unwrap();
+        assert_eq!(command, Command::Resume { run: "wf-0123abcd".into(), repeat: vec!["k-1".into(), "k-2".into()], forget: vec!["k-3".into()] });
         let (command, ..) = parse(&["run", "w.js"]).unwrap();
         assert!(matches!(command, Command::Run { provider, args: Value::Null, .. } if provider == "claude"));
         assert!(matches!(parse(&["run", "w.js", "--permissions", "auto"]), Some((Command::Run { permissions: Permissions::Auto, .. }, ..))));

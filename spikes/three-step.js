@@ -1,11 +1,13 @@
 // H21's acceptance on real logins: write, verify from a clean clone, and review, each on a different provider.
 // Run it in a clone of a scratch repo, with the harness serving and signed in to all three:
-//   harness workflow run spikes/three-step.js --args '{"branch": "three-step-1"}' --token-stdin
+//   harness workflow run spikes/three-step.js --args '{"branch": "three-step-1"}' --permissions auto --token-stdin
 // The run's journal (`<data>/workflows/<run>/journal.jsonl`) then names three sessions, and `harness sessions` shows
 // them on three providers.
 export const meta = { name: 'three-step', description: 'Write, verify from a clean clone, review: one provider each' }
 
-const [writer, verifier, reviewer] = args.providers || ['claude', 'codex', 'gemini']
+const providers = args.providers || ['claude', 'codex', 'gemini']
+if (providers.length !== 3 || new Set(providers).size !== 3) throw new Error('give three different providers')
+const [writer, verifier, reviewer] = providers
 const branch = args.branch
 if (!branch) throw new Error('give a branch name in args')
 
@@ -27,5 +29,6 @@ const reviewed = await agent(
   { label: 'review', provider: reviewer, schema: { type: 'object', properties: { verdict: { enum: ['ok', 'change'] }, why: { type: 'string' } }, required: ['verdict', 'why'] } },
 )
 log(`review: ${JSON.stringify(reviewed)}`)
+if (!verified || !reviewed) throw new Error(`no result from the ${verified ? 'reviewer' : 'verifier'}`)
 
 return { wrote, verified, reviewed }

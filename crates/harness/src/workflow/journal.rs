@@ -39,10 +39,13 @@ pub struct Header {
 #[serde(rename_all = "snake_case")]
 pub enum Record {
     Run(Header),
-    Start { key: String, kind: String, #[serde(default)] label: Option<String> },
+    /// `digest`: a script step's file, so a step run again is the one that started.
+    Start { key: String, kind: String, #[serde(default)] label: Option<String>, #[serde(default)] digest: Option<String> },
     /// The session an agent call opened, once its prompt was sent, and the throwaway clone it works in, if any.
     Session { key: String, id: String, #[serde(default)] clone: Option<PathBuf>, #[serde(default)] limits_not_enforced: bool },
     End { key: String, value: Value },
+    /// The person said to go on without what the journal knew of a call that started and did not end (`--forget`).
+    Forget { key: String },
     Done { value: Value },
 }
 
@@ -50,8 +53,11 @@ pub enum Record {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Call {
     pub started: bool,
+    pub label: Option<String>,
+    pub digest: Option<String>,
     pub session: Option<String>,
     pub clone: Option<PathBuf>,
+    pub limits_not_enforced: bool,
     pub end: Option<Value>,
 }
 
@@ -70,13 +76,14 @@ impl Journal {
         Ok(journal)
     }
 
-    /// A line cut short by a kill is read as never written, and the next record starts on a line of its own.
+    /// A line cut short by a kill, in the middle of a character too, is read as never written, and the next record
+    /// starts on a line of its own.
     pub fn open(dir: &Path) -> Result<Journal> {
         let path = dir.join(FILE);
         // Read under the lock, so a host that held it until now has written all it will.
         let file = locked(OpenOptions::new().append(true).open(&path)?)?;
-        let text = std::fs::read_to_string(&path)?;
-        let mut records = text.lines().filter_map(|line| serde_json::from_str::<Record>(line).ok());
+        let bytes = std::fs::read(&path)?;
+        let mut records = bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Record>(line).ok());
         let Some(Record::Run(header)) = records.next() else {
             return Err(crate::error::Error::Refused(format!("{} does not start with its run", path.display())));
         };
@@ -84,16 +91,20 @@ impl Journal {
         for record in records {
             match record {
                 Record::Run(_) => {}
-                Record::Start { key, .. } => calls.entry(key).or_default().started = true,
-                Record::Session { key, id, clone, .. } => {
+                Record::Start { key, label, digest, .. } => {
                     let call = calls.entry(key).or_default();
-                    (call.session, call.clone) = (Some(id), clone);
+                    (call.started, call.label, call.digest) = (true, label, digest);
+                }
+                Record::Session { key, id, clone, limits_not_enforced } => {
+                    let call = calls.entry(key).or_default();
+                    (call.session, call.clone, call.limits_not_enforced) = (Some(id), clone, limits_not_enforced);
                 }
                 Record::End { key, value } => calls.entry(key).or_default().end = Some(value),
+                Record::Forget { key } => drop(calls.remove(&key)),
                 Record::Done { value } => done = Some(value),
             }
         }
-        if !text.is_empty() && !text.ends_with('\n') {
+        if bytes.last().is_some_and(|last| *last != b'\n') {
             (&file).write_all(b"\n")?;
         }
         Ok(Journal { file: Mutex::new(file), header, calls, done })
@@ -118,8 +129,8 @@ fn locked(file: File) -> Result<File> {
     Ok(file)
 }
 
-/// A call's key: a digest of what it asks, and how many times the run asked the same before it. Calls are matched by
-/// what they ask rather than by their place, since the calls a `parallel()` makes after its first answers come in the
+/// A call's key: a digest of what it does, and how many times the run asked the same before it. Calls are matched by
+/// what they do rather than by their place, since the calls a `parallel()` makes after its first answers come in the
 /// order those answers came.
 #[derive(Default)]
 pub struct Keys(HashMap<String, usize>);
@@ -156,16 +167,22 @@ mod tests {
     fn a_journal_read_back_knows_each_calls_start_session_and_end_and_ignores_a_line_cut_short() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::create(dir.path(), header()).unwrap();
-        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: None }).unwrap();
+        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: Some("a".into()), digest: None }).unwrap();
         journal.write(&Record::Session { key: "k-1".into(), id: "s1".into(), clone: None, limits_not_enforced: false }).unwrap();
-        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None }).unwrap();
+        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: Some("d".into()) }).unwrap();
+        journal.write(&Record::Start { key: "k-3".into(), kind: "script".into(), label: None, digest: None }).unwrap();
+        journal.write(&Record::Forget { key: "k-3".into() }).unwrap();
         journal.write(&Record::End { key: "k-2".into(), value: json!({"exitCode": 0}) }).unwrap();
         drop(journal);
-        OpenOptions::new().append(true).open(dir.path().join(FILE)).unwrap().write_all(b"{\"end\": {\"key\": \"k-1\", \"val").unwrap();
+        // Cut in the middle of a character.
+        let cut = "{\"end\": {\"key\": \"k-1\", \"value\": \"\u{e9}".as_bytes();
+        OpenOptions::new().append(true).open(dir.path().join(FILE)).unwrap().write_all(&cut[..cut.len() - 1]).unwrap();
         let read = Journal::open(dir.path()).unwrap();
         assert_eq!(read.header, header());
-        assert_eq!(read.calls["k-1"], Call { started: true, session: Some("s1".into()), clone: None, end: None });
-        assert_eq!(read.calls["k-2"].end, Some(json!({"exitCode": 0})));
+        let k1 = Call { started: true, label: Some("a".into()), session: Some("s1".into()), ..Call::default() };
+        assert_eq!(read.calls["k-1"], k1);
+        assert_eq!((read.calls["k-2"].end.clone(), read.calls["k-2"].digest.as_deref()), (Some(json!({"exitCode": 0})), Some("d")));
+        assert!(!read.calls.contains_key("k-3"), "a forgotten call is as if it never started");
         assert_eq!(read.done, None);
         read.write(&Record::Done { value: json!(1) }).unwrap();
         let refused = Journal::open(dir.path()).err().map(|e| e.to_string());

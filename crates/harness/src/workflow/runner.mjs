@@ -6,7 +6,9 @@ import { readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const write = process.stdout.write.bind(process.stdout)
-const line = value => write(JSON.stringify(value) + '\n')
+// The harness's nonce marks each line as the runner's: a program the script starts may write to the same stdout.
+let nonce
+const line = value => write(JSON.stringify({ ...value, nonce }) + '\n')
 // Only the runner writes to stdout: what the script prints goes to stderr.
 process.stdout.write = process.stderr.write.bind(process.stderr)
 
@@ -17,7 +19,10 @@ const begun = new Promise(resolve => { started = resolve })
 const input = createInterface({ input: process.stdin })
 input.on('line', text => {
   const message = JSON.parse(text)
-  if ('args' in message) return started(message.args)
+  if ('args' in message) {
+    nonce = message.nonce
+    return started(message.args)
+  }
   const call = waiting.get(message.reply)
   if (!call) return
   waiting.delete(message.reply)
@@ -53,9 +58,10 @@ globalThis.Date.now = forbidden('Date.now')
 
 const source = readFileSync(process.argv[2], 'utf8').replace(/^export const meta\b/m, 'const meta')
 const AsyncFunction = (async () => {}).constructor
+const given = await begun
 try {
   const run = new AsyncFunction('args', 'agent', 'parallel', 'log', 'script', source)
-  const value = await run(await begun, agent, parallel, log, script)
+  const value = await run(given, agent, parallel, log, script)
   line({ done: value === undefined ? null : value })
 } catch (e) {
   line({ failed: String((e && e.stack) || e) })
