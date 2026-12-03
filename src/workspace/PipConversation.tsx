@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { useAutoHeight } from "../components/autoHeight";
 import { Markdown } from "../components/Markdown";
 import { draftsForTurn, targetOf } from "../lib/proposals";
 import { REMOVED_TURN } from "../backend/claude";
@@ -421,6 +422,14 @@ export function unsentInputOf(conversation: string): string {
   return unsentInput.get(conversation) ?? "";
 }
 
+/**
+ * Whether a key in the composer sends the question: Enter alone or with Cmd or Ctrl. Shift+Enter and Option+Enter make a new
+ * line, and an Enter that ends an input method's composition (keyCode 229 in Safari's WebView) only commits the characters.
+ */
+export function sendsOnEnter(ev: { key: string; shiftKey: boolean; altKey: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean } }): boolean {
+  return ev.key === "Enter" && !ev.shiftKey && !ev.altKey && !ev.nativeEvent?.isComposing && ev.keyCode !== 229;
+}
+
 /** Where a question is written: the quoted text, attached images and the input with Ask or Stop. */
 export function Composer({ conversation, attached, looking, scene, footer = null }: ComposerProps) {
   const sessionId = useClaude((s) => s.byTicket[conversation]?.sessionId ?? null);
@@ -428,6 +437,8 @@ export function Composer({ conversation, attached, looking, scene, footer = null
   const quote = usePip((s) => s.quote);
   const prefill = usePip((s) => s.prefill);
   const [input, setInput] = useState(() => unsentInputOf(conversation));
+  const field = useRef<HTMLTextAreaElement>(null);
+  useAutoHeight(field, input);
   // What the input holds as last drawn on screen: set after the render commits, so a render React throws away saves nothing.
   const inputNow = useRef(input);
   useEffect(() => {
@@ -490,24 +501,36 @@ export function Composer({ conversation, attached, looking, scene, footer = null
         </div>
       )}
       <AttachedThumbs images={attached.images} onRemove={attached.remove} />
-      <form onSubmit={submit} className="flex items-center gap-2 p-3">
+      <form onSubmit={submit} className="flex items-end gap-2 p-3">
         <AttachButton disabled={attached.images.length >= MAX_IMAGES} onFiles={(files) => void attached.add(files)} />
-        <input
-          id={PIP_INPUT_ID}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => upToNewestDraft(e, input, e.currentTarget.closest(PIP_ROOT) ?? document) || upToTimeline(e, input, e.currentTarget.closest(PIP_ROOT) ?? document)}
-          onPaste={(e) => {
-            const files = filesIn(e.clipboardData).filter((f) => f.type === "" || f.type.startsWith("image/"));
-            if (!files.length) return;
-            e.preventDefault();
-            void attached.add(files);
-          }}
-          aria-label="Ask Pip"
-          placeholder={placeholderFor({ ...scene, images: attached.images.length > 0, quote: !!quote })}
-          autoComplete="off"
-          className="min-w-0 flex-1 rounded-full bg-ws-side px-3 py-1.5 shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-sep)] focus:shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-pip)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ws-pip"
-        />
+        {/* fitHeight measures with flex growth off, so the text box takes its width from this wrapper, not from the row. */}
+        <div className="min-w-0 flex-1">
+          <textarea
+            ref={field}
+            id={PIP_INPUT_ID}
+            rows={1}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (sendsOnEnter(e)) {
+                e.preventDefault();
+                ask(input);
+                return;
+              }
+              upToNewestDraft(e, input, e.currentTarget.closest(PIP_ROOT) ?? document) || upToTimeline(e, input, e.currentTarget.closest(PIP_ROOT) ?? document);
+            }}
+            onPaste={(e) => {
+              const files = filesIn(e.clipboardData).filter((f) => f.type === "" || f.type.startsWith("image/"));
+              if (!files.length) return;
+              e.preventDefault();
+              void attached.add(files);
+            }}
+            aria-label="Ask Pip"
+            placeholder={placeholderFor({ ...scene, images: attached.images.length > 0, quote: !!quote })}
+            autoComplete="off"
+            className="block max-h-40 w-full resize-none overflow-y-auto rounded-2xl bg-ws-side px-3 py-1.5 leading-normal shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-sep)] focus:shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-pip)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ws-pip"
+          />
+        </div>
         {running && (
           <Button onClick={() => useClaude.getState().cancel(conversation)}>
             Stop
