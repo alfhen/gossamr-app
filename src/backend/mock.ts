@@ -1,6 +1,6 @@
 import { reviewText, SAMPLE_REVIEW_COMMENTS, SAMPLE_REVIEW_SUMMARY } from "./mockReviewDraft";
 import PROVIDER_KINDS from "./providerKinds.json";
-import type { ClearFilter, LandingMode, RepoLanding } from "../types";
+import type { ClearFilter, LandingMode, RepoLanding, Wave, WaveAction } from "../types";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
@@ -1504,6 +1504,21 @@ export class MockBackend implements Backend {
   }
 
   private landing = new Map<string, RepoLanding[]>();
+  /** Waves Pip proposed; the mock's Pip proposes none by itself, so tests add them. */
+  waves: Wave[] = [];
+
+  async wavesList() {
+    return this.waves.map((w) => ({ ...w, entries: [...w.entries] }));
+  }
+
+  async wavesAct(id: string, action: WaveAction) {
+    const wave = this.waves.find((w) => w.id === id);
+    const from = action === "resume" ? "interrupted" : "proposed";
+    if (wave?.state !== from) throw new Error(action === "resume" ? "Only a wave that was cut short can be resumed." : "This wave was already started or declined.");
+    wave.state = action === "decline" ? "declined" : "running";
+    wave.decidedAt ??= new Date().toISOString();
+    this.workstreams.changed();
+  }
 
   async landingSettings(connectionId: string) {
     return (this.landing.get(connectionId) ?? []).map((r) => ({ ...r }));

@@ -23,6 +23,7 @@ import { BatchConfirm, PlanApproval, confirmBatch, planResultFor } from "./StepR
 import { batchLabel, EDITED_ASIDE, editedPending, freezeBatch, type BatchSnapshot } from "./workViewLogic";
 import { speakQuietToasts, useToasts } from "./toasts";
 import { controlActions, PausedBanner } from "./WorkstreamControls";
+import { WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 import { isTypingTarget } from "../lib/keys";
 import { PipGlyph } from "../components/PipGlyph";
@@ -364,7 +365,12 @@ function Decision({ need }: { need: Need }) {
   const run = useRuns((s) => (need.runId ? s.runs.find((r) => r.id === need.runId) : undefined));
   const view = useWorkstreams((s) => (need.workstreamId ? s.list.find((v) => v.workstream.id === need.workstreamId) : undefined));
   const proposal = useWorkspace((s) => (need.target.type === "draft" ? s.proposals[need.target.id] : undefined));
+  const waveId = need.target.type === "wave" ? need.target.id : null;
+  const wave = useWorkstreams((s) => (waveId ? s.waves.find((w) => w.id === waveId) : undefined));
   switch (need.kind) {
+    case "wave":
+    case "waveCut":
+      return wave ? <WaveRows waves={[wave]} onAct={(id, action) => void useWorkstreams.getState().actOnWave(id, action)} /> : null;
     case "permission": {
       if (!need.requestId) return run ? <PermissionBody run={run} /> : null;
       const request = run?.permissions?.find((p) => p.id === need.requestId);

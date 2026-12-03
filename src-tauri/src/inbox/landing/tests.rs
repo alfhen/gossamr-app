@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::codehost::github::testserver::{serve, Reply, Server};
+use crate::codehost::github::testserver::{file_reply, serve, Reply, Server};
 use crate::codehost::github::GithubHost;
 use crate::db::Db;
 
@@ -11,22 +11,6 @@ const REPO: &str = "acme/webshop";
 const HEAD: &str = "c0ffee0000000000000000000000000000000001";
 const OWNER: &str = "ann";
 const BOT: &str = "review-bot[bot]";
-
-fn base64(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-        }
-    }
-    out
-}
-
-fn file_reply(text: &str) -> Reply {
-    Reply::ok(&serde_json::json!({ "type": "file", "size": text.len(), "encoding": "base64", "content": base64(text.as_bytes()) }).to_string())
-}
 
 /// A pull request where all five hold. Each test breaks what it is about.
 #[derive(Clone)]

@@ -1361,6 +1361,42 @@ async fn a_stop_from_outside_wakes_pip_from_its_runs_event_and_one_the_person_ma
 }
 
 
+#[tokio::test]
+async fn a_waves_question_permission_or_stop_wakes_no_pip_and_its_end_does() {
+    let t = setup().await;
+    let wave_of = |run: &str| crate::domain::wave::Wave {
+        id: format!("w-{run}"),
+        connection_id: t.fx.scope.connection_id.clone(),
+        workstream: t.ws.clone(),
+        repo: "acme/webshop".into(),
+        plan: "docs/plan.md".into(),
+        entries: vec!["H1".into()],
+        why: "Ready.".into(),
+        state: crate::domain::wave::WaveState::Running,
+        run_id: Some(run.into()),
+        proposed_at: Utc::now(),
+        decided_at: Some(Utc::now()),
+    };
+    let asking = t.run("r1", "wave", RunState::NeedsAnswer, |r| r.ended_at = None).await;
+    let permission = t.run("r2", "wave", RunState::NeedsPermission, |r| r.ended_at = None).await;
+    let stopped = t.run("r3", "wave", RunState::Stopped, |_| {}).await;
+    for run in ["r1", "r2", "r3", "r4"] {
+        let wave = wave_of(run);
+        t.fx.core.with_app_db(|db| db.insert_wave(&wave)).await.unwrap();
+    }
+    t.noticed(&asking, Attention::Needs).await;
+    t.noticed(&permission, Attention::Needs).await;
+    t.sup.clone().on_stopped(stopped).await;
+    t.idle().await;
+    t.sweep().await;
+    assert!(t.wake_turns().await.is_empty(), "a wave's escalation is the person's, in Needs you");
+    let done = t.run("r4", "wave", RunState::Done, |_| {}).await;
+    t.noticed(&done, Attention::Done).await;
+    let woken = t.wake_turns().await;
+    assert_eq!(woken.len(), 1);
+    assert!(woken[0].prompt.contains("run r4"), "{}", woken[0].prompt);
+}
+
 // Runs on the mock harness, told to the supervisor by the link and the run service as the app wires them.
 
 struct OnMock {
