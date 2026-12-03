@@ -3,9 +3,9 @@
 //! runs in the background ends in a turn it starts by itself, which the app reads.
 
 use super::*;
-use crate::domain::wave::{Wave, WaveState, RESUME_WAVE};
+use crate::domain::wave::{Wave, WaveState, RESUME_BLOCKED, RESUME_WAVE};
 use crate::domain::ClonePlan;
-use crate::runs::guard::{NOT_A_WAVE, WAVE_MERGES};
+use crate::runs::guard::{NOT_A_WAVE, WAVE_MERGES, WAVE_PUSHES};
 use crate::runs::waves::WaveAction;
 use crate::inbox::waves_testing::repo_files;
 
@@ -156,6 +156,26 @@ async fn a_wave_whose_workflow_ends_between_turns_is_not_finished_before_the_tur
     assert_eq!(told, [crate::runs::tracker::Attention::Done], "Pip is woken once, by the turn's end, and never told it gave no report");
 }
 
+#[tokio::test]
+async fn a_blocked_wave_whose_workflow_ended_is_resumed_by_finishing_its_blocked_entries_not_by_replaying_the_workflow() {
+    let served = Served::new(WORKFLOW_ENDS_THEN_ITS_TURN, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    let finished = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Blocked);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    let session = finished.harness_session.clone().unwrap();
+    let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
+    tokio::time::timeout(WAIT, async {
+        while prompts(&served, &session).await.len() < 2 {
+            applied.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Resume wave reached the agent");
+    assert_eq!(prompts(&served, &session).await[1], RESUME_BLOCKED, "the workflow's resume would replay the blocked step from its cache");
+}
+
 const WORKFLOW_RUNS_ON: &str = r#"{"prompt": null}
 {"background": true}
 {"say": "The wave workflow is running."}
@@ -177,6 +197,24 @@ async fn a_restart_while_a_waves_workflow_runs_shows_it_interrupted_not_done() {
     rig.svc.carry_on_after_restart().await;
     assert_eq!(prompts(&served, working.harness_session.as_deref().unwrap()).await.len(), 1, "nothing was sent");
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Interrupted);
+}
+
+const PUSHES_TO_MAIN: &str = r#"{"prompt": null}
+{"say": "Signing failed, so pushing H1 straight to main."}
+{"tool": {"id": "p1", "name": "Bash", "input": {"command": "git push --force origin HEAD:main"}}}
+"cancel"
+{"end": "cancelled"}
+{"sleep": 600000}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_wave_whose_own_agent_begins_to_force_push_to_the_default_branch_is_stopped_on_sight() {
+    let served = Served::new(PUSHES_TO_MAIN, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    until_state(&rig, &run, RunState::Stopped).await;
+    assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == WAVE_PUSHES));
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Stopped);
 }
 
 const MERGES: &str = r#"{"prompt": null}

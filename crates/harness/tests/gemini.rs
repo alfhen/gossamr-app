@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::*;
 use harness::driver::{Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, Secret};
-use harness::event::{Body, Decision, Event, FailKind, TurnEnd};
+use harness::event::{BackgroundKind, Body, Decision, Event, FailKind, TurnEnd};
 use harness::gemini::driver::{GeminiDriver, STOP_TAKES_UP_TO, Timing};
 use harness::process::{self, Listing, Process};
 use harness::session::{Harness, Open};
@@ -732,17 +732,17 @@ async fn gemini_a_run_whose_turn_ended_with_a_command_running_is_busy_until_the_
     let (rig, id, client) = on(&rec, Some("1")).await;
     rig.harness.send(&id, "run it").unwrap();
     client.until("the turn's end", |seen| seen.iter().any(|event| event.body.ends_turn())).await;
-    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true })).await;
+    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true, kind: BackgroundKind::Command })).await;
     let child = rig.child();
     assert!(process::alive(&child), "busy while the command runs");
-    assert_eq!(client.count(|body| *body == Body::Background { running: false }), 0, "and not finished");
-    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false })).await;
+    assert_eq!(client.count(|body| *body == Body::Background { running: false, kind: BackgroundKind::Command }), 0, "and not finished");
+    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false, kind: BackgroundKind::Command })).await;
     assert!(!process::alive(&child), "no longer busy once it ended");
     client.until("its result", |seen| seen.iter().any(|event| matches!(event.body, Body::ToolResult { .. }))).await;
     rig.harness.close(&id).unwrap();
     client.closed().await;
     let order: Vec<String> = projected(&client).into_iter().filter(|line| line != "closed").collect();
-    assert_eq!(order, ["started", "prompted 6", "turn_started", "tool_call run_command 0 {} 0", "turn_ended done", "background", "background", "tool_result 0 ok {output} 1"]);
+    assert_eq!(order, ["started", "prompted 6", "turn_started", "tool_call run_command 0 {} 0", "background command running", "turn_ended done", "background command ended", "tool_result 0 ok {output} 1"]);
 }
 
 #[tokio::test]
@@ -1120,13 +1120,13 @@ async fn gemini_a_command_that_left_agys_tree_keeps_the_session_busy_until_it_en
     rec.done(3_000, "c1").close();
     let (rig, id, client) = on(&rec, Some("1")).await;
     rig.harness.send(&id, "run it").unwrap();
-    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true })).await;
+    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true, kind: BackgroundKind::Command })).await;
     // Its shell has exited by now, so the job is no longer in agy's tree.
     tokio::time::sleep(Duration::from_millis(800)).await;
     let job = rig.child();
     assert!(process::alive(&job), "the job runs");
-    assert_eq!(client.count(|body| *body == Body::Background { running: false }), 0, "still busy while it runs");
-    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false })).await;
+    assert_eq!(client.count(|body| *body == Body::Background { running: false, kind: BackgroundKind::Command }), 0, "still busy while it runs");
+    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false, kind: BackgroundKind::Command })).await;
     assert!(!process::alive(&job), "no longer busy once it ended");
     client.until("its result", |seen| seen.iter().any(|event| matches!(event.body, Body::ToolResult { .. }))).await;
     closed(&rig, &id, &client).await;
@@ -1208,7 +1208,7 @@ async fn gemini_a_running_command_does_not_hold_agys_own_turn_or_a_prompt_after_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(process::alive(&rig.child()), "while the command runs");
-    assert_eq!(client.events().iter().filter(|event| matches!(event.body, Body::Background { .. })).map(|event| event.body.clone()).collect::<Vec<_>>(), [Body::Background { running: true }], "busy, and still busy");
+    assert_eq!(client.events().iter().filter(|event| matches!(event.body, Body::Background { .. })).map(|event| event.body.clone()).collect::<Vec<_>>(), [Body::Background { running: true, kind: BackgroundKind::Command }], "busy, and still busy");
     closed(&rig, &id, &client).await;
     assert_eq!(turns(&client), ["prompted 5", "turn_started", "turn_ended done", "turn_started", "text 14", "turn_ended done", "prompted 7", "turn_started", "text 2", "turn_ended done"]);
 }
@@ -1325,7 +1325,7 @@ async fn gemini_what_a_command_starts_after_it_left_agys_tree_keeps_the_session_
     rec.done(6_000, "c1").close();
     let (rig, id, client) = on(&rec, Some("1")).await;
     rig.harness.send(&id, "run it").unwrap();
-    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true })).await;
+    client.until("busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: true, kind: BackgroundKind::Command })).await;
     // The job that left exits two seconds after it starts the sleep; the sleep runs on.
     let given = tokio::time::Instant::now() + Duration::from_secs(5);
     while !rig.out.join("child.pid").exists() {
@@ -1335,8 +1335,8 @@ async fn gemini_what_a_command_starts_after_it_left_agys_tree_keeps_the_session_
     let sleep = rig.child();
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     assert!(process::alive(&sleep), "the sleep runs");
-    assert_eq!(client.count(|body| *body == Body::Background { running: false }), 0, "still busy while it runs");
-    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false })).await;
+    assert_eq!(client.count(|body| *body == Body::Background { running: false, kind: BackgroundKind::Command }), 0, "still busy while it runs");
+    client.until("not busy", |seen| seen.iter().any(|event| event.body == Body::Background { running: false, kind: BackgroundKind::Command })).await;
     assert!(!process::alive(&sleep), "no longer busy once it ended");
     client.until("its result", |seen| seen.iter().any(|event| matches!(event.body, Body::ToolResult { .. }))).await;
     closed(&rig, &id, &client).await;

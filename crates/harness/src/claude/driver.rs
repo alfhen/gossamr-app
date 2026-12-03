@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::binary::CliPlaces;
 use crate::driver::{AgentEnd, Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, Permissions, guard};
 use crate::env::RunEnv;
-use crate::event::{Body, Decision, FailKind, PermissionKind, TurnEnd};
+use crate::event::{BackgroundKind, Body, Decision, FailKind, PermissionKind, TurnEnd};
 use crate::process::{self, Process};
 use crate::provider::Provider;
 
@@ -413,9 +413,39 @@ pub struct Stream {
     /// Other threads' blocks (a subagent's) that came while the main thread streamed: they go after its block, so
     /// no other text comes between a block's pieces and its own text.
     aside: std::cell::RefCell<Vec<Body>>,
-    /// The workflows running in the background, by Claude's task id: while one runs the session's work is not
-    /// finished, though its turn ended.
-    tasks: std::collections::HashSet<String>,
+    /// The work running in the background: while any runs the session's work is not finished, though its turn ended.
+    tasks: BackgroundTasks,
+}
+
+/// Claude's background tasks by task id, each a workflow or a command. The first of a kind to begin and the last of it to
+/// end are said (`background`), so a turn's end with one running is no end of the work. A command run in the foreground
+/// is a task too (`is_backgrounded` false), but it ends inside its turn, so it is no part of this; a task of a type no
+/// recording has shown is none either.
+#[derive(Default)]
+pub(crate) struct BackgroundTasks(HashMap<String, BackgroundKind>);
+
+impl BackgroundTasks {
+    /// What a `system` line says of the background, if anything: a workflow or a backgrounded command began
+    /// (`task_started`), or a task ended (`task_notification`, whatever its status).
+    pub(crate) fn read(&mut self, line: &Value) -> Option<Body> {
+        let task = line["task_id"].as_str()?;
+        match line["subtype"].as_str()? {
+            "task_started" => {
+                let kind = match line["task_type"].as_str()? {
+                    "local_workflow" => BackgroundKind::Workflow,
+                    "local_bash" if line["is_backgrounded"] == true => BackgroundKind::Command,
+                    _ => return None,
+                };
+                let first = !self.0.values().any(|running| *running == kind);
+                (self.0.insert(task.to_owned(), kind).is_none() && first).then_some(Body::Background { running: true, kind })
+            }
+            "task_notification" => {
+                let kind = self.0.remove(task)?;
+                (!self.0.values().any(|running| *running == kind)).then_some(Body::Background { running: false, kind })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Agent {
@@ -795,23 +825,9 @@ impl Stream {
                 }
                 self.begin();
             }
-            // A workflow began in the background, or ended (`task_notification`, whatever its status): the first to
-            // begin and the last to end are said, so a turn's end with one running is no end of the work. A background
-            // command (`local_bash`), such as a dev server, may never end, so it is no part of that.
-            Some("system") if line["subtype"] == "task_started" && line["task_type"] == "local_workflow" => {
-                if let Some(task) = line["task_id"].as_str()
-                    && self.tasks.insert(task.to_owned())
-                    && self.tasks.len() == 1
-                {
-                    self.emit(Body::Background { running: true });
-                }
-            }
-            Some("system") if line["subtype"] == "task_notification" => {
-                if let Some(task) = line["task_id"].as_str()
-                    && self.tasks.remove(task)
-                    && self.tasks.is_empty()
-                {
-                    self.emit(Body::Background { running: false });
+            Some("system") if matches!(line["subtype"].as_str(), Some("task_started" | "task_notification")) => {
+                if let Some(said) = self.tasks.read(&line) {
+                    self.emit(said);
                 }
             }
             // A piece of the main thread's text as it streams; its whole block follows as `assistant`.
@@ -1014,20 +1030,32 @@ mod tests {
     }
 
     #[test]
-    fn a_background_workflow_is_said_when_the_first_begins_and_the_last_ends_and_a_background_command_is_not() {
+    fn background_workflows_and_commands_are_each_said_when_the_first_begins_and_the_last_ends_and_a_foreground_command_is_not() {
         let mut w = wire();
         w.stream.prompt("go".into());
         w.agent(init());
         w.said();
-        let task = |subtype: &str, id: &str, kind: &str| json!({"type": "system", "subtype": subtype, "task_id": id, "task_type": kind, "status": "completed"});
-        w.agent(task("task_started", "w1", "local_workflow"));
-        w.agent(task("task_started", "w2", "local_workflow"));
-        w.agent(task("task_started", "server", "local_bash"));
+        let started = |id: &str, kind: &str, backgrounded: bool| json!({"type": "system", "subtype": "task_started", "task_id": id, "task_type": kind, "is_backgrounded": backgrounded});
+        let ended = |id: &str| json!({"type": "system", "subtype": "task_notification", "task_id": id, "status": "completed"});
+        let (workflow, command) = (BackgroundKind::Workflow, BackgroundKind::Command);
+        w.agent(started("build", "local_bash", false));
+        w.agent(ended("build"));
+        w.agent(started("w1", "local_workflow", false));
+        w.agent(started("w2", "local_workflow", false));
+        w.agent(started("e2e", "local_bash", true));
+        w.agent(started("server", "local_bash", true));
         w.agent(result());
-        w.agent(task("task_notification", "w1", "local_workflow"));
-        w.agent(task("task_notification", "w1", "local_workflow"));
-        w.agent(task("task_notification", "w2", "local_workflow"));
-        assert_eq!(w.said(), vec![Body::Background { running: true }, Body::TurnEnded { how: TurnEnd::Done }, Body::Background { running: false }], "a background command that never ends holds nothing");
+        w.agent(ended("w1"));
+        w.agent(ended("w1"));
+        w.agent(ended("w2"));
+        w.agent(ended("e2e"));
+        assert_eq!(
+            w.said(),
+            vec![Body::Background { running: true, kind: workflow }, Body::Background { running: true, kind: command }, Body::TurnEnded { how: TurnEnd::Done }, Body::Background { running: false, kind: workflow }],
+            "a foreground command ends in its turn, and the dev server still runs"
+        );
+        w.agent(ended("server"));
+        assert_eq!(w.said(), vec![Body::Background { running: false, kind: command }]);
     }
 
     #[test]

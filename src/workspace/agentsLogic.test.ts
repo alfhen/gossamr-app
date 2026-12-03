@@ -11,6 +11,7 @@ import {
   needsScope,
   needsAttention,
   unfinishedKey,
+  leftUnfinished,
   yourAgents,
   formatTokens,
   groupRunsByWorkstream,
@@ -103,11 +104,14 @@ describe("how a state looks", () => {
     expect(runApproved(run("working", { id: "r1" }), [draft("rewrite", "applied", 5)])).toBe(false);
   });
 
-  it("reads a done run that left loose ends in the warning tone, the worst first, only when it is left unfinished", () => {
+  it("reads a done run that left loose ends in the warning tone, the worst first, only when it is left unfinished, and one whose background work runs on as working there", () => {
     const left = run("done", { looseEnds: { blocked: true, unpushed: 1 } });
     expect(stateView(left, NOW, true, true)).toMatchObject({ label: "Finished, blocked", tone: "warn" });
     expect(stateView(left, NOW, false, false)).toMatchObject({ label: "Ready to review", tone: "done" });
     expect(stateView(run("done", { looseEnds: { unpushed: 2, unreported: true } }), NOW, false, true).label).toBe("Finished, unpushed");
+    const held = run("done", { looseEnds: { unreported: true }, backgroundHeld: "2026-12-01T10:00:00Z" });
+    expect(leftUnfinished(held, new Set()), "the turn after its background work may still report").toBe(false);
+    expect(stateView(held, NOW, false, false)).toMatchObject({ label: "Working in the background", tone: "accent" });
   });
 
   it("swaps the working colour for the quiet one and stops pulsing", () => {

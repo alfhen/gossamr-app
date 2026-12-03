@@ -7,7 +7,7 @@ use super::landing::GATES_FILE;
 use super::Core;
 use crate::auth::Scope;
 use crate::config::AppConfig;
-use crate::domain::wave::{checked_plan, wave_brief, Wave, WaveState, GOALS_FILE};
+use crate::domain::wave::{checked_plan, wave_brief, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
 use crate::domain::{Actor, ClonePlan, Role, Run, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::proposals;
@@ -181,11 +181,13 @@ impl Core {
         }
     }
 
-    /// The run of a wave that was cut short or finished blocked, which the person's "Resume wave" messages.
-    pub async fn wave_to_resume(&self, scope: &Scope, id: &str) -> Result<String> {
+    /// The run of a wave that was cut short or finished blocked, which the person's "Resume wave" messages, and what it
+    /// is sent: the workflow's own resume for a cut, and the blocked entries finished for a wave whose workflow ended.
+    pub async fn wave_to_resume(&self, scope: &Scope, id: &str) -> Result<(String, &'static str)> {
         let wave = self.wave_in(scope, id).await?;
         match (wave.state, wave.run_id) {
-            (WaveState::Interrupted | WaveState::Blocked, Some(run)) => Ok(run),
+            (WaveState::Interrupted, Some(run)) => Ok((run, RESUME_WAVE)),
+            (WaveState::Blocked, Some(run)) => Ok((run, RESUME_BLOCKED)),
             _ => Err(refuse(WAVE_NOT_RESUMABLE)),
         }
     }
@@ -298,7 +300,7 @@ mod tests {
         run.loose_ends = Some(crate::domain::LooseEnds { blocked: true, ..Default::default() });
         fx.core.with_app_db(|db| db.save_run(&run)).await.unwrap();
         assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Blocked);
-        assert_eq!(fx.core.wave_to_resume(&fx.scope, &wave.id).await.unwrap(), run.id);
+        assert_eq!(fx.core.wave_to_resume(&fx.scope, &wave.id).await.unwrap(), (run.id.clone(), RESUME_BLOCKED), "its workflow ended, so it is not resumed");
         run.loose_ends = None;
         fx.core.with_app_db(|db| db.save_run(&run)).await.unwrap();
         assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Done);

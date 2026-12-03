@@ -971,7 +971,7 @@ impl Inner {
         if fresh && applied.follow.background_ended.is_some() {
             self.settle_later(session);
         }
-        let seen = super::guard::seen(&event.body);
+        let seen = super::guard::seen(&event.body, &applied.run.spec.base);
         if fresh && !seen.is_empty() {
             // Only a run with the wave's role that the waves table names is a wave; one whose lookup failed is neither.
             let wave = if consumer::is_wave(&applied.run) { self.core.wave_run(&applied.run.id).await } else { Some(false) };

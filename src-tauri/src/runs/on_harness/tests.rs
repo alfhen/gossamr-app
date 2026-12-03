@@ -282,11 +282,11 @@ async fn a_run_reads_through_gossamrs_tools_and_its_result_is_kept_as_its_report
 /// starts a turn on the task's notification and reports.
 const E2E_IN_THE_BACKGROUND: &str = r#"{"prompt": null}
 {"tool": {"id": "b1", "name": "Bash", "input": {"command": "pnpm e2e", "run_in_background": true}}}
-{"background": true}
+{"background_command": true}
 {"say": "The e2e specs run in the background."}
 {"end": "done"}
 {"sleep": 1000}
-{"background": false}
+{"background_command": false}
 {"sleep": 133}
 "turn"
 {"say": "The e2e specs pass."}
@@ -311,11 +311,11 @@ async fn a_builders_turn_that_ends_while_its_e2e_specs_run_holds_its_wake_until_
 }
 
 const BACKGROUND_ENDS_WITH_NO_TURN: &str = r#"{"prompt": null}
-{"background": true}
+{"background_command": true}
 {"say": "The dev server runs."}
 {"end": "done"}
 {"sleep": 500}
-{"background": false}
+{"background_command": false}
 {"sleep": 600000}
 {"prompt": null}"#;
 

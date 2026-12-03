@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{Recorded, Script, Step};
 use crate::driver::Capabilities;
-use crate::event::{Decision, PermissionKind, TurnEnd};
+use crate::event::{BackgroundKind, Body, Decision, PermissionKind, TurnEnd};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Wire {
@@ -72,6 +72,9 @@ pub fn convert(numbered: &[(usize, Value)]) -> Result<Script, String> {
         if data["note"] == "processes" {
             c.descendants = descendants(data);
         }
+        if data["note"] == "close_stdin" {
+            c.stdin_closed = true;
+        }
         c.now = line["ms"].as_u64().unwrap_or(c.now);
         if !data.is_object() || !matches!(dir, Some("to_agent" | "from_agent")) {
             continue;
@@ -119,8 +122,11 @@ struct Converter {
     /// ACP streams a message in chunks; they become one text, so a secret split over two chunks is masked whole.
     text: String,
     cancelled: bool,
-    /// Claude's background workflows running, by task id, as its driver counts them.
-    workflows: std::collections::HashSet<String>,
+    /// Claude's background work running, as its driver counts it.
+    tasks: crate::claude::driver::BackgroundTasks,
+    /// The recorder closed stdin to stop the agent: a background task's end after it is the stop's, which a harness
+    /// session's own stop never reads.
+    stdin_closed: bool,
     in_turn: bool,
     /// The running turn is one the agent started by itself.
     unprompted: bool,
@@ -183,7 +189,7 @@ impl Converter {
 
     fn turn_for(&mut self, step: &Step) {
         // A workflow's end can come after the turn's `result`, and Claude starts no turn for it.
-        if !self.in_turn && !matches!(step, Step::Prompt(_) | Step::Cancel | Step::Fail(_) | Step::ToolResult { .. } | Step::Background(_)) {
+        if !self.in_turn && !matches!(step, Step::Prompt(_) | Step::Cancel | Step::Fail(_) | Step::ToolResult { .. } | Step::Background(_) | Step::BackgroundCommand(_)) {
             self.steps.push(Step::Turn);
             self.in_turn = true;
             self.unprompted = true;
@@ -337,20 +343,12 @@ impl Converter {
                     .map(|response| decision(response["response"]["behavior"] == "allow"));
                 self.push(Step::Permission { kind, tool, input: request["input"].clone(), answer });
             }
-            Some("system") if data["subtype"] == "task_started" && data["task_type"] == "local_workflow" => {
-                if let Some(task) = data["task_id"].as_str()
-                    && self.workflows.insert(task.to_owned())
-                    && self.workflows.len() == 1
-                {
-                    self.push(Step::Background(true));
-                }
-            }
-            Some("system") if data["subtype"] == "task_notification" => {
-                if let Some(task) = data["task_id"].as_str()
-                    && self.workflows.remove(task)
-                    && self.workflows.is_empty()
-                {
-                    self.push(Step::Background(false));
+            Some("system") if !self.stdin_closed && matches!(data["subtype"].as_str(), Some("task_started" | "task_notification")) => {
+                if let Some(Body::Background { running, kind }) = self.tasks.read(data) {
+                    self.push(match kind {
+                        BackgroundKind::Workflow => Step::Background(running),
+                        BackgroundKind::Command => Step::BackgroundCommand(running),
+                    });
                 }
             }
             Some("result") => {

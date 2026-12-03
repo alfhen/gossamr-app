@@ -73,13 +73,17 @@ export function unfinishedLabel(ends: NonNullable<Run["looseEnds"]>): string {
   return ends.blocked ? "Finished, blocked" : (ends.unpushed ?? 0) > 0 ? "Finished, unpushed" : "Finished, no report";
 }
 
+/** What a done run reads while work it started in the background runs on: its finish isn't told to Pip yet. */
+export const BACKGROUND_LABEL = "Working in the background";
+
 /**
  * What a run is called and coloured, with the quiet colour taking over from the working one. `approved` is `runApproved`:
  * a done run reads "Approved" instead of "Ready to review". `unfinished` is `leftUnfinished`: such a run reads what it
  * left, in the warning tone, as Needs you lists it.
  */
-export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "looseEnds">>, now: number, approved = false, unfinished = false): StateView {
+export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "looseEnds" | "backgroundHeld">>, now: number, approved = false, unfinished = false): StateView {
   if (waitsForSlot(run)) return { ...VIEWS.queued, label: SLOT_WAIT };
+  if (run.state === "done" && run.backgroundHeld) return { ...VIEWS.working, label: BACKGROUND_LABEL, live: false };
   if (unfinished && run.state === "done" && run.looseEnds) return { ...VIEWS.done, label: unfinishedLabel(run.looseEnds), tone: "warn", icon: "alert" };
   if (approved && run.state === "done") return { ...VIEWS.done, label: APPROVED_LABEL };
   const view = VIEWS[run.state];
@@ -312,14 +316,15 @@ export function looseEndsSaid(ends: NonNullable<Run["looseEnds"]>): string[] {
   ];
 }
 
-type Finished = Pick<Run, "id" | "state"> & Partial<Pick<Run, "endedAt" | "looseEnds" | "handedOver" | "worktreeRemovedAt">>;
+type Finished = Pick<Run, "id" | "state"> & Partial<Pick<Run, "endedAt" | "looseEnds" | "handedOver" | "worktreeRemovedAt" | "backgroundHeld">>;
 
 /**
  * A run that finished with loose ends you haven't dismissed. Its loose ends were read as it finished, so once it is
- * handed over to Terminal or its worktree is cleaned up they say nothing of it now.
+ * handed over to Terminal or its worktree is cleaned up they say nothing of it now, and while work it started in the
+ * background runs on, the turn after that work may still give its report.
  */
 export const leftUnfinished = (run: Finished, dismissed: ReadonlySet<string>) =>
-  run.state === "done" && !!run.looseEnds && looseEndsSaid(run.looseEnds).length > 0 && !run.handedOver && !run.worktreeRemovedAt && !dismissed.has(unfinishedKey({ id: run.id, endedAt: run.endedAt ?? null }));
+  run.state === "done" && !run.backgroundHeld && !!run.looseEnds && looseEndsSaid(run.looseEnds).length > 0 && !run.handedOver && !run.worktreeRemovedAt && !dismissed.has(unfinishedKey({ id: run.id, endedAt: run.endedAt ?? null }));
 
 /** A run that needs the person, a failed one they haven't dismissed, or one that finished with loose ends: the runs `yourAgents` counts as waiting on the person. */
 export const needsAttention = (run: Finished, dismissed: ReadonlySet<string>) =>

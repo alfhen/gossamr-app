@@ -249,7 +249,7 @@ impl Driver for Seer {
 
 /// A session's events as the golden files hold them: each event's type in order, with a permission's kind and tool, an
 /// answer's decision, a tool's name, a call id by the order it first came in, a turn's end, a failure's kind and
-/// reason, and a text's length, never the text. A tool call's and a permission's input and a tool result's output give
+/// reason, what runs in the background and whether it still does, and a text's length, never the text. A tool call's and a permission's input and a tool result's output give
 /// their shape (`shape`), never a value.
 pub fn project(events: &[Event]) -> Vec<String> {
     let word = |value: &dyn erased::Word| value.word();
@@ -272,6 +272,7 @@ pub fn project(events: &[Event]) -> Vec<String> {
             Body::Answered { decision, .. } => format!("answered {}", word(decision)),
             Body::TurnEnded { how } => format!("turn_ended {}", word(how)),
             Body::Failed { kind, reason } => format!("failed {} {reason}", word(kind)),
+            Body::Background { running, kind } => format!("background {} {}", word(kind), if *running { "running" } else { "ended" }),
             other => other.type_name(),
         })
         .collect()
