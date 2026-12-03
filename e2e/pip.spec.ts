@@ -92,7 +92,11 @@ test("a long question grows the input over several lines: Shift+Enter breaks a l
   await input.press("Shift+Enter");
   await input.pressSequentially("third line");
   await expect(input).toHaveValue("First line\nsecond line\nthird line");
-  await expect.poll(async () => (await input.boundingBox())!.height).toBeGreaterThan(oneLine * 2);
+  // All three lines show at once: the box grew and has nothing hidden to scroll to. A height in pixels would depend on the fonts.
+  await expect
+    .poll(() => input.evaluate((el) => ({ grew: el.clientHeight, hidden: el.scrollHeight - el.clientHeight })))
+    .toEqual({ grew: expect.any(Number), hidden: 0 });
+  expect((await input.boundingBox())!.height).toBeGreaterThan(oneLine);
 
   await input.press("Enter");
   await expect(input).toHaveValue("");
