@@ -9,6 +9,9 @@ use crate::domain::wave::{Wave, WaveState, MAX_ENTRIES};
 pub(super) const NAMES: [&str; 2] = ["propose_wave", "get_waves"];
 
 /// Why `start_agent` turns down a brief: a wave runs only once the person starts it.
+/// Why Pip can't message or stop a wave's agent.
+pub(super) const WAVE_IS_THE_PERSONS: &str = "That agent runs a wave, which only the person drives: its questions, a stop and a resume are theirs, in Needs you.";
+
 pub(super) const NOT_BY_START: &str = "An agent can't be started to run a wave: propose it with propose_wave, and the person starts it from Needs you.";
 
 pub(super) fn tools() -> Vec<Value> {
@@ -68,6 +71,7 @@ fn state(s: WaveState) -> &'static str {
         WaveState::Declined => "declined",
         WaveState::Running => "running",
         WaveState::Interrupted => "interrupted, waiting for the person to resume it",
+        WaveState::Stopped => "stopped",
         WaveState::Done => "done",
         WaveState::Failed => "failed",
     }
@@ -153,6 +157,16 @@ mod tests {
             assert!(failed && refused == NOT_BY_START, "{refused}");
         }
         assert!(fx.core.runs_in(&fx.scope, &RunQuery::default()).await.unwrap().is_empty());
+        let wave = &fx.core.waves_in(&fx.scope).await.unwrap()[0];
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let plan = crate::domain::ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };
+        let run = fx.core.start_wave(&fx.scope, wave, plan).await.unwrap();
+        for (tool, args) in [("message_agent", json!({ "id": run.id, "text": "Do H3 and H4 the same way." })), ("stop_agent", json!({ "id": run.id }))] {
+            let (refused, failed) = call(&st, tool, args).await;
+            println!("{tool} refused: {refused}");
+            assert!(failed && refused == WAVE_IS_THE_PERSONS, "{tool}: {refused}");
+        }
         let names: Vec<String> = super::super::mcp::tool_names();
         for (name, starts) in names.iter().map(|n| (n, n.contains("wave") && n != "propose_wave" && n != "get_waves")) {
             assert!(!starts, "no Pip tool starts, resumes or answers for a wave: {name}");

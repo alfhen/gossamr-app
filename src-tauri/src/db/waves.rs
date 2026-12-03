@@ -77,3 +77,12 @@ impl Db {
         Ok(changed == 1)
     }
 }
+
+#[cfg(test)]
+impl Db {
+    /// Drops the waves table, so a test can see what a read that fails gives.
+    pub fn lose_waves(&self) -> Result<()> {
+        self.conn.execute_batch("DROP TABLE waves")?;
+        Ok(())
+    }
+}

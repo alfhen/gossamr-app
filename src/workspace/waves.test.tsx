@@ -33,7 +33,7 @@ describe("waves in Needs you", () => {
     const [cut] = of([wave("interrupted")]);
     expect(cut).toMatchObject({ group: "unblock", kind: "waveCut", primary: { id: "resume", label: "Resume wave" } });
     expect(cut.ifYouWait).toBe("Nothing is sent to it until you resume it.");
-    expect(of(["running", "done", "failed", "declined"].map((s) => wave(s as WaveState)))).toEqual([]);
+    expect(of(["running", "stopped", "done", "failed", "declined"].map((s) => wave(s as WaveState)))).toEqual([]);
   });
 
   it("show a running wave's escalation as its agent's question, answered like any other", () => {
@@ -67,9 +67,9 @@ describe("waves in Needs you", () => {
 
 describe("the wave list", () => {
   it("offers Start and Decline on a proposed wave, Resume on a cut one, and no button on the rest", () => {
-    const html = renderToStaticMarkup(<WaveRows waves={["proposed", "interrupted", "running", "done"].map((s) => wave(s as WaveState))} onAct={vi.fn()} />);
+    const html = renderToStaticMarkup(<WaveRows waves={["proposed", "interrupted", "running", "stopped", "done"].map((s) => wave(s as WaveState))} onAct={vi.fn()} />);
     expect(html.match(/<button/g)).toHaveLength(3);
-    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
+    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only branch protection on the default branch makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
   });
 
   it("is kept by the mock, which starts or declines a wave once and resumes only one cut short", async () => {

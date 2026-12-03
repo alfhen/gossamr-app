@@ -798,6 +798,9 @@ pub struct SessionFollow {
     /// its `failed` said of the cut, until its `closed` says who closed it.
     #[serde(default)]
     pub cut: Option<String>,
+    /// A background task of the agent's (a wave's workflow) runs, so a turn's end is not the end of its work.
+    #[serde(default)]
+    pub background: bool,
     /// The app took the session back from Terminal; it is starting again until its `started` comes.
     #[serde(default)]
     pub taken_back: bool,

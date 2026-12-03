@@ -23,18 +23,21 @@ pub enum WaveState {
     Declined,
     /// Started: its agent is working or waits for the person.
     Running,
-    /// Its agent was cut, by a harness restart or a stop. Nothing is sent to it until the person resumes the wave.
+    /// Its agent was cut by a harness restart or its own end. Nothing is sent to it until the person resumes the wave.
     Interrupted,
+    /// You, or Gossamr on sight of a merge, stopped its agent. Resume wave doesn't take it up again.
+    Stopped,
     Done,
     Failed,
 }
 
 impl WaveState {
-    /// A started wave's state, read from its run's.
-    pub fn of_run(run: RunState) -> Self {
+    /// A started wave's state, read from its run's, and whether someone stopped its agent on purpose.
+    pub fn of_run(run: RunState, stopped_on_purpose: bool) -> Self {
         match run {
             RunState::Done => Self::Done,
             RunState::Failed => Self::Failed,
+            RunState::Stopped if stopped_on_purpose => Self::Stopped,
             RunState::Stopped => Self::Interrupted,
             _ => Self::Running,
         }
@@ -61,7 +64,8 @@ pub struct Wave {
 
 fn plain(text: &str, what: &str, limit: usize) -> Result<String, String> {
     let text = text.trim();
-    if text.is_empty() || text.chars().count() > limit || text.chars().any(char::is_control) || text.contains('`') {
+    // Line and paragraph separators (U+2028, U+2029) would break the brief's list as a newline does.
+    if text.is_empty() || text.chars().count() > limit || text.chars().any(|c| c.is_control() || (c.is_whitespace() && c != ' ')) || text.contains('`') {
         return Err(format!("{what} must be one line of plain text, at most {limit} characters, with no backticks"));
     }
     Ok(text.to_owned())
@@ -97,9 +101,10 @@ mod tests {
 
     #[test]
     fn a_wave_reads_interrupted_when_its_run_was_cut_and_running_while_it_waits_on_you() {
-        assert_eq!(WaveState::of_run(RunState::Stopped), WaveState::Interrupted);
-        assert_eq!(WaveState::of_run(RunState::NeedsAnswer), WaveState::Running);
-        assert_eq!(WaveState::of_run(RunState::Done), WaveState::Done);
+        assert_eq!(WaveState::of_run(RunState::Stopped, false), WaveState::Interrupted);
+        assert_eq!(WaveState::of_run(RunState::Stopped, true), WaveState::Stopped, "a stop is no cut, so Resume isn't offered");
+        assert_eq!(WaveState::of_run(RunState::NeedsAnswer, false), WaveState::Running);
+        assert_eq!(WaveState::of_run(RunState::Done, false), WaveState::Done);
     }
 
     #[test]
@@ -109,7 +114,7 @@ mod tests {
         for plan in ["/etc/plan.md", "../plan.md", "docs//plan.md", "docs/plan.txt"] {
             assert!(checked_plan(plan, &entries(&["H1"])).is_err(), "{plan}");
         }
-        for bad in [entries(&[]), entries(&["two\nlines"]), entries(&["`code`"]), vec!["x".repeat(121)]] {
+        for bad in [entries(&[]), entries(&["two\nlines"]), entries(&["two\u{2028}lines"]), entries(&["two\u{2029}paragraphs"]), entries(&["`code`"]), vec!["x".repeat(121)]] {
             assert!(checked_plan("docs/plan.md", &bad).is_err(), "{bad:?}");
         }
         assert!(checked_plan("docs/plan.md", &vec!["e".to_string(); MAX_ENTRIES + 1]).is_err());

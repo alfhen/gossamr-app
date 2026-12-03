@@ -84,7 +84,16 @@ impl Core {
                     Some(id) => db.run(id)?,
                     None => None,
                 };
-                w.state = run.map_or(WaveState::Failed, |r| WaveState::of_run(r.state));
+                let on_purpose = |session: &Option<String>| -> Result<bool> {
+                    Ok(match session {
+                        Some(session) => db.session_run(session)?.is_some_and(|(_, follow)| follow.stop_asked),
+                        None => false,
+                    })
+                };
+                w.state = match run {
+                    Some(r) => WaveState::of_run(r.state, on_purpose(&r.harness_session)?),
+                    None => WaveState::Failed,
+                };
             }
             Ok(waves)
         })
@@ -249,5 +258,13 @@ mod tests {
         let late = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap_err().to_string();
         assert!(late.contains("already started or declined"), "a start read before the decline queues nothing: {late}");
         assert!(fx.core.runs_in(&fx.scope, &crate::domain::RunQuery::default()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_cant_be_told_from_a_waves_counts_as_one_so_it_is_never_carried_on() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        assert!(!fx.core.is_wave_run("r-1").await);
+        fx.core.with_app_db(|db| db.lose_waves()).await.unwrap();
+        assert!(fx.core.is_wave_run("r-1").await);
     }
 }

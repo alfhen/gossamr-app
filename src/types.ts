@@ -1324,7 +1324,7 @@ export interface DevLinksChanged {
 export type LandingMode = "person" | "allFive";
 
 /** A wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Pip proposes; only you start one. */
-export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "done" | "failed";
+export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "stopped" | "done" | "failed";
 export type WaveAction = "start" | "decline" | "resume";
 
 export interface Wave {

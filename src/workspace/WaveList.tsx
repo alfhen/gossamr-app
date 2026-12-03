@@ -7,6 +7,7 @@ const STATE: Record<WaveState, string> = {
   declined: "Declined",
   running: "Running",
   interrupted: "Cut short",
+  stopped: "Stopped",
   done: "Done",
   failed: "Failed",
 };
@@ -31,7 +32,7 @@ export function WaveRows({ waves, onAct }: { waves: readonly Wave[]; onAct(id: s
             <span className="text-ws-ink2">
               {w.entries.join(", ")} in {w.repo} · <span className="text-ws-ink3">{STATE[w.state]}</span>
             </span>
-            {w.state === "proposed" && <span className="text-xs text-ws-ink3">{w.why} It goes as far as open pull requests; you merge.</span>}
+            {w.state === "proposed" && <span className="text-xs text-ws-ink3">{w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge, but only branch protection on the default branch makes that certain.</span>}
             {w.state === "interrupted" && <span className="text-xs text-ws-ink3">Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.</span>}
             {ACTIONS[w.state] && (
               <span className="flex gap-2">

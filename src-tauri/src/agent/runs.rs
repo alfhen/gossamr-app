@@ -567,6 +567,14 @@ async fn start_checked(st: &McpState, pip: &PipRun, request_id: &str, key: &str,
     Ok(format!("Started {name} (run {}): {} {on}.{wait}", run.id, role.as_str()))
 }
 
+/// Only the person drives a wave's agent: a message could answer its escalation, resume it or set it a new wave.
+async fn not_a_wave(st: &McpState, run: &Run) -> std::result::Result<(), String> {
+    match st.core.is_wave_run(&run.id).await {
+        true => Err(super::waves::WAVE_IS_THE_PERSONS.into()),
+        false => Ok(()),
+    }
+}
+
 /// A workstream's conversation, and a wake in it, drive only that workstream's agents. General drives any.
 pub(super) fn in_reach_of_conversation(pip: &PipRun, workstream: Option<&str>) -> std::result::Result<(), String> {
     match (pip.workstream.as_deref(), workstream) {
@@ -578,7 +586,12 @@ pub(super) fn in_reach_of_conversation(pip: &PipRun, workstream: Option<&str>) -
 async fn message(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> Reply {
     let run = visible_run(st, pip, args).await?;
     in_reach_of_conversation(pip, run.spec.workstream.as_deref())?;
+    not_a_wave(st, &run).await?;
     let text = crate::runs::result::scrub(required(args, "text")?).trim().to_string();
+    // A first line only: what stops a wave no person started is `runs::guard`, on the agent's own calls.
+    if super::waves::runs_a_wave(&text) {
+        return Err(super::waves::NOT_BY_START.into());
+    }
     let name = name_of(st, pip, &run).await;
     // A message wakes a finished, stopped or failed run, whichever way it reaches it: it resumes its session, or it is
     // the next prompt of one still open, which starts a turn. Only a message that does not get through gives its start
@@ -605,6 +618,7 @@ async fn message(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) ->
 async fn stop(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
     let run = visible_run(st, pip, args).await?;
     in_reach_of_conversation(pip, run.spec.workstream.as_deref())?;
+    not_a_wave(st, &run).await?;
     let name = name_of(st, pip, &run).await;
     st.driver.clone().stop(run.id.clone()).await.map_err(|e| e.to_string())?;
     (st.workstreams)(&run.connection_id);

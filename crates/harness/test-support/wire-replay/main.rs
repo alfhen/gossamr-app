@@ -253,7 +253,7 @@ fn read_stdin(written: &AtomicUsize, heard: &Heard, mut sent: std::fs::File, sec
 }
 
 /// The variables whose values `env.json` shows. Of any other it holds the name only, since values can be secrets.
-const SHOWN: &[&str] = &["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"];
+const SHOWN: &[&str] = &["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"];
 
 fn environment(vars: &[(String, String)]) -> Map<String, Value> {
     let shown = |name: &str| SHOWN.contains(&name) || name.starts_with("WIRE_REPLAY_");

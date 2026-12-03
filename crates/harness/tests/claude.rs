@@ -456,7 +456,8 @@ async fn claude_the_child_gets_the_launch_environment_and_nothing_else() {
     // macOS adds `__CF_USER_TEXT_ENCODING` to every process it starts.
     names.retain(|name| name != "__CF_USER_TEXT_ENCODING");
     names.sort();
-    assert_eq!(names, ["GOSSAMR_SESSION", "PATH", "WIRE_REPLAY_FIXTURE", "WIRE_REPLAY_OUT", "WIRE_REPLAY_PROGRESS", "WIRE_REPLAY_QUIET_MS"]);
+    assert_eq!(names, ["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "GOSSAMR_SESSION", "PATH", "WIRE_REPLAY_FIXTURE", "WIRE_REPLAY_OUT", "WIRE_REPLAY_PROGRESS", "WIRE_REPLAY_QUIET_MS"]);
+    assert_eq!(normal.env()["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "0", "an agent's background work, a wave's workflow, is never stopped for waiting");
     let (locked, _) = {
         let fixture = native().join("11-locked.jsonl");
         let rig = rig(&fixture, &[]);

@@ -4,6 +4,8 @@ turn_started
 tool_call Bash 0 {command,description,timeout} 3
 permission command Bash {command,description,timeout} 3
 answered allow
+background
+background
 tool_result 0 error {} 822
 turn_ended cancelled
 prompted 33

@@ -31,6 +31,8 @@ pub enum Step {
     Prompt(Option<String>),
     /// Starts a turn with no prompt, as an agent does after a background task ends.
     Turn,
+    /// A background task began (`true`) or the last one ended, as Claude's `task_started` and `task_notification` say.
+    Background(bool),
     Say(String),
     /// A piece of a block as it streams; a `say` of the whole block ends it, as a driver's does.
     Delta(String),
@@ -402,6 +404,7 @@ impl Player {
                     }
                 }
                 Step::Turn => self.send(Body::TurnStarted),
+                Step::Background(running) => self.send(Body::Background { running }),
                 Step::Say(text) => self.send(Body::Text { text }),
                 Step::Offers(names) => self.send(Body::Tools { names }),
                 Step::Delta(text) => self.send(Body::TextDelta { text }),

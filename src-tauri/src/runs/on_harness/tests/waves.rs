@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::domain::wave::{Wave, WaveState, RESUME_WAVE};
-use crate::domain::{Actor, ClonePlan};
+use crate::domain::ClonePlan;
+use crate::runs::guard::{NOT_A_WAVE, WAVE_MERGES};
+use crate::runs::waves::WaveAction;
 use crate::inbox::waves_testing::repo_files;
 
 /// A wave Pip proposed and the person started, its agent opened on the harness.
@@ -76,8 +78,7 @@ async fn a_harness_restart_leaves_a_wave_interrupted_sends_it_nothing_and_resume
     assert!(!rows.iter().any(|e| e.text.contains("Carried on")), "nothing was carried on");
     println!("wave after the restart: {:?}", wave_state(&rig, &wave).await);
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Interrupted);
-    let resumed = rig.fx.core.wave_to_resume(&rig.fx.scope, &wave.id).await.unwrap();
-    rig.svc.message_agent(&resumed, RESUME_WAVE, Actor::Person).await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
     let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
     tokio::time::timeout(WAIT, async {
         while !prompts(&served, &session).await.iter().any(|p| p == RESUME_WAVE) {
@@ -90,26 +91,97 @@ async fn a_harness_restart_leaves_a_wave_interrupted_sends_it_nothing_and_resume
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Running);
 }
 
-/// H0's tiny workflow, as a wave runs one: the Workflow tool starts it in the background, the turn ends, and when the
-/// workflow ends the agent starts a turn by itself to report it.
+/// H0's tiny workflow, as a wave runs one: the Workflow tool starts it in the background, the turn ends while it runs,
+/// and when it ends the agent starts a turn by itself to report it.
 const RUNS_A_WORKFLOW: &str = r#"{"prompt": null}
 {"tool": {"id": "w1", "name": "Workflow", "input": {"name": "run-wave"}}}
 {"tool_result": {"id": "w1", "output": "Workflow started in the background."}}
+{"background": true}
 {"say": "The wave workflow is running."}
 {"end": "done"}
+{"sleep": 300}
+{"background": false}
 "turn"
 {"say": "The wave finished: pull request 7 is open at c0ffee1."}
 {"end": "done"}
 {"prompt": null}"#;
 
 #[tokio::test]
-async fn a_wave_whose_workflow_ends_in_a_turn_the_agent_starts_by_itself_is_read_to_its_end() {
+async fn a_wave_whose_workflow_runs_on_after_its_turn_stays_running_until_the_turn_the_agent_starts_by_itself() {
     let served = Served::new(RUNS_A_WORKFLOW, 4);
     let rig = on_harness(&served).await;
     let (run, wave) = started_wave(&rig).await;
-    let done = until_detail(&rig, &run, "The wave finished: pull request 7 is open at c0ffee1.").await;
+    let between = until_detail(&rig, &run, "The wave workflow is running.").await;
+    let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
+    tokio::time::timeout(WAIT, async {
+        while !rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == crate::runs::consumer::BACKGROUND_RUNS) {
+            applied.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("its turn ended with its workflow running");
+    let done = until_detail(&rig, &between, "The wave finished: pull request 7 is open at c0ffee1.").await;
+    let done = until_state(&rig, &done, RunState::Done).await;
     println!("seen in the stream: {}", done.last_detail.as_deref().unwrap_or_default());
-    assert_eq!(done.state, RunState::Done);
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Done);
     assert_eq!(prompts(&served, done.harness_session.as_deref().unwrap()).await.len(), 1, "the second turn needed no prompt");
+}
+
+const WORKFLOW_RUNS_ON: &str = r#"{"prompt": null}
+{"background": true}
+{"say": "The wave workflow is running."}
+{"end": "done"}
+{"sleep": 600000}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_restart_while_a_waves_workflow_runs_shows_it_interrupted_not_done() {
+    let mut served = Served::new(WORKFLOW_RUNS_ON, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    until_detail(&rig, &run, "The wave workflow is running.").await;
+    let working = until_state(&rig, &run, RunState::Working).await;
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Running, "its turn ended, its workflow runs");
+    served.shut_down().await;
+    served.serve_again(4).await;
+    until_state(&rig, &working, RunState::Stopped).await;
+    rig.svc.carry_on_after_restart().await;
+    assert_eq!(prompts(&served, working.harness_session.as_deref().unwrap()).await.len(), 1, "nothing was sent");
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Interrupted);
+}
+
+const MERGES: &str = r#"{"prompt": null}
+{"say": "Pull request 7 is open."}
+{"tool": {"id": "m1", "name": "Bash", "input": {"command": "gh  pr merge 7 --squash"}}}
+{"sleep": 600000}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_wave_whose_agent_begins_to_merge_is_stopped_on_sight_and_offers_no_resume() {
+    let served = Served::new(MERGES, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    let stopped = until_state(&rig, &run, RunState::Stopped).await;
+    println!("stopped: {}", stopped.last_detail.as_deref().unwrap_or_default());
+    assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == WAVE_MERGES));
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Stopped);
+    let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err().to_string();
+    assert!(refused.contains("cut short"), "{refused}");
+}
+
+const RUNS_A_WORKFLOW_OFF_A_WAVE: &str = r#"{"prompt": null}
+{"tool": {"id": "w1", "name": "Workflow", "input": {"name": "anything"}}}
+{"sleep": 600000}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn an_agent_that_is_no_waves_is_stopped_on_sight_when_it_begins_a_workflow() {
+    let served = Served::new(RUNS_A_WORKFLOW_OFF_A_WAVE, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let stopped = until_state(&rig, &run, RunState::Stopped).await;
+    println!("stopped: {}", stopped.last_detail.as_deref().unwrap_or_default());
+    assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == NOT_A_WAVE));
 }
