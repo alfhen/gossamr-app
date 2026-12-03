@@ -1072,6 +1072,16 @@ impl Core {
         .await
     }
 
+    /// Forgets every session Pip started, once Pip runs on another machine: a Claude session is kept on the machine
+    /// that ran it, so each conversation starts afresh there.
+    pub async fn forget_pip_sessions(&self) -> Result<()> {
+        self.with_app_db(|db| {
+            db.set_app_meta(PIP_SESSIONS, "[]")?;
+            db.forget_workstream_sessions()
+        })
+        .await
+    }
+
     /// Whether Pip started `session_id` on `instance_id` in its sandbox folder, which is the only place it can be resumed
     /// from: one of the last sessions it started, or the session of an open workstream, which stays resumable however long
     /// it runs. A Claude session lives in the login folder that wrote it, so another instance never resumes it, and it
@@ -1227,6 +1237,8 @@ mod tests {
         core.with_app_db(|db| db.set_app_meta("claude:CA-1", r#"{"id":"s-1"}"#)).await.unwrap();
         core.with_app_db(|db| db.set_app_meta(PIP_SESSIONS, r#"[{"id":"s-1","instance":"claude","connection":"jira:site:me"}]"#)).await.unwrap();
         assert!(core.is_pip_session("s-1", "claude", "jira:site:me").await.unwrap());
+        core.forget_pip_sessions().await.unwrap();
+        assert!(!core.is_pip_session("s-1", "claude", "jira:site:me").await.unwrap(), "forgotten once Pip runs on another machine");
         assert!(core.pip_turns("general").await.unwrap().is_empty());
         assert!(core.with_db(|_| Ok(())).await.is_err(), "a cache still needs the sign-in");
 

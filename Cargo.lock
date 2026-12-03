@@ -1579,6 +1579,7 @@ name = "harness"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "aws-lc-rs",
  "bytes",
  "dirs",
  "futures-util",
@@ -1599,6 +1600,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
 ]
 

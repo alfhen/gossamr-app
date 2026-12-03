@@ -213,3 +213,26 @@ async fn an_agent_that_is_no_waves_reads_done_at_its_turns_end_though_its_backgr
     let done = until_state(&rig, &run, RunState::Done).await;
     assert_eq!(done.last_detail.as_deref(), Some("The dev server runs in the background."));
 }
+
+const WORKFLOW_AFTER_ITS_TURN: &str = r#"{"prompt": null}
+{"say": "Starting the wave workflow."}
+{"end": "done"}
+{"sleep": 500}
+{"background": true}
+{"sleep": 500}
+{"background": false}
+{"sleep": 600000}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_waves_workflow_that_starts_after_its_turn_reopens_the_run_and_its_end_finishes_it_with_no_turn() {
+    let served = Served::new(WORKFLOW_AFTER_ITS_TURN, 4);
+    let rig = on_harness(&served).await;
+    let (run, wave) = started_wave(&rig).await;
+    let done = until_state(&rig, &run, RunState::Done).await;
+    let reopened = until_state(&rig, &done, RunState::Working).await;
+    assert_eq!(reopened.ended_at, None, "a Done wave reopens while its workflow runs");
+    let finished = until_state(&rig, &reopened, RunState::Done).await;
+    assert!(finished.ended_at.is_some(), "the workflow's end finished it, though no turn followed");
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Done);
+}

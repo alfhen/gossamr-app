@@ -8,10 +8,10 @@ use crate::domain::wave::{Wave, WaveState, MAX_ENTRIES};
 
 pub(super) const NAMES: [&str; 2] = ["propose_wave", "get_waves"];
 
-/// Why `start_agent` turns down a brief: a wave runs only once the person starts it.
 /// Why Pip can't message or stop a wave's agent.
 pub(super) const WAVE_IS_THE_PERSONS: &str = "That agent runs a wave, which only the person drives: its questions, a stop and a resume are theirs, in Needs you.";
 
+/// Why `start_agent` turns down a brief: a wave runs only once the person starts it.
 pub(super) const NOT_BY_START: &str = "An agent can't be started to run a wave: propose it with propose_wave, and the person starts it from Needs you.";
 
 pub(super) fn tools() -> Vec<Value> {

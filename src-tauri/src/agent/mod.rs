@@ -728,6 +728,7 @@ impl AgentService {
 
         let this = self.clone();
         let key = context.item.map(|r| r.key);
+        let place = self.core.agents_server();
         tokio::spawn(async move {
             let mut session = None;
             let mut ended = false;
@@ -760,7 +761,8 @@ impl AgentService {
                 let text = this.live.lock().expect("lock poisoned").get(&run_id).map(|l| l.text.clone()).unwrap_or_default();
                 recorded(this.core.pip_turn_finish(&scope, &run_id, &text, false, Some("Pip stopped"), session.as_deref(), None).await);
             }
-            if let Some(id) = &session {
+            // A session is kept on the machine that ran it: after a move during the turn, none is gone on from.
+            if let Some(id) = session.as_ref().filter(|_| this.core.agents_server() == place) {
                 let _ = this.core.remember_claude_session(&scope, key.as_deref(), id, &instance).await;
                 if let Some(ws) = &workstream_id {
                     recorded(this.core.set_workstream_session(&scope, ws, id, &instance).await);
@@ -1022,6 +1024,35 @@ mod tests {
             gate.notify_one();
             let t = settled(&svc, "q1").await;
             assert_eq!((t.status.as_str(), t.text.as_str()), ("done", "Half an "));
+        }
+
+        /// Says agents run on a server once `away` is set.
+        struct Moving(std::sync::atomic::AtomicBool);
+
+        #[async_trait]
+        impl crate::runs::link::Connect for Moving {
+            async fn connect(&self) -> std::result::Result<harness::client::Client, String> {
+                Err("no harness in this test".into())
+            }
+            fn server(&self) -> Option<String> {
+                self.0.load(std::sync::atomic::Ordering::SeqCst).then(|| "build-box".into())
+            }
+        }
+
+        #[tokio::test]
+        async fn a_turn_that_ends_after_agents_moved_leaves_no_session_to_go_on_from() {
+            let fx = fixture().await;
+            let moving = Arc::new(Moving(Default::default()));
+            fx.core.set_harness(moving.clone());
+            let gate = Arc::new(Notify::new());
+            let svc = service(&fx, Fake { events: vec![text("Hi")], gate: Some(gate.clone()), refuse: false }).await;
+            svc.ask(ask("q1"), Arc::new(|_| {})).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            moving.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            fx.core.forget_pip_sessions().await.unwrap();
+            gate.notify_one();
+            assert_eq!(settled(&svc, "q1").await.status, "done");
+            assert!(!fx.core.is_pip_session("sess-1", "claude", &fx.scope.connection_id).await.unwrap(), "its session is on the machine agents left");
         }
 
         #[tokio::test]

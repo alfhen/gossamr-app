@@ -51,6 +51,28 @@ test.describe("The harness in Settings", () => {
     await expect(harness.locator("[data-harness-state]")).toHaveText("Running");
   });
 
+  test("moves agents to your own server only once its harness takes the token, and back", async ({ page }) => {
+    const harness = await openSettings(page, "runs=empty");
+    const where = page.locator("[data-where-agents-run]");
+    await expect(where).toContainText("Agents run on this Mac.");
+    await where.getByRole("button", { name: "Use your own server" }).click();
+    const form = where.getByRole("form", { name: "Your own server" });
+    await form.getByLabel("Server", { exact: true }).fill("down-box");
+    await form.getByLabel("Harness socket on the server").fill("/home/you/.local/share/gossamr-harness/harness.sock");
+    await form.getByLabel("Token").fill("ab".repeat(32));
+    await form.getByRole("button", { name: "Move agents there" }).click();
+    await expect(form.getByRole("alert")).toContainText("couldn't reach the harness on down-box");
+    await expect(harness.locator("[data-harness-state]")).toHaveText("Running");
+    await form.getByLabel("Server", { exact: true }).fill("you@build-box");
+    await form.getByRole("button", { name: "Move agents there" }).click();
+    await expect(where).toContainText("Agents run on you@build-box.");
+    await expect(harness).toContainText("Start and stop it there.");
+    await expect(harness.getByRole("button", { name: "Stop all agents and the harness" })).toHaveCount(0);
+    await where.getByRole("button", { name: "Move agents back to this Mac" }).click();
+    await expect(where).toContainText("Agents run on this Mac.");
+    await expect(harness.getByRole("button", { name: "Stop all agents and the harness" })).toBeVisible();
+  });
+
   test("says plainly why it can't start, and lets you try again", async ({ page }) => {
     const harness = await openSettings(page, "runs=empty&mockHarness=failed");
     await expect(harness.locator("[data-harness-state]")).toHaveText("Failed");

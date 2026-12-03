@@ -195,7 +195,9 @@ impl SystemToolchain {
     async fn build(&self, id: &str, name: &str, driver: Driver, login: Option<ProviderEnv>, shell: Result<Arc<RunEnv>, String>) -> Result<Toolchain, ToolchainError> {
         let env = shell.map_err(ToolchainError::NoEnvironment)?;
         let (find, on) = (self.find, env.clone());
-        let Some(binary) = tokio::task::spawn_blocking(move || find(driver, &on)).await.ok().flatten() else {
+        let found = tokio::task::spawn_blocking(move || find(driver, &on)).await.ok().flatten();
+        // On your server agents run the server's CLI, which its harness finds: this Mac needs none.
+        let Some(binary) = found.or_else(|| self.core.agents_server().map(|_| PathBuf::from(driver.binary()))) else {
             self.core.shell().forget().await;
             return Err(ToolchainError::ClaudeMissing { instance: name.into(), driver });
         };
@@ -218,7 +220,10 @@ impl ToolchainSource for SystemToolchain {
         let name = AppConfig::load(&self.core.data_dir()).providers.into_iter().find(|p| p.id == connections::DEFAULT_CLAUDE).map_or_else(|| "Claude".to_owned(), |p| p.display_name);
         let shell = self.core.shell().get().await.map_err(|e| e.to_string());
         let t = self.build(connections::DEFAULT_CLAUDE, &name, Driver::Claude, None, shell).await?;
-        *found = Some(t.clone());
+        // One built for your server may name a CLI this Mac lacks, so it is not kept past a move back.
+        if self.core.agents_server().is_none() {
+            *found = Some(t.clone());
+        }
         Ok(t)
     }
 
@@ -276,7 +281,6 @@ mod tests {
     use crate::inbox::testing::{fixture_with_shell, Fixture};
     use crate::runs::env::ShellCapture;
     use crate::runs::failure::Failure;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_test_build_looks_in_no_folder_of_the_machine() {
@@ -286,18 +290,12 @@ mod tests {
 
     /// A `claude` that prints the login variables it was started with.
     fn fake_claude(dir: &std::path::Path) -> PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join("claude");
-        std::fs::write(&path, "#!/bin/sh\necho \"${CLAUDE_CONFIG_DIR:-unset}|${ANTHROPIC_API_KEY:-unset}\"\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        harness::testing::fake_cli(&dir.join("claude"), "echo \"${CLAUDE_CONFIG_DIR:-unset}|${ANTHROPIC_API_KEY:-unset}\"")
     }
 
     fn shell_printing(dir: &std::path::Path, claude: &std::path::Path) -> ShellCapture {
-        let path = dir.join("fakeshell");
         let vars = format!("PATH=/usr/bin\\0FAKE_CLAUDE={}\\0CLAUDE_CONFIG_DIR=/shell/folder\\0ANTHROPIC_API_KEY=sk-shell\\0", claude.display());
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '\\0GOSSAMR_ENV_BEGIN\\0{vars}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = harness::testing::fake_cli(&dir.join("fakeshell"), &format!("printf '\\0GOSSAMR_ENV_BEGIN\\0{vars}'"));
         ShellCapture::with_shell(&path.display().to_string())
     }
 
@@ -322,17 +320,29 @@ mod tests {
         .unwrap();
     }
 
-    async fn rig(tag: &str) -> (Fixture, SystemToolchain) {
-        let dir = std::env::temp_dir().join(format!("gossamr-toolchain-{tag}-{}", std::process::id()));
-        let claude = fake_claude(&dir);
-        let fx = fixture_with_shell(shell_printing(&dir, &claude)).await;
+    /// The fakes' folder goes with the returned `TempDir`: a link left behind would let a later write reach `run-body.sh`.
+    async fn rig() -> (Fixture, SystemToolchain, tempfile::TempDir) {
+        let fakes = tempfile::tempdir().unwrap();
+        let claude = fake_claude(fakes.path());
+        let fx = fixture_with_shell(shell_printing(fakes.path(), &claude)).await;
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(the_fake);
-        (fx, tools)
+        (fx, tools, fakes)
+    }
+
+    #[tokio::test]
+    async fn on_your_server_an_instance_needs_no_cli_on_this_mac() {
+        let (fx, _, _fakes) = rig().await;
+        let tools = SystemToolchain::new(fx.core.clone()).with_finder(|_, _| None);
+        assert!(matches!(tools.for_instance(connections::DEFAULT_CLAUDE).await, Err(ToolchainError::ClaudeMissing { .. })), "here it does");
+        let served = crate::runs::link::served::Served::new(r#"{"prompt": null}"#, 4);
+        fx.core.set_harness(Arc::new(crate::runs::link::served::OnServer(crate::runs::link::served::Direct { dir: served.dir.clone(), token: served.token.clone() })));
+        let tc = tools.for_instance(connections::DEFAULT_CLAUDE).await.unwrap();
+        assert_eq!((tc.instance_id.as_str(), tc.driver), (connections::DEFAULT_CLAUDE, Driver::Claude));
     }
 
     #[tokio::test]
     async fn the_default_instance_runs_claude_with_the_login_the_shell_has() {
-        let (_fx, tools) = rig("default").await;
+        let (_fx, tools, _fakes) = rig().await;
         for tc in [tools.get().await.unwrap(), tools.for_instance(connections::DEFAULT_CLAUDE).await.unwrap()] {
             assert_eq!(tc.claude().unwrap().version().await.unwrap(), "/shell/folder|sk-shell");
             assert_eq!((tc.instance_id.as_str(), tc.instance_name.as_str()), ("claude", "Claude"));
@@ -341,10 +351,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_signed_out_instance_with_a_folder_fails_preflight_in_its_own_name_with_its_own_folder_help() {
-        let dir = std::env::temp_dir().join(format!("gossamr-toolchain-signedout-{}", std::process::id()));
-        let claude = fake_claude(&dir);
-        std::fs::write(&claude, "#!/bin/sh\necho '{\"loggedIn\":false}'\n").unwrap();
-        let fx = fixture_with_shell(shell_printing(&dir, &claude)).await;
+        let fakes = tempfile::tempdir().unwrap();
+        let dir = fakes.path();
+        let claude = fake_claude(dir);
+        harness::testing::fake_cli(&claude, "echo '{\"loggedIn\":false}'");
+        let fx = fixture_with_shell(shell_printing(dir, &claude)).await;
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(the_fake);
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
         let own = tools.for_instance("claude_2").await.unwrap();
@@ -355,7 +366,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_instance_with_a_folder_runs_claude_in_its_folder_without_the_shells_keys() {
-        let (fx, tools) = rig("folder").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
         let tc = tools.for_instance("claude_2").await.unwrap();
         assert_eq!(tc.claude().unwrap().version().await.unwrap(), format!("{}|unset", fx.home.join(".claude-work").display()));
@@ -365,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_keeps_the_captured_environment_whichever_instance_asks() {
-        let (fx, tools) = rig("git").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
         let env = tools.for_instance("claude_2").await.unwrap().env;
         assert_eq!((env.get("CLAUDE_CONFIG_DIR").unwrap(), env.get("ANTHROPIC_API_KEY").unwrap()), ("/shell/folder".as_ref(), "sk-shell".as_ref()));
@@ -373,7 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_or_removed_instance_is_an_error_and_never_the_default_toolchain() {
-        let (fx, tools) = rig("unknown").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
         assert!(tools.for_instance("claude_2").await.is_ok());
         AppConfig::update(&fx.core.data_dir(), |config| config.providers.retain(|p| p.id != "claude_2")).unwrap();
@@ -385,7 +396,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_instance_that_is_off_or_has_a_bad_folder_is_unusable_and_says_which() {
-        let (fx, tools) = rig("unusable").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "off", Driver::Claude, Some("~/.claude-off"), false);
         add(&fx, "bad", Driver::Claude, Some("/tmp/outside-home"), true);
         assert_eq!(tools.for_instance("off").await.err(), Some(ToolchainError::Unusable { reason: Reason::Off, name: "off name".into() }));
@@ -394,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_instance_that_is_off_is_still_observed_in_its_own_folder_and_one_with_a_bad_folder_is_not() {
-        let (fx, tools) = rig("observe").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "off", Driver::Claude, Some("~/.claude-off"), false);
         add(&fx, "bad", Driver::Claude, Some("/tmp/outside-home"), true);
         add(&fx, "bad_off", Driver::Claude, Some("/tmp/outside-home-2"), false);
@@ -418,7 +429,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_config_that_cannot_be_read_is_not_a_removed_instance() {
-        let (fx, tools) = rig("unreadable").await;
+        let (fx, tools, _fakes) = rig().await;
         std::fs::write(fx.core.data_dir().join("config.json"), "{ not json").unwrap();
         for id in ["claude", "claude_2"] {
             assert!(matches!(tools.for_instance(id).await.err(), Some(ToolchainError::ConfigUnreadable(_))), "{id}");
@@ -427,13 +438,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_uncached_toolchain_reads_the_shell_once() {
-        let dir = std::env::temp_dir().join(format!("gossamr-toolchain-count-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fakes = tempfile::tempdir().unwrap();
+        let dir = fakes.path();
         let counter = dir.join("runs");
-        let _ = std::fs::remove_file(&counter);
-        let shell = dir.join("failing-shell");
-        std::fs::write(&shell, format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", counter.display())).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell = harness::testing::fake_cli(&dir.join("failing-shell"), &format!("echo x >> '{}'\nexit 1", counter.display()));
         let fx = fixture_with_shell(ShellCapture::with_shell(&shell.display().to_string())).await;
         let tools = SystemToolchain::new(fx.core.clone()).with_finder(the_fake);
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
@@ -442,12 +450,11 @@ mod tests {
         assert_eq!(runs(), 1, "get");
         assert!(tools.for_instance("claude_2").await.is_err());
         assert_eq!(runs(), 2, "for_instance");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn a_missing_claude_names_the_instance_that_wanted_it() {
-        let (fx, tools) = rig("missing").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "claude_2", Driver::Claude, Some("~/.claude-work"), true);
         let tools = tools.with_finder(|_, _| None);
         assert_eq!(tools.for_instance("claude_2").await.err(), Some(ToolchainError::ClaudeMissing { instance: "claude_2 name".into(), driver: Driver::Claude }));
@@ -456,7 +463,7 @@ mod tests {
 
     #[tokio::test]
     async fn for_instance_gives_a_codex_instance_its_codex() {
-        let (fx, tools) = rig("codex").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "codex", Driver::Codex, Some("~/.codex-work"), true);
         let tc = tools.for_instance("codex").await.unwrap();
         assert!(matches!(tc.program, Program::Codex { .. }));
@@ -466,7 +473,7 @@ mod tests {
 
     #[tokio::test]
     async fn for_instance_gives_a_gemini_instance_agy_and_no_status_check() {
-        let (fx, tools) = rig("gemini").await;
+        let (fx, tools, _fakes) = rig().await;
         add(&fx, "gemini", Driver::Gemini, None, true);
         let tools = tools.with_finder(|driver, _| Some(std::path::PathBuf::from(format!("/opt/fake/bin/{}", driver.binary()))));
         let tc = tools.for_instance("gemini").await.unwrap();

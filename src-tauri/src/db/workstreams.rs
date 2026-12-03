@@ -111,6 +111,12 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Forgets the session of every workstream, as one started on another machine can't be gone on from here.
+    pub fn forget_workstream_sessions(&self) -> Result<()> {
+        self.conn.execute("UPDATE workstreams SET data = json_remove(data, '$.pipSession') WHERE json_extract(data, '$.pipSession') IS NOT NULL", [])?;
+        Ok(())
+    }
+
     /// Appends one line to a workstream's audit after its last, numbering it itself, and returns it as stored. `detail`
     /// is cut to 2 KB. There is no way to change or remove a line once written.
     pub fn append_workstream_event(&self, event: &WorkstreamEvent) -> Result<WorkstreamEvent> {
@@ -230,6 +236,9 @@ mod tests {
         assert!(!db.is_open_workstream_session("s-1", "claude", "c").unwrap());
         assert!(!db.is_open_workstream_session("s-2", "claude", "c").unwrap(), "no folder is known to hold it");
         assert!(!db.is_open_workstream_session("s-1", "claude_2", "other").unwrap(), "another connection never resumes it");
+        db.forget_workstream_sessions().unwrap();
+        assert!(!db.is_open_workstream_session("s-1", "claude_2", "c").unwrap(), "forgotten when agents move");
+        assert_eq!(db.workstream("a").unwrap().unwrap(), Workstream { pip_session: None, ..on_work }, "and nothing else of it");
     }
 
     #[test]
