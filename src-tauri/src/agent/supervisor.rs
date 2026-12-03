@@ -166,6 +166,14 @@ fn mark(run: &Run, state: WakeState) -> String {
     }
 }
 
+/// How much longer the wake for `run`'s finish waits for work it started in the background, which may end in a turn of
+/// its own: none once that work ended, or `BACKGROUND_WAKE_CAP` after the finish, when Pip is woken all the same.
+fn held_for_background(run: &Run, state: WakeState, now: DateTime<Utc>) -> Option<Duration> {
+    let since = run.background_held.filter(|_| state == WakeState::Done)?;
+    let waited = now.signed_duration_since(since).to_std().unwrap_or_default();
+    crate::domain::BACKGROUND_WAKE_CAP.checked_sub(waited).filter(|left| !left.is_zero())
+}
+
 /// What a wake turn is about: the facts for one workstream, merged while it waits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -450,6 +458,10 @@ impl Supervisor {
             if self.persons_alone(run, state).await {
                 continue;
             }
+            if let Some(wait) = held_for_background(run, state, now) {
+                self.check_later(scope, &ws.id, wait);
+                continue;
+            }
             if state == WakeState::Stopped && stopped_on_purpose(&events, run) {
                 continue;
             }
@@ -499,6 +511,10 @@ impl Supervisor {
         let Ok(scope) = self.core.scope_of(&run.connection_id).await else { return };
         let state = WakeState::of_attention(&run, why);
         if self.persons_alone(&run, state).await {
+            return;
+        }
+        if let Some(wait) = held_for_background(&run, state, Utc::now()) {
+            self.check_later(&scope, &ws, wait);
             return;
         }
         let fact = self.fact_of(&scope, &run, state).await;

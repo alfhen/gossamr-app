@@ -1,6 +1,6 @@
 import { reviewText, SAMPLE_REVIEW_COMMENTS, SAMPLE_REVIEW_SUMMARY } from "./mockReviewDraft";
 import PROVIDER_KINDS from "./providerKinds.json";
-import type { ClearFilter, LandingMode, RepoLanding, Wave, WaveAction } from "../types";
+import type { ClearFilter, LandingMode, RepoLanding, Wave, WaveAction, WaveState } from "../types";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
@@ -1513,8 +1513,8 @@ export class MockBackend implements Backend {
 
   async wavesAct(id: string, action: WaveAction) {
     const wave = this.waves.find((w) => w.id === id);
-    const from = action === "resume" ? "interrupted" : "proposed";
-    if (wave?.state !== from) throw new Error(action === "resume" ? "Only a wave that was cut short can be resumed." : "This wave was already started or declined.");
+    const from: readonly WaveState[] = action === "resume" ? ["interrupted", "blocked"] : ["proposed"];
+    if (!wave || !from.includes(wave.state)) throw new Error(action === "resume" ? "Only a wave that was cut short or is blocked can be resumed." : "This wave was already started or declined.");
     wave.state = action === "decline" ? "declined" : "running";
     wave.decidedAt ??= new Date().toISOString();
     this.workstreams.changed();

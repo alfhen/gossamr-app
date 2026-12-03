@@ -1,9 +1,16 @@
 import type { Run } from "../types";
 import { useWorkspace } from "../workspaceStore";
-import { runApproved, stateView, type StateView } from "./agentsLogic";
+import { leftUnfinished, runApproved, stateView, type StateView } from "./agentsLogic";
+import { useRuns } from "./runsStore";
 
-/** `stateView` of a run as the drafts stand: a done run whose main draft was applied reads "Approved", not "Ready to review". */
-export function useStateView(run: Pick<Run, "id" | "state" | "lastProgressAt" | "slotWaitSince"> & { spec: Pick<Run["spec"], "role"> }, now: number): StateView {
+type Shown = Pick<Run, "id" | "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "endedAt" | "looseEnds" | "handedOver" | "worktreeRemovedAt">> & { spec: Pick<Run["spec"], "role"> };
+
+/**
+ * `stateView` of a run as the drafts and Needs you stand: a done run whose main draft was applied reads "Approved", not
+ * "Ready to review", and one that left loose ends you haven't dismissed reads what it left.
+ */
+export function useStateView(run: Shown, now: number): StateView {
   const approved = useWorkspace((s) => run.state === "done" && runApproved(run, Object.values(s.proposals)));
-  return stateView(run, now, approved);
+  const unfinished = useRuns((s) => leftUnfinished(run, s.dismissed));
+  return stateView(run, now, approved, unfinished);
 }

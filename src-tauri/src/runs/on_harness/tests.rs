@@ -278,6 +278,66 @@ async fn a_run_reads_through_gossamrs_tools_and_its_result_is_kept_as_its_report
     assert!(read.is_some(), "read_workstream answered with the run's data: {events:?}");
 }
 
+/// A builder's e2e specs, run in the background past its turn's end, as round 4's builder did: when they end, Claude
+/// starts a turn on the task's notification and reports.
+const E2E_IN_THE_BACKGROUND: &str = r#"{"prompt": null}
+{"tool": {"id": "b1", "name": "Bash", "input": {"command": "pnpm e2e", "run_in_background": true}}}
+{"background": true}
+{"say": "The e2e specs run in the background."}
+{"end": "done"}
+{"sleep": 1000}
+{"background": false}
+{"sleep": 133}
+"turn"
+{"say": "The e2e specs pass."}
+{"call": {"name": "result", "input": {"status": "done", "note": "The e2e specs pass."}}}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_builders_turn_that_ends_while_its_e2e_specs_run_holds_its_wake_until_the_turn_after_them() {
+    let served = Served::new(E2E_IN_THE_BACKGROUND, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let held = until_state(&rig, &run, RunState::Done).await;
+    assert!(held.background_held.is_some(), "it reads done, and Pip's wake waits for its specs");
+    let reported = until_detail(&rig, &held, "The e2e specs pass.").await;
+    let done = until_state(&rig, &reported, RunState::Done).await;
+    assert_eq!((done.background_held, done.loose_ends), (None, None), "the turn after the specs took the finish over, with its report");
+    tokio::time::sleep(crate::runs::consumer::BACKGROUND_SETTLE * 2).await;
+    use crate::runs::tracker::Attention;
+    let told: Vec<Attention> = rig.notices.0.lock().unwrap().iter().filter(|(id, ..)| *id == run.id).map(|(_, why, _)| *why).collect();
+    assert_eq!(told, [Attention::Done, Attention::Done], "one notice for each finish, the first held for the specs, and none when they ended, since a turn followed");
+}
+
+const BACKGROUND_ENDS_WITH_NO_TURN: &str = r#"{"prompt": null}
+{"background": true}
+{"say": "The dev server runs."}
+{"end": "done"}
+{"sleep": 500}
+{"background": false}
+{"sleep": 600000}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_finish_held_for_background_work_that_ends_with_no_turn_after_it_is_told_once_more_after_the_settle() {
+    use crate::runs::tracker::Attention;
+    let served = Served::new(BACKGROUND_ENDS_WITH_NO_TURN, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let held = until_state(&rig, &run, RunState::Done).await;
+    assert!(held.background_held.is_some());
+    tokio::time::timeout(WAIT, async {
+        while rig.fx.core.run(&run.id).await.unwrap().unwrap().background_held.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the hold ends once the settle passes with no turn");
+    let told: Vec<Attention> = rig.notices.0.lock().unwrap().iter().filter(|(id, ..)| *id == run.id).map(|(_, why, _)| *why).collect();
+    assert_eq!(told, [Attention::Done, Attention::Done], "the second notice is the wake the first one held");
+}
+
 #[test]
 fn the_result_schema_is_one_the_harness_checks() {
     harness::schema::check(&crate::runs::report::result_schema()).unwrap();

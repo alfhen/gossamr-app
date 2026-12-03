@@ -8,6 +8,7 @@ const STATE: Record<WaveState, string> = {
   running: "Running",
   interrupted: "Cut short",
   stopped: "Stopped",
+  blocked: "Blocked",
   done: "Done",
   failed: "Failed",
 };
@@ -19,6 +20,7 @@ const ACTIONS: Partial<Record<WaveState, [WaveAction, string][]>> = {
     ["decline", "Decline"],
   ],
   interrupted: [["resume", "Resume wave"]],
+  blocked: [["resume", "Resume wave"]],
 };
 
 export function WaveRows({ waves, onAct }: { waves: readonly Wave[]; onAct(id: string, action: WaveAction): void }) {
@@ -34,6 +36,7 @@ export function WaveRows({ waves, onAct }: { waves: readonly Wave[]; onAct(id: s
             </span>
             {w.state === "proposed" && <span className="text-xs text-ws-ink3">{w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge, but only while the app runs and only for what it can see: only branch protection with a required review makes that certain.</span>}
             {w.state === "interrupted" && <span className="text-xs text-ws-ink3">Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.</span>}
+            {w.state === "blocked" && <span className="text-xs text-ws-ink3">Its agent stopped on a blocker or without a report. Clear what stopped it, then resume: Resume picks the wave up where it stopped.</span>}
             {ACTIONS[w.state] && (
               <span className="flex gap-2">
                 {ACTIONS[w.state]!.map(([action, label], i) => (

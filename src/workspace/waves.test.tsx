@@ -38,6 +38,14 @@ describe("waves in Needs you", () => {
     expect(of(["running", "stopped", "done", "failed", "declined"].map((s) => wave(s as WaveState)))).toEqual([]);
   });
 
+  it("ask you to resume a wave whose agent finished blocked, as the pipeline resumes it", () => {
+    const [blocked] = of([wave("blocked")]);
+    expect(blocked).toMatchObject({ key: "wave:w-blocked", group: "unblock", title: "A wave is blocked", primary: { id: "resume", label: "Resume wave" } });
+    expect(blocked.why).toContain("stopped on a blocker or without a report");
+    const finished = { ...base, id: "r-wave", state: "done", endedAt: "2026-12-01T10:00:00Z", looseEnds: { blocked: true }, item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null } as Run;
+    expect(of([wave("blocked")], [finished]).map((n) => n.key), "listed once, as the wave").toEqual(["wave:w-blocked"]);
+  });
+
   it("show a running wave's escalation as its agent's question, answered like any other", () => {
     const asking = { ...base, id: "r-wave", state: "needsAnswer", needs: "Build H2 before H1? I recommend yes.", item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null } as Run;
     const listed = of([wave("running")], [asking]);
@@ -82,5 +90,16 @@ describe("the wave list", () => {
     await expect(b.wavesAct("w-proposed", "start")).rejects.toThrow("already started or declined");
     await b.wavesAct("w-interrupted", "resume");
     expect((await b.wavesList()).map((w) => w.state)).toEqual(["declined", "running"]);
+  });
+
+  it("offers Resume wave on a blocked wave, and the mock resumes it", async () => {
+    const html = renderToStaticMarkup(<WaveRows waves={[wave("blocked")]} onAct={vi.fn()} />);
+    expect(html).toContain("Blocked");
+    expect(html).toContain("Resume wave");
+    const b = new MockBackend();
+    b.waves = [wave("blocked"), wave("done")];
+    await b.wavesAct("w-blocked", "resume");
+    await expect(b.wavesAct("w-done", "resume")).rejects.toThrow("cut short or is blocked");
+    expect((await b.wavesList()).map((w) => w.state)).toEqual(["running", "done"]);
   });
 });

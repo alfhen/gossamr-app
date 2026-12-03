@@ -68,9 +68,19 @@ export function runApproved(run: Pick<Run, "id" | "state"> & { spec: Pick<Run["s
   return main?.state.type === "applied";
 }
 
-/** What a run is called and coloured, with the quiet colour taking over from the working one. `approved` is `runApproved`: a done run reads "Approved" instead of "Ready to review". */
-export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince">, now: number, approved = false): StateView {
+/** What a done run that left loose ends reads, the worst of them first: "Finished, blocked". */
+export function unfinishedLabel(ends: NonNullable<Run["looseEnds"]>): string {
+  return ends.blocked ? "Finished, blocked" : (ends.unpushed ?? 0) > 0 ? "Finished, unpushed" : "Finished, no report";
+}
+
+/**
+ * What a run is called and coloured, with the quiet colour taking over from the working one. `approved` is `runApproved`:
+ * a done run reads "Approved" instead of "Ready to review". `unfinished` is `leftUnfinished`: such a run reads what it
+ * left, in the warning tone, as Needs you lists it.
+ */
+export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "looseEnds">>, now: number, approved = false, unfinished = false): StateView {
   if (waitsForSlot(run)) return { ...VIEWS.queued, label: SLOT_WAIT };
+  if (unfinished && run.state === "done" && run.looseEnds) return { ...VIEWS.done, label: unfinishedLabel(run.looseEnds), tone: "warn", icon: "alert" };
   if (approved && run.state === "done") return { ...VIEWS.done, label: APPROVED_LABEL };
   const view = VIEWS[run.state];
   return quietMinutes(run, now) === null ? view : { ...view, tone: "warn", live: false };

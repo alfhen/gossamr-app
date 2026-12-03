@@ -624,6 +624,8 @@ export interface Run {
   permissions?: PermissionRequest[];
   /** What its last turn left undone though it ended as done: absent while it works, or when it left nothing. */
   looseEnds?: LooseEnds;
+  /** Since when its finish's wake waits for work it started in the background. */
+  backgroundHeld?: string;
   /** The address and signing key git commits with in the run's clone, read when the run was last made ready. */
   commitEmail?: string | null;
   signingKey?: string | null;
@@ -1346,7 +1348,7 @@ export interface DevLinksChanged {
 export type LandingMode = "person" | "allFive";
 
 /** A wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Pip proposes; only you start one. */
-export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "stopped" | "done" | "failed";
+export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "stopped" | "blocked" | "done" | "failed";
 export type WaveAction = "start" | "decline" | "resume";
 
 export interface Wave {

@@ -7,12 +7,12 @@ import { AgentCard, RunLabel, onActivate } from "./AgentCard";
 import { FailureNext, OpenInTerminal } from "./AgentParts";
 import { NeedsBadge } from "./AgentsHome";
 import { AgentsScreen, StopAll, keyAction, type AgentsActions, type AgentsScreenProps } from "./AgentsView";
-import { NO_FILTERS } from "./agentsLogic";
+import { NO_FILTERS, unfinishedKey } from "./agentsLogic";
 
-// The cards are called as plain functions in "opening a run", outside a render, so the store hook behind their state label is stood in for by the pure `stateView`.
+// The cards are called as plain functions in "opening a run", outside a render, so the store hook behind their state label is stood in for by the pure `stateView`, reading the runs store as the hook does.
 vi.mock("./useStateView", async () => {
   const logic = await import("./agentsLogic");
-  return { useStateView: (run: Parameters<typeof logic.stateView>[0], now: number) => logic.stateView(run, now) };
+  return { useStateView: (run: Parameters<typeof logic.leftUnfinished>[0] & Parameters<typeof logic.stateView>[0], now: number) => logic.stateView(run, now, false, logic.leftUnfinished(run, useRuns.getState().dismissed)) };
 });
 // FailureNext is called as a plain function below, so the hook that names the run's login is stood in for too.
 vi.mock("./runInstance", async (importOriginal) => ({ ...(await importOriginal<typeof import("./runInstance")>()), useRunInstance: () => ({ name: "Claude", driver: "claude", signIn: null }) }));
@@ -305,6 +305,17 @@ describe("cards", () => {
       expect(html).toMatch(/<span aria-hidden="true" class="size-2[^"]*rounded-full[^"]*"><\/span>/);
       expect(html).toMatch(new RegExp(`<span data-state="${s}"[^>]*>${words[i]}</span>`));
     });
+  });
+
+  it("reads a finish that left loose ends as what it left, in the warning tone, until you dismiss it as Needs you does", () => {
+    const blocked = run("done", { id: "r-left", endedAt: iso(5), looseEnds: { blocked: true, unpushed: 1 } });
+    expect(card(blocked)).toMatch(/<span data-state="done"[^>]*>Finished, blocked<\/span>/);
+    expect(card(blocked)).not.toContain(">Ready to review<");
+    expect(card(run("done", { endedAt: iso(5), looseEnds: { unpushed: 2 } }))).toContain(">Finished, unpushed<");
+    expect(card(run("done", { endedAt: iso(5), looseEnds: { unreported: true } }))).toContain(">Finished, no report<");
+    useRuns.setState({ dismissed: new Set([unfinishedKey(blocked)]) });
+    expect(card(blocked)).toContain(">Ready to review<");
+    useRuns.setState({ dismissed: new Set() });
   });
 
   it("writes tokens as a count and never as money", () => {

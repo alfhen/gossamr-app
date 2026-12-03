@@ -41,6 +41,7 @@ async fn prompts(served: &Served, session: &str) -> Vec<String> {
 const ESCALATES: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
 {"prompt": null}
 {"call": {"name": "ask", "input": {"question": "Build H2 before H1? I recommend yes: H1 needs its API."}}}
+{"call": {"name": "result", "input": {"status": "done", "note": "Pull request 7 is open."}}}
 {"say": "Building H2 first, as you said."}
 {"end": "done"}
 {"prompt": null}"#;
@@ -102,6 +103,7 @@ const RUNS_A_WORKFLOW: &str = r#"{"prompt": null}
 {"sleep": 300}
 {"background": false}
 "turn"
+{"call": {"name": "result", "input": {"status": "done", "note": "Pull request 7 is open at c0ffee1."}}}
 {"say": "The wave finished: pull request 7 is open at c0ffee1."}
 {"end": "done"}
 {"prompt": null}"#;
@@ -125,6 +127,33 @@ async fn a_wave_whose_workflow_runs_on_after_its_turn_stays_running_until_the_tu
     println!("seen in the stream: {}", done.last_detail.as_deref().unwrap_or_default());
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Done);
     assert_eq!(prompts(&served, done.harness_session.as_deref().unwrap()).await.len(), 1, "the second turn needed no prompt");
+}
+
+/// The real wave's order, timed as the harness stored it: the workflow's task starts before the turn ends, and when it
+/// ends Claude starts a turn on the task's notification 133 ms later, which gives the result.
+const WORKFLOW_ENDS_THEN_ITS_TURN: &str = r#"{"prompt": null}
+{"tool": {"id": "w1", "name": "Workflow", "input": {"name": "run-wave"}}}
+{"sleep": 3500}
+{"background": true}
+{"sleep": 1450}
+{"end": "done"}
+{"sleep": 1000}
+{"background": false}
+{"sleep": 133}
+"turn"
+{"call": {"name": "result", "input": {"status": "blocked", "note": "Signing failed, so H1 is staged but not pushed."}}}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_wave_whose_workflow_ends_between_turns_is_not_finished_before_the_turn_claude_starts_on_its_notification() {
+    let served = Served::new(WORKFLOW_ENDS_THEN_ITS_TURN, 4);
+    let rig = on_harness(&served).await;
+    let (run, _) = started_wave(&rig).await;
+    let finished = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!(finished.loose_ends, Some(crate::domain::LooseEnds { blocked: true, ..Default::default() }), "the finish is the second turn's, with its report");
+    let told: Vec<crate::runs::tracker::Attention> = rig.notices.0.lock().unwrap().iter().filter(|(id, ..)| *id == run.id).map(|(_, why, _)| *why).collect();
+    assert_eq!(told, [crate::runs::tracker::Attention::Done], "Pip is woken once, by the turn's end, and never told it gave no report");
 }
 
 const WORKFLOW_RUNS_ON: &str = r#"{"prompt": null}
@@ -253,5 +282,5 @@ async fn a_waves_workflow_that_starts_after_its_turn_reopens_the_run_and_its_end
     let finished = until_state(&rig, &reopened, RunState::Done).await;
     assert!(finished.ended_at.is_some(), "the workflow's end finished it, though no turn followed");
     assert_eq!(finished.loose_ends, Some(crate::domain::LooseEnds { unreported: true, ..Default::default() }), "the finish says what it left, as a turn's end does");
-    assert_eq!(wave_state(&rig, &wave).await, WaveState::Done);
+    assert_eq!(wave_state(&rig, &wave).await, WaveState::Blocked, "a wave that gave no report can be resumed");
 }

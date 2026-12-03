@@ -388,6 +388,32 @@ async fn a_run_finishing_wakes_pip_once_whatever_repeats_it() {
 }
 
 #[tokio::test]
+async fn a_finish_whose_background_work_runs_on_wakes_pip_only_once_that_work_ends() {
+    let t = setup().await;
+    let mut run = t.run("r1", "build", RunState::Done, |r| r.background_held = Some(Utc::now() - chrono::Duration::minutes(5))).await;
+    t.noticed(&run, Attention::Done).await;
+    t.sweep().await;
+    assert!(t.wake_turns().await.is_empty(), "its e2e specs still run, and Claude takes the finish up again when they end");
+    run.background_held = None;
+    t.fx.core.save_run(&run).await.unwrap();
+    t.noticed(&run, Attention::Done).await;
+    assert_eq!(t.wakes().await, [("r1".to_string(), "done".to_string())], "woken once, when the work ended with no turn after it");
+}
+
+#[tokio::test]
+async fn a_finish_whose_background_never_ends_wakes_pip_at_the_cap() {
+    let t = setup().await;
+    let since = Utc::now() - chrono::Duration::from_std(crate::domain::BACKGROUND_WAKE_CAP).unwrap();
+    let run = t.run("r1", "build", RunState::Done, |r| r.background_held = Some(since + chrono::Duration::seconds(1))).await;
+    t.sweep().await;
+    assert!(t.wake_turns().await.is_empty(), "a second before the cap, a dev server still holds it");
+    t.sup.sweep_at(Utc::now() + chrono::Duration::seconds(2)).await;
+    t.idle().await;
+    assert_eq!(t.wakes().await, [("r1".to_string(), "done".to_string())], "past the cap Pip hears of the finish, its dev server still running");
+    assert!(run.background_held.is_some(), "the hold is only Pip's: the run still says its work runs on");
+}
+
+#[tokio::test]
 async fn a_run_that_finishes_again_after_a_message_wakes_pip_once_for_that_finish_from_its_notice() {
     let t = setup().await;
     let first = t.run("r1", "investigate", RunState::Done, |_| {}).await;

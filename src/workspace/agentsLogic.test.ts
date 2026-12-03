@@ -103,6 +103,13 @@ describe("how a state looks", () => {
     expect(runApproved(run("working", { id: "r1" }), [draft("rewrite", "applied", 5)])).toBe(false);
   });
 
+  it("reads a done run that left loose ends in the warning tone, the worst first, only when it is left unfinished", () => {
+    const left = run("done", { looseEnds: { blocked: true, unpushed: 1 } });
+    expect(stateView(left, NOW, true, true)).toMatchObject({ label: "Finished, blocked", tone: "warn" });
+    expect(stateView(left, NOW, false, false)).toMatchObject({ label: "Ready to review", tone: "done" });
+    expect(stateView(run("done", { looseEnds: { unpushed: 2, unreported: true } }), NOW, false, true).label).toBe("Finished, unpushed");
+  });
+
   it("swaps the working colour for the quiet one and stops pulsing", () => {
     expect(stateView(run("working", { lastProgressAt: iso(45) }), NOW)).toMatchObject({ label: "Working", tone: "warn", live: false });
   });
