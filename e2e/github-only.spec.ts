@@ -50,6 +50,8 @@ test("GitHub alone with no tracker yet, Pip answers and starts an agent in a wor
   await watchSuggested(page);
   await expect(page).toHaveTitle("Work — Gossamr");
   await openPip(page);
+  await expect(pipPane(page)).toContainText("Ask me about your workstreams and repositories, or tell me what to show or draft.");
+  await expect(pipPane(page)).not.toContainText("Ask me about a ticket");
   await askPip(page, "Start an agent on acme/webshop to tidy the README");
   await expect(page.locator("main")).toContainText("On acme/webshop to tidy the README");
   await expect(page.locator("main")).toContainText("Investigator");
