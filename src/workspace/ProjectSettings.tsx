@@ -4,6 +4,7 @@ import { Button } from "../components/Button";
 import type { GhAccounts } from "../types";
 import { AGENTS_GH, parseProject, pickLogin } from "./connectionsLogic";
 import { FIELD } from "./connectionsUi";
+import { VERBATIM } from "../components/verbatim";
 
 /** Turns a failed save into its message, shown under the form. */
 async function attempt(run: () => Promise<void>, setProblem: (p: string | null) => void, setBusy: (b: boolean) => void) {
@@ -68,7 +69,7 @@ export function AddProjectForm({ login, onAdd, onCancel }: { login: string; onAd
           ))}
         </select>
       )}
-      <input aria-label="Project" placeholder="owner/number, or the project's link" value={where} autoFocus autoComplete="off" spellCheck={false} disabled={busy} onChange={(ev) => setWhere(ev.target.value)} className={FIELD} />
+      <input aria-label="Project" placeholder="owner/number, or the project's link" value={where} autoFocus {...VERBATIM} disabled={busy} onChange={(ev) => setWhere(ev.target.value)} className={FIELD} />
       <Problem text={problem} />
       <div className="flex gap-2">
         <Button type="submit" variant="primary" size="sm" disabled={!project || !who || busy}>
@@ -98,7 +99,7 @@ export function ColumnsField({ field, onSave }: { field: string | undefined; onS
     >
       <p className="m-0">From {field ?? "Status"}, plus No Status for items with no value.</p>
       <div className="flex gap-2">
-        <input aria-label="Field for the columns" placeholder="Status" value={draft} autoComplete="off" spellCheck={false} disabled={busy} onChange={(ev) => setDraft(ev.target.value)} className={`${FIELD} flex-1`} />
+        <input aria-label="Field for the columns" placeholder="Status" value={draft} {...VERBATIM} disabled={busy} onChange={(ev) => setDraft(ev.target.value)} className={`${FIELD} flex-1`} />
         <Button type="submit" variant="quiet" size="sm" disabled={!changed || busy}>
           Save
         </Button>

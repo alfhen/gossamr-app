@@ -160,29 +160,37 @@ function WorkstreamSection({ group, view, current, onOpen, children }: { group: 
   const name = group.itemKey && title !== shownKeyOf(group.itemKey) ? `${shownKeyOf(group.itemKey)} ${title}` : title;
   return (
     <section aria-label={name} data-workstream-group={group.id ?? "none"} data-has-needs={mine ? "" : undefined} aria-current={current || undefined} className="relative grid">
-      <div className="flex min-w-0 items-center gap-2 border-b border-ws-sep pb-2">
-        {group.id && (
-          <span aria-hidden className={mine ? "text-ws-accent" : "text-ws-ink3"}>
-            ◆
-          </span>
-        )}
-        <h3 className={`m-0 flex min-w-0 items-baseline gap-1.5 truncate text-sm font-semibold ${group.id ? "text-ws-ink" : "text-ws-ink2"}`}>
-          {group.itemKey ? (
-            <>
-              <b title={wholeKeyOf(group.itemKey)} className="shrink-0 font-mono font-semibold">{shownKeyOf(group.itemKey)}</b>
-              <span className="min-w-0 truncate">{title}</span>
-            </>
-          ) : (
-            group.title
+      <div className="grid min-w-0 gap-0.5 border-b border-ws-sep pb-2">
+        {/* The title keeps a line of its own: it is what tells two workstreams that stand the same apart, so nothing beside it may squeeze it out. */}
+        <div data-workstream-title-row className="flex min-w-0 items-center gap-2">
+          {group.id && (
+            <span aria-hidden className={mine ? "text-ws-accent" : "text-ws-ink3"}>
+              ◆
+            </span>
           )}
-        </h3>
-        {view ? <WorkstreamHeadExtras view={view} /> : <NeedsBadge count={mine} total={needs.length} />}
-        <span className="text-xs text-ws-ink3">· {group.runs.length} {group.runs.length === 1 ? "agent" : "agents"}</span>
-        {openId && onOpen && (
-          <Button variant="plain" size="sm" className="ml-auto shrink-0" data-workstream-open={openId} aria-label={group.id ? `Open workstream ${name}` : `Open ${group.title}`} aria-expanded={current} onClick={() => onOpen(openId)}>
-            Open
-          </Button>
-        )}
+          <h3 title={name} className={`m-0 flex min-w-0 flex-1 items-baseline gap-1.5 truncate text-sm font-semibold ${group.id ? "text-ws-ink" : "text-ws-ink2"}`}>
+            {group.itemKey ? (
+              <>
+                <b title={wholeKeyOf(group.itemKey)} className="shrink-0 font-mono font-semibold">{shownKeyOf(group.itemKey)}</b>
+                <span className="min-w-0 truncate">{title}</span>
+              </>
+            ) : (
+              group.title
+            )}
+          </h3>
+          {openId && onOpen && (
+            <Button variant="plain" size="sm" className="shrink-0" data-workstream-open={openId} aria-label={group.id ? `Open workstream ${name}` : `Open ${group.title}`} aria-expanded={current} onClick={() => onOpen(openId)}>
+              Open
+            </Button>
+          )}
+        </div>
+        <div data-workstream-status-row className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          {view ? <WorkstreamHeadExtras view={view} /> : <NeedsBadge count={mine} total={needs.length} />}
+          <span className="text-xs text-ws-ink3">
+            {view || mine ? "· " : ""}
+            {group.runs.length} {group.runs.length === 1 ? "agent" : "agents"}
+          </span>
+        </div>
       </div>
       {children}
     </section>

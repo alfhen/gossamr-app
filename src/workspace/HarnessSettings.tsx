@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { HarnessAction, HarnessServer, HarnessStatus } from "../types";
 import { useBackend } from "../backend/useBackend";
 import { Button } from "../components/Button";
+import { VERBATIM } from "../components/verbatim";
 
 const WORD: Record<HarnessStatus["state"], string> = { starting: "Starting", running: "Running", stopped: "Stopped", failed: "Failed" };
 const COULD_NOT: Record<HarnessAction, string> = {
@@ -116,11 +117,11 @@ export function WhereAgentsRun({ status, busy, onHome }: { status: HarnessStatus
           </p>
           <label className="grid gap-1 text-sm font-semibold">
             Server
-            <input value={form.host} disabled={busy} onChange={(ev) => setForm({ ...form, host: ev.target.value })} placeholder="you@build-box" autoComplete="off" autoCapitalize="off" spellCheck={false} className={FIELD} />
+            <input value={form.host} disabled={busy} onChange={(ev) => setForm({ ...form, host: ev.target.value })} placeholder="you@build-box" {...VERBATIM} className={FIELD} />
           </label>
           <label className="grid gap-1 text-sm font-semibold">
             Harness socket on the server
-            <input value={form.socket} disabled={busy} onChange={(ev) => setForm({ ...form, socket: ev.target.value })} placeholder="/home/you/.local/share/gossamr-harness/harness.sock" autoComplete="off" autoCapitalize="off" spellCheck={false} className={`${FIELD} font-mono`} />
+            <input value={form.socket} disabled={busy} onChange={(ev) => setForm({ ...form, socket: ev.target.value })} placeholder="/home/you/.local/share/gossamr-harness/harness.sock" {...VERBATIM} className={`${FIELD} font-mono`} />
             <span className="text-sm font-normal text-ws-ink3">The path <code>harness serve</code> prints.</span>
           </label>
           <label className="grid gap-1 text-sm font-semibold">

@@ -15,6 +15,9 @@ use crate::domain::{LooseEnds, PermissionRequest, Run, RunEvent, RunFailure, Run
 const TEXT_KEPT: usize = 500;
 const DETAIL_KEPT: usize = 2_048;
 const NEEDS_KEPT: usize = super::tracker::NEEDS_KEPT;
+/// How much of an agent's question its run keeps: all of any real question. The person answers from it, so what it
+/// leaves out they never see.
+const QUESTION_KEPT: usize = 20_000;
 
 pub const SLOT_WAIT: &str = "Waits for a free slot: the harness runs as many agents as it allows";
 pub const HANDED_OVER: &str = "Handed over to Terminal";
@@ -177,7 +180,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             let kept = follow.asked.clone().filter(|_| follow.question.as_deref() == Some(id.as_str()));
             let text = if text.trim().is_empty() { kept.unwrap_or_else(|| NOT_KEPT.into()) } else { text };
             follow.question = Some(id);
-            follow.asked = Some(cut(&redact(&text), NEEDS_KEPT));
+            follow.asked = Some(cut_at_word(&redact(&text), QUESTION_KEPT));
             rows.add("ask", &text, None);
         }
         Body::QuestionClosed { id, how } => {
@@ -693,6 +696,14 @@ fn split_at_chars(text: &str, max: usize) -> (String, Option<String>) {
 
 fn cut(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+/// `text` whole, or cut at the last word that fits in `max` characters with a mark that says so.
+pub(super) fn cut_at_word(text: &str, max: usize) -> String {
+    let Some((at, _)) = text.char_indices().nth(max) else { return text.to_owned() };
+    let head = &text[..at];
+    let head = head.rfind(char::is_whitespace).map_or(head, |end| &head[..end]);
+    format!("{}…", head.trim_end())
 }
 
 /// The most of a streamed block the page is sent: as much as its row keeps.

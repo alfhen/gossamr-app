@@ -14,6 +14,7 @@ import { useTabs } from "./tabsStore";
 import { ConnectFrame } from "./ConnectGithub";
 import { useJiraUi } from "./jiraUi";
 import { messageOf, useToasts } from "./toasts";
+import { VERBATIM } from "../components/verbatim";
 
 const FIELD = "rounded-lg border border-ws-sep2 bg-ws-win px-3 py-1.5 font-normal outline-none placeholder:text-ws-ink3 focus:border-ws-accent";
 
@@ -92,9 +93,7 @@ export function ConnectJiraView(p: ConnectJiraViewProps) {
             onChange={(ev) => p.onChange({ site: ev.target.value })}
             onBlur={p.onLookup}
             placeholder="acme.atlassian.net"
-            autoComplete="off"
-            autoCapitalize="off"
-            spellCheck={false}
+            {...VERBATIM}
             className={FIELD}
           />
         </label>
@@ -109,7 +108,7 @@ export function ConnectJiraView(p: ConnectJiraViewProps) {
       {lookup.state === "missing" && (
         <label className="grid gap-1 text-sm font-semibold">
           Cloud id
-          <input value={values.cloudId} disabled={p.busy} onChange={(ev) => p.onChange({ cloudId: ev.target.value })} autoComplete="off" spellCheck={false} className={`${FIELD} font-mono`} />
+          <input value={values.cloudId} disabled={p.busy} onChange={(ev) => p.onChange({ cloudId: ev.target.value })} {...VERBATIM} className={`${FIELD} font-mono`} />
         </label>
       )}
 
