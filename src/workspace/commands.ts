@@ -46,6 +46,8 @@ export interface CommandActions {
   openDrafts(): void;
   addGithub(): void;
   addJira(): void;
+  /** Opens Settings with the Add a GitHub Project form open. */
+  addGithubProject(): void;
   addProvider(driver: Driver): void;
   manageRepositories(): void;
   /** Opens the pull request's ticket when one is known, else its page on GitHub. */
@@ -141,6 +143,7 @@ export function buildCommands(containers: readonly WorkContainer[], savedViews: 
     { id: "filter:clear", group: "Filters", icon: "⏷", label: "Clear filters", keywords: "reset remove", run: a.clearFilters },
     { id: "connection:add-github", group: "Connections", icon: "＋", label: "Add GitHub account", keywords: "connect sign in pull requests code", run: a.addGithub },
     ...(ctx.addJira === false ? [] : [{ id: "connection:add-jira", group: "Connections" as const, icon: "＋", label: "Add Jira account", keywords: "connect sign in token tickets", run: a.addJira }]),
+    { id: "connection:add-github-project", group: "Connections", icon: "＋", label: "Add a GitHub Project", keywords: "connect tracker board tickets items gh", run: a.addGithubProject },
     ...(ctx.providers ?? []).map((d): Command => ({ id: `connection:add-${d}`, group: "Connections", icon: "＋", label: `Add ${driverLabel(d)}`, keywords: "connect sign in login model provider", run: () => a.addProvider(d) })),
     ...(ctx.github ? [{ id: "github:repos", group: "GitHub" as const, icon: "⚙", label: "Manage repositories", keywords: "github watch unwatch repos code", run: a.manageRepositories }] : []),
     ...THEMES.map((t): Command => ({ id: `theme:${t}`, group: "Theme", icon: "◐", label: `Theme: ${THEME_LABEL[t]}`, keywords: "appearance colours", run: () => a.setTheme(t) })),
