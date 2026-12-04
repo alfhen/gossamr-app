@@ -1,9 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
-import { needs } from "../lib/needs";
+import { needs, wavesWaitingSaid } from "../lib/needs";
 import type { Run, Wave, WaveState, WorkstreamView } from "../types";
-import { unfinishedKey } from "./agentsLogic";
+import { needsScope, unfinishedKey } from "./agentsLogic";
+import { AgentsScreen, type AgentsActions } from "./AgentsView";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
 import { blockedText, WaveRows } from "./WaveList";
@@ -132,5 +133,47 @@ describe("the wave list", () => {
     await b.wavesAct("w-blocked", "resume");
     await expect(b.wavesAct("w-done", "resume")).rejects.toThrow("cut short or is blocked");
     expect((await b.wavesList()).map((w) => w.state)).toEqual(["running", "done"]);
+  });
+});
+
+describe("a waiting wave in the Work list", () => {
+  it("names each wave waiting in a workstream by what it needs and its plan", () => {
+    const waves = [wave("proposed"), wave("blocked", { plan: "docs/plan-2.md" }), wave("interrupted", { plan: "docs/plan-3.md" }), wave("running"), wave("proposed", { id: "w-gone", workstream: "ws-gone" })];
+    expect(wavesWaitingSaid(of(waves), waves, "ws-1")).toEqual(["Wave proposed: docs/plan.md", "Wave blocked: docs/plan-2.md", "Wave cut short: docs/plan-3.md"]);
+    expect(wavesWaitingSaid(of(waves), waves, "ws-gone")).toEqual([]);
+    expect(wavesWaitingSaid(of(waves), waves, null)).toEqual(["Wave proposed: docs/plan.md"]);
+  });
+
+  it("says something else waits too, after the waves, and nothing when no wave waits", () => {
+    const waves = [wave("proposed")];
+    const paused = { workstreamId: "ws-1", target: { type: "workstream" } } as const;
+    expect(wavesWaitingSaid([...of(waves), paused], waves, "ws-1")).toEqual(["Wave proposed: docs/plan.md", "Open it to see what else needs you."]);
+    expect(wavesWaitingSaid([paused], waves, "ws-1")).toEqual([]);
+  });
+
+  it("says a proposed wave's plan in a workstream with no agent, in place of telling you to open it", () => {
+    const waves = [wave("proposed", { plan: "docs/plans/release-2-checkout-and-payments.md" })];
+    const list = of(waves);
+    const noop = () => undefined;
+    const html = renderToStaticMarkup(
+      <AgentsScreen
+        runs={[]}
+        status="ready"
+        error={null}
+        filters={{ needs: true }}
+        needed={needsScope(list)}
+        needsYou={list.length}
+        wavesWaiting={(id) => wavesWaitingSaid(list, waves, id)}
+        selectedId={null}
+        stopping={false}
+        opened={new Set()}
+        now={Date.parse("2026-12-01T10:00:00Z")}
+        ticketTitle={() => null}
+        on={{ openWorkstream: noop } as unknown as AgentsActions}
+        workstreams={[VIEW]}
+      />,
+    );
+    expect(html).toContain("Wave proposed: docs/plans/release-2-checkout-and-payments.md");
+    expect(html).not.toContain("Open it to see what needs you.");
   });
 });
