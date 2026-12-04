@@ -158,6 +158,8 @@ export function WatchCardView(p: WatchCardViewProps) {
   const listed = new Set(p.rows.map((r) => r.container.externalId));
   // While a search loads, the entries are the previous query's, so none are listed until its own arrive.
   const finding = p.find.status === "loading";
+  // A failed search leaves the previous query's entries and next page behind, so the error replaces the whole list.
+  const failed = p.find.status === "error";
   const found = finding ? [] : p.find.entries.filter((e) => !listed.has(e.ref.externalId));
   const watched = p.rows.length;
   const code = p.noun.domain === "code";
@@ -209,9 +211,9 @@ export function WatchCardView(p: WatchCardViewProps) {
       {selected && (
         <div className="grid gap-1.5">
           <h3 className="m-0 text-sm font-semibold text-ws-ink2">{p.query.trim() ? `Other ${p.noun.many} matching “${p.query.trim()}”` : `Add ${p.noun.many}`}</h3>
-          {p.find.offline && <OfflineNote />}
+          {p.find.offline && !failed && <OfflineNote />}
           <div className="max-h-64 overflow-y-auto rounded-[10px] border border-ws-sep">
-            {p.find.status === "error" && p.find.entries.length === 0 ? (
+            {failed ? (
               <CatalogError error={p.find.error} onRetry={p.onRetry} />
             ) : (
               <ul aria-label={`${p.noun.many} you don't watch`} className="m-0 list-none p-0">
