@@ -12,7 +12,7 @@ use super::Core;
 use crate::auth::Scope;
 use crate::db::Db;
 use crate::agent::supervisor::WakeFact;
-use crate::domain::workstream::{open_pip_ask, run_labels, stage, PauseReason, PipAsk, Stage, PIP_ASKED, PIP_ASK_CLEARED, PIP_ASK_LIMIT, WorkstreamBasis, BASIS_ASSIGNEE, BASIS_DESCRIPTION, BASIS_STATUS, BASIS_SUMMARY, WAKES_PER_WORKSTREAM_PER_DAY, WAKE_TURNS_PER_DAY};
+use crate::domain::workstream::{open_pip_ask, passes_on, run_labels, stage, PauseReason, PipAsk, Stage, PIP_ASKED, PIP_ASK_CLEARED, PIP_ASK_LIMIT, WorkstreamBasis, BASIS_ASSIGNEE, BASIS_DESCRIPTION, BASIS_STATUS, BASIS_SUMMARY, WAKES_PER_WORKSTREAM_PER_DAY, WAKE_TURNS_PER_DAY};
 use crate::domain::{has_markers, Actor, Category, ItemRef, Proposal, ProposalQuery, ProposalState, Run, RunQuery, RunState, StateKind, WorkItem, Workstream, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::model_choice::ModelChoice;
@@ -733,8 +733,9 @@ impl Core {
     }
 
     /// Records a question Pip asks the person in open workstream `id`: the sanitised question, cut to `PIP_ASK_LIMIT`.
-    /// It stays open until the person answers it (`answer_pip_ask`) or dismisses it, and a newer one replaces it.
-    pub async fn pip_asks_person(&self, scope: &Scope, id: &str, question: &str) -> Result<PipAsk> {
+    /// It stays open until the person answers it (`answer_pip_ask`) or dismisses it, and a newer one replaces it. `run`
+    /// names the run in this workstream whose question it passes on, which must be waiting for an answer.
+    pub async fn pip_asks_person(&self, scope: &Scope, id: &str, question: &str, run: Option<&str>) -> Result<PipAsk> {
         let question = crate::domain::clip(&flat(question), PIP_ASK_LIMIT);
         if question.is_empty() {
             return Err(refuse("a question can't be empty"));
@@ -743,8 +744,16 @@ impl Core {
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             open(db, &connection_id, id)?;
-            let stored = db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question))?;
-            Ok(PipAsk { question, at, seq: stored.seq })
+            let mut event = WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question);
+            if let Some(run_id) = run {
+                match db.run(run_id)? {
+                    Some(r) if r.spec.workstream.as_deref() == Some(id) && r.state == RunState::NeedsAnswer => event = event.run(run_id),
+                    Some(r) if r.spec.workstream.as_deref() == Some(id) => return Err(refuse(format!("run {run_id} is {}, not waiting for an answer", r.state.as_str()))),
+                    _ => return Err(refuse(format!("there is no run {run_id} in this workstream"))),
+                }
+            }
+            let stored = db.append_workstream_event(&event)?;
+            Ok(PipAsk::of(&stored))
         })
         .await
     }
@@ -752,25 +761,37 @@ impl Core {
     /// The person answered or dismissed what Pip asked in workstream `id`; nothing is recorded when none is open.
     /// `how` is `answered` or `dismissed`. Returns whether a question was open.
     pub async fn clear_pip_ask(&self, scope: &Scope, id: &str, how: &str) -> Result<bool> {
-        self.end_pip_ask(scope, id, how, None).await
+        self.end_pip_ask(scope, id, how, None, None, |_| true).await
     }
 
     /// The person answered the question Pip asked in workstream `id` on audit line `asked` (`PipAsk::seq`). A newer
     /// question, or none, stays as it is: the answer was to a question no longer open. Returns whether it was cleared.
     pub async fn answer_pip_ask(&self, scope: &Scope, id: &str, asked: u32) -> Result<bool> {
-        self.end_pip_ask(scope, id, "answered", Some(asked)).await
+        self.end_pip_ask(scope, id, "answered", Some(asked), None, |_| true).await
     }
 
-    async fn end_pip_ask(&self, scope: &Scope, id: &str, how: &str, asked: Option<u32>) -> Result<bool> {
+    /// You answered `run`'s question. The question Pip passed on from it (`passes_on`) is answered too; any other
+    /// question of Pip's stays. Returns whether one was cleared.
+    pub async fn clear_pip_ask_answered_in_run(&self, run: &Run) -> Result<bool> {
+        let Some(id) = run.spec.workstream.as_deref() else { return Ok(false) };
+        let Ok(scope) = self.scope_of(&run.connection_id).await else { return Ok(false) };
+        self.end_pip_ask(&scope, id, "answered", None, Some(&run.id), |ask| passes_on(ask, &run.id)).await
+    }
+
+    async fn end_pip_ask(&self, scope: &Scope, id: &str, how: &str, asked: Option<u32>, run_id: Option<&str>, clears: impl FnOnce(&PipAsk) -> bool) -> Result<bool> {
         let connection_id = scope.connection_id.clone();
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             owned(db, &connection_id, id)?;
             match open_pip_ask(&db.workstream_events(id)?) {
-                Some(open) if asked.is_none_or(|asked| asked == open.seq) => {}
+                Some(open) if asked.is_none_or(|asked| asked == open.seq) && clears(&open) => {}
                 _ => return Ok(false),
             }
-            db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Person, PIP_ASK_CLEARED, at).detail(how))?;
+            let mut event = WorkstreamEvent::new(id, Actor::Person, PIP_ASK_CLEARED, at).detail(how);
+            if let Some(run_id) = run_id {
+                event = event.run(run_id);
+            }
+            db.append_workstream_event(&event)?;
             Ok(true)
         })
         .await

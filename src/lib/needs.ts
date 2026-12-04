@@ -6,6 +6,7 @@ import { DEFAULT_INSTANCE, instanceOf } from "../workspace/providerLogic";
 import { docText } from "./docs";
 import { heldNote, inWorkstreamPane, targetOf, workstreamOf } from "./proposals";
 import { maskSecrets } from "./riskyText";
+import { passesOn } from "./pipAsk";
 import { shownKey, shownKeyOf } from "./shownKey";
 import { pausedText } from "./workstreamPause";
 import { roleLabel, stepOf } from "./roles";
@@ -493,6 +494,9 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
   for (const v of open) {
     if (!v.pipAsk) continue;
     const id = v.workstream.id;
+    // Pip passing on a run's question: while the run waits, its own need is the one entry, and answering it answers Pip's too.
+    const ask = v.pipAsk;
+    if (runs.some((r) => passesOn(ask, r.id) && !r.archivedAt && r.state === "needsAnswer" && runWorkstream(open, r)?.workstream.id === id)) continue;
     out.push({
       key: `pip-ask:${id}`,
       group: "decide",

@@ -619,6 +619,22 @@ describe("Pip asks you", () => {
     expect(needs(input({ workstreams: [closed] }))).toEqual([]);
   });
 
+  it("is left out only while the run it names waits, so the run's question is the one entry", () => {
+    const asking = run("r1", "build", "needsAnswer", { needs: "Which clone?" });
+    const asked = (run?: string) => ws({ runs: ["r1"], pipAsk: { question: "R1 asks which clone. What should I tell it?", at: iso(1), seq: 3, ...(run ? { run } : {}) } });
+    const keys = (over: Partial<NeedsInput>) => needs(input(over)).map((n) => n.key);
+    expect(keys({ workstreams: [asked("r1")], runs: [asking] })).toEqual(["run:r1"]);
+    expect(keys({ workstreams: [asked("r2")], runs: [asking] }), "it names another run").toEqual(["pip-ask:ws-1", "run:r1"]);
+    expect(keys({ workstreams: [asked("r1")], runs: [{ ...asking, state: "working" }] }), "once the run no longer waits").toEqual(["pip-ask:ws-1"]);
+    expect(keys({ workstreams: [asked("r1")], runs: [{ ...asking, archivedAt: iso(0) }] }), "an archived run lists nothing").toEqual(["pip-ask:ws-1"]);
+  });
+
+  it("stays listed beside a run that asks when it names no run, however recently it was asked", () => {
+    const asking = run("r1", "build", "needsAnswer", { needs: "Which clone?", lastProgressAt: iso(5) });
+    const unrelated = ws({ runs: ["r1"], pipAsk: { question: "Shall I open the pull request after?", at: iso(1), seq: 3 } });
+    expect(needs(input({ workstreams: [unrelated], runs: [asking] })).map((n) => n.key)).toEqual(["pip-ask:ws-1", "run:r1"]);
+  });
+
   it("ranks with the decisions, ahead of what is stuck and what waits for approval", () => {
     const list = needs(input({ workstreams: [ws()], runs: [run("r1", "build", "needsPermission", { needs: "approve Bash: git push" })], proposals: [draft("d1", comment("CA-401"), 20)] }));
     expect(list.map((n) => n.kind)).toEqual(["pipAsk", "permission", "draft"]);

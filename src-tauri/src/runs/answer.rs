@@ -45,10 +45,16 @@ impl RunService {
                 run = taken?;
             }
         }
-        match self.send_on_harness(&run, text).await {
-            Some(sent) => sent.map(|(run, _)| run),
-            None => Err(refuse(NOT_ON_THE_HARNESS)),
+        let run = match self.send_on_harness(&run, text).await {
+            Some(sent) => sent.map(|(run, _)| run)?,
+            None => return Err(refuse(NOT_ON_THE_HARNESS)),
+        };
+        match self.core.clear_pip_ask_answered_in_run(&run).await {
+            Ok(true) => (self.changed)(&run.connection_id),
+            Ok(false) => {}
+            Err(e) => eprintln!("couldn't clear Pip's question about run {}: {e}", run.id),
         }
+        Ok(run)
     }
 }
 
@@ -58,6 +64,55 @@ pub(super) const NOT_ON_THE_HARNESS: &str = "An earlier version of Gossamr start
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{Actor, RunState};
+    use crate::runs::link::served::Served;
+    use crate::runs::rig::{mock_harness, ready, Rig};
+
+    const ASKS: &str = r#"{"capabilities": {"tool_call_limit_ms": 600000}}
+{"prompt": null}
+{"call": {"name": "ask", "input": {"question": "Which database should it use?"}}}
+{"say": "Thanks."}
+{"sleep": 600000}
+{"end": "done"}"#;
+
+    /// The rig on a mock harness whose agents each ask one question.
+    async fn asking_rig(served: &Served) -> Rig {
+        let mut rig = ready().await;
+        let svc = std::sync::Arc::into_inner(rig.svc).expect("sole owner").with_harness(mock_harness(&rig.fx.core, served));
+        rig.svc = std::sync::Arc::new(svc);
+        rig
+    }
+
+    async fn asking_in_workstream(rig: &Rig, n: u32) -> (Run, String) {
+        let (run, ws) = rig.launched_in_workstream(n).await;
+        (rig.until(&run, "asked", |r| r.state == RunState::NeedsAnswer).await, ws)
+    }
+
+    #[tokio::test]
+    async fn your_answer_to_a_run_answers_the_question_pip_passed_on_from_it_and_no_other() {
+        let served = Served::new(ASKS, 4);
+        let rig = asking_rig(&served).await;
+        let (relayed, ws) = asking_in_workstream(&rig, 1).await;
+        let open = || async { rig.fx.core.workstream(&rig.fx.scope, &ws).await.unwrap().unwrap().pip_ask };
+        let cleared = || async { rig.fx.core.workstream_events(&rig.fx.scope, &ws).await.unwrap().into_iter().filter(|e| e.action == "pip_ask_cleared").map(|e| (e.actor, e.run_id, e.detail)).collect::<Vec<_>>() };
+
+        rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "R1 asks which database. What should I tell it?", Some(&relayed.id)).await.unwrap();
+        rig.svc.answer(&relayed.id, "Staging.").await.unwrap();
+        assert_eq!(open().await, None, "the question Pip passed on is answered with the run's");
+        assert_eq!(cleared().await, [(Actor::Person, Some(relayed.id.clone()), Some("answered".to_string()))]);
+
+        let (other, _) = asking_in_workstream(&rig, 2).await;
+        rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "Shall I open the pull request after?", None).await.unwrap();
+        rig.svc.answer(&other.id, "Staging.").await.unwrap();
+        assert_eq!(open().await.map(|a| a.question).as_deref(), Some("Shall I open the pull request after?"), "a question that names no run is about something else");
+        assert_eq!(cleared().await.len(), 1);
+        assert!(rig.fx.core.clear_pip_ask(&rig.fx.scope, &ws, "dismissed").await.unwrap());
+
+        let (pips, _) = asking_in_workstream(&rig, 3).await;
+        rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "R3 asks which database. What should I tell it?", Some(&pips.id)).await.unwrap();
+        rig.svc.message_agent(&pips.id, "Staging.", Actor::Pip).await.unwrap();
+        assert_eq!(open().await.and_then(|a| a.run), Some(pips.id.clone()), "Pip's own answer leaves its question to settle with you");
+    }
 
     #[test]
     fn an_answer_is_one_to_four_thousand_characters_of_text() {

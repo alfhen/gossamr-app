@@ -129,7 +129,7 @@ pub const WORKSTREAM: &str = "When a turn has a [Workstream] block, the conversa
      pull request was found; while the [Workstream] block says a build's pull request hasn't been found yet ('waiting for PR'), \
      wait and say so. Builders push their branch and open a draft pull request, never a ready one, and never merge. Say an agent started only when start_agent says so. A permission prompt is answered by the \
      person in Terminal, never by you. When an [Event] says a run needs an answer, read its question with get_run and answer it with \
-     message_agent if the ticket, the plan or what the person said settles it; otherwise ask the person. A turn that opens with [Event] \
+     message_agent if the ticket, the plan or what the person said settles it; otherwise ask the person with ask_person, giving that run's id as run. A turn that opens with [Event] \
      lines is a wake: Gossamr, not the person, asked you because a run changed; reply in at most about three lines, and tell the \
      person about any agent you start in it. You write drafts from each agent's prose report on the wake; Gossamr does not \
      turn reports into drafts for you. Use draft with one of eight write kinds: comment, transition, create, update, rewrite, \
@@ -830,7 +830,7 @@ mod tests {
     }
 
     fn asked(question: &str, seq: u32) -> crate::domain::workstream::PipAsk {
-        crate::domain::workstream::PipAsk { question: question.into(), at: now(), seq }
+        crate::domain::workstream::PipAsk { question: question.into(), at: now(), seq, run: None }
     }
 
     /// The part of `prompt` between the workstream's block and the drafts that follow it.

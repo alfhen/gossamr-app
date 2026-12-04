@@ -1230,6 +1230,7 @@ export class MockRuns {
     this.changed();
     // Only the length: the answer's text stays with the run.
     this.workstreams?.record(next.spec.workstream, actor, "run_answered", { runId: id, detail: String([...text].length) });
+    if (actor === "person") this.workstreams?.clearAskPassedOn(next.spec.workstream, id);
     return next;
   }
 

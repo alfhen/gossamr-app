@@ -949,8 +949,14 @@ export class MockBackend implements Backend {
     return this.workstreams.clearAsk(workstream, "answered", asked);
   }
 
-  pipAskPerson(workstream: string, question: string) {
-    return this.workstreams.pipAsks(workstream, question);
+  /** Pip asks the person, as `ask_person`; `run` names the run in the workstream, waiting for an answer, whose question it passes on. */
+  pipAskPerson(workstream: string, question: string, run: string | null = null) {
+    if (run) {
+      const asking = this.runs.get(run);
+      if (!asking || asking.spec.workstream !== workstream) throw new Error(`there is no run ${run} in this workstream`);
+      if (asking.state !== "needsAnswer") throw new Error(`run ${run} is ${asking.state}, not waiting for an answer`);
+    }
+    return this.workstreams.pipAsks(workstream, question, run);
   }
 
   pipDrafted(requestId: string) {

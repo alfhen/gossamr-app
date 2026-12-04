@@ -874,6 +874,8 @@ export interface PipQuestion {
   at: string;
   /** The `seq` of its `pip_asked` audit line: what an answer names, since `at` is kept to the second. */
   seq: number;
+  /** The run whose question Pip passed on with it (`ask_person`'s `run`); absent for any other question. */
+  run?: string | null;
 }
 
 /** Who did something recorded in a workstream's audit. */
