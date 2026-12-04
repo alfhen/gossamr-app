@@ -436,7 +436,7 @@ impl Core {
     /// Forgets any GitHub token an earlier build saved and deletes the account's cache, whether or not its session loaded at launch.
     async fn forget_github(&self, target: &RemovalTarget) -> Result<()> {
         match self.github_disconnect(&target.connection_id).await {
-            Err(Error::NotSignedIn) => {}
+            Err(Error::GithubNotConnected(_)) => {}
             done => return done,
         }
         let Some(login) = target.login.as_deref() else { return Ok(()) };

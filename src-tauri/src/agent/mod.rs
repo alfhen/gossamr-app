@@ -1481,7 +1481,7 @@ mod tests {
             let err = svc.ask(ask("q1", &format!("ws:{}", closed.id)), sink.clone()).await.unwrap_err().to_string();
             assert!(err.contains("is closed"), "{err}");
             let err = svc.ask(ask("q2", "ws:theirs"), sink.clone()).await.unwrap_err().to_string();
-            assert!(err.contains("different Jira site or account"), "a workstream of a connection that isn't registered is refused before it is recorded: {err}");
+            assert!(err.contains("was removed or changed"), "a workstream of a connection that isn't registered is refused before it is recorded: {err}");
             assert_eq!(status(&fx, &format!("ws:{}", closed.id), "q1").await, "failed");
             assert_eq!(status(&fx, "ws:theirs", "q2").await, "");
             tokio::time::sleep(Duration::from_millis(30)).await;
