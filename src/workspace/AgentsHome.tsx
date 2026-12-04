@@ -8,7 +8,7 @@ import { useNeedsYou } from "./useNeeds";
 import { useWorkView } from "./workViewStore";
 import { useWorkstreams } from "./workstreamsStore";
 import { Button } from "../components/Button";
-import { shownKeyOf } from "../lib/shownKey";
+import { shownKeyOf, wholeKeyOf } from "../lib/shownKey";
 
 /** The ticket's key comes first on its own, so the title loses it when it starts with it, as a workstream's title does. A
  * title that is only the key reads as the key is shown. */
@@ -85,8 +85,12 @@ export function ClosedWorkstreams({ closed, open }: { closed: readonly Workstrea
           return (
             <li key={v.workstream.id} data-closed-workstream={v.workstream.id} className="grid gap-0.5 px-2.5 py-1 text-sm text-ws-ink3">
               <span className="flex min-w-0 gap-1.5">
-                {key && <b className="shrink-0 font-mono font-semibold">{key}</b>}
-                <span className="min-w-0 truncate">{rowTitle(v.workstream)}</span>
+                {key && (
+                  <b title={wholeKeyOf(key)} className="shrink-0 font-mono font-semibold">
+                    {shownKeyOf(key)}
+                  </b>
+                )}
+                {(!key || rowTitle(v.workstream) !== shownKeyOf(key)) && <span className="min-w-0 truncate">{rowTitle(v.workstream)}</span>}
               </span>
               <span className="flex flex-wrap items-baseline gap-x-2 text-xs">
                 Closed
@@ -94,7 +98,7 @@ export function ClosedWorkstreams({ closed, open }: { closed: readonly Workstrea
                   variant="quiet"
                   size="sm"
                   data-reopen-workstream={v.workstream.id}
-                  aria-label={`Reopen ${key ?? rowTitle(v.workstream)}`}
+                  aria-label={`Reopen ${key ? shownKeyOf(key) : rowTitle(v.workstream)}`}
                   aria-disabled={blocked || undefined}
                   aria-describedby={blocked ? `reopen-blocked-${v.workstream.id}` : undefined}
                   onClick={() => !blocked && void useWorkstreams.getState().reopen(v.workstream.id)}
@@ -104,7 +108,7 @@ export function ClosedWorkstreams({ closed, open }: { closed: readonly Workstrea
                 </Button>
                 {blocked && (
                   <span id={`reopen-blocked-${v.workstream.id}`} data-reopen-blocked>
-                    {key} already has an open workstream
+                    {shownKeyOf(key!)} already has an open workstream
                   </span>
                 )}
               </span>

@@ -193,6 +193,16 @@ describe("closed workstreams", () => {
     expect(html).toContain("CA-401 already has an open workstream");
   });
 
+  it("name a project item by the end of its key that the screen shows, once, with the whole id in its tooltip", () => {
+    const project = { connectionId: "ghproject:acme/7:ada", closedAt: "2026-09-20T10:00:00Z" };
+    const html = renderToStaticMarkup(<ClosedWorkstreams closed={[view("ws-7", "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", { ...project, title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" })]} open={[view("ws-3", "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", { connectionId: "ghproject:acme/7:ada" })]} />);
+    expect(html).toContain('<b title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(html.match(/…abc123/g)).toHaveLength(3);
+    expect(html).toContain('aria-label="Reopen …abc123"');
+    expect(html).toContain("…abc123 already has an open workstream");
+    expect(html).not.toMatch(/>[^<]*PVTI_/);
+  });
+
   it("keep Reopen for a ticket whose open workstream is on another site", () => {
     const html = renderToStaticMarkup(<ClosedWorkstreams closed={[closed[0]]} open={[view("ws-2", "CA-401", { connectionId: "mock2" })]} />);
     expect(html).not.toContain("aria-disabled");

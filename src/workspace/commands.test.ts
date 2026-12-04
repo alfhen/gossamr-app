@@ -401,6 +401,9 @@ describe("Agents in the palette", () => {
     expect(workstreamCommands(list, "workstream ca-402", a).map((c) => c.id)).toEqual(["workstream:open:w2"]);
     const project = [view("w5", "PVTI_lADOBx9kQs4AxYz7zgRm1abc123")];
     for (const q of ["…abc123", "abc123", "workstream abc123"]) expect(workstreamCommands(project, q, a).map((c) => c.label), q).toEqual(["Open the workstream on …abc123"]);
+    // The node id in front of its title isn't shown, so a digit or two of it finds nothing; the title's own words still do.
+    expect(workstreamCommands(project, "23", a)).toEqual([]);
+    expect(workstreamCommands(project, "refund", a).map((c) => c.id)).toEqual(["workstream:open:w5"]);
     expect(workstreamCommands(list, "logs", a).map((c) => c.label)).toEqual(["Open the workstream on Look into the logs"]);
     expect(workstreamCommands(list, "  ", a)).toEqual([]);
   });

@@ -172,7 +172,7 @@ function WorkstreamSection({ group, view, current, onOpen, children }: { group: 
             {group.itemKey ? (
               <>
                 <b title={wholeKeyOf(group.itemKey)} className="shrink-0 font-mono font-semibold">{shownKeyOf(group.itemKey)}</b>
-                <span className="min-w-0 truncate">{title}</span>
+                {title !== shownKeyOf(group.itemKey) && <span className="min-w-0 truncate">{title}</span>}
               </>
             ) : (
               group.title

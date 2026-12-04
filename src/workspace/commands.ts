@@ -10,7 +10,7 @@ import { isWorkConnection } from "./domains";
 import { driverLabel } from "../lib/providerKinds";
 import { ticketKeyOf } from "./watchLogic";
 import { VIEW_LABEL, VIEW_MODES, type ViewMode } from "./tabsStore";
-import { endsAsShown, shownKey, shownKeyOf } from "../lib/shownKey";
+import { endsAsShown, shownKey, shownKeyOf, wholeKeyOf } from "../lib/shownKey";
 
 export type CommandGroup = "Create" | "Projects" | "Views" | "Layout" | "Go to" | "Filters" | "Theme" | "App" | "Tickets" | "GitHub" | "Connections" | "Agents" | "Workstreams" | "Ask Pip" | "This item";
 
@@ -247,7 +247,9 @@ export function workstreamCommands(list: readonly WorkstreamView[], query: strin
     const ws = view.workstream;
     if (ws.closedAt !== null) continue;
     const key = ws.itemKey?.toLowerCase() ?? "";
-    const rank = key && key === q ? 0 : key && (key.startsWith(q) || endsAsShown(ws.itemKey!, q)) ? 1 : ws.title.toLowerCase().includes(q) ? 2 : null;
+    // A project item's node id at the start of the title isn't shown, so it names nothing: only `endsAsShown` matches it.
+    const words = ws.itemKey && wholeKeyOf(ws.itemKey) && ws.title.startsWith(ws.itemKey) ? ws.title.slice(ws.itemKey.length) : ws.title;
+    const rank = key && key === q ? 0 : key && (key.startsWith(q) || endsAsShown(ws.itemKey!, q)) ? 1 : words.toLowerCase().includes(q) ? 2 : null;
     if (rank !== null) matches.push({ view, rank });
   }
   return matches
