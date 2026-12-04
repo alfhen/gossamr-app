@@ -123,7 +123,7 @@ describe("ticket jump", () => {
 
   it("finds a project item by the end of its key that it shows, with or without the …, and not by a digit or two", () => {
     const project = { ...items[0], item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" }, title: "Import fails" };
-    for (const q of ["…abc123", "abc123", "ABC123", "c123"]) expect(ticketCommands([project], q, vi.fn()).map((c) => c.hint), q).toEqual(["…abc123"]);
+    for (const q of ["…abc123", "...abc123", "abc123", "ABC123", "c123"]) expect(ticketCommands([project], q, vi.fn()).map((c) => c.hint), q).toEqual(["…abc123"]);
     expect(ticketCommands([project], "23", vi.fn())).toEqual([]);
   });
 
