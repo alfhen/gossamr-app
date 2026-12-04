@@ -5,10 +5,11 @@ import { docFromText } from "../lib/docs";
 import { EARLIER_MAY_HAVE_WRITTEN } from "../lib/proposals";
 import type { ContainerRef, Proposal, WorkContainer } from "../types";
 import { useWorkspace } from "../workspaceStore";
-import { DraftPeekView, type DraftPeekViewProps } from "./DraftPeek";
+import { DraftPeekView, pushCreated, type DraftPeekViewProps } from "./DraftPeek";
 import { collapsible, createdItemKey, docMentions, draftAfter, draftFacts, draftIdOf, draftItem, draftKey, draftSections, editFor, fieldsOf, placeOf, showsAsDraftTicket, waitingCreates } from "./draftTicket";
 import { DraftPreview } from "./DraftPreview";
 import { useTabs } from "./tabsStore";
+import { useToasts } from "./toasts";
 
 const container = (id: string): ContainerRef => ({ connectionId: "mock", externalId: id });
 
@@ -330,5 +331,19 @@ describe("a new-ticket draft in the Pip pane", () => {
     const drafted = card(create({ intent: { ...create().intent, container: project } }));
     expect(drafted).toContain("New draft issue");
     expect(drafted).toContain("A draft issue · in acme/7");
+  });
+});
+
+describe("the notice a created draft leaves", () => {
+  it("keeps one per item, with Open, when two items' short ids end alike, and one only for the same item twice", () => {
+    useToasts.getState().clear();
+    const item = (node: string) => ({ connectionId: "ghproject:acme/7:ada", externalId: node, key: node });
+    pushCreated(item("PVTI_lADOBx9kQs4AxYz7zgRm1abc123"));
+    pushCreated(item("PVTI_lADOBx9kQs4AxYz7zgRm2abc123"));
+    pushCreated(item("PVTI_lADOBx9kQs4AxYz7zgRm2abc123"));
+    const shown = useToasts.getState().toasts;
+    expect(shown.map((t) => t.text)).toEqual(["Created …abc123.", "Created …abc123."]);
+    expect(shown.every((t) => t.action?.label === "Open")).toBe(true);
+    useToasts.getState().clear();
   });
 });

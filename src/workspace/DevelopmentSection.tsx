@@ -16,8 +16,16 @@ import { messageOf, useToasts } from "./toasts";
 import { showsCode } from "./connectionsLogic";
 import { agoText, watchedReposLine } from "./watchLogic";
 import { Button } from "../components/Button";
+import { shownKey } from "../lib/shownKey";
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+/** What a search of GitHub for `ref`'s links says: `found` links, `fresh` of them new, or the error that stopped it. */
+export function searchSaid(ref: Pick<ItemRef, "connectionId" | "key">, outcome: { found: number; fresh: number } | { error: string }): string {
+  const key = shownKey(ref);
+  if ("error" in outcome) return `Couldn't search GitHub for ${key}: ${outcome.error}`;
+  return outcome.found === 0 ? `Nothing on GitHub names ${key} yet.` : `Found ${plural(outcome.found, "link")} for ${key}${outcome.fresh ? ` (${outcome.fresh} new)` : ""}.`;
+}
 
 
 function Who({ login }: { login: string }) {
@@ -401,9 +409,9 @@ export function Development({ item, collapsed, onToggle, onCount }: { item: Work
       setNow(new Date());
       void useDev.getState().refreshItem(ref);
       const fresh = Math.max(0, found.length - before);
-      useToasts.getState().push(found.length === 0 ? `Nothing on GitHub names ${ref.key} yet.` : `Found ${plural(found.length, "link")} for ${ref.key}${fresh ? ` (${fresh} new)` : ""}.`, "info");
+      useToasts.getState().push(searchSaid(ref, { found: found.length, fresh }), "info");
     } catch (e) {
-      if (mine === itemSeq.current) useToasts.getState().push(`Couldn't search GitHub for ${ref.key}: ${messageOf(e)}`);
+      if (mine === itemSeq.current) useToasts.getState().push(searchSaid(ref, { error: messageOf(e) }));
     } finally {
       if (mine === itemSeq.current) setSearching(false);
     }

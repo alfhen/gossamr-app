@@ -121,6 +121,12 @@ describe("ticket jump", () => {
     expect(ticketCommands(items, "devops-471", vi.fn(), 8, site)[0].hint).toBe("DEVOPS-471");
   });
 
+  it("finds a project item by the end of its key that it shows, with or without the …, and not by a digit or two", () => {
+    const project = { ...items[0], item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" }, title: "Import fails" };
+    for (const q of ["…abc123", "...abc123", "abc123", "ABC123", "c123"]) expect(ticketCommands([project], q, vi.fn()).map((c) => c.hint), q).toEqual(["…abc123"]);
+    expect(ticketCommands([project], "23", vi.fn())).toEqual([]);
+  });
+
   it("offers no tickets before anything is typed", () => {
     expect(ticketCommands(items, "", vi.fn())).toEqual([]);
   });
@@ -404,6 +410,11 @@ describe("Agents in the palette", () => {
     found[0].run();
     expect(a.openWorkstream).toHaveBeenCalledWith("w1");
     expect(workstreamCommands(list, "workstream ca-402", a).map((c) => c.id)).toEqual(["workstream:open:w2"]);
+    const project = [view("w5", "PVTI_lADOBx9kQs4AxYz7zgRm1abc123")];
+    for (const q of ["…abc123", "abc123", "workstream abc123"]) expect(workstreamCommands(project, q, a).map((c) => c.label), q).toEqual(["Open the workstream on …abc123"]);
+    // The node id in front of its title isn't shown, so a digit or two of it finds nothing; the title's own words still do.
+    expect(workstreamCommands(project, "23", a)).toEqual([]);
+    expect(workstreamCommands(project, "refund", a).map((c) => c.id)).toEqual(["workstream:open:w5"]);
     expect(workstreamCommands(list, "logs", a).map((c) => c.label)).toEqual(["Open the workstream on Look into the logs"]);
     expect(workstreamCommands(list, "  ", a)).toEqual([]);
   });

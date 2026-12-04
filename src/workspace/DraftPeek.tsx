@@ -3,10 +3,10 @@ import { useAutoHeight } from "../components/autoHeight";
 import { useBackend } from "../backend/useBackend";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
-import { containerKey } from "../lib/filter";
+import { containerKey, itemKey } from "../lib/filter";
 import { attemptUnconfirmed, leftByRun } from "../lib/proposals";
 import { isProjectRef, shownKey } from "../lib/shownKey";
-import type { Person, Proposal, WorkContainer, WorkItemKind } from "../types";
+import type { ItemRef, Person, Proposal, WorkContainer, WorkItemKind } from "../types";
 import { allContainers, useWorkspace } from "../workspaceStore";
 import { createdItemKey, draftAfter, draftItem, draftKey, editFor, fieldsOf, ITEM_KINDS, placeOf, waitingCreates, type DraftFields, type DraftPlace } from "./draftTicket";
 import { askPip } from "./askPip";
@@ -284,6 +284,13 @@ export function DraftPeekView({ proposal: p, fields, containers, repos, people, 
   );
 }
 
+/** Says a draft created `made`, with Open. Two notices are the same by the item they name, never by their words: two items
+ * whose short ids end alike read the same. */
+export function pushCreated(made: ItemRef | undefined) {
+  if (!made) return void useToasts.getState().push("Created.", "info");
+  useToasts.getState().push(`Created ${shownKey(made)}.`, "info", { label: "Open", run: () => void openTicket(made) }, { same: `created:${itemKey(made)}` });
+}
+
 const openRunOf = (p: Proposal) => p.origin.type === "run" && useRuns.getState().openRun(p.origin.runId);
 
 function finishWithPip(p: Proposal) {
@@ -381,7 +388,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
     const done = await run(job);
     if (!done || !next) return;
     const made = done.created[0];
-    if (made) useToasts.getState().push(`Created ${shownKey(made)}.`, "info", { label: "Open", run: () => void openTicket(made) });
+    if (made) pushCreated(made);
     useTabs.getState().select(draftKey(next));
   };
 
@@ -443,8 +450,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
     const timeout = setTimeout(() => {
       if (!here()) return;
       useTabs.getState().select(null);
-      const made = p.created[0];
-      useToasts.getState().push(made ? `Created ${shownKey(made)}.` : "Created.", "info", made ? { label: "Open", run: () => void openTicket(made) } : undefined);
+      pushCreated(p.created[0]);
     }, HANDOVER_MS);
     return () => clearTimeout(timeout);
   }, [applied, createdKey, arrived, p.id]);

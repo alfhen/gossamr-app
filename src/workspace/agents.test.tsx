@@ -173,6 +173,17 @@ describe("the Work screen groups agents by workstream", () => {
     expect(out).toContain('aria-setsize="9"');
   });
 
+  it("names a project item's workstream by the end of its key that it shows, never its whole node id", () => {
+    for (const [title, label] of [[`PVTI_lADOBx9kQs4AxYz7zgRm1abc123 Import fails`, "…abc123 Import fails"], ["PVTI_lADOBx9kQs4AxYz7zgRm1abc123", "…abc123"]]) {
+      const project = { ...ws, workstream: { ...ws.workstream, connectionId: "ghproject:acme/7:ada", itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title } };
+      const group = screen({ runs: [...eight(), linked()], workstreams: [project] }).match(/<section[^>]*data-workstream-group="ws-1"[^>]*>/)![0];
+      expect(group).toContain(`aria-label="${label}"`);
+    }
+    const keyOnly = { ...ws, workstream: { ...ws.workstream, connectionId: "ghproject:acme/7:ada", itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } };
+    const heading = screen({ runs: [...eight(), linked()], workstreams: [keyOnly] }).match(/<h3[^>]*>.*?<\/h3>/g)!.find((h) => h.includes("abc123"))!;
+    expect(heading.match(/>…abc123</g), "the key once, with no title that repeats it").toHaveLength(1);
+  });
+
   it("heads a group with a hairline and no coloured bar down its side", () => {
     const out = screen({ runs: [...eight(), linked()], workstreams: [ws] });
     const group = out.match(/<section[^>]*data-workstream-group="ws-1"[^>]*>/)![0];

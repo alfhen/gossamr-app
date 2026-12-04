@@ -108,6 +108,7 @@ describe("a workstream in the Agents list", () => {
     expect(rowTitle({ itemKey: "CA-401", title: "CA-401 Fix login" })).toBe("Fix login");
     expect(rowTitle({ itemKey: "CA-401", title: "Fix login" })).toBe("Fix login");
     expect(rowTitle({ itemKey: null, title: "Loose ends" })).toBe("Loose ends");
+    expect(rowTitle({ itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" })).toBe("…abc123");
   });
 
   it("offers to show the closed ones, from the toolbar, and no way to start a workstream", () => {
@@ -190,6 +191,16 @@ describe("closed workstreams", () => {
     const html = renderToStaticMarkup(<ClosedWorkstreams closed={[closed[0]]} open={open} />);
     expect(html).toMatch(/data-reopen-workstream="ws-9"[^>]*aria-disabled="true"/);
     expect(html).toContain("CA-401 already has an open workstream");
+  });
+
+  it("name a project item by the end of its key that the screen shows, once, with the whole id in its tooltip", () => {
+    const project = { connectionId: "ghproject:acme/7:ada", closedAt: "2026-09-20T10:00:00Z" };
+    const html = renderToStaticMarkup(<ClosedWorkstreams closed={[view("ws-7", "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", { ...project, title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" })]} open={[view("ws-3", "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", { connectionId: "ghproject:acme/7:ada" })]} />);
+    expect(html).toContain('<b title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(html.match(/…abc123/g)).toHaveLength(3);
+    expect(html).toContain('aria-label="Reopen …abc123"');
+    expect(html).toContain("…abc123 already has an open workstream");
+    expect(html).not.toMatch(/>[^<]*PVTI_/);
   });
 
   it("keep Reopen for a ticket whose open workstream is on another site", () => {

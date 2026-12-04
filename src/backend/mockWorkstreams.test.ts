@@ -537,6 +537,8 @@ describe("a mock workstream's ticket drifting from its basis", () => {
     expect(driftLine(drift!)).toBe("The ticket's summary and description changed in Jira; I'll work from it as it reads now.");
     expect(lastDriftOf(backend.workstreams.events(ws))).toEqual(drift);
     expect(driftLine({ fields: ["status"], at: "" })).toBe("The ticket was moved to Done in Jira; I'll work from it as it reads now.");
+    const projectItem = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
+    expect(driftLine({ fields: ["status"], at: "" }, projectItem)).toBe("The ticket was moved to Done in GitHub; I'll work from it as it reads now.");
     const later = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
     backend.workstreams.seedEvent(ws, "supervisor", "wake", later(1), { runId: "r1", detail: "done" });
     expect(backend.pipWorkstreamDrift(ws)).not.toBeNull();

@@ -19,5 +19,12 @@ export const keyTip = (ref: Pick<ItemRef, "connectionId" | "key">, title?: strin
 /** `shownKey` for a key alone, where its connection is not at hand: a project item's key is a node id, which starts `PVTI_`. */
 export const shownKeyOf = (key: string) => (key.startsWith("PVTI_") ? `…${key.slice(-6)}` : key);
 
+/** Whether `query` names a project item by the end of its key that `shownKeyOf` shows, "…abc123", "...abc123" or "abc123". At least
+ * three characters, so a digit or two doesn't name every item. */
+export const endsAsShown = (key: string, query: string) => {
+  const end = query.trim().replace(/^(?:…|\.{3})/, "").toLowerCase();
+  return key.startsWith("PVTI_") && end.length >= 3 && key.toLowerCase().endsWith(end);
+};
+
 /** `wholeKey` for a key alone: the whole key where `shownKeyOf` cut it, for a tooltip. */
 export const wholeKeyOf = (key: string) => (key.startsWith("PVTI_") ? key : undefined);

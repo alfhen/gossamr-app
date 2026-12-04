@@ -426,6 +426,12 @@ describe("timeline: the audit", () => {
     expect(list.map((e) => e.text)).toEqual(["You stopped R1 (3 times)", "You paused the workstream", "You stopped R1"]);
     expect(list[0].count).toBe(3);
     expect(list[0].at).toBe(iso(10));
+    const twin = timeline({
+      drafts: [draft("d1", comment("CA-401"), 30, { state: { type: "pending" } }), draft("d2", comment("CA-401"), 29, { state: { type: "pending" } })],
+      events: [line("draft_skipped", 20, { proposalId: "d1" }), line("draft_skipped", 19, { proposalId: "d2" })],
+      labels,
+    }).filter((e) => e.kind === "audit");
+    expect(twin.map((e) => e.text), "two drafts whose lines read alike stay two entries").toEqual(["You skipped a comment on CA-401", "You skipped a comment on CA-401"]);
     expect(list[0].updatedAt).toBe(iso(8));
   });
 
