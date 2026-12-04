@@ -44,6 +44,7 @@ jobs:
       # agent-pr-pipeline, pinned, for the harness test that runs its simulation on the workflow host.
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           submodules: true
       # What Tauri's webview and runtime link against on Linux (https://v2.tauri.app/start/prerequisites/), and the zsh
       # that the tests of the Terminal scripts run them in.
@@ -99,6 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:

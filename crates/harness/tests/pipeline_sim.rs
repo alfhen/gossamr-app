@@ -3,6 +3,8 @@
 //! runner's. The simulation decides each answer, as it does under Claude Code; the answer goes in the prompt, and the
 //! mock gives it back as the session's result (`result_from_prompt`). The answer the host gives back must equal it; the
 //! simulation then goes on with its own copy, since the harness gives an object's keys back in their sorted order.
+//! A debug build only: the host's wait after each turn is shortened by a switch a release build does not have.
+#![cfg(debug_assertions)]
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -60,16 +62,12 @@ fn pipeline() -> PathBuf {
     pipeline
 }
 
-/// Runs the simulation's cases whose names hold `filter` on this host, and answers the names of the cases that passed.
-fn simulate(filter: &str) -> Vec<String> {
-    let pipeline = pipeline();
+/// Runs `workflow` with `args` on a harness serving the mock, from `cwd`, with `extra` flags of `workflow run`.
+fn on_host(workflow: &str, args: &str, cwd: &Path, extra: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let tmp = tempfile::tempdir().unwrap();
-    let (dir, mock, sim, workflow) = (tmp.path().join("d"), tmp.path().join("mock.jsonl"), tmp.path().join("sim.mjs"), tmp.path().join("workflow.js"));
+    let (dir, mock, script) = (tmp.path().join("d"), tmp.path().join("mock.jsonl"), tmp.path().join("workflow.js"));
     std::fs::write(&mock, MOCK).unwrap();
-    std::fs::write(&sim, patched(&pipeline)).unwrap();
-    std::fs::write(&workflow, "globalThis.simHost = { agent, parallel, differ: [] }\nawait import(args.sim)\n\
-         if (globalThis.simHost.differ.length) throw new Error(`the host answered otherwise than the simulation said: ${globalThis.simHost.differ}`)\n\
-         return 'simulated'\n").unwrap();
+    std::fs::write(&script, workflow).unwrap();
     let token = harness::auth::Token::random().hex();
     let mut serving = Command::new(HARNESS)
         .args(["serve".as_ref(), "--data".as_ref(), dir.as_os_str(), "--mock-script".as_ref(), mock.as_os_str()])
@@ -84,23 +82,36 @@ fn simulate(filter: &str) -> Vec<String> {
     std::io::BufReader::new(serving.stderr.take().unwrap()).read_line(&mut said).unwrap();
     assert!(said.starts_with("harness: serving "), "{said}");
 
-    let args = serde_json::json!({ "sim": format!("file://{}", sim.display()) }).to_string();
-    let mut host = Command::new(HARNESS)
-        .args(["workflow", "run", workflow.to_str().unwrap(), "--args", &args, "--provider", "mock", "--data", dir.to_str().unwrap(), "--token-stdin"])
-        // Some cases run the plugin's scripts by their path from its root, as `node test/sim-pipeline.mjs` does.
-        .current_dir(&pipeline)
+    let mut host = Command::new(HARNESS);
+    host.args(["workflow", "run", script.to_str().unwrap(), "--args", args, "--provider", "mock", "--data", dir.to_str().unwrap(), "--token-stdin"])
+        .args(extra)
+        .current_dir(cwd)
         .env_remove("HARNESS_DATA")
         .env(harness::workflow::SETTLE_VARIABLE, "1")
-        .env("SIM_CASE_FILTER", filter)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let mut host = host.spawn().unwrap();
     writeln!(host.stdin.take().unwrap(), "{token}").unwrap();
     let out = host.wait_with_output().unwrap();
     let _ = serving.kill();
     let _ = serving.wait();
+    out
+}
+
+/// Runs the simulation's cases whose names hold `filter` on this host, and answers the names of the cases that passed.
+fn simulate(filter: &str) -> Vec<String> {
+    let pipeline = pipeline();
+    let tmp = tempfile::tempdir().unwrap();
+    let sim = tmp.path().join("sim.mjs");
+    std::fs::write(&sim, patched(&pipeline)).unwrap();
+    let workflow = "globalThis.simHost = { agent, parallel, differ: [] }\nawait import(args.sim)\n\
+         if (globalThis.simHost.differ.length) throw new Error(`the host answered otherwise than the simulation said: ${globalThis.simHost.differ}`)\n\
+         return 'simulated'\n";
+    let args = serde_json::json!({ "sim": format!("file://{}", sim.display()) }).to_string();
+    // Some cases run the plugin's scripts by their path from its root, as `node test/sim-pipeline.mjs` does.
+    let out = on_host(workflow, &args, &pipeline, &[], &[("SIM_CASE_FILTER", filter)]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     let status = Command::new("git").args(["-C".as_ref(), pipeline.as_os_str(), "status".as_ref(), "--porcelain".as_ref()]).output().unwrap();
@@ -135,4 +146,38 @@ fn every_case_of_the_pipelines_simulation_passes_with_every_agent_call_a_session
     // Some cases name themselves as they run, in loops, so the source's names are a floor.
     let missing: Vec<String> = cases("").into_iter().filter(|name| !passed.contains(name)).collect();
     assert_eq!(missing, Vec::<String>::new());
+}
+
+#[test]
+fn the_io_command_run_wave_builds_with_its_folder_shell_quoted_runs_the_pinned_io_sh_through_the_hook() {
+    let pipeline = pipeline();
+    let wave = std::fs::read_to_string(pipeline.join("workflows/run-wave.js")).unwrap();
+    // ioCall's own quoting and command line, taken from the pinned script rather than written again here.
+    let line = |pattern: &str| {
+        let found: Vec<&str> = regex::Regex::new(pattern).unwrap().find_iter(&wave).map(|found| found.as_str()).collect();
+        assert_eq!(found.len(), 1, "{pattern}");
+        found[0].to_owned()
+    };
+    let (shq, command) = (line(r"(?m)^const shq = .*$"), line(r"(?m)^ *const command = `PIPELINE_IO_TMP=.*`$"));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("plugin");
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::copy(pipeline.join("scripts/io.sh"), root.join("scripts/io.sh")).unwrap();
+    std::fs::write(root.join("scripts/say-args.sh"), "for word in \"$@\"; do printf '<%s>' \"$word\"; done\necho\n").unwrap();
+    let io_tmp = tmp.path().canonicalize().unwrap().join("io tmp'x");
+    std::fs::create_dir(&io_tmp).unwrap();
+    let workflow = format!(
+        "{shq}\nconst ioCommand = (TMP, PLUGIN_ROOT, script, args) => {{\n{command}\nreturn command\n}}\n\
+         const command = ioCommand(args.tmp, args.root, 'say-args.sh', `${{shq('o/r')}} ${{shq(\"it's 41\")}}`)\n\
+         const printed = await agentPrPipelineScript({{ command, label: 'io:Q1#put', phase: 'Open', write: {{ path: `${{args.tmp}}/brief.md`, text: 'the brief' }} }})\n\
+         return {{ command, printed }}\n"
+    );
+    let args = serde_json::json!({ "tmp": io_tmp, "root": root }).to_string();
+    let scripts = root.join("scripts");
+    let out = on_host(&workflow, &args, tmp.path(), &["--scripts", scripts.to_str().unwrap()], &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let answered: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(answered["command"].as_str().unwrap().starts_with("PIPELINE_IO_TMP='"), "{answered}");
+    assert_eq!(answered["printed"], "pipeline-io: begin\n<o/r><it's 41>\npipeline-io: exit 0\n");
+    assert_eq!(std::fs::read_to_string(io_tmp.join("brief.md")).unwrap(), "the brief");
 }

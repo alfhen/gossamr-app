@@ -863,3 +863,10 @@ fn what_a_workflow_prints_just_before_it_ends_all_reaches_the_person() {
     assert_eq!(stderr.lines().filter(|line| line.starts_with("line ")).count(), 200000);
     assert!(stderr.contains("line 199999\n"));
 }
+
+#[test]
+fn the_runner_and_so_whatever_the_workflow_starts_has_the_agent_marker() {
+    let serving = serve(ANSWERS, &[]);
+    let out = serving.run("return process.env.AGENT_PR_PIPELINE_AGENT", &[]);
+    assert_eq!(printed(&out), json!("1"));
+}
