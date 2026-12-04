@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, SecondsFormat, Utc};
@@ -215,28 +216,39 @@ struct JiraSync {
     held: Option<String>,
     /// The last sync asked the next one to wait until then.
     slow_until: Option<chrono::DateTime<Utc>>,
+    /// Which `SyncClaim` set `syncing`, so a claim only ever lets go of its own.
+    claim: u64,
 }
 
-/// A tracker connection's sync in progress. Taken under one hold of the lock, so the sync loop and a sync started by
-/// hand never pull the same connection at once; let go when dropped, so a sync that panics or is cancelled doesn't
-/// keep the connection from syncing again.
+/// A tracker connection's sync in progress. Taken under one hold of the lock, so the sync loop and
+/// `sync_connection_now` never pull the same connection at once; let go when dropped, so a sync that panics or is
+/// cancelled doesn't keep the connection from syncing again.
 struct SyncClaim<'a> {
     core: &'a Core,
     connection_id: &'a str,
+    claim: u64,
 }
+
+/// Never reused, so a claim from before a connection was removed and added again can't let go of a newer one.
+static NEXT_CLAIM: AtomicU64 = AtomicU64::new(1);
 
 impl<'a> SyncClaim<'a> {
     fn take(core: &'a Core, connection_id: &'a str) -> Option<Self> {
         let mut syncs = core.jira_sync.lock().expect("sync lock poisoned");
         let state = syncs.entry(connection_id.into()).or_default();
-        (!std::mem::replace(&mut state.syncing, true)).then(|| Self { core, connection_id })
+        if state.syncing {
+            return None;
+        }
+        state.syncing = true;
+        state.claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+        Some(Self { core, connection_id, claim: state.claim })
     }
 }
 
 impl Drop for SyncClaim<'_> {
     fn drop(&mut self) {
         if let Ok(mut syncs) = self.core.jira_sync.lock() {
-            if let Some(state) = syncs.get_mut(self.connection_id) {
+            if let Some(state) = syncs.get_mut(self.connection_id).filter(|s| s.claim == self.claim) {
                 state.syncing = false;
             }
         }
@@ -495,7 +507,7 @@ impl Core {
     /// one is refused and would leave its turn open until the next launch.
     pub(super) async fn unregister_jira(&self, connection_id: &str) {
         self.registry.remove(connection_id);
-        self.jira_sync.lock().expect("sync lock poisoned").remove(connection_id);
+        self.forget_sync(connection_id);
         if !self.accounts().await.iter().any(|s| self.registry.connection(&s.connection.id).is_some()) {
             self.settle_pip_turns(crate::db::DISCONNECTED).await;
         }
@@ -670,6 +682,21 @@ impl Core {
         self.jira_sync.lock().expect("sync lock poisoned").get(connection_id).cloned().unwrap_or_default()
     }
 
+    /// Forgets how a removed connection's sync went, but keeps the claim of a sync still running, so the connection
+    /// added again doesn't sync beside it on the same cache.
+    fn forget_sync(&self, connection_id: &str) {
+        let mut syncs = self.jira_sync.lock().expect("sync lock poisoned");
+        match syncs.get(connection_id) {
+            Some(state) if state.syncing => {
+                let claim = state.claim;
+                syncs.insert(connection_id.into(), JiraSync { syncing: true, claim, ..JiraSync::default() });
+            }
+            _ => {
+                syncs.remove(connection_id);
+            }
+        }
+    }
+
     fn update_sync(&self, connection_id: &str, f: impl FnOnce(&mut JiraSync)) {
         f(self.jira_sync.lock().expect("sync lock poisoned").entry(connection_id.into()).or_default());
     }
@@ -713,7 +740,6 @@ impl Core {
         }
         let claim = SyncClaim::take(self, &id)?;
         let result = self.sync(&session.scope).await;
-        drop(claim);
         {
             let mut schedules = self.schedules.lock().expect("schedule lock poisoned");
             let schedule = schedules.entry(id.clone()).or_default();
@@ -725,6 +751,8 @@ impl Core {
                 schedule.defer(Utc::now() + Duration::seconds(i64::try_from(*retry_after_secs).unwrap_or(i64::MAX / 1000)));
             }
         }
+        // Let go only once the schedule says it ran, or another sync could start in between as if it were still due.
+        drop(claim);
         Some((id, result))
     }
 

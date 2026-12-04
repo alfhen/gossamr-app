@@ -24,6 +24,9 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `git worktree remove` and `git branch -d` write. Killing one partway leaves a half-deleted worktree that git then refuses to remove.
 const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const WORD_LIMIT: usize = 16;
+const NAME_LIMIT: usize = 70;
+/// The start of a GitHub project item's node id, which is its key.
+const PROJECT_ITEM_PREFIX: &str = "PVTI_";
 const CONFIG_VALUE_LIMIT: usize = 200;
 /// How many owners' folders Settings reads an address in.
 const OWNERS_SHOWN: usize = 6;
@@ -514,11 +517,19 @@ pub fn random_hex(digits: usize) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect::<String>().chars().take(digits).collect()
 }
 
-/// `<key>-<up to three words of the title>-<4 hex>`, made of `[a-z0-9-]` and not in `existing`.
+/// `<key>-<up to three words of the title>-<4 hex>`, made of `[a-z0-9-]` and not in `existing`. A project item's key
+/// is a long node id that reads as nothing, so its name is up to five words of the title instead. A run stores its
+/// name, so this shapes only new runs' worktrees and branches.
 pub fn new_name(key: &str, title: &str, existing: &HashSet<String>) -> String {
-    let mut stem = words(key, 2);
-    stem.extend(words(title, 3));
-    let stem = stem.join("-");
+    let stem = if key.starts_with(PROJECT_ITEM_PREFIX) {
+        words(title, 5)
+    } else {
+        words(key, 2).into_iter().chain(words(title, 3)).collect()
+    };
+    let mut stem = stem.join("-");
+    // Room for `-` and eight hex digits within a run's name limit.
+    stem.truncate(NAME_LIMIT - 9);
+    let stem = stem.trim_end_matches('-');
     for attempt in 0.. {
         let digits = if attempt < 20 { 4 } else { 8 };
         let name = if stem.is_empty() { format!("agent-{}", random_hex(digits)) } else { format!("{stem}-{}", random_hex(digits)) };
@@ -950,6 +961,36 @@ mod tests {
             let n = new_name(key, title, &none);
             assert!(valid(&n), "{n:?}");
         }
+    }
+
+    #[test]
+    fn a_project_item_is_named_by_five_words_of_its_title_and_none_of_its_node_id() {
+        let none = HashSet::new();
+        let name = new_name("PVTI_lAHOAFb9PM4Bt9DRzhNXJp0", "Pip's pane, the worktree and the branch name", &none);
+        let (stem, hex) = name.rsplit_once('-').unwrap();
+        assert_eq!(stem, "pip-s-pane-the-worktree", "{name}");
+        assert!(hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        assert!(new_name("PVTI_lAHOAFb9PM4Bt9DRzhNXJp0", "", &none).starts_with("agent-"));
+        let long = new_name("PVTI_x", &"abcdefghijklmnopqrstu ".repeat(5), &none);
+        assert!(long.len() <= 70 && !long.contains("--"), "{long}");
+    }
+
+    #[tokio::test]
+    async fn only_new_names_change_and_an_old_project_item_run_is_still_found_by_its_name() {
+        let dir = scratch("old-names");
+        let git = fake_git(&dir);
+        let clone = dir.join("webshop");
+        clone_with_origin(&clone, "https://github.com/acme/webshop");
+        let old = "pvti-lahoafb9pm4bt9dr-pip-s-pane-35d3";
+        std::fs::write(clone.join(".fake-worktrees"), format!("worktree {0}\nHEAD abc\n\nworktree {0}+worktrees/{old}\nHEAD def\n", clone.display())).unwrap();
+        std::fs::write(clone.join(".fake-branches"), format!("worktree-{old}\n")).unwrap();
+        let taken = existing_names(&git, &clone).await;
+        assert!(taken.contains(old), "{taken:?}");
+        let fresh = new_name("PVTI_lAHOAFb9PM4Bt9DRzhNXJp0", "Pip's pane", &taken);
+        assert!(fresh.starts_with("pip-s-pane-") && !taken.contains(&fresh), "{fresh}");
+        let jira = new_name("ENG-12", "Fix the cart total on checkout page", &taken);
+        assert!(jira.starts_with("eng-12-fix-the-cart-") && jira.len() == "eng-12-fix-the-cart-".len() + 4, "{jira}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
