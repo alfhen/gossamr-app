@@ -159,7 +159,7 @@ impl Core {
     pub(super) fn forget_project(&self, connection_id: &str) {
         if let Some(connection) = self.registry.connection(connection_id) {
             self.registry.remove(connection_id);
-            self.jira_sync.lock().expect("sync lock poisoned").remove(connection_id);
+            self.forget_sync(connection_id);
             self.delete_cache(&connection);
         }
     }
@@ -177,6 +177,7 @@ pub(crate) mod tests {
     use crate::auth::Auth;
     use crate::codehost::github::testserver::{add_route, serve, Server};
     use crate::domain::{CreatedBy, Doc, Filter, Intent, ItemRef, Origin, ProjectContent, ProposalState};
+    use crate::inbox::SyncClaim;
     use crate::sync::Trigger;
     use crate::tracker::testing::project::{answer, draft, issue, mutated, mutations, page, page_with, redacted, status, target_at, todo, LOGIN, OWNER};
     use crate::tracker::Registry;
@@ -294,6 +295,53 @@ pub(crate) mod tests {
         core.update_sync(&id, |state| state.syncing = false);
         assert!(core.sync_connection_now(&id).await.is_some_and(|(_, r)| r.is_ok()), "once that sync ends, it can sync again");
         assert!(!core.sync_state(&id).syncing, "and it lets go of the claim when it ends");
+    }
+
+    #[tokio::test]
+    async fn a_project_removed_and_added_again_mid_sync_waits_for_that_sync_and_its_end_frees_the_new_one() {
+        let server = served(&page(vec![draft("PVTI_k", "Sketch", todo())], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        core.add_github_project(LOGIN, OWNER, 7).await.unwrap();
+        let running = SyncClaim::take(&core, &id).expect("the first sync claims the project");
+
+        core.forget_project(&id);
+        core.add_github_project(LOGIN, OWNER, 7).await.unwrap();
+        assert!(core.sync_connection_now(&id).await.is_none(), "the project added again doesn't sync beside the old sync");
+        assert!(core.sync_state(&id).syncing);
+
+        drop(running);
+        assert!(!core.sync_state(&id).syncing, "the old sync's end lets go of its claim");
+        assert!(core.sync_connection_now(&id).await.is_some_and(|(_, r)| r.is_ok()), "and the project syncs again");
+        assert!(!core.sync_state(&id).syncing);
+    }
+
+    #[tokio::test]
+    async fn a_claim_lets_go_only_of_its_own_and_not_of_a_newer_one() {
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::new());
+        let old = SyncClaim::take(&core, &id).unwrap();
+        core.jira_sync.lock().unwrap().remove(&id);
+        let new = SyncClaim::take(&core, &id).expect("with the old state gone, a new sync claims it");
+        assert!(SyncClaim::take(&core, &id).is_none());
+
+        drop(old);
+        assert!(core.sync_state(&id).syncing, "the old claim's end leaves the new one held");
+        assert!(SyncClaim::take(&core, &id).is_none());
+        drop(new);
+        assert!(!core.sync_state(&id).syncing);
+    }
+
+    #[tokio::test]
+    async fn removing_a_project_that_is_not_syncing_forgets_its_sync_state() {
+        let server = served(&page(vec![], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        core.add_github_project(LOGIN, OWNER, 7).await.unwrap();
+        core.set_error(&id, Some("boom".into()));
+
+        core.forget_project(&id);
+        assert!(!core.jira_sync.lock().unwrap().contains_key(&id));
     }
 
     #[tokio::test]
