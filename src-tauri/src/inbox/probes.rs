@@ -1,6 +1,6 @@
 //! Core's side of the probes: when each connection instance is asked how it stands, and the last answer for each.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -39,6 +39,8 @@ pub(super) struct Probes {
     rebound: AtomicBool,
     /// Held while probing, so two triggers never run `gh` at once; it keeps when the last probe finished.
     last: tokio::sync::Mutex<Option<Instant>>,
+    /// Woken each time a probe keeps an answer, so a wait for one instance ends with its answer, not the whole probe.
+    answered: tokio::sync::Notify,
     /// What the first-run screen last showed for `gh`, so Open Terminal runs the command on screen.
     first_run: Mutex<Option<Snapshot>>,
 }
@@ -53,22 +55,33 @@ impl Core {
             return Vec::new();
         }
         let config = AppConfig::load(&self.data_dir);
-        let mut found = HashMap::new();
-        let mut changed = Vec::new();
-        for instance in &config.connections {
+        // GitHub goes first and each answer is kept as it comes, because a page waiting for `gh` opens on its answer
+        // alone and shouldn't wait for Jira's.
+        let mut order: Vec<&Instance> = config.connections.iter().collect();
+        order.sort_by_key(|i| i.kind == ConnectionKind::Jira);
+        let mut asked = HashSet::new();
+        let mut changed = HashMap::new();
+        for instance in order {
             let previous = self.probe_snapshot(instance);
             let now = self.probe_instance(instance).await.keeping_account_of(previous.as_ref());
             if why == Probe::Refresh || previous.as_ref().is_none_or(|p| !p.same_as(&now)) {
-                changed.push(instance.bound_to.clone().unwrap_or_else(|| instance.id.clone()));
+                changed.insert(instance.id.clone(), instance.bound_to.clone().unwrap_or_else(|| instance.id.clone()));
             }
-            found.insert(instance.id.clone(), Stored { bound_to: instance.bound_to.clone(), snapshot: now });
+            asked.insert(instance.id.clone());
+            self.keep_probe_answer(instance, now);
         }
         // An answer for a connection the instance has since left is about the wrong account.
         let current = AppConfig::load(&self.data_dir);
-        found.retain(|id, stored| current.connections.iter().any(|i| &i.id == id && i.bound_to == stored.bound_to));
-        *self.probes.snapshots.lock().expect("probe lock poisoned") = found;
+        self.probes.snapshots.lock().expect("probe lock poisoned").retain(|id, stored| {
+            asked.contains(id) && current.connections.iter().any(|i| &i.id == id && i.bound_to == stored.bound_to)
+        });
         *last = Some(Instant::now());
-        changed
+        config.connections.iter().filter_map(|i| changed.remove(&i.id)).collect()
+    }
+
+    fn keep_probe_answer(&self, instance: &Instance, snapshot: Snapshot) {
+        self.probes.snapshots.lock().expect("probe lock poisoned").insert(instance.id.clone(), Stored { bound_to: instance.bound_to.clone(), snapshot });
+        self.probes.answered.notify_waiters();
     }
 
     /// Asks `instance_id` alone how it stands, because the person just turned it on or off.
@@ -81,14 +94,28 @@ impl Core {
         self.probe_one(|i| i.bound_to.as_deref() == Some(connection_id), false).await;
     }
 
-    /// Asks the instance bound to `connection_id` how it stands, unless the probe it waited for, such as the launch's,
-    /// answered for it: a `gh` that hangs is waited for once, not twice.
+    /// Asks the instance bound to `connection_id` how it stands, unless the probe running now, such as the launch's,
+    /// answers for it: a `gh` that hangs is waited for once, not twice, and the wait ends with this instance's answer.
     pub(super) async fn probe_bound_unless_answered(&self, connection_id: &str) {
         self.probe_one(|i| i.bound_to.as_deref() == Some(connection_id), true).await;
     }
 
     async fn probe_one(&self, which: impl Fn(&Instance) -> bool, unless_answered: bool) {
-        let _one_at_a_time = self.probes.last.lock().await;
+        let _one_at_a_time = if unless_answered {
+            loop {
+                // Made before the check, so an answer kept between the check and the wait still wakes it.
+                let answered = self.probes.answered.notified();
+                if self.probe_answered(&which) {
+                    return;
+                }
+                tokio::select! {
+                    held = self.probes.last.lock() => break held,
+                    _ = answered => {}
+                }
+            }
+        } else {
+            self.probes.last.lock().await
+        };
         let config = AppConfig::load(&self.data_dir);
         let Some(instance) = config.connections.iter().find(|i| which(i)) else { return };
         let previous = self.probe_snapshot(instance);
@@ -96,7 +123,12 @@ impl Core {
             return;
         }
         let snapshot = self.probe_instance(instance).await.keeping_account_of(previous.as_ref());
-        self.probes.snapshots.lock().expect("probe lock poisoned").insert(instance.id.clone(), Stored { bound_to: instance.bound_to.clone(), snapshot });
+        self.keep_probe_answer(instance, snapshot);
+    }
+
+    fn probe_answered(&self, which: &impl Fn(&Instance) -> bool) -> bool {
+        let config = AppConfig::load(&self.data_dir);
+        config.connections.iter().find(|i| which(i)).is_some_and(|i| self.probe_snapshot(i).is_some())
     }
 
     /// What quitting and opening the app does to the probes' answers, which are kept in memory only.
@@ -337,6 +369,61 @@ mod tests {
         .unwrap();
         assert!(connections::is_live(&crate::config::AppConfig::load(&fx.core.data_dir())));
         (fx, gh_dir)
+    }
+
+    /// `fixture_with_gh` with its Jira instance on and answering through `jira`.
+    async fn fixture_with_gh_and_jira(name: &str, jira: Arc<Jira>) -> crate::inbox::testing::Fixture {
+        let gh_dir = std::env::temp_dir().join(format!("gossamr-probes-{name}-{}", std::process::id()));
+        gh_saying(&gh_dir, "alfhen", "success");
+        let auth = GithubAuth::for_test(reqwest::Client::new(), "http://unused.invalid", vec![gh_dir]);
+        let code = CodeService::with_factory(auth, Box::new(|_, _, _| unreachable!("no GitHub session")));
+        let fx = fixture_with_authenticator(Some(code), Some(jira)).await;
+        fx.core.adopt_instances().await;
+        fx.core.bind_instance(Binding::github("alfhen"));
+        fx
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_gh_during_the_launch_probe_ends_with_its_answer_while_jira_is_still_asked() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let jira = Arc::new(Jira { refused: false, gate: Some(gate.clone()), asked: Default::default() });
+        let jira_asked = jira.asked.clone();
+        let fx = fixture_with_gh_and_jira("gh-first", jira).await;
+        let core = fx.core.clone();
+        let probing = tokio::spawn(async move { core.probe_connections(Probe::Launch).await });
+        jira_asked.notified().await;
+
+        tokio::time::timeout(Duration::from_secs(10), fx.core.probe_bound_unless_answered("github:alfhen"))
+            .await
+            .expect("the wait ends on gh's answer, not on Jira's");
+        assert_eq!(snapshot_of(&fx.core, "github").map(|s| s.state), Some(State::Ready));
+        assert!(snapshot_of(&fx.core, "jira").is_none(), "Jira hasn't answered yet");
+        assert!(!probing.is_finished());
+
+        gate.notify_one();
+        assert_eq!(probing.await.unwrap(), ["jira:site:me", "github:alfhen"], "changes are reported in the order of config.json");
+        assert_eq!(snapshot_of(&fx.core, "jira").map(|s| s.state), Some(State::Ready));
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_starts_before_the_launch_probe_asks_gh_is_woken_by_its_answer() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let jira = Arc::new(Jira { refused: false, gate: Some(gate.clone()), asked: Default::default() });
+        let jira_asked = jira.asked.clone();
+        let fx = fixture_with_gh_and_jira("woken", jira).await;
+        let held = fx.core.probes.last.lock().await;
+        let core = fx.core.clone();
+        let probing = tokio::spawn(async move { core.probe_connections(Probe::Launch).await });
+        let core = fx.core.clone();
+        let waiting = tokio::spawn(async move { core.probe_bound_unless_answered("github:alfhen").await });
+        tokio::task::yield_now().await;
+        drop(held);
+
+        jira_asked.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("woken by gh's answer").unwrap();
+        assert!(!probing.is_finished());
+        gate.notify_one();
+        probing.await.unwrap();
     }
 
     #[tokio::test]
