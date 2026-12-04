@@ -35,9 +35,10 @@
   }
 }
 
-/* WebKit holds a hidden page's animations at their first frame, so these entrances would stay at opacity 0 in a capture of a window behind others. */
+/* WebKit holds a hidden page's animations at their first frame, so these entrances would stay at opacity 0 in a capture of a window behind others.
+   A zero duration ends them at once; dropping the name instead (animation: none) would replay an open sheet's entrance each time the window shows again. */
 :root[data-page-hidden] :is(.ws-peek-in, .ws-pop) {
-  animation: none;
+  animation-duration: 0s;
 }
 
 .ws-resize-handle::after {

@@ -16,6 +16,12 @@ describe("motion while the page is hidden", () => {
     const hidden = css.slice(css.indexOf(":root[data-page-hidden]"));
     const rule = hidden.slice(0, hidden.indexOf("}"));
     for (const cls of entrances) expect(rule).toContain(`.${cls}`);
-    expect(rule).toContain("animation: none;");
+    expect(rule).toContain("animation-duration: 0s;");
+  });
+
+  it("keeps the entrance's name while hidden, since changing it back replays the entrance of whatever is open", () => {
+    const hidden = css.slice(css.indexOf(":root[data-page-hidden]"));
+    const rule = hidden.slice(0, hidden.indexOf("}"));
+    expect(rule).not.toMatch(/animation(-name)?:/);
   });
 });
