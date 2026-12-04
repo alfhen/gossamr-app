@@ -3,7 +3,7 @@ import {
   advanceRuns, agentsHome, allProjects, askPip, expectToast, homeConversation, homeConversationRegion,
   homeSettled, MANUAL_PRS, mockRuns, needsYouCount, openAgents, openApp, openPip, paneSettled,
   peekSheet, peekTicket, pipConversation, pipPane, railButton, runSheet, selectWorkstream, showWorkspace, startAgent,
-  startWorkstream,
+  startWorkstream, watchSuggested,
 } from "./support/app";
 
 /** A run's card or row in the Agents view; Pip's strip of agents shows runs too, and only the view counts. */
@@ -124,7 +124,7 @@ test.describe("the Your agents strip", () => {
 test.describe("a queued run", () => {
   test("can be cancelled from its sheet before it launches, with its own confirmation", async ({ page }) => {
     await page.goto("/?runs=empty&mockRepos=14");
-    await page.getByRole("button", { name: "Start watching" }).click();
+    await watchSuggested(page);
     await showWorkspace(page);
     await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
     await startAgent(page, "CA-401", "investigate");
@@ -145,7 +145,7 @@ test.describe("a queued run", () => {
 test.describe("what a queued run runs on", () => {
   test("changes from the keyboard, with the whole word Change showing", async ({ page }) => {
     await page.goto("/?runs=empty&mockRepos=14");
-    await page.getByRole("button", { name: "Start watching" }).click();
+    await watchSuggested(page);
     await showWorkspace(page);
     await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
     const id = await startAgent(page, "CA-401", "investigate");
@@ -167,7 +167,7 @@ test.describe("what a queued run runs on", () => {
 
   test("changes from the card, and the run starts on the new choice", async ({ page }) => {
     await page.goto("/?runs=empty&mockRepos=14");
-    await page.getByRole("button", { name: "Start watching" }).click();
+    await watchSuggested(page);
     await showWorkspace(page);
     await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
     const id = await startAgent(page, "CA-401", "investigate");
@@ -189,7 +189,7 @@ test.describe("what a queued run runs on", () => {
 
   test("Escape on the sheet's Change menu closes the menu and leaves the sheet open", async ({ page }) => {
     await page.goto("/?runs=empty&mockRepos=14");
-    await page.getByRole("button", { name: "Start watching" }).click();
+    await watchSuggested(page);
     await showWorkspace(page);
     await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
     const id = await startAgent(page, "CA-401", "investigate");
@@ -205,7 +205,7 @@ test.describe("what a queued run runs on", () => {
 
   test("is held back by a signed-out Claude, and the banner and the card name it and its sign-in command", async ({ page }) => {
     await page.goto("/?runs=empty&mockRepos=14&mockClaudeProbe=notSignedIn");
-    await page.getByRole("button", { name: "Start watching" }).click();
+    await watchSuggested(page);
     await showWorkspace(page);
     await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
     const id = await startAgent(page, "CA-401", "investigate");
@@ -221,7 +221,7 @@ test.describe("what a queued run runs on", () => {
 test.describe("a free role", () => {
   test("shows on the run's card and sheet as the role Pip gave it", async ({ page }) => {
     await page.goto("/?runs=empty&mockRepos=14");
-    await page.getByRole("button", { name: "Start watching" }).click();
+    await watchSuggested(page);
     await showWorkspace(page);
     await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
     await startAgent(page, "CA-401", "code auditor");
@@ -239,7 +239,7 @@ test.describe("a free role", () => {
 test.describe("who an agent commits as", () => {
   test("shows on the run's card and sheet once the run has started, and not while it waits", async ({ page }) => {
     await page.goto("/?runs=empty&runsCap=1&mockRepos=14");
-    await page.getByRole("button", { name: "Start watching" }).click();
+    await watchSuggested(page);
     await showWorkspace(page);
     await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
     await startAgent(page, "CA-401", "investigate");
@@ -289,7 +289,7 @@ test.describe("agent rows on Work", () => {
 test("with three agents running a 4th approved run waits for a slot, never over the cap, and launches when one finishes", async ({ page }) => {
   // A signed-in GitHub connection, so there are repositories to run in (`?mockRepos`, src/backend/mockWatch.ts).
   await page.goto("/?runs=empty&runsCap=3&mockRepos=14");
-  await page.getByRole("button", { name: "Start watching" }).click();
+  await watchSuggested(page);
   await showWorkspace(page);
   await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
   const running: string[] = [];
@@ -326,7 +326,7 @@ test("with three agents running a 4th approved run waits for a slot, never over 
 
 test("a run waiting for a slot can be stopped from its sheet, and Stop all stops the waiting ones too and launches nothing", async ({ page }) => {
   await page.goto("/?runs=empty&runsCap=3&mockRepos=14");
-  await page.getByRole("button", { name: "Start watching" }).click();
+  await watchSuggested(page);
   await showWorkspace(page);
   await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
   const running: string[] = [];

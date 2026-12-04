@@ -33,6 +33,16 @@ pub enum ConnectionKind {
     GithubProject,
 }
 
+impl ConnectionKind {
+    /// The tracker's own name, for text that says where a ticket lives: a GitHub Project's items live on GitHub.
+    pub fn tracker_name(self) -> &'static str {
+        match self {
+            ConnectionKind::Jira => "Jira",
+            ConnectionKind::Github | ConnectionKind::GithubProject => "GitHub",
+        }
+    }
+}
+
 /// One signed-in account on one workspace (a Jira site, a Linear organisation).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

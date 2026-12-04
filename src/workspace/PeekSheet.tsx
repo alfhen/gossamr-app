@@ -35,7 +35,7 @@ import { ButtonGroup } from "../components/ButtonGroup";
 import { focusPip, useItemWorkstream, useWorkstreams } from "./workstreamsStore";
 import { useToasts } from "./toasts";
 import { isTypingTarget } from "../lib/keys";
-import { isProjectRef, keyTip, shownKey, wholeKey } from "../lib/shownKey";
+import { isProjectRef, keyTip, shownKey, wholeKey, shownKeyOf } from "../lib/shownKey";
 import { ProjectFacts, ProjectKey, ToIssue } from "./ProjectBits";
 
 /**
@@ -44,7 +44,7 @@ import { ProjectFacts, ProjectKey, ToIssue } from "./ProjectBits";
  */
 export async function startFromPeek(ref: ItemRef) {
   const started = await useWorkstreams.getState().start(ref);
-  if (started && useTabs.getState().route === "agents") useToasts.getState().push(`Started a workstream on ${ref.key}.`, "info", undefined, { lifetime: 2500 });
+  if (started && useTabs.getState().route === "agents") useToasts.getState().push(`Started a workstream on ${shownKey(ref)}.`, "info", undefined, { lifetime: 2500 });
 }
 
 const CATEGORY_TONE = {
@@ -143,7 +143,7 @@ export function PeekView(p: PeekViewProps) {
     <aside
       id="peek-sheet"
       data-item={draft ? undefined : itemKey(item.item)}
-      aria-label={draft ? "Details for a new ticket draft" : `Details for ${item.item.key}`}
+      aria-label={draft ? "Details for a new ticket draft" : `Details for ${shownKey(item.item)}`}
       onAnimationEnd={(ev) => ev.target === ev.currentTarget && p.onMotionEnd?.()}
       tabIndex={draft ? -1 : undefined}
       className={`selectable ws-legacy pointer-events-none absolute inset-y-0 right-0 z-20 max-w-full p-2 outline-none motion-safe:transition-[width] motion-safe:duration-200 ws-sized ${
@@ -210,7 +210,7 @@ export function PeekView(p: PeekViewProps) {
                     {p.moves.length > 0 && <span aria-hidden className="text-[11px] opacity-70">▾</span>}
                   </button>
                   {p.menuOpen && (
-                    <ul role="menu" aria-label={`Draft a move for ${item.item.key}`} className="absolute top-full left-0 z-30 m-0 mt-1 grid min-w-44 list-none gap-px ws-glass ws-glass-regular rounded-lg p-1 text-sm font-medium text-ws-ink">
+                    <ul role="menu" aria-label={`Draft a move for ${shownKey(item.item)}`} className="absolute top-full left-0 z-30 m-0 mt-1 grid min-w-44 list-none gap-px ws-glass ws-glass-regular rounded-lg p-1 text-sm font-medium text-ws-ink">
                       <li className="px-2 py-1 text-xs font-medium text-ws-ink">{p.checking ? "Checking where it can move…" : "Draft a move to"}</li>
                       {p.moves.map((s) => (
                         <li key={s.id} role="none">
@@ -514,7 +514,7 @@ export function WorkstreamControl({ workstream, onOpen, confirmingClose = false,
             </Button>
           </span>
         ) : (
-          <Button variant="quiet" size="sm" onClick={() => onAskClose(true)} title={`Close ${workstream.workstream.itemKey ?? "this"} workstream; its conversation goes back to General, and its agents and drafts are kept in General`}>
+          <Button variant="quiet" size="sm" onClick={() => onAskClose(true)} title={`Close ${workstream.workstream.itemKey ? shownKeyOf(workstream.workstream.itemKey) : "this"} workstream; its conversation goes back to General, and its agents and drafts are kept in General`}>
             Close…
           </Button>
         ))}
@@ -741,7 +741,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
     setMenuOpen(false);
     try {
       await useWorkspace.getState().draftTransition(ref, to);
-      setNotice(`Drafted ${ref.key} → ${to.name}.`);
+      setNotice(`Drafted ${shownKey(ref)} → ${to.name}.`);
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
     }
@@ -788,7 +788,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
       agentMenu={
         !readOnly ? (
           <div className="flex flex-wrap items-center gap-2">
-            <AskPip itemKey={ref.key} workstream={workstream} onAsk={() => (workstream ? focusPip(workstream.workstream.id) : void startFromPeek(ref))} />
+            <AskPip itemKey={shownKey(ref)} workstream={workstream} onAsk={() => (workstream ? focusPip(workstream.workstream.id) : void startFromPeek(ref))} />
             <WorkstreamControl
               workstream={workstream}
               onOpen={() => focusPip(workstream?.workstream.id)}

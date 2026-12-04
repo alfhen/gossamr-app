@@ -113,7 +113,7 @@ export function ItemCard(p: ItemCardProps) {
     <article
       id={cardId(item.item)}
       tabIndex={0}
-      aria-label={`${item.item.key} ${item.title}`}
+      aria-label={`${shownKey(item.item)} ${item.title}`}
       aria-current={p.selected ? "true" : undefined}
       data-marked={p.marked ? "true" : undefined}
       draggable={p.draggable ?? true}
@@ -137,7 +137,7 @@ export function ItemCard(p: ItemCardProps) {
             {priority.glyph}
           </span>
         )}
-        <Button variant="plain" size="sm" iconOnly className="ml-auto shrink-0 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100" aria-haspopup="menu" aria-expanded={p.menuOpen} aria-label={`Actions for ${item.item.key}`} onClick={(ev) => { ev.stopPropagation(); p.onMenu(!p.menuOpen); }}>
+        <Button variant="plain" size="sm" iconOnly className="ml-auto shrink-0 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100" aria-haspopup="menu" aria-expanded={p.menuOpen} aria-label={`Actions for ${shownKey(item.item)}`} onClick={(ev) => { ev.stopPropagation(); p.onMenu(!p.menuOpen); }}>
           ⋯
         </Button>
       </div>
@@ -170,7 +170,7 @@ export function ItemCard(p: ItemCardProps) {
         <div
           ref={menuRef}
           role="menu"
-          aria-label={`Actions for ${item.item.key}`}
+          aria-label={`Actions for ${shownKey(item.item)}`}
           onKeyDown={menuKey}
           onClick={(ev) => ev.stopPropagation()}
           className="absolute right-1 top-7 z-20 min-w-44 ws-glass ws-glass-regular rounded-lg p-1 text-sm font-medium text-ws-ink"
@@ -221,7 +221,7 @@ export function DraftLine({ draft, onApprove, onSkip }: { draft: CardDraft; onAp
 /** Where a pending move will land, shown in the target column until it is approved or skipped. */
 export function GhostCard({ item, draft, onApprove, onSkip }: { item: WorkItem; draft: CardDraft; onApprove(id: string): void; onSkip(id: string): void }) {
   return (
-    <article aria-label={`Draft: ${item.item.key} moves here`} className="rounded-[10px] border-[1.5px] border-dashed border-ws-pip bg-ws-pip-soft px-2.5 py-2">
+    <article aria-label={`Draft: ${shownKey(item.item)} moves here`} className="rounded-[10px] border-[1.5px] border-dashed border-ws-pip bg-ws-pip-soft px-2.5 py-2">
       <div className="flex items-center gap-1.5">
         <span title={wholeKey(item.item)} className="font-mono text-sm font-semibold text-ws-ink2">{shownKey(item.item)}</span>
         <span className="ml-auto text-xs font-semibold text-ws-pip"><PipGlyph /> draft move</span>

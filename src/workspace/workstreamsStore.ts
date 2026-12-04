@@ -17,6 +17,7 @@ import { useRuns, type RunSheetTarget } from "./runsStore";
 import { useTabs } from "./tabsStore";
 import { messageOf, useToasts } from "./toasts";
 import { offerUndo, withdrawUndo } from "./undo";
+import { shownKey, shownKeyOf } from "../lib/shownKey";
 
 interface WorkstreamsState {
   backend: Backend | null;
@@ -209,7 +210,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
         focusPip(ws.id);
         return get().list.find((v) => v.workstream.id === ws.id) ?? { workstream: ws, stage: "intake", runs: [], labels: [] };
       } catch (e) {
-        useToasts.getState().push(`Couldn't start a workstream on ${item.key}. ${messageOf(e)}`);
+        useToasts.getState().push(`Couldn't start a workstream on ${shownKey(item)}. ${messageOf(e)}`);
         return null;
       }
     },
@@ -229,7 +230,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
         adoptOffers.delete(id);
         if (get().backend === backend) await get().refresh();
         // Close is one click and a confirmation away from the person's work: Undo reopens it as it stood.
-        const name = ws.itemKey ?? ws.title;
+        const name = ws.itemKey ? shownKeyOf(ws.itemKey) : ws.title;
         withdrawClose(id);
         closeOffers.set(id, { offer: offerUndo({ what: "close", text: `Closed the workstream on ${name}. Its agents and drafts are kept in General.`, undone: `Reopened the workstream on ${name}.`, undo: () => reopenIt(id), refocus: () => showWorkstreamRow(id) }), itemKey: ws.itemKey ?? null });
         return true;
@@ -244,7 +245,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       if (!done.ok) return false;
       withdrawClose(id);
       showWorkstreamRow(id);
-      const name = done.value.itemKey ?? done.value.title;
+      const name = done.value.itemKey ? shownKeyOf(done.value.itemKey) : done.value.title;
       // It comes back as it stood: a pause is still there to lift.
       useToasts.getState().push(done.value.pausedReason ? `Reopened the workstream on ${name}. It is still paused; Resume it to carry on.` : `Reopened the workstream on ${name}.`, "info");
       return true;
@@ -255,7 +256,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       const done = await act("Couldn't bring them here", (b) => b.workstreamsAdopt(id));
       if (!done.ok) return false;
       const moved = done.value;
-      const key = ws?.itemKey ?? ws?.title ?? "the ticket";
+      const key = ws?.itemKey ? shownKeyOf(ws.itemKey) : (ws?.title ?? "the ticket");
       const count = adoptCount(moved.runs.length, moved.drafts.length);
       withdrawUndo(adoptOffers.get(id));
       adoptOffers.set(id, offerUndo({ text: adoptedText(count, key), undone: adoptUndoneText(count, key), undo: () => undoChange(id, { type: "adopt", ...moved }), refocus: () => focusAdoptButton(id) }));
@@ -266,7 +267,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
     async pause(id) {
       const done = await act("Couldn't pause the workstream", (b) => b.workstreamsPause(id));
       if (!done.ok) return false;
-      const name = done.value.itemKey ?? done.value.title;
+      const name = done.value.itemKey ? shownKeyOf(done.value.itemKey) : done.value.title;
       useToasts.getState().push(`Paused ${name}. Resume it to wake Pip there again.`, "info");
       return true;
     },

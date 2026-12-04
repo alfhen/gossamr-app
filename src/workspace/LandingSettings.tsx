@@ -5,6 +5,7 @@ import { Segmented } from "../components/Segmented";
 import { landingFormProblem } from "../lib/landing";
 import type { LandingMode, RepoLanding } from "../types";
 import { FIELD } from "./connectionsUi";
+import { VERBATIM } from "../components/verbatim";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -94,7 +95,7 @@ export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onS
       <p className="m-0 text-ws-ink3">
         All five: the head is the commit that was verified, the changed paths pass the gates on the default branch, CI is green, the review bot approved that commit, and the merge-safety verdict is safe. Until you have merged a wave here yourself, every wave waits for you.
       </p>
-      <input aria-label="Review bot" placeholder="Review bot, like coderabbitai[bot]" value={bot} autoComplete="off" spellCheck={false} disabled={locked} onChange={(e) => setBot(e.target.value)} className={FIELD} />
+      <input aria-label="Review bot" placeholder="Review bot, like coderabbitai[bot]" value={bot} {...VERBATIM} disabled={locked} onChange={(e) => setBot(e.target.value)} className={FIELD} />
       {shown && (
         <p className="m-0 text-ws-blocked" role="alert">
           {shown}

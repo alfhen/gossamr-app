@@ -475,7 +475,13 @@ async fn github_connect(app: AppHandle, core: State<'_, CoreState>, login: Optio
 async fn github_project_add(app: AppHandle, core: State<'_, CoreState>, login: String, owner: String, number: u64) -> Result<String> {
     let id = core.add_github_project(&login, &owner, number).await?;
     publish(&app);
-    core.wake.notify_one();
+    // Its first sync starts here rather than in the sync loop, which may be minutes into a first code sync.
+    let (app, core, connection_id) = (app.clone(), core.inner().clone(), id.clone());
+    tauri::async_runtime::spawn(async move {
+        if let Some((connection_id, result)) = core.sync_connection_now(&connection_id).await {
+            tracker_synced(&app, &core, &connection_id, result);
+        }
+    });
     Ok(id)
 }
 
@@ -979,38 +985,43 @@ async fn cancel_claude(agent: State<'_, AgentState>, request_id: String) -> Resu
     Ok(())
 }
 
+/// Shows what a tracker connection's sync found: its error or notice on its row, and the page re-reads what changed.
+fn tracker_synced(app: &AppHandle, core: &CoreState, connection_id: &str, result: Result<inbox::Synced>) {
+    match result {
+        Ok(synced) => {
+            core.set_error(connection_id, synced.notice.clone());
+            if synced.changed {
+                cache_changed(app, &synced.connection_id);
+                // On its own task, so a wake that holds the waker never holds up the next sync.
+                if let Some(supervisor) = app.try_state::<SupervisorState>().map(|state| state.inner().clone()) {
+                    let connection_id = synced.connection_id.clone();
+                    tauri::async_runtime::spawn(async move { supervisor.items_synced(&connection_id).await });
+                }
+            }
+            if synced.proposals_changed {
+                proposals_changed(app, &synced.connection_id);
+            }
+            if synced.watch_changed {
+                watch_changed(app, &synced.connection_id);
+            }
+        }
+        Err(e) => {
+            core.set_sync_failure(connection_id, &e);
+            if e.is_unauthorized() {
+                probe_in_background(app, core, Probe::Unauthorized);
+            }
+        }
+    }
+    publish(app);
+}
+
 fn spawn_sync_loop(app: AppHandle, core: CoreState) {
     tauri::async_runtime::spawn(async move {
         // Launch catches up straight away, from the cursor the last run left in the cache.
         let mut trigger = Trigger::Now;
         loop {
             for (connection_id, result) in core.sync_if_due(trigger).await {
-                match result {
-                    Ok(synced) => {
-                        core.set_error(&connection_id, synced.notice.clone());
-                        if synced.changed {
-                            cache_changed(&app, &synced.connection_id);
-                            // On its own task, so a wake that holds the waker never holds up the next sync.
-                            if let Some(supervisor) = app.try_state::<SupervisorState>().map(|state| state.inner().clone()) {
-                                let connection_id = synced.connection_id.clone();
-                                tauri::async_runtime::spawn(async move { supervisor.items_synced(&connection_id).await });
-                            }
-                        }
-                        if synced.proposals_changed {
-                            proposals_changed(&app, &synced.connection_id);
-                        }
-                        if synced.watch_changed {
-                            watch_changed(&app, &synced.connection_id);
-                        }
-                    }
-                    Err(e) => {
-                        core.set_sync_failure(&connection_id, &e);
-                        if e.is_unauthorized() {
-                            probe_in_background(&app, &core, Probe::Unauthorized);
-                        }
-                    }
-                }
-                publish(&app);
+                tracker_synced(&app, &core, &connection_id, result);
             }
             for (connection_id, result) in core.sync_code_if_due(trigger).await {
                 // A failure shows on the connection's own row. It can follow repositories that were stored, so what

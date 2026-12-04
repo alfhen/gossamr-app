@@ -39,15 +39,17 @@ export function ProjectFacts({ project }: { project: ProjectItem | undefined }) 
   );
 }
 
+/** Copies a project item's whole id. Denied, the toast holds the id, so it can be selected and copied by hand. */
+export async function copyId(id: string) {
+  if (await copyText(id)) useToasts.getState().push(`Copied ${id}.`, "info", undefined, { lifetime: 2500 });
+  else useToasts.getState().push(`Couldn't copy the id. It is ${id}.`, "error");
+}
+
 /** The peek head's key for a project item: its end, as everywhere, in a button that copies the whole id, so it can be
  * reached by keyboard and is read out whole, not only in a tooltip. */
 export function ProjectKey({ item, hint }: { item: ItemRef; hint: string }) {
-  const copy = async () => {
-    const copied = await copyText(item.key);
-    useToasts.getState().push(copied ? `Copied ${item.key}.` : "Couldn't copy the id.", copied ? "info" : "error", undefined, { lifetime: 2500 });
-  };
   return (
-    <button type="button" onClick={() => void copy()} aria-label={`Copy the id ${item.key}`} title={`${item.key}. Click to copy. ${hint}`} className="min-w-0 shrink truncate rounded font-mono text-sm font-semibold text-ws-ink2 hover:text-ws-ink">
+    <button type="button" onClick={() => void copyId(item.key)} aria-label={`${shownKey(item)}, copy the id ${item.key}`} title={`${item.key}. Copy. ${hint}`} className="min-w-0 shrink truncate rounded font-mono text-sm font-semibold text-ws-ink2 hover:text-ws-ink">
       {shownKey(item)}
     </button>
   );

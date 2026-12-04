@@ -4,7 +4,7 @@ import {
   githubWrites, homeConversation, homeConversationRegion, homeSettled, INSTANT_PIP, jiraWrites, MANUAL_PRS, mockRuns,
   needRow, needsPane, needsYouTray, openAgents, openApp, openNeedRow, openRunOf, paneSettled, peekSheet, peekTicket,
   pipConversation, pipPane, runSheet, scriptNextRun, selectWorkstream, showWorkspace, startAgent, startWorkstream,
-  ask, stepChip, stepOf, stepRail, surfacePullRequests, wakes, WITH_REPOS, workstreamGroup, workstreamOnHome,
+  ask, stepChip, stepOf, stepRail, surfacePullRequests, wakes, WITH_REPOS, workstreamGroup, workstreamOnHome, watchSuggested,
 } from "./support/app";
 import { finishRun, newest, slowPaneSettled, startStep } from "./support/steps";
 
@@ -81,7 +81,7 @@ async function homeStage(page: Page) {
 /** A fresh profile on the workspace with the sample's repositories watched, so Pip has a clone to start in. */
 async function openWatching(page: Page) {
   await page.goto("/?runs=empty&mockRepos=14");
-  await page.getByRole("button", { name: "Start watching" }).click();
+  await watchSuggested(page);
   await showWorkspace(page);
   await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
 }

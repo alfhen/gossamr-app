@@ -42,6 +42,12 @@ impl Core {
         self.registry.connection(connection_id).is_some_and(|c| c.kind == ConnectionKind::GithubProject)
     }
 
+    /// The name of the tracker `connection_id`'s tickets live in. A connection that is no longer registered reads as
+    /// Jira, the only tracker there was before GitHub Projects.
+    pub fn tracker_name(&self, connection_id: &str) -> &'static str {
+        self.registry.connection(connection_id).map_or(ConnectionKind::Jira, |c| c.kind).tracker_name()
+    }
+
     /// The repositories a project's new issue can go in: the ones its login's GitHub connection watches.
     pub(super) fn project_repos(&self, project: &Connection) -> Vec<String> {
         if project.kind != ConnectionKind::GithubProject {
@@ -255,6 +261,39 @@ pub(crate) mod tests {
         assert_eq!(target.state, ProposalState::Pending);
         let ItemRef { external_id, .. } = target.intent.target().unwrap().clone();
         assert!(core.cache_item(&ItemRef { connection_id: id.clone(), key: external_id.clone(), external_id }).await.unwrap().is_some(), "and so does the draft");
+    }
+
+    #[tokio::test]
+    async fn a_project_just_added_syncs_on_its_own_without_the_sync_loop() {
+        let server = served(&page(vec![draft("PVTI_k", "Sketch", todo())], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        core.add_github_project(LOGIN, OWNER, 7).await.unwrap();
+
+        let (synced_id, result) = core.sync_connection_now(&id).await.expect("a project just added syncs");
+        assert_eq!(synced_id, id);
+        assert!(result.unwrap().changed);
+        let connection = core.registry.connection(&id).unwrap();
+        assert_eq!(one_item(&core, &connection).await.item.external_id, "PVTI_k");
+        assert!(core.sync_connection_now("github-project:nobody/1").await.is_none(), "a connection that isn't registered syncs nothing");
+    }
+
+    #[tokio::test]
+    async fn a_project_already_syncing_is_not_pulled_a_second_time_at_once() {
+        let server = served(&page(vec![draft("PVTI_k", "Sketch", todo())], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        let connection = listed(&core, OWNER, 7, LOGIN);
+        core.update_sync(&id, |state| state.syncing = true);
+
+        assert!(core.sync_connection_now(&id).await.is_none());
+        assert!(core.sync_if_due(Trigger::Now).await.is_empty(), "nor does the sync loop pull it");
+        assert!(core.search_cached(&scope(&connection), &Filter::And { filters: vec![] }).await.unwrap().is_empty());
+        assert!(core.sync_state(&id).syncing, "and a refused claim leaves the running sync's claim alone");
+
+        core.update_sync(&id, |state| state.syncing = false);
+        assert!(core.sync_connection_now(&id).await.is_some_and(|(_, r)| r.is_ok()), "once that sync ends, it can sync again");
+        assert!(!core.sync_state(&id).syncing, "and it lets go of the claim when it ends");
     }
 
     #[tokio::test]
