@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -12,7 +12,7 @@ use super::Core;
 use crate::auth::Scope;
 use crate::db::Db;
 use crate::agent::supervisor::WakeFact;
-use crate::domain::workstream::{open_pip_ask, run_labels, stage, PauseReason, PipAsk, Stage, PIP_ASKED, PIP_ASK_CLEARED, PIP_ASK_LIMIT, WorkstreamBasis, BASIS_ASSIGNEE, BASIS_DESCRIPTION, BASIS_STATUS, BASIS_SUMMARY, WAKES_PER_WORKSTREAM_PER_DAY, WAKE_TURNS_PER_DAY};
+use crate::domain::workstream::{open_pip_ask, passes_on, run_labels, stage, PauseReason, PipAsk, Stage, PIP_ASKED, PIP_ASK_CLEARED, PIP_ASK_LIMIT, WorkstreamBasis, BASIS_ASSIGNEE, BASIS_DESCRIPTION, BASIS_STATUS, BASIS_SUMMARY, WAKES_PER_WORKSTREAM_PER_DAY, WAKE_TURNS_PER_DAY};
 use crate::domain::{has_markers, Actor, Category, ItemRef, Proposal, ProposalQuery, ProposalState, Run, RunQuery, RunState, StateKind, WorkItem, Workstream, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::model_choice::ModelChoice;
@@ -753,14 +753,31 @@ impl Core {
     /// The person answered or dismissed what Pip asked in workstream `id`; nothing is recorded when none is open.
     /// `how` is `answered` or `dismissed`. Returns whether a question was open.
     pub async fn clear_pip_ask(&self, scope: &Scope, id: &str, how: &str) -> Result<bool> {
+        self.clear_open_ask(scope, id, how, None, |_| true).await
+    }
+
+    /// You answered `run`'s question, which it began asking at `since`. The question Pip passed on from it in its
+    /// workstream (`passes_on`) is answered too; one Pip asked before then is about something else and stays. Returns
+    /// whether one was cleared.
+    pub async fn clear_pip_ask_answered_in_run(&self, run: &Run, since: DateTime<Utc>) -> Result<bool> {
+        let Some(id) = run.spec.workstream.as_deref() else { return Ok(false) };
+        let Ok(scope) = self.scope_of(&run.connection_id).await else { return Ok(false) };
+        self.clear_open_ask(&scope, id, "answered", Some(&run.id), |ask| passes_on(ask, since)).await
+    }
+
+    async fn clear_open_ask(&self, scope: &Scope, id: &str, how: &str, run_id: Option<&str>, clears: impl FnOnce(&PipAsk) -> bool) -> Result<bool> {
         let connection_id = scope.connection_id.clone();
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             owned(db, &connection_id, id)?;
-            if open_pip_ask(&db.workstream_events(id)?).is_none() {
+            if !open_pip_ask(&db.workstream_events(id)?).is_some_and(|ask| clears(&ask)) {
                 return Ok(false);
             }
-            db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Person, PIP_ASK_CLEARED, at).detail(how))?;
+            let mut event = WorkstreamEvent::new(id, Actor::Person, PIP_ASK_CLEARED, at).detail(how);
+            if let Some(run_id) = run_id {
+                event = event.run(run_id);
+            }
+            db.append_workstream_event(&event)?;
             Ok(true)
         })
         .await

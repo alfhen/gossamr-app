@@ -590,6 +590,17 @@ describe("Pip asks you", () => {
     expect(needs(input({ workstreams: [closed] }))).toEqual([]);
   });
 
+  it("is left out while a run in its workstream asks the question Pip passed on, which stays the one entry", () => {
+    const asking = run("r1", "build", "needsAnswer", { needs: "Which clone?", lastProgressAt: "2026-09-30T11:53:00.700Z" });
+    const relayed = (at: string) => ws({ runs: ["r1"], pipAsk: { question: "R1 asks which clone. What should I tell it?", at } });
+    expect(needs(input({ workstreams: [relayed("2026-09-30T11:53:00Z")], runs: [asking] })).map((n) => n.key)).toEqual(["run:r1"]);
+    expect(needs(input({ workstreams: [relayed("2026-09-30T11:52:59Z")], runs: [asking] })).map((n) => n.key), "asked before the run began asking").toEqual(["pip-ask:ws-1", "run:r1"]);
+    const elsewhere = { ...asking, item: ref("CA-999"), spec: { ...asking.spec, workstream: null } };
+    expect(needs(input({ workstreams: [relayed("2026-09-30T11:54:00Z")], runs: [elsewhere] })).map((n) => n.kind), "a run in another workstream").toContain("pipAsk");
+    const working = { ...asking, state: "working" as const };
+    expect(needs(input({ workstreams: [relayed("2026-09-30T11:54:00Z")], runs: [working] })).map((n) => n.kind), "once the run is answered").toEqual(["pipAsk"]);
+  });
+
   it("ranks with the decisions, ahead of what is stuck and what waits for approval", () => {
     const list = needs(input({ workstreams: [ws()], runs: [run("r1", "build", "needsPermission", { needs: "approve Bash: git push" })], proposals: [draft("d1", comment("CA-401"), 20)] }));
     expect(list.map((n) => n.kind)).toEqual(["pipAsk", "permission", "draft"]);

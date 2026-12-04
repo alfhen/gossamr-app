@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { docFromText, docText } from "../lib/docs";
+import { needs } from "../lib/needs";
 import { MockBackend } from "./mock";
 import { watchEveryRepo } from "./testWatch";
 import { mockAsk, mockPipEvents, openQuestions, scriptPip } from "./mockPip";
@@ -192,6 +193,24 @@ describe("mock Pip woken by an agent that asks a question, as ask_person does", 
     // Nothing started, stopped or answered: the runs are as they were, and no draft was made.
     expect(b.runs.list().map((r) => [r.id, r.state])).toEqual(runsBefore);
     expect(b.proposals.list({ states: ["pending"] })).toEqual([]);
+  });
+
+  it("is one entry in Needs you, and answering the run answers Pip's question too", async () => {
+    const b = new MockBackend({ runs: { seed: "empty" } });
+    const ws = b.workstreams.open(CA401).id;
+    const run = b.runs.start({ role: "investigator", repo: "acme/storefront", clonePath: "/Users/sample/Gossamr/agents/acme/storefront", base: "main", name: "ca-401-asks", brief: "", ticketBlock: null, workstream: ws }, CA401);
+    b.runs.advance(run.id);
+    b.runs.advance(run.id);
+    b.runs.ask(run.id, "Should the refund path keep the old rounding?");
+    const prompt = eventLine([{ run: run.id, role: "investigate", state: "needsAnswer" }]);
+    await mockAsk({ requestId: "wake-asks-2", prompt, context: { screen: "board", item: CA401, selection: [] } as unknown as ScreenContext, conversation: `ws:${ws}`, kind: "wake" } as AskRequest, b, 0);
+    const listed = async () => needs({ workstreams: await b.workstreams.list(), runs: b.runs.list(), proposals: [], dismissed: new Set() }).map((n) => n.key);
+    expect((await b.workstreams.get(ws))?.pipAsk).toBeTruthy();
+    expect(await listed()).toEqual([`run:${run.id}`]);
+
+    b.runs.answer(run.id, "Keep it.");
+    expect((await b.workstreams.get(ws))?.pipAsk).toBeUndefined();
+    expect(await listed()).toEqual([]);
   });
 });
 

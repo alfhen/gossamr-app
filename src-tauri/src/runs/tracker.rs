@@ -17,6 +17,7 @@ use super::redact::redact;
 use super::service::RunService;
 use super::state::{self, parse_at};
 use crate::db::connection_of;
+use crate::domain::workstream::{passes_on, PipAsk};
 use crate::domain::{Intent, Origin, ProposalQuery, ProposalState, Run, RunEvent, RunQuery, RunState, StateKind};
 use crate::notify::Notice;
 
@@ -306,9 +307,10 @@ impl RunService {
                 needs.entry(Some(v.workstream.id.clone())).or_default().push(Need { key: format!("paused:{}", v.workstream.id), run_id: None, what: "It is paused until you resume it".to_owned(), since: v.workstream.created_at });
             }
         }
-        // A question Pip asked the person.
+        // A question Pip asked the person, unless it passes on the question of a run in that workstream, which is told already.
         for v in &views {
-            if let Some(ask) = &v.pip_ask {
+            let passed_on = |ask: &PipAsk| runs.iter().any(|r| r.state == RunState::NeedsAnswer && place(&r.spec.workstream).as_deref() == Some(v.workstream.id.as_str()) && passes_on(ask, r.last_progress_at));
+            if let Some(ask) = v.pip_ask.as_ref().filter(|ask| !passed_on(ask)) {
                 owners.insert(format!("pip-ask:{}:{}", v.workstream.id, ask.at.timestamp_micros()), v.workstream.connection_id.clone());
                 let what = format!("Pip asks: {}", cut(&ask.question.split_whitespace().collect::<Vec<_>>().join(" "), 100));
                 needs.entry(Some(v.workstream.id.clone())).or_default().push(Need { key: format!("pip-ask:{}:{}", v.workstream.id, ask.at.timestamp_micros()), run_id: None, what, since: ask.at });

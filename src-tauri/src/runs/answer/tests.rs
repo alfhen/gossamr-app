@@ -45,6 +45,39 @@ async fn an_answer_to_a_workstream_run_is_recorded_by_its_length_only_and_a_refu
     assert!(events.iter().all(|e| !format!("{e:?}").contains("staging")), "the answer's text stays with the run");
 }
 
+#[tokio::test]
+async fn answering_a_run_answers_what_pip_asked_you_about_it_but_not_an_older_question_or_when_pip_answers() {
+    let (rig, run, ws) = asking_in(true).await;
+    let ws = ws.unwrap();
+    let pip_ask = || async { rig.fx.core.workstream(&rig.fx.scope, &ws).await.unwrap().unwrap().pip_ask };
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "R1 asks which database to use. What should I tell it?").await.unwrap();
+    rig.svc.answer(&run.id, "Use the staging database.").await.unwrap();
+    assert_eq!(pip_ask().await, None, "Pip passed on the run's question, so your answer to the run answers it");
+    let cleared: Vec<_> = rig.fx.core.workstream_events(&rig.fx.scope, &ws).await.unwrap().into_iter().filter(|e| e.action == "pip_ask_cleared").map(|e| (e.actor, e.run_id, e.detail)).collect();
+    assert_eq!(cleared, [(Actor::Person, Some(run.id.clone()), Some("answered".to_string()))]);
+
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "Shall I open a pull request after?").await.unwrap();
+    let run = rig.set(&run, |r| {
+        r.state = RunState::NeedsAnswer;
+        r.last_progress_at = Utc::now() + chrono::Duration::minutes(1);
+    }).await;
+    rig.session(&run, |e| {
+        e.state = Some("blocked".into());
+        e.pid = None;
+    });
+    rig.svc.answer(&run.id, "Yes.").await.unwrap();
+    assert!(pip_ask().await.is_some(), "a question Pip asked before the run began asking is about something else");
+
+    let run = rig.set(&run, |r| r.state = RunState::NeedsAnswer).await;
+    rig.session(&run, |e| {
+        e.state = Some("blocked".into());
+        e.pid = None;
+    });
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "R1 asks again. What should I tell it?").await.unwrap();
+    rig.svc.answer_as(&run.id, "No.", Actor::Pip).await.unwrap();
+    assert!(pip_ask().await.is_some(), "Pip's own answer leaves its question to you for Pip to settle");
+}
+
 fn resumes(rig: &Rig) -> Vec<ResumeCall> {
     rig.cli.0.lock().unwrap().resumes.clone()
 }

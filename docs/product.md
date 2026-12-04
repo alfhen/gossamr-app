@@ -24,6 +24,8 @@ An item belongs in Needs you when it is:
 - a question Pip asked with `ask_person`;
 - a paused workstream.
 
+A question Pip asked since an agent in the same workstream began asking is that agent's question passed on. Needs you and the notices list only the agent's, and answering the agent answers Pip's question too.
+
 A finished agent, an unread activity event, a quiet agent and a workstream's age do not add a need. Looking at a failed run does not dismiss it. A run or draft leaves when it is dealt with, dismissed or replaced.
 
 Needs are grouped by workstream and General. The count is the number of items, including every pending draft. A workstream with any need says **Needs you**. Otherwise its status says **Failed** for a failed agent, **Running** for an active or queued agent, **Done** for a closed or done workstream, or **Idle**.

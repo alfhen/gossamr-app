@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use super::backend::{ResumeRequest, Resumed, RunBackend, Session};
 use super::cli::is_uuid;
@@ -68,9 +68,11 @@ impl RunService {
         let text = checked(text)?;
         let _turn = self.launching.lock().await;
         let mut run = self.load(run_id).await?;
+        // When it began asking: what Pip asked you about it since then is the same question.
+        let asking_since = run.last_progress_at;
         if self.core.asks().question(run_id).is_some() {
             if !matches!(run.state, RunState::Done | RunState::Failed | RunState::Stopped) {
-                return self.answer_ask(run, text, by).await;
+                return self.answer_ask(run, text, by, asking_since).await;
             }
             self.end_ask(&run).await;
         }
@@ -114,7 +116,7 @@ impl RunService {
 
         let failure = self.wake(&tc, &mut run, &session, text, !again, false).await;
         match failure {
-            None => self.answered(run, text, by).await,
+            None => self.answered(run, text, by, asking_since).await,
             Some(why) => {
                 run.error = Some(why.clone());
                 run.unsent_answer = Some(text.to_owned());
@@ -126,7 +128,7 @@ impl RunService {
 
     /// Hands the answer to the agent waiting in its `ask` call, which carries on in the same turn: nothing is stopped or
     /// resumed.
-    async fn answer_ask(&self, run: Run, text: &str, by: Actor) -> Result<Run> {
+    async fn answer_ask(&self, run: Run, text: &str, by: Actor, asking_since: DateTime<Utc>) -> Result<Run> {
         let gone = || refuse("It isn't waiting for an answer any more. Look again in a moment.");
         if self.core.asks().question(&run.id).is_none() {
             return Err(gone());
@@ -148,7 +150,7 @@ impl RunService {
         if let Ok(tc) = self.observing_toolchain(&run).await {
             tc.backend.ask_ended(&run);
         }
-        self.after_answer(run, text, now, by).await
+        self.after_answer(run, text, now, by, asking_since).await
     }
 
     /// Cancels the run's held `ask` call, if it has one, and tells the backend its wait ended.
@@ -171,16 +173,16 @@ impl RunService {
     }
 
     /// Records that the run has its answer and is working again.
-    async fn answered(&self, mut run: Run, text: &str, by: Actor) -> Result<Run> {
+    async fn answered(&self, mut run: Run, text: &str, by: Actor, asking_since: DateTime<Utc>) -> Result<Run> {
         let now = Utc::now();
         back_at_work(&mut run, now);
         self.remember(&run);
         self.store(&run).await?;
-        self.after_answer(run, text, now, by).await
+        self.after_answer(run, text, now, by, asking_since).await
     }
 
     /// What follows an answer once the run is stored as working: none of it undoes the answer if it fails.
-    pub(super) async fn after_answer(&self, run: Run, text: &str, now: chrono::DateTime<Utc>, by: Actor) -> Result<Run> {
+    pub(super) async fn after_answer(&self, run: Run, text: &str, now: DateTime<Utc>, by: Actor, asking_since: DateTime<Utc>) -> Result<Run> {
         if let Err(e) = self.core.report_stale(&run.id).await {
             eprintln!("couldn't mark the report of run {} as older than your answer: {e}", run.id);
         }
@@ -191,6 +193,14 @@ impl RunService {
         }
         // Only the length: the answer's text stays with the run.
         self.note_by(&run, by, "run_answered", Some(text.chars().count().to_string())).await;
+        // Pip's own answer to the run leaves its question to you for Pip to settle with you.
+        if by == Actor::Person {
+            match self.core.clear_pip_ask_answered_in_run(&run, asking_since).await {
+                Ok(true) => (self.changed)(&run.connection_id),
+                Ok(false) => {}
+                Err(e) => eprintln!("couldn't clear Pip's question about run {}: {e}", run.id),
+            }
+        }
         Ok(run)
     }
 

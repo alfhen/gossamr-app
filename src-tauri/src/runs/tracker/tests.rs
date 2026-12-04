@@ -1086,6 +1086,30 @@ async fn a_question_pip_asks_is_a_need_that_notifies_once_and_clears_when_answer
 }
 
 #[tokio::test]
+async fn a_question_pip_passes_on_from_a_run_that_asks_is_not_told_a_second_time() {
+    let told = Arc::new(Announced::default());
+    let rig = crate::runs::rig::ready_with({
+        let told = told.clone();
+        move |svc| svc.with_notifier(told)
+    })
+    .await;
+    let (run, ws) = rig.launched_in_workstream(1).await;
+    rig.poll().await;
+    rig.session(&run, |e| {
+        e.state = Some("blocked".into());
+        e.pid = None;
+    });
+    rig.poll().await;
+    assert_eq!(rig.get(&run).await.state, RunState::NeedsAnswer);
+    let told_before = told.0.lock().unwrap().len();
+    assert!(told_before > 0, "the run's question is told");
+
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "R1 asks which database to use. What should I tell it?").await.unwrap();
+    rig.poll().await;
+    assert_eq!(told.0.lock().unwrap().len(), told_before, "Pip's question is the run's, passed on");
+}
+
+#[tokio::test]
 async fn a_need_in_the_second_account_notifies_and_is_kept_in_that_accounts_cache() {
     let told = Arc::new(Announced::default());
     let (fx, second) = crate::inbox::testing::fixture_watching_two_jira(&["acme/webshop"], Vec::new()).await;

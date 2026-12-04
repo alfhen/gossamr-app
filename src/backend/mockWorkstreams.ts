@@ -1,4 +1,5 @@
 import { docText } from "../lib/docs";
+import { passesOn } from "../lib/pipAsk";
 import { workstreamOf } from "../lib/proposals";
 import { stepOf } from "../lib/roles";
 import { adoptableOf, adoptWords, NOTHING_TO_ADOPT } from "../lib/workstreamAdopt";
@@ -524,6 +525,15 @@ export class MockWorkstreams {
     this.owned(id);
     if (!openPipAsk(this.events(id))) return false;
     this.record(id, "person", "pip_ask_cleared", { detail: how });
+    return true;
+  }
+
+  /** You answered run `runId`, which began asking at `since`: the question Pip passed on from it is answered too, as `clear_pip_ask_answered_in_run`. */
+  clearAskPassedOn(id: string | null | undefined, runId: string, since: string): boolean {
+    if (!id || !this.all.some((w) => w.id === id)) return false;
+    const ask = openPipAsk(this.events(id));
+    if (!ask || !passesOn(ask, since)) return false;
+    this.record(id, "person", "pip_ask_cleared", { detail: "answered", runId });
     return true;
   }
 

@@ -1022,12 +1022,14 @@ export class MockRuns {
     if (run.state !== "needsAnswer" && !again) throw new Error(run.state === "needsPermission" ? "This run is asking permission, which is answered in Terminal." : `This run is ${run.state}, so it isn't waiting for an answer.`);
     const problem = answerProblem(text);
     if (problem) throw new Error(problem);
+    const askingSince = run.lastProgressAt;
     const next = this.update(id, { state: "working", needs: null, suggestedReply: null, unsentAnswer: null, error: null, endedAt: null, lastProgressAt: this.now(), lastDetail: null });
     this.markStale(id);
     this.answeredAt.set(id, [...(this.answeredAt.get(id) ?? []), next.lastProgressAt]);
     this.changed();
     // Only the length: the answer's text stays with the run.
     this.workstreams?.record(next.spec.workstream, actor, "run_answered", { runId: id, detail: String([...text].length) });
+    if (actor === "person") this.workstreams?.clearAskPassedOn(next.spec.workstream, id, askingSince);
     return next;
   }
 

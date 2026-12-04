@@ -1,7 +1,7 @@
 //! A workstream: one piece of work (usually a ticket) that a person, Pip and the agent runs it links carry from intake
 //! to done. Its stage is derived from the linked runs every time it is read, never stored, so it can't drift.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{PersonRef, Run, RunState};
@@ -204,6 +204,12 @@ pub const PIP_ASK_LIMIT: usize = 500;
 pub struct PipAsk {
     pub question: String,
     pub at: DateTime<Utc>,
+}
+
+/// Whether Pip asked `ask` since a run began asking (`asking_since`), so it is that run's question passed on to the person:
+/// Needs you shows the run's alone, and answering the run answers it. The audit keeps whole seconds.
+pub fn passes_on(ask: &PipAsk, asking_since: DateTime<Utc>) -> bool {
+    ask.at >= asking_since.trunc_subsecs(0)
 }
 
 /// The question still open in `events` (oldest first): the newest `pip_asked` line, unless a `pip_ask_cleared` follows it.
