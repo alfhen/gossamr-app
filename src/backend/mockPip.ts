@@ -11,6 +11,7 @@ import { mockPipTurns, mockUsage } from "./mockPipTurns";
 import { GENERAL_CONVERSATION, workstreamOfConversation } from "../lib/conversations";
 import { labelsByRun } from "../lib/workstreamStage";
 import { draftPhrase, runPhrase } from "../lib/runNames";
+import { isProjectRef } from "../lib/shownKey";
 import { MOCK_CONNECTION, statusId } from "./mockConnector";
 import type { LastDrift } from "./mockWorkstreams";
 
@@ -188,15 +189,15 @@ export interface PipWorkstream {
 }
 
 /**
- * The one line a wake adds after the workstream's ticket changed in Jira, e.g. "The ticket's description changed in Jira; I'll
- * work from it as it reads now." Null when it didn't.
+ * The one line a wake adds after the workstream's ticket changed in its tracker, e.g. "The ticket's description changed in
+ * Jira; I'll work from it as it reads now." A project item's tracker is GitHub, as the real Pip is told. Null when it didn't.
  */
-export function driftLine(drift: LastDrift | null | undefined): string | null {
+export function driftLine(drift: LastDrift | null | undefined, item: ItemRef | null = null): string | null {
   if (!drift) return null;
   const changed = (["summary", "description"] as const).filter((f) => drift.fields.includes(f));
   const done = drift.fields.includes("status");
   const what = changed.length ? `The ticket's ${changed.join(" and ")} changed${done ? " and it was moved to Done" : ""}` : done ? "The ticket was moved to Done" : "The ticket changed";
-  return `${what} in Jira; I'll work from it as it reads now.`;
+  return `${what} in ${item && isProjectRef(item) ? "GitHub" : "Jira"}; I'll work from it as it reads now.`;
 }
 
 /** A key the person named ("plan CA-401"), upper case, when it isn't the workstream's own: then it isn't this workstream's next step. */
@@ -366,7 +367,7 @@ function wakeScript(prompt: string, runs: readonly Run[], workstream: PipWorkstr
       if (/^Needs|^Blocked/.test(state.trim())) return `${who} ${state.trim().toLowerCase()}. Open it to see what it asks.`;
       return `${who} ${state.trim().toLowerCase()}. Nothing starts after it; tell me what you want to do.`;
     });
-  const drift = driftLine(workstream?.lastDrift);
+  const drift = driftLine(workstream?.lastDrift, workstream?.item ?? null);
   const said = lines.join("\n\n") || "Something changed in this workstream; nothing needs you yet.";
   return { steps: ask ? ["Read the agent", "Asked you"] : [], text: drift ? `${drift}\n\n${said}` : said, filter: null, draft: null, ask };
 }

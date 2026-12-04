@@ -8,11 +8,13 @@ import { useNeedsYou } from "./useNeeds";
 import { useWorkView } from "./workViewStore";
 import { useWorkstreams } from "./workstreamsStore";
 import { Button } from "../components/Button";
+import { shownKeyOf } from "../lib/shownKey";
 
-/** The ticket's key comes first on its own, so the title loses it when it starts with it, as a workstream's title does. */
+/** The ticket's key comes first on its own, so the title loses it when it starts with it, as a workstream's title does. A
+ * title that is only the key reads as the key is shown. */
 export function rowTitle(ws: Pick<WorkstreamView["workstream"], "itemKey" | "title">): string {
   const key = ws.itemKey;
-  return key && ws.title.startsWith(key) ? ws.title.slice(key.length).trim() || ws.title : ws.title;
+  return key && ws.title.startsWith(key) ? ws.title.slice(key.length).trim() || shownKeyOf(key) : ws.title;
 }
 
 /**

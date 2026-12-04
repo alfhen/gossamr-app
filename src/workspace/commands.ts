@@ -10,7 +10,7 @@ import { isWorkConnection } from "./domains";
 import { driverLabel } from "../lib/providerKinds";
 import { ticketKeyOf } from "./watchLogic";
 import { VIEW_LABEL, VIEW_MODES, type ViewMode } from "./tabsStore";
-import { shownKey, shownKeyOf } from "../lib/shownKey";
+import { endsAsShown, shownKey, shownKeyOf } from "../lib/shownKey";
 
 export type CommandGroup = "Create" | "Projects" | "Views" | "Layout" | "Go to" | "Filters" | "Theme" | "App" | "Tickets" | "GitHub" | "Connections" | "Agents" | "Workstreams" | "Ask Pip" | "This item";
 
@@ -227,7 +227,7 @@ export function ticketCommands(items: readonly WorkItem[], query: string, jump: 
   const matches: { item: WorkItem; rank: number }[] = [];
   for (const item of items) {
     const key = item.item.key.toLowerCase();
-    const rank = key === q ? 0 : key.startsWith(q) ? 1 : item.title.toLowerCase().includes(q) ? 2 : null;
+    const rank = key === q ? 0 : key.startsWith(q) || endsAsShown(item.item.key, q) ? 1 : item.title.toLowerCase().includes(q) ? 2 : null;
     if (rank !== null) matches.push({ item, rank });
   }
   const shown = matches.sort((a, b) => a.rank - b.rank || b.item.updated.localeCompare(a.item.updated)).slice(0, limit);
@@ -247,7 +247,7 @@ export function workstreamCommands(list: readonly WorkstreamView[], query: strin
     const ws = view.workstream;
     if (ws.closedAt !== null) continue;
     const key = ws.itemKey?.toLowerCase() ?? "";
-    const rank = key && key === q ? 0 : key && key.startsWith(q) ? 1 : ws.title.toLowerCase().includes(q) ? 2 : null;
+    const rank = key && key === q ? 0 : key && (key.startsWith(q) || endsAsShown(ws.itemKey!, q)) ? 1 : ws.title.toLowerCase().includes(q) ? 2 : null;
     if (rank !== null) matches.push({ view, rank });
   }
   return matches

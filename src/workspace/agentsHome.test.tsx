@@ -89,6 +89,7 @@ describe("a workstream in the Agents list", () => {
     expect(rowTitle({ itemKey: "CA-401", title: "CA-401 Fix login" })).toBe("Fix login");
     expect(rowTitle({ itemKey: "CA-401", title: "Fix login" })).toBe("Fix login");
     expect(rowTitle({ itemKey: null, title: "Loose ends" })).toBe("Loose ends");
+    expect(rowTitle({ itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" })).toBe("…abc123");
   });
 
   it("offers to show the closed ones, from the toolbar, and no way to start a workstream", () => {

@@ -3,7 +3,7 @@ import { useAutoHeight } from "../components/autoHeight";
 import { useBackend } from "../backend/useBackend";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
-import { containerKey } from "../lib/filter";
+import { containerKey, itemKey } from "../lib/filter";
 import { attemptUnconfirmed, leftByRun } from "../lib/proposals";
 import { isProjectRef, shownKey } from "../lib/shownKey";
 import type { Person, Proposal, WorkContainer, WorkItemKind } from "../types";
@@ -381,7 +381,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
     const done = await run(job);
     if (!done || !next) return;
     const made = done.created[0];
-    if (made) useToasts.getState().push(`Created ${shownKey(made)}.`, "info", { label: "Open", run: () => void openTicket(made) });
+    if (made) useToasts.getState().push(`Created ${shownKey(made)}.`, "info", { label: "Open", run: () => void openTicket(made) }, { same: `created:${itemKey(made)}` });
     useTabs.getState().select(draftKey(next));
   };
 
@@ -444,7 +444,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
       if (!here()) return;
       useTabs.getState().select(null);
       const made = p.created[0];
-      useToasts.getState().push(made ? `Created ${shownKey(made)}.` : "Created.", "info", made ? { label: "Open", run: () => void openTicket(made) } : undefined);
+      useToasts.getState().push(made ? `Created ${shownKey(made)}.` : "Created.", "info", made ? { label: "Open", run: () => void openTicket(made) } : undefined, made ? { same: `created:${itemKey(made)}` } : undefined);
     }, HANDOVER_MS);
     return () => clearTimeout(timeout);
   }, [applied, createdKey, arrived, p.id]);
