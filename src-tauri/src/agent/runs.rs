@@ -20,6 +20,7 @@ pub(super) const NAMES: [&str; 7] = ["list_runs", "get_run", "get_run_result", "
 
 const LIST_SHOWN: usize = 20;
 const DETAIL_CHARS: usize = 100;
+const WHY_CHARS: usize = 200;
 /// Enough for a whole question from an agent, which Pip may relay to you.
 const NEEDS_CHARS: usize = 4_000;
 const ERROR_CHARS: usize = 500;
@@ -178,12 +179,19 @@ fn ticket(run: &Run) -> &str {
     run.item.as_ref().map_or("no ticket", |i| i.key.as_str())
 }
 
-/// `<id> · <KEY or "no ticket"> · <role> · <state> · <last action> · <age>`
+/// `<id> · <KEY or "no ticket"> · <role> · <state> · <last action, or why it failed> · <age>`
 pub(super) fn run_line(run: &Run, now: DateTime<Utc>) -> String {
     let mut parts = vec![run.id.clone(), ticket(run).to_string(), run.spec.role.as_str().into(), run.state.as_str().into()];
-    parts.extend(run.last_detail.as_deref().and_then(|d| quoted(d, DETAIL_CHARS, true)));
+    parts.extend(failed_why(run).or_else(|| run.last_detail.as_deref().and_then(|d| quoted(d, DETAIL_CHARS, true))));
     parts.push(age(run, now));
     parts.join(" · ")
+}
+
+/// Why a failed run failed, in place of its last action: a launch that failed leaves the last thing the launch said,
+/// such as waiting for a slot, which reads as a run still starting.
+pub(super) fn failed_why(run: &Run) -> Option<String> {
+    let why = run.error.as_deref().filter(|_| run.state == RunState::Failed)?;
+    quoted(why, WHY_CHARS, true).map(|why| format!("why: {why}"))
 }
 
 fn finished(state: RunState) -> bool {
@@ -1078,6 +1086,38 @@ mod tests {
             let reply = r.ok("get_run", json!({ "id": run.id })).await;
             assert!(reply.chars().count() <= REPLY_CHARS);
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_reads_failed_with_its_reason_in_pips_prompt_and_list_runs_not_what_the_launch_last_said() {
+        let r = rig().await;
+        let failed = r.seed(1, "CA-1", |run| {
+            run.state = RunState::Failed;
+            run.error = Some("The harness couldn't start the agent: it didn't open a session: Connection refused".into());
+            run.last_detail = Some(crate::runs::consumer::SLOT_WAIT.into());
+        })
+        .await;
+        let runs = context_runs(&r.fx.core, &r.fx.scope, &Default::default()).await;
+        let block = context_block(&runs, None, chrono::Utc::now()).unwrap();
+        let listed = r.ok("list_runs", json!({})).await;
+        for said in [&block, &listed] {
+            let line = said.lines().find(|l| l.starts_with(&failed.id)).unwrap();
+            assert!(line.contains(" · failed · why: <<<AGENT_OUTPUT The harness couldn't start the agent: it didn't open a session: Connection refused AGENT_OUTPUT>>> · "), "{line}");
+            assert!(!line.contains("slot") && !line.contains("launching"), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_has_not_failed_keeps_its_last_action_and_says_no_reason() {
+        let r = rig().await;
+        let working = r.seed(1, "CA-1", |run| {
+            run.state = RunState::Working;
+            run.error = Some("an error a resume got past".into());
+            run.last_detail = Some("Reading the cart".into());
+        })
+        .await;
+        let line = run_line(&r.fx.core.run(&working.id).await.unwrap().unwrap(), chrono::Utc::now());
+        assert!(line.contains(" · working · <<<AGENT_OUTPUT Reading the cart AGENT_OUTPUT>>> · ") && !line.contains("why:"), "{line}");
     }
 
     #[tokio::test]

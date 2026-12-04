@@ -166,9 +166,13 @@ pub(super) fn notes_block(notes: Option<&str>) -> String {
     }
 }
 
-/// `R1 · run <id> · <kind> · <state>`
+/// `R1 · run <id> · <kind> · <state>`, and why a failed run failed.
 fn run_line(label: &str, run: &Run) -> String {
-    format!("{label} · run {} · {} · {}", run.id, run.spec.role.as_str(), run.state.as_str())
+    let line = format!("{label} · run {} · {} · {}", run.id, run.spec.role.as_str(), run.state.as_str());
+    match super::runs::failed_why(run) {
+        Some(why) => format!("{line} · {why}"),
+        None => line,
+    }
 }
 
 /// One thing the person did, e.g. `the person stopped R1`, naming runs by their short names.
@@ -241,6 +245,9 @@ impl WorkstreamContext {
         } else {
             out.push_str("Runs, oldest first:\n");
             self.runs.iter().for_each(|(label, run)| out.push_str(&format!("{}\n", run_line(label, run))));
+            if self.runs.iter().any(|(_, run)| super::runs::failed_why(run).is_some()) {
+                out.push_str(&format!("{}\n", super::runs::DATA_NOTE));
+            }
         }
         if let Some(id) = &self.waiting_for_pr {
             let label = self.runs.iter().find(|(_, run)| run.id == *id).map_or_else(|| format!("run {id}"), |(label, _)| label.clone());
@@ -555,6 +562,17 @@ mod tests {
         assert_eq!(same, reply, "by id from anywhere");
         assert!(r.err("general", "get_workstream", json!({})).await.contains("isn't in a workstream"));
         assert!(r.err("general", "get_workstream", json!({ "id": "nope" })).await.contains("no workstream nope"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_reads_failed_with_its_reason_in_the_workstreams_runs() {
+        let r = rig().await;
+        let mut failed = r.run("r-a", Some(&r.ws.id), "build", RunState::Failed, 0).await;
+        failed.error = Some("The harness couldn't start the agent: it didn't open a session: Connection refused".into());
+        r.fx.core.save_run(&failed).await.unwrap();
+        let reply = r.ok("in-ws", "get_workstream", json!({})).await;
+        let why = "R1 · run r-a · build · failed · why: <<<AGENT_OUTPUT The harness couldn't start the agent: it didn't open a session: Connection refused AGENT_OUTPUT>>>\n";
+        assert!(reply.contains(&format!("{why}{}\n", crate::agent::runs::DATA_NOTE)), "{reply}");
     }
 
     #[tokio::test]
