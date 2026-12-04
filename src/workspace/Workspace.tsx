@@ -23,7 +23,7 @@ import { PeekSheet } from "./PeekSheet";
 import { FilterNote, LAUNCHER_CLEAR, LAUNCHER_GUTTER, PipLauncher, SelectionAsk, usePipView } from "./PipExtras";
 import { GENERAL_CONVERSATION, PIP_INPUT_ID, PipPane } from "./PipPane";
 import { usePaneWidths } from "./PaneResizers";
-import { applyTheme, followTransparency, usePrefs } from "./prefs";
+import { applyTheme, followPageHidden, followTransparency, usePrefs } from "./prefs";
 import { useRuns } from "./runsStore";
 import { useNeedsYou } from "./useNeeds";
 import { togglePip, useWorkstreams } from "./workstreamsStore";
@@ -251,6 +251,8 @@ export function Workspace({ backend }: { backend: Backend }) {
   }, [theme]);
 
   useEffect(() => followTransparency(backend), [backend]);
+
+  useEffect(() => followPageHidden(), []);
 
   useEffect(() => {
     useWorkspace.getState().init(backend).catch(() => {});
