@@ -3,6 +3,7 @@ import { eventText } from "../workspace/activityLogic";
 import type { Need } from "./needs";
 import { targetOf, workstreamOf } from "./proposals";
 import { roleLabel } from "./roles";
+import { shownKey } from "./shownKey";
 
 /**
  * One timeline per workstream: what Pip said, what the person said, each run from start to end
@@ -212,7 +213,7 @@ function appliedSentence(p: Proposal, on: string): string {
 /** The sentence a draft's entry says: who made what on which ticket, then how it stands. */
 export function draftSentence(p: Proposal): string {
   const target = targetOf(p.intent);
-  const on = target ? ` on ${target.key}` : "";
+  const on = target ? ` on ${shownKey(target)}` : "";
   const made = `${MAKER[p.createdBy]} drafted ${DRAFT_WORDS[p.intent.type]}${on}`;
   switch (p.state.type) {
     case "pending":
@@ -230,7 +231,7 @@ export function draftSentence(p: Proposal): string {
 
 /** What a draft audit line says, naming the draft when it is on the timeline. */
 function draftLine(e: WorkstreamEvent, who: string, draft: Proposal | undefined): string | null {
-  const what = draft ? `${DRAFT_WORDS[draft.intent.type]}${targetOf(draft.intent) ? ` on ${targetOf(draft.intent)!.key}` : ""}` : "a draft";
+  const what = draft ? `${DRAFT_WORDS[draft.intent.type]}${targetOf(draft.intent) ? ` on ${shownKey(targetOf(draft.intent)!)}` : ""}` : "a draft";
   switch (e.action) {
     case "draft_approved":
       return `${who} approved ${what}`;

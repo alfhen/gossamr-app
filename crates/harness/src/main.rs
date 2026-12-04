@@ -27,6 +27,7 @@ fn main() -> ExitCode {
             }
         }
         Request::Client { command, data, token_stdin } => block_on(harness::cli::execute(command, data, token_stdin)),
+        Request::Workflow { command, data, token_stdin } => block_on(harness::workflow::execute(command, data, token_stdin)),
         Request::Usage => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

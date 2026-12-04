@@ -36,6 +36,7 @@ import { PipGlyph } from "../components/PipGlyph";
 import { Button } from "../components/Button";
 import { ScreenBar } from "./ScreenBar";
 import { Segmented } from "../components/Segmented";
+import { shownKeyOf, wholeKeyOf } from "../lib/shownKey";
 
 
 export { useNow };
@@ -156,7 +157,7 @@ function WorkstreamSection({ group, view, current, onOpen, children }: { group: 
   const mine = needsIn(needs, group.id);
   const openId = group.id ?? (mine ? NO_WORKSTREAM_ID : null);
   const title = group.itemKey ? rowTitle({ itemKey: group.itemKey, title: group.title }) : group.title;
-  const name = group.itemKey ? `${group.itemKey} ${title}` : title;
+  const name = group.itemKey ? `${shownKeyOf(group.itemKey)} ${title}` : title;
   return (
     <section aria-label={group.title} data-workstream-group={group.id ?? "none"} data-has-needs={mine ? "" : undefined} aria-current={current || undefined} className="relative grid">
       <div className="grid min-w-0 gap-0.5 border-b border-ws-sep pb-2">
@@ -170,7 +171,7 @@ function WorkstreamSection({ group, view, current, onOpen, children }: { group: 
           <h3 title={name} className={`m-0 flex min-w-0 flex-1 items-baseline gap-1.5 truncate text-sm font-semibold ${group.id ? "text-ws-ink" : "text-ws-ink2"}`}>
             {group.itemKey ? (
               <>
-                <b className="shrink-0 font-mono font-semibold">{group.itemKey}</b>
+                <b title={wholeKeyOf(group.itemKey)} className="shrink-0 font-mono font-semibold">{shownKeyOf(group.itemKey)}</b>
                 <span className="min-w-0 truncate">{title}</span>
               </>
             ) : (

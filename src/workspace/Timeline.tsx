@@ -30,6 +30,7 @@ import { PipRunCard } from "./PipRunCard";
 import { TimelineFilterBar, showAllRuns } from "./TimelineFilterBar";
 import { useWorkstreams } from "./workstreamsStore";
 import { Button } from "../components/Button";
+import { shownKeyOf } from "../lib/shownKey";
 
 const NO_TURNS: Turn[] = [];
 const NO_EVENTS: readonly WorkstreamEvent[] = [];
@@ -96,7 +97,11 @@ export function openEntry(e: Pick<TimelineEntry, "target">, byId: Lookup, root: 
 }
 
 /** `text` with the ticket it is about in front, unless it says so already: a row read alone names its ticket. */
-export const withTicket = (text: string, ticketKey: string | null | undefined) => (ticketKey && !text.includes(ticketKey) ? `${ticketKey}: ${text}` : text);
+export const withTicket = (text: string, ticketKey: string | null | undefined) => {
+  if (!ticketKey) return text;
+  const shown = shownKeyOf(ticketKey);
+  return text.includes(ticketKey) || text.includes(shown) ? text : `${shown}: ${text}`;
+};
 
 /** The spoken name of a timeline entry: none for what is said in the conversation, the sentence with its ticket otherwise. */
 export function entryLabel(e: Pick<TimelineEntry, "kind" | "text"> & { ticketKey?: string | null }): string | undefined {

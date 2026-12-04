@@ -14,6 +14,8 @@ import { DraftPreview } from "./DraftPreview";
 import { WorkDocView } from "./WorkDocView";
 import { TicketAgentsView, WorkstreamLine } from "./TicketAgents";
 import { useWorkView } from "./workViewStore";
+import { copyId } from "./ProjectBits";
+import { useToasts } from "./toasts";
 import { useTabs } from "./tabsStore";
 import { openOnAgents } from "./workstreamsStore";
 
@@ -145,15 +147,30 @@ describe("PeekView", () => {
     expect(out).toContain("No comments yet.");
   });
 
-  it("gives a project item's id a button in the head that names the whole id and copies it", () => {
+  it("gives a project item's id a button in the head whose name starts with what it shows and then gives the whole id", () => {
     const ref = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
     const other = { ...ref, externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1def456", key: "PVTI_lADOBx9kQs4AxYz7zgRm1def456" };
     const out = view({ item: { ...item(), item: ref, project: { content: "draftIssue", reference: null, url: null, state: null, archived: false, fields: [] } }, crumb: { ref: other, title: null }, links: [{ kind: "relates", label: "Relates to", ref: other, title: null }] });
-    expect(out).toMatch(/<button type="button" aria-label="Copy the id PVTI_lADOBx9kQs4AxYz7zgRm1abc123" title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123\. Click to copy\.[^"]*"[^>]*>…abc123<\/button>/);
+    expect(out).toMatch(/<button type="button" aria-label="…abc123, copy the id PVTI_lADOBx9kQs4AxYz7zgRm1abc123" title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123\. Copy\.[^"]*"[^>]*>…abc123<\/button>/);
     expect(out).toContain(">…def456<");
     expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1def456"');
     expect(out).not.toMatch(/>PVTI_/);
-    expect(view()).not.toContain("Copy the id");
+    expect(out).toContain('aria-label="Details for …abc123"');
+    expect(view()).not.toContain("copy the id");
+  });
+
+  it("puts the whole id in the toast when copying it is denied, so it can be copied by hand", async () => {
+    const id = "PVTI_lADOBx9kQs4AxYz7zgRm1abc123";
+    vi.stubGlobal("navigator", { clipboard: { writeText: () => Promise.reject(new Error("denied")) } });
+    useToasts.setState({ toasts: [] });
+    await copyId(id);
+    expect(useToasts.getState().toasts.map((t) => [t.text, t.tone])).toEqual([[`Couldn't copy the id. It is ${id}.`, "error"]]);
+    vi.stubGlobal("navigator", { clipboard: { writeText: () => Promise.resolve() } });
+    useToasts.setState({ toasts: [] });
+    await copyId(id);
+    expect(useToasts.getState().toasts.map((t) => [t.text, t.tone])).toEqual([[`Copied ${id}.`, "info"]]);
+    useToasts.setState({ toasts: [] });
+    vi.unstubAllGlobals();
   });
 
   it("names a titled project crumb and blocker by title and then the whole id", () => {

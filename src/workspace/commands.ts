@@ -10,6 +10,7 @@ import { isWorkConnection } from "./domains";
 import { driverLabel } from "../lib/providerKinds";
 import { ticketKeyOf } from "./watchLogic";
 import { VIEW_LABEL, VIEW_MODES, type ViewMode } from "./tabsStore";
+import { shownKey, shownKeyOf } from "../lib/shownKey";
 
 export type CommandGroup = "Create" | "Projects" | "Views" | "Layout" | "Go to" | "Filters" | "Theme" | "App" | "Tickets" | "GitHub" | "Connections" | "Agents" | "Workstreams" | "Ask Pip" | "This item";
 
@@ -152,7 +153,7 @@ export function buildCommands(containers: readonly WorkContainer[], savedViews: 
             id: "workstream:start",
             group: "Agents" as const,
             icon: "◇",
-            label: ctx.ticket.workstream ? `Open the workstream on ${ctx.ticket.key}` : `Ask Pip about ${ctx.ticket.key}`,
+            label: ctx.ticket.workstream ? `Open the workstream on ${shownKeyOf(ctx.ticket.key)}` : `Ask Pip about ${shownKeyOf(ctx.ticket.key)}`,
             hint: ctx.ticket.workstream ? "in Pip" : undefined,
             keywords: "workstream pip conversation track ticket agent investigate plan build start",
             run: a.startWorkstream,
@@ -163,7 +164,7 @@ export function buildCommands(containers: readonly WorkContainer[], savedViews: 
                   id: "workstream:close",
                   group: "Agents" as const,
                   icon: "◇",
-                  label: `Close the workstream on ${ctx.ticket.key}…`,
+                  label: `Close the workstream on ${shownKeyOf(ctx.ticket.key)}…`,
                   hint: "asks first",
                   keywords: "workstream end finish stop conversation general",
                   run: a.closeWorkstream,
@@ -233,7 +234,7 @@ export function ticketCommands(items: readonly WorkItem[], query: string, jump: 
   const repeated = new Set(shown.map((m) => m.item.item.key).filter((k, i, all) => all.indexOf(k) !== i));
   return shown.map(({ item }): Command => {
     const site = repeated.has(item.item.key) ? siteOf(item.item) : null;
-    return { id: `ticket:${itemKey(item.item)}`, group: "Tickets", icon: "·", label: item.title, hint: site ? `${item.item.key} · ${site}` : item.item.key, run: () => jump(item) };
+    return { id: `ticket:${itemKey(item.item)}`, group: "Tickets", icon: "·", label: item.title, hint: site ? `${shownKey(item.item)} · ${site}` : shownKey(item.item), run: () => jump(item) };
   });
 }
 
@@ -256,7 +257,7 @@ export function workstreamCommands(list: readonly WorkstreamView[], query: strin
       id: `workstream:open:${ws.id}`,
       group: "Agents",
       icon: "◇",
-      label: `Open the workstream on ${ws.itemKey ?? ws.title}`,
+      label: `Open the workstream on ${ws.itemKey ? shownKeyOf(ws.itemKey) : ws.title}`,
       hint: "Agents",
       keywords: "workstream agents pip conversation",
       run: () => a.openWorkstream(ws.id),
@@ -274,7 +275,7 @@ export function askToPlanCommands(items: readonly WorkItem[], query: string, a: 
   const byKey = new Map(items.map((i) => [itemKey(i.item), i]));
   return found.flatMap((id) => {
     const item = byKey.get(id);
-    return item ? [{ id: `askplan:${id}`, group: "Ask Pip" as const, icon: PIP_ICON, label: `Ask Pip to plan ${item.item.key}`, hint: "Pip starts it", keywords: "pip plan workstream", run: () => a.askPipToPlan(item) }] : [];
+    return item ? [{ id: `askplan:${id}`, group: "Ask Pip" as const, icon: PIP_ICON, label: `Ask Pip to plan ${shownKey(item.item)}`, hint: "Pip starts it", keywords: "pip plan workstream", run: () => a.askPipToPlan(item) }] : [];
   });
 }
 
