@@ -474,6 +474,8 @@ fn a_question_after_the_signing_agent_refused_a_commit_waits_on_signing_until_yo
     ]);
     agent_lost(&mut lost.run, &mut lost.follow, Utc::now());
     assert_eq!((lost.run.state, lost.run.waits_on_signing), (RunState::NeedsAnswer, true), "a lost agent's question still waits on signing");
+    answered(&mut lost.run, &mut lost.follow, "q1");
+    assert!(!lost.run.waits_on_signing, "your answer to a lost agent's question clears it too");
 }
 
 #[test]

@@ -576,9 +576,10 @@ pub fn answered(run: &mut Run, follow: &mut SessionFollow, question: &str) {
     follow.answered = Some(question.to_owned());
     run.answer_waits = true;
     settle(run, follow);
+    // Answered whatever state `settle` leaves it in: a lost agent's run is stopped, not working, and waits on no signing.
+    run.waits_on_signing = false;
     if run.state == RunState::Working && follow.permissions.is_empty() {
         run.asking = false;
-        run.waits_on_signing = false;
         run.needs = None;
         run.last_detail = Some(ANSWER_WAITS.into());
     }
