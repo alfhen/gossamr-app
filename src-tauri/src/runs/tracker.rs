@@ -190,9 +190,9 @@ impl RunService {
                 needs.entry(Some(v.workstream.id.clone())).or_default().push(Need { key: format!("paused:{}", v.workstream.id), run_id: None, what: "It is paused until you resume it".to_owned(), since: v.workstream.created_at });
             }
         }
-        // A question Pip asked the person, unless it passes on the question of a run in that workstream, which is told already.
+        // A question Pip asked the person, unless it passes on the question of a run that still waits, which is told already.
         for v in &views {
-            let passed_on = |ask: &PipAsk| runs.iter().any(|r| r.state == RunState::NeedsAnswer && place(&r.spec.workstream).as_deref() == Some(v.workstream.id.as_str()) && passes_on(ask, r.last_progress_at));
+            let passed_on = |ask: &PipAsk| runs.iter().any(|r| r.state == RunState::NeedsAnswer && place(&r.spec.workstream).as_deref() == Some(v.workstream.id.as_str()) && passes_on(ask, &r.id));
             if let Some(ask) = v.pip_ask.as_ref().filter(|ask| !passed_on(ask)) {
                 owners.insert(format!("pip-ask:{}:{}", v.workstream.id, ask.at.timestamp_micros()), v.workstream.connection_id.clone());
                 let what = format!("Pip asks: {}", cut(&ask.question.split_whitespace().collect::<Vec<_>>().join(" "), 100));

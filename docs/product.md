@@ -25,7 +25,7 @@ An item belongs in Needs you when it is:
 - a question Pip asked with `ask_person`. It goes when you dismiss it, or answer it from its card (Answer in Pip) or from Answer it over the composer, which then reads "Your answer to Pip". A message sent otherwise, even in that workstream's conversation after selecting its row, is a new message and leaves the question open; the line over the composer says which conversation a message goes to;
 - a paused workstream.
 
-A question Pip asked since an agent in the same workstream began asking is that agent's question passed on. Needs you and the notices list only the agent's, and answering the agent answers Pip's question too.
+When Pip passes on an agent's question, it names that agent's run in `ask_person` (`run`), which must be in the same workstream and waiting for an answer. While that agent waits, Needs you and the notices list only the agent's question, and your answer to the agent answers Pip's too. A question that names no run always shows, and Pip's own answer to the agent leaves its question open.
 
 Any other finished agent, an unread activity event, a quiet agent and a workstream's age do not add a need. Looking at a failed run does not dismiss it. A run or draft leaves when it is dealt with, dismissed or replaced.
 

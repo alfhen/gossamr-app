@@ -306,7 +306,10 @@ pub(super) fn tools() -> Vec<Value> {
         tool(
             "ask_person",
             "Ask the person a question when you are unsure what to do. They see it under Needs you with a notification, and it stays until they answer it or dismiss it. Other messages they send meanwhile are new messages, not the answer.",
-            json!({ "question": { "type": "string", "description": "One or two sentences" } }),
+            json!({
+                "question": { "type": "string", "description": "One or two sentences" },
+                "run": { "type": "string", "description": "When you pass on an agent's question: the id of that run, from list_runs, in this workstream and waiting for an answer. The person then sees one entry, and their answer to the agent answers yours. Leave out for any other question." }
+            }),
             &["question"],
         ),
     ]
@@ -441,7 +444,7 @@ async fn ask_person(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
     if ws.closed_at.is_some() {
         return Err(format!("The workstream “{}” is closed.", ws.title));
     }
-    st.core.pip_asks_person(&pip.scope, id, required(args, "question")?).await.map_err(|e| format!("The question wasn't saved: {e}"))?;
+    st.core.pip_asks_person(&pip.scope, id, required(args, "question")?, opt(args, "run")).await.map_err(|e| format!("The question wasn't saved: {e}"))?;
     (st.workstreams)(&ws.connection_id);
     Ok("Asked. The person sees it under Needs you and answers in this conversation; don't act on the question until they do. A message that only asks something else is not the answer.".into())
 }
@@ -752,6 +755,28 @@ mod tests {
 
         r.ok("in-ws", "ask_person", json!({ "question": "x".repeat(900) })).await;
         assert_eq!(pip_ask(&r).await.unwrap().question.chars().count(), 500);
+    }
+
+    #[tokio::test]
+    async fn a_question_names_the_run_it_passes_on_only_when_that_run_is_in_the_workstream_and_waiting() {
+        let r = rig().await;
+        r.run("r-ask", Some(&r.ws.id), "build", RunState::NeedsAnswer, 0).await;
+        r.run("r-busy", Some(&r.ws.id), "build", RunState::Working, 1).await;
+        r.run("r-out", None, "build", RunState::NeedsAnswer, 2).await;
+        assert!(r.err("in-ws", "ask_person", json!({ "question": "Which?", "run": "r-busy" })).await.contains("not waiting for an answer"));
+        assert!(r.err("in-ws", "ask_person", json!({ "question": "Which?", "run": "r-out" })).await.contains("no run r-out in this workstream"));
+        assert!(r.err("in-ws", "ask_person", json!({ "question": "Which?", "run": "r-none" })).await.contains("no run r-none"));
+        assert_eq!(pip_ask(&r).await, None, "a refused question is not asked");
+
+        r.ok("in-ws", "ask_person", json!({ "question": "R1 asks which database. What should I tell it?", "run": "r-ask" })).await;
+        assert_eq!(pip_ask(&r).await.unwrap().run.as_deref(), Some("r-ask"));
+        let line = r.fx.core.workstream_events(&r.fx.scope, &r.ws.id).await.unwrap().into_iter().rfind(|e| e.action == "pip_asked").unwrap();
+        assert_eq!(line.run_id.as_deref(), Some("r-ask"), "kept on its audit line");
+        let listed = r.fx.core.workstreams(&r.fx.scope, false).await.unwrap().into_iter().find(|v| v.workstream.id == r.ws.id).unwrap();
+        assert_eq!(listed.pip_ask.unwrap().run.as_deref(), Some("r-ask"), "the list of workstreams reads it too");
+
+        r.ok("in-ws", "ask_person", json!({ "question": "Shall I open the pull request after?" })).await;
+        assert_eq!(pip_ask(&r).await.unwrap().run, None, "a question about anything else names no run");
     }
 
     #[tokio::test]

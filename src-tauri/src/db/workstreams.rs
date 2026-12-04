@@ -149,7 +149,7 @@ impl Db {
     pub fn pip_asks(&self, connection_id: &str) -> Result<std::collections::HashMap<String, crate::domain::workstream::PipAsk>> {
         use crate::domain::workstream::{open_pip_ask, PIP_ASKED, PIP_ASK_CLEARED};
         let mut stmt = self.conn.prepare(
-            "SELECT e.workstream_id, e.seq, e.at, e.actor, e.action, e.detail FROM workstream_events e
+            "SELECT e.workstream_id, e.seq, e.at, e.actor, e.action, e.detail, e.run_id FROM workstream_events e
              JOIN workstreams w ON w.id = e.workstream_id
              WHERE w.connection_id = ?1 AND w.closed_at IS NULL AND e.action IN (?2, ?3) ORDER BY e.workstream_id, e.seq",
         )?;
@@ -160,7 +160,7 @@ impl Db {
                 at: parse_at(&r.get::<_, String>(2)?),
                 actor: Actor::parse(&r.get::<_, String>(3)?).unwrap_or(Actor::Run),
                 action: r.get(4)?,
-                run_id: None,
+                run_id: r.get(6)?,
                 proposal_id: None,
                 digest: None,
                 detail: r.get(5)?,

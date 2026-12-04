@@ -112,7 +112,7 @@ export function waitingForPr(runs: readonly Run[], prOf: (runId: string) => numb
 export function openPipAsk(events: readonly WorkstreamEvent[]): PipQuestion | null {
   let open: PipQuestion | null = null;
   for (const e of events) {
-    if (e.action === "pip_asked") open = { question: e.detail ?? "", at: e.at, seq: e.seq };
+    if (e.action === "pip_asked") open = { question: e.detail ?? "", at: e.at, seq: e.seq, ...(e.runId ? { run: e.runId } : {}) };
     else if (e.action === "pip_ask_cleared") open = null;
   }
   return open;
@@ -516,10 +516,10 @@ export class MockWorkstreams {
   }
 
   /** Pip asks the person `question` in workstream `id`, as `pip_asks_person` does; a newer question replaces an older open one. */
-  pipAsks(id: string, question: string): PipQuestion {
+  pipAsks(id: string, question: string, run: string | null = null): PipQuestion {
     this.owned(id);
-    const event = this.record(id, "pip", "pip_asked", { detail: flat(question).slice(0, PIP_ASK_LIMIT) })!;
-    return { question: event.detail ?? "", at: event.at, seq: event.seq };
+    const event = this.record(id, "pip", "pip_asked", { detail: flat(question).slice(0, PIP_ASK_LIMIT), ...(run ? { runId: run } : {}) })!;
+    return { question: event.detail ?? "", at: event.at, seq: event.seq, ...(run ? { run } : {}) };
   }
 
   /**
@@ -534,11 +534,11 @@ export class MockWorkstreams {
     return true;
   }
 
-  /** You answered run `runId`, which began asking at `since`: the question Pip passed on from it is answered too, as `clear_pip_ask_answered_in_run`. */
-  clearAskPassedOn(id: string | null | undefined, runId: string, since: string): boolean {
+  /** You answered run `runId`: the question Pip passed on from it is answered too, as `clear_pip_ask_answered_in_run`. */
+  clearAskPassedOn(id: string | null | undefined, runId: string): boolean {
     if (!id || !this.all.some((w) => w.id === id)) return false;
     const ask = openPipAsk(this.events(id));
-    if (!ask || !passesOn(ask, since)) return false;
+    if (!ask || !passesOn(ask, runId)) return false;
     this.record(id, "person", "pip_ask_cleared", { detail: "answered", runId });
     return true;
   }

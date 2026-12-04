@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -733,8 +733,9 @@ impl Core {
     }
 
     /// Records a question Pip asks the person in open workstream `id`: the sanitised question, cut to `PIP_ASK_LIMIT`.
-    /// It stays open until the person answers it (`answer_pip_ask`) or dismisses it, and a newer one replaces it.
-    pub async fn pip_asks_person(&self, scope: &Scope, id: &str, question: &str) -> Result<PipAsk> {
+    /// It stays open until the person answers it (`answer_pip_ask`) or dismisses it, and a newer one replaces it. `run`
+    /// names the run in this workstream whose question it passes on, which must be waiting for an answer.
+    pub async fn pip_asks_person(&self, scope: &Scope, id: &str, question: &str, run: Option<&str>) -> Result<PipAsk> {
         let question = crate::domain::clip(&flat(question), PIP_ASK_LIMIT);
         if question.is_empty() {
             return Err(refuse("a question can't be empty"));
@@ -743,8 +744,16 @@ impl Core {
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             open(db, &connection_id, id)?;
-            let stored = db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question))?;
-            Ok(PipAsk { question, at, seq: stored.seq })
+            let mut event = WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question);
+            if let Some(run_id) = run {
+                match db.run(run_id)? {
+                    Some(r) if r.spec.workstream.as_deref() == Some(id) && r.state == RunState::NeedsAnswer => event = event.run(run_id),
+                    Some(r) if r.spec.workstream.as_deref() == Some(id) => return Err(refuse(format!("run {run_id} is {}, not waiting for an answer", r.state.as_str()))),
+                    _ => return Err(refuse(format!("there is no run {run_id} in this workstream"))),
+                }
+            }
+            let stored = db.append_workstream_event(&event)?;
+            Ok(PipAsk::of(&stored))
         })
         .await
     }
@@ -761,13 +770,12 @@ impl Core {
         self.end_pip_ask(scope, id, "answered", Some(asked), None, |_| true).await
     }
 
-    /// You answered `run`'s question, which it began asking at `since`. The question Pip passed on from it in its
-    /// workstream (`passes_on`) is answered too; one Pip asked before then is about something else and stays. Returns
-    /// whether one was cleared.
-    pub async fn clear_pip_ask_answered_in_run(&self, run: &Run, since: DateTime<Utc>) -> Result<bool> {
+    /// You answered `run`'s question. The question Pip passed on from it (`passes_on`) is answered too; any other
+    /// question of Pip's stays. Returns whether one was cleared.
+    pub async fn clear_pip_ask_answered_in_run(&self, run: &Run) -> Result<bool> {
         let Some(id) = run.spec.workstream.as_deref() else { return Ok(false) };
         let Ok(scope) = self.scope_of(&run.connection_id).await else { return Ok(false) };
-        self.end_pip_ask(&scope, id, "answered", None, Some(&run.id), |ask| passes_on(ask, since)).await
+        self.end_pip_ask(&scope, id, "answered", None, Some(&run.id), |ask| passes_on(ask, &run.id)).await
     }
 
     async fn end_pip_ask(&self, scope: &Scope, id: &str, how: &str, asked: Option<u32>, run_id: Option<&str>, clears: impl FnOnce(&PipAsk) -> bool) -> Result<bool> {

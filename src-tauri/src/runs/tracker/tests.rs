@@ -72,7 +72,7 @@ async fn a_question_pip_asks_is_a_need_that_notifies_once_and_clears_when_answer
 
     rig.poll().await;
     assert!(notices().is_empty(), "nothing waits");
-    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "Shall I build it, or\nplan first?").await.unwrap();
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "Shall I build it, or\nplan first?", None).await.unwrap();
     rig.poll().await;
     assert_eq!(notices(), [("CA-1 is waiting on you".to_string(), "Pip asks: Shall I build it, or plan first?".to_string(), None)]);
     rig.poll().await;
@@ -80,14 +80,14 @@ async fn a_question_pip_asks_is_a_need_that_notifies_once_and_clears_when_answer
 
     assert!(rig.fx.core.clear_pip_ask(&rig.fx.scope, &ws, "answered").await.unwrap());
     rig.poll().await;
-    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "And the review?").await.unwrap();
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "And the review?", None).await.unwrap();
     rig.poll().await;
     assert_eq!(notices().len(), 2, "once nothing waited, the next question is news again");
     assert_eq!(notices()[1].1, "Pip asks: And the review?");
 }
 
 #[tokio::test]
-async fn a_question_pip_passes_on_from_a_run_that_asks_is_not_told_a_second_time() {
+async fn a_question_pip_passes_on_from_a_run_that_asks_is_not_told_a_second_time_but_any_other_question_is() {
     let told = Arc::new(Announced::default());
     let rig = crate::runs::rig::ready_with({
         let told = told.clone();
@@ -109,7 +109,12 @@ async fn a_question_pip_passes_on_from_a_run_that_asks_is_not_told_a_second_time
     let told_before = told.0.lock().unwrap().len();
     assert!(told_before > 0, "the run's question is told");
 
-    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "R1 asks which database to use. What should I tell it?").await.unwrap();
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "Shall I open the pull request after?", None).await.unwrap();
+    rig.poll().await;
+    assert_eq!(told.0.lock().unwrap().len(), told_before + 1, "a question that names no run is told while the run asks");
+    let told_before = told.0.lock().unwrap().len();
+
+    rig.fx.core.pip_asks_person(&rig.fx.scope, &ws, "R1 asks which database to use. What should I tell it?", Some(&run.id)).await.unwrap();
     rig.poll().await;
     assert_eq!(told.0.lock().unwrap().len(), told_before, "Pip's question is the run's, passed on");
 }
@@ -127,7 +132,7 @@ async fn a_need_in_the_second_account_notifies_and_is_kept_in_that_accounts_cach
     let ws = rig.fx.core.open_workstream(&second, None, Some("Beta work".into())).await.unwrap().id;
 
     rig.poll().await;
-    rig.fx.core.pip_asks_person(&second, &ws, "Which one?").await.unwrap();
+    rig.fx.core.pip_asks_person(&second, &ws, "Which one?", None).await.unwrap();
     rig.poll().await;
     assert_eq!(*told.0.lock().unwrap(), [("Beta work is waiting on you".to_string(), "Pip asks: Which one?".to_string(), None)]);
 

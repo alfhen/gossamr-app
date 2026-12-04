@@ -1338,7 +1338,7 @@ pub(crate) mod tests {
         assert_eq!(fx.core.pip_scope(Some(&ws.id), None, None).await.unwrap(), scope);
         let listed = fx.core.all_workstreams(false).await.unwrap();
         assert_eq!(listed.iter().map(|w| w.workstream.id.as_str()).collect::<Vec<_>>(), [ws.id.as_str()]);
-        fx.core.pip_asks_person(&scope, &ws.id, "Which branch should it start from?").await.unwrap();
+        fx.core.pip_asks_person(&scope, &ws.id, "Which branch should it start from?", None).await.unwrap();
 
         // A tracker added later leaves that workstream, and Pip's question in it, listed once.
         let project = Connection::github_project("acme", 7, "ann", "Roadmap");

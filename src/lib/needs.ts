@@ -494,9 +494,9 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
   for (const v of open) {
     if (!v.pipAsk) continue;
     const id = v.workstream.id;
-    // Pip passing on a run's question: the run's own need is the one entry, and answering the run answers Pip's too.
+    // Pip passing on a run's question: while the run waits, its own need is the one entry, and answering it answers Pip's too.
     const ask = v.pipAsk;
-    if (runs.some((r) => !r.archivedAt && r.state === "needsAnswer" && runWorkstream(open, r)?.workstream.id === id && passesOn(ask, r.lastProgressAt))) continue;
+    if (runs.some((r) => passesOn(ask, r.id) && !r.archivedAt && r.state === "needsAnswer" && runWorkstream(open, r)?.workstream.id === id)) continue;
     out.push({
       key: `pip-ask:${id}`,
       group: "decide",

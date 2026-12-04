@@ -33,6 +33,8 @@ export interface PipScript {
   stop?: { runId: string } | null;
   /** A question for the person, as `ask_person` asks it. */
   ask?: string | null;
+  /** The run whose question `ask` passes on, as `ask_person`'s `run`. */
+  askRun?: string | null;
   /** A change to the text of a comment, new-ticket or breakdown draft that came from a run; for a review draft its summary (`body`) and its complete new list of comments. */
   revise?: { id: string; body?: string; title?: string; description?: string; summaries?: string[]; comments?: ReviewComment[] } | null;
   /** A new description or title to draft for a ticket, shown to the person as a diff. */
@@ -335,6 +337,7 @@ const EVENT_LINE = /^\[Event\] (?:run (\S+)|a run) \((\w+)\) ([^;]+)(.*)$/;
  */
 function wakeScript(prompt: string, runs: readonly Run[], workstream: PipWorkstream | null = null): PipScript {
   let ask: string | null = null;
+  let askRun: string | null = null;
   const labels = labelsByRun(runs);
   // A run by its workstream label (R1), else by ticket and step; never by its id.
   const name = (id: string | undefined) => (id ? (labels.get(id) ?? capital(runPhrase(runs.find((r) => r.id === id)))) : "A run");
@@ -361,7 +364,10 @@ function wakeScript(prompt: string, runs: readonly Run[], workstream: PipWorkstr
       }
       const asking = state.trim() === "Needs an answer" ? runs.find((r) => r.id === id && r.state === "needsAnswer") : undefined;
       if (asking) {
-        ask ??= `${name(id)} asks${asking.needs ? `: “${asking.needs.trim()}”` : " a question."} What should I tell it?`;
+        if (!ask) {
+          ask = `${name(id)} asks${asking.needs ? `: “${asking.needs.trim()}”` : " a question."} What should I tell it?`;
+          askRun = asking.id;
+        }
         return `${name(id)} asks${asking.needs ? `: “${asking.needs.trim()}”` : " a question."} I asked you what to tell it.`;
       }
       if (/^Needs|^Blocked/.test(state.trim())) return `${who} ${state.trim().toLowerCase()}. Open it to see what it asks.`;
@@ -369,7 +375,7 @@ function wakeScript(prompt: string, runs: readonly Run[], workstream: PipWorkstr
     });
   const drift = driftLine(workstream?.lastDrift, workstream?.item ?? null);
   const said = lines.join("\n\n") || "Something changed in this workstream; nothing needs you yet.";
-  return { steps: ask ? ["Read the agent", "Asked you"] : [], text: drift ? `${drift}\n\n${said}` : said, filter: null, draft: null, ask };
+  return { steps: ask ? ["Read the agent", "Asked you"] : [], text: drift ? `${drift}\n\n${said}` : said, filter: null, draft: null, ask, askRun };
 }
 
 /** The pending draft a question is about: the one discussed, else the only one on the open ticket. */
@@ -799,7 +805,7 @@ export interface PipDrafter {
   /** The person sent their message as the answer to the question Pip asked in workstream `workstream` on audit line `asked`. */
   pipAskAnswered(workstream: string, asked: number): unknown;
   /** Asks the person a question in workstream `workstream` the way `ask_person` does. */
-  pipAskPerson(workstream: string, question: string): unknown;
+  pipAskPerson(workstream: string, question: string, run?: string | null): unknown;
   /** Whether a draft from the question `requestId` is kept already. */
   pipDrafted(requestId: string): boolean;
 }
@@ -930,7 +936,10 @@ export async function mockAsk(req: AskRequest, drafter: Partial<PipDrafter> | nu
       const refused = await tried(() => drafter?.pipStopAgent?.(script.stop!.runId));
       if (refused) script.text = `I couldn't stop it: ${refused}`;
     }
-    if (!stopped && script.ask && wsId) await drafter?.pipAskPerson?.(wsId, script.ask);
+    if (!stopped && script.ask && wsId) {
+      const refused = await tried(() => drafter?.pipAskPerson?.(wsId, script.ask!, script.askRun ?? null));
+      if (refused) script.text = `I couldn't ask you: ${refused}`;
+    }
     if (!stopped && script.filter) viewListeners.forEach((l) => l(req.requestId, script.filter!.filter, script.filter!.note));
     for (const word of script.text.match(/\S+\s*/g) ?? []) {
       if (stopped) break;
