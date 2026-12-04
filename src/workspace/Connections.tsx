@@ -1,6 +1,6 @@
 import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Beta } from "../components/Beta";
-import { DRIVERS } from "../lib/models";
+import { driverLabel, providerKind } from "../lib/providerKinds";
 import { Button } from "../components/Button";
 import { Switch } from "../components/Switch";
 import { nameProblem, NAME_LIMIT } from "../lib/connectionName";
@@ -9,8 +9,9 @@ import { useWorkspace } from "../workspaceStore";
 import { removeConnection } from "./connectionRemoval";
 import { setConnectionEnabled } from "./connectionToggle";
 import { AddMenu } from "./AddMenu";
-import { actingAs, addEntries, canSwitch, groupedConnections, hasRealConnection, isUnreadableProviders, OFF_DETAIL, oldestCheck, PROVIDER_OFF_DETAIL, providersShown, removalWarning, rowAfter, statusLine, syncLine, type AddEntry, type AddEntryId, type LineTone } from "./connectionsLogic";
-import { useConnectionsUi } from "./connectionsUi";
+import { actingAs, addEntries, canSwitch, projectOf, groupedConnections, hasRealConnection, isUnreadableProviders, OFF_DETAIL, oldestCheck, projectLogin, PROVIDER_OFF_DETAIL, providersShown, removalWarning, rowAfter, statusLine, syncLine, type AddEntry, type AddEntryId, type LineTone } from "./connectionsLogic";
+import { FIELD, useConnectionsUi } from "./connectionsUi";
+import { AddProjectForm, ColumnsField } from "./ProjectSettings";
 import { isJira } from "./domains";
 import { useGithubUi } from "./githubUi";
 import { useJiraUi } from "./jiraUi";
@@ -45,8 +46,11 @@ export function StatusLine({ line }: { line: { text: string; tone: LineTone } })
   );
 }
 
+/** Where a label's first two letters would read badly. */
+const BADGES = new Map<string, string>([["codex", "CX"]]);
+
 export function badgeText(c: ConnectionInfo) {
-  if (c.kind === "provider") return c.driver === "codex" ? "CX" : "CL";
+  if (c.kind === "provider") return BADGES.get(c.driver ?? "") ?? driverLabel(c.driver ?? "?").slice(0, 2).toUpperCase();
   return c.kind === "mock" ? "SD" : keyInitials(c.workspace.replace(/^https?:\/\//, ""));
 }
 
@@ -84,6 +88,11 @@ export interface ConnectionsViewProps {
   /** What + Add offers. */
   addable: readonly AddEntry[];
   onAdd(id: AddEntryId): void;
+  /** The login the Add a GitHub Project form starts with, while it is open. */
+  addingProject?: string | null;
+  onAddProject?(login: string, owner: string, number: number): Promise<void>;
+  onCancelProject?(): void;
+  onProjectField?(field: string | null): Promise<void>;
 }
 
 interface RowProps {
@@ -113,7 +122,7 @@ function Row({ c, selected, checking, pending, onSelect, onToggle }: RowProps) {
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
             <span className="truncate font-semibold">{c.displayName}</span>
-            {c.driver && DRIVERS[c.driver].beta && <Beta />}
+            {providerKind(c.driver)?.beta && <Beta />}
           </span>
           <StatusLine line={line} />
         </span>
@@ -149,6 +158,7 @@ function StatusField({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
       <p data-probe={s.state} role={loud ? "status" : undefined} className={`m-0 ${loud ? "text-ws-blocked" : "text-ws-ink"}`}>
         {s.detail ?? s.message}
       </p>
+      {s.warning && <p className="m-0 text-sm text-ws-warn">{s.warning}</p>}
       {s.fix && (
         <div className="flex flex-wrap items-center gap-2">
           <code className="selectable rounded bg-ws-sel px-1.5 py-0.5 font-mono text-xs">{s.fix}</code>
@@ -180,7 +190,6 @@ function StatusField({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
   );
 }
 
-const FIELD = "min-w-0 rounded-lg border border-ws-sep2 bg-ws-win px-3 py-1.5 font-normal outline-none focus:border-ws-accent";
 
 function NameField({ name, onRename }: { name: string; onRename(name: string): Promise<boolean> }) {
   const [draft, setDraft] = useState<string | null>(null);
@@ -301,7 +310,7 @@ function Detail({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
     <section aria-label={`${c.displayName} details`} className="pt-3">
       <h3 className="font-display m-0 mb-1 flex items-center gap-2 text-base font-semibold">
         {c.displayName}
-        {c.driver && DRIVERS[c.driver].beta && <Beta />}
+        {providerKind(c.driver)?.beta && <Beta />}
       </h3>
       <Field label="Status">
         <StatusField c={c} p={p} />
@@ -352,15 +361,26 @@ function Detail({ c, p }: { c: ConnectionInfo; p: ConnectionsViewProps }) {
             </Button>
           </div>
         </Field>
-        <Field label="Watching">
-          <p className="m-0">{watchSummary(watch, nounFor(c.kind))}</p>
-          <div>
-            <Button variant="quiet" size="sm" onClick={p.onManage}>
-              {c.kind === "github" ? "Manage repositories" : "Manage projects"}
-            </Button>
-          </div>
-        </Field>
-        {!sample && <Field label={c.kind === "github" ? "Host" : "Site"}>{c.kind === "github" ? "github.com" : c.workspace}</Field>}
+        {c.kind === "githubProject" ? (
+          <>
+            <Field label="Columns">
+              <ColumnsField field={c.field} onSave={(field) => p.onProjectField?.(field) ?? Promise.resolve()} />
+            </Field>
+            <Field label="Project">{projectOf(c.id)}</Field>
+          </>
+        ) : (
+          <>
+            <Field label="Watching">
+              <p className="m-0">{watchSummary(watch, nounFor(c.kind))}</p>
+              <div>
+                <Button variant="quiet" size="sm" onClick={p.onManage}>
+                  {c.kind === "github" ? "Manage repositories" : "Manage projects"}
+                </Button>
+              </div>
+            </Field>
+            {!sample && <Field label={c.kind === "github" ? "Host" : "Site"}>{c.kind === "github" ? "github.com" : c.workspace}</Field>}
+          </>
+        )}
         </>
       )}
       {actingAs(c).map((line) => (
@@ -406,6 +426,7 @@ export function ConnectionsView(p: ConnectionsViewProps) {
           )),
         ])}
       </ul>
+      {p.addingProject != null && p.onAddProject && <AddProjectForm login={p.addingProject} onAdd={p.onAddProject} onCancel={() => p.onCancelProject?.()} />}
       {p.defaults}
       {selected && <Detail key={selected.id} c={selected} p={p} />}
     </div>
@@ -421,6 +442,7 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
   const [confirming, setConfirming] = useState<string | null>(null);
   const [pending, setPending] = useState<string[]>([]);
   const [toggling, setToggling] = useState<string[]>([]);
+  const addingProject = useConnectionsUi((s) => s.addingProject);
   const current = connections.find((c) => c.id === selectedId) ?? groupedConnections(connections)[0]?.rows[0];
   const select = (id: string) => {
     setConfirming(null);
@@ -512,8 +534,25 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
       onConnectGithub={() => useGithubUi.getState().openConnect()}
       defaults={providersShown && connections.some((c) => c.kind === "provider") ? <ModelsSection onDefaults={onDefaults} /> : null}
       addable={addEntries()}
+      addingProject={addingProject}
+      onAddProject={async (login, owner, number) => {
+        const backend = useWorkspace.getState().backend;
+        if (!backend) return;
+        const id = await backend.githubProjectAdd(login, owner, number);
+        useConnectionsUi.getState().closeAddProject();
+        await Promise.all([useWorkspace.getState().refreshConnections(), useWorkspace.getState().refreshMe()]);
+        select(id);
+      }}
+      onCancelProject={() => useConnectionsUi.getState().closeAddProject()}
+      onProjectField={async (field) => {
+        const backend = useWorkspace.getState().backend;
+        if (!backend || !current) return;
+        await backend.githubProjectField(current.id, field);
+        await useWorkspace.getState().refreshConnections();
+      }}
       onAdd={(id) => {
-        if (id === "github") useGithubUi.getState().openConnect();
+        if (id === "githubProject") useConnectionsUi.getState().openAddProject(projectLogin(connections));
+        else if (id === "github") useGithubUi.getState().openConnect();
         else if (id === "jira") useJiraUi.getState().openConnect();
         else useProviderUi.getState().openAdd(id);
       }}

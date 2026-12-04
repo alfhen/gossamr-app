@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { claudeSnapshot, githubSnapshot, jiraSnapshot } from "../backend/mockProbes";
 import type { ConnectionInfo, ModelDefaults, Run } from "../types";
-import { actingAs, addEntries, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, rowAfter, shownConnections, showsCode, statusLine } from "./connectionsLogic";
+import { actingAs, addEntries, AGENTS_GH, canSwitch, defaultsWith, groupedConnections, hasRealConnection, isSignedOut, isUnreadableProviders, oldestCheck, providersNeedingSignIn, providersShown, removalWarning, removesLastJira, removesLastSignIn, rowAfter, shownConnections, showsCode, statusLine, parseProject, pickLogin, projectOf } from "./connectionsLogic";
 
 const CHECKED = "2026-10-30T11:57:00Z";
 const base: ConnectionInfo = { id: "github:ada", instanceId: "github", displayName: "GitHub", enabled: true, kind: "github", workspace: "ada", url: null, account: "Ada Example", lastSyncAt: null, syncing: false, error: null, transient: false, reauth: false, status: null, rechecking: false };
@@ -21,6 +21,23 @@ describe("a connection's line in the list", () => {
 
   it("does not claim a check is running for a connection that has no snapshot and none pending", () => {
     expect(statusLine(base, false)).toEqual({ text: "Not checked yet", tone: "quiet" });
+  });
+
+  it("shows the last good sync instead of Not checked yet for a connection that synced but has no check", () => {
+    const now = new Date("2026-10-30T12:00:00Z");
+    const project: ConnectionInfo = { ...base, id: "ghproject:acme/7:ada", instanceId: "ghproject-acme-7-ada", kind: "githubProject", lastSyncAt: "2026-10-30T11:57:00Z" };
+    expect(statusLine(project, false, now)).toEqual({ text: "Last synced 3m ago", tone: "ok" });
+    expect(statusLine({ ...project, error: "gh timed out" }, false, now)).toEqual({ text: "Last synced 3m ago", tone: "unsure" });
+    expect(statusLine(project, true, now).text).toBe("Checking…");
+    expect(statusLine({ ...project, enabled: false }, false, now).text).toBe("Off");
+  });
+
+  it("keeps Not checked yet for a Jira or GitHub connection that synced, until its own check answers", () => {
+    expect(statusLine({ ...base, lastSyncAt: "2026-10-30T11:57:00Z" }, false).text).toBe("Not checked yet");
+  });
+
+  it("lets a check's answer win over the last sync", () => {
+    expect(statusLine({ ...github("notSignedIn"), lastSyncAt: CHECKED }, false).text).toBe("Not signed in");
   });
 
   it("says Not signed in and Not found as an error for Jira", () => {
@@ -115,6 +132,7 @@ describe("the list's keys and times", () => {
   it("names the account drafts post as, and for GitHub the one agents push as", () => {
     expect(actingAs(github("ready"))).toEqual(["Drafts post as ada via GitHub.", "gh's active account is ada. Agents clone and push with your own git and gh setup, which may be a different account."]);
     expect(actingAs(base)).toEqual(["Drafts post as ada via GitHub.", "Agents clone and push with your own git and gh setup, which may be a different account."]);
+    expect(actingAs({ ...base, kind: "githubProject" })).toEqual(["Drafts post as Ada Example via GitHub. Gossamr changes the project only when you approve one.", AGENTS_GH]);
     expect(actingAs(github("off"))[1]).toContain("your own git and gh setup");
     expect(actingAs(github("error"))[1]).toContain("your own git and gh setup");
     expect(actingAs(github("notSignedIn"))[1]).toContain("your own git and gh setup");
@@ -163,14 +181,14 @@ describe("the defaults a model picker writes", () => {
 describe("the + Add entries", () => {
   const ids = (providers: boolean) => addEntries(providers).map((e) => e.id);
 
-  it("always offers a GitHub account and a Jira account, whatever is connected", () => {
-    expect(ids(false)).toEqual(["github", "jira"]);
+  it("always offers a GitHub account, a Jira account and a GitHub Project, whatever is connected", () => {
+    expect(ids(false)).toEqual(["github", "jira", "githubProject"]);
   });
 
   it("offers Claude and Codex when provider rows are shown", () => {
     expect(ids(false)).not.toContain("claude");
     expect(ids(false)).not.toContain("codex");
-    expect(ids(true)).toEqual(["github", "jira", "claude", "codex"]);
+    expect(ids(true)).toEqual(["github", "jira", "githubProject", "claude", "codex", "gemini"]);
   });
 
   it("offers Codex with a Beta label without any page switch", () => {
@@ -179,7 +197,32 @@ describe("the + Add entries", () => {
   });
 
   it("puts each entry under its group", () => {
-    expect(addEntries(true).map((e) => [e.id, e.group])).toEqual([["github", "Code"], ["jira", "Tickets"], ["claude", "Models"], ["codex", "Models"]]);
+    expect(addEntries(true).map((e) => [e.id, e.group])).toEqual([["github", "Code"], ["jira", "Tickets"], ["githubProject", "Tickets"], ["claude", "Models"], ["codex", "Models"], ["gemini", "Models"]]);
+  });
+});
+
+describe("a GitHub Project's address", () => {
+  it("is read from owner/number or from the project's link", () => {
+    expect(parseProject(" acme/7 ")).toEqual({ owner: "acme", number: 7 });
+    expect(parseProject("https://github.com/orgs/acme/projects/7/views/2")).toEqual({ owner: "acme", number: 7 });
+    expect(parseProject("https://github.com/users/ada/projects/12")).toEqual({ owner: "ada", number: 12 });
+    expect(parseProject("acme/projects/3")).toEqual({ owner: "acme", number: 3 });
+  });
+
+  it("refuses anything else", () => {
+    for (const bad of ["", "acme", "acme/0", "acme/x", "-acme/7", "https://example.com/orgs/acme/projects/7", "acme/shop#12", "acme/9007199254740993"]) expect(parseProject(bad)).toBeNull();
+  });
+
+  it("is shown from the connection's id", () => {
+    expect(projectOf("ghproject:acme/7:ada")).toBe("acme/7");
+  });
+
+  it("is read as a login gh holds, in gh's own spelling, since gh matches the login's case", () => {
+    const found = { installed: true, message: null, fix: null, accounts: [{ login: "Ann", active: false, usable: true }, { login: "ada", active: true, usable: true }, { login: "old", active: false, usable: false }] };
+    expect(pickLogin(found, "ann")).toBe("Ann");
+    expect(pickLogin(found, "nobody")).toBe("ada");
+    expect(pickLogin(found, "old")).toBe("ada");
+    expect(pickLogin({ ...found, accounts: [] }, "ann")).toBe("");
   });
 });
 
@@ -194,6 +237,17 @@ describe("removing a Jira connection", () => {
 
   it("never goes back to Setup for a GitHub connection", () => {
     expect(removesLastJira([base], base)).toBe(false);
+  });
+
+  it("starts over when it removes the only sign-in of any kind, and not while GitHub or a project is left", () => {
+    const project = { ...base, kind: "githubProject" as const, instanceId: "ghproject" };
+    const claude = { ...base, kind: "provider" as const, instanceId: "claude" };
+    expect(removesLastSignIn([base, claude], base)).toBe(true);
+    expect(removesLastSignIn([project], project)).toBe(true);
+    expect(removesLastSignIn([base, project], base)).toBe(false);
+    expect(removesLastSignIn([jira(), base], jira())).toBe(false);
+    expect(removesLastSignIn([base, claude], claude)).toBe(false);
+    expect(removesLastSignIn([{ ...base, enabled: false }, project], project)).toBe(true);
   });
 });
 

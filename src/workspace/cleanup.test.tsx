@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { Run, RunState } from "../types";
-import { BIG_BYTES, bulkCleanup, cleanable, cleanupReason, cleanupReport, removerOf } from "./cleanupLogic";
+import { bulkCleanup, cleanable, cleanupReason, cleanupReport, removerOf } from "./cleanupLogic";
 import type { ConnectionInfo } from "../types";
 import { RunCleanup, RunCleanupView } from "./RunCleanup";
 import { useRuns } from "./runsStore";
@@ -12,7 +12,7 @@ const NOW = Date.parse("2026-09-30T12:00:00Z");
 const DAY = 86_400_000;
 const base = new MockBackend().runs.list()[0];
 const run = (state: RunState, over: Partial<Run> = {}): Run => ({ ...base, id: `r-${state}`, state, shortId: "1000a000", worktreeRemovedAt: null, endedAt: new Date(NOW - DAY).toISOString(), lastProgressAt: new Date(NOW - DAY).toISOString(), ...over });
-const nothing = { disk: null, change: null };
+const nothing = { change: null };
 
 describe("when cleaning up is offered", () => {
   it("is for finished runs that still have a worktree and a session", () => {
@@ -22,27 +22,24 @@ describe("when cleaning up is offered", () => {
     expect(cleanable(run("done", { worktreeRemovedAt: "2026-09-29T00:00:00Z" }))).toBe(false);
   });
 
-  it("needs a settled pull request, an age over 14 days, or more than 1 GB", () => {
+  it("needs a settled pull request or an age over 14 days", () => {
     const r = run("done");
     expect(cleanupReason(r, NOW, nothing)).toBeNull();
-    expect(cleanupReason(r, NOW, { disk: BIG_BYTES, change: { state: "open" } })).toBeNull();
-    expect(cleanupReason(r, NOW, { disk: null, change: { state: "merged" } })).toBe("Its pull request is merged.");
-    expect(cleanupReason(r, NOW, { disk: null, change: { state: "closed" } })).toBe("Its pull request is closed.");
-    expect(cleanupReason(r, NOW, { disk: BIG_BYTES + 1, change: null })).toBe("Its session files take 1.0 GB.");
+    expect(cleanupReason(r, NOW, { change: { state: "open" } })).toBeNull();
+    expect(cleanupReason(r, NOW, { change: { state: "merged" } })).toBe("Its pull request is merged.");
+    expect(cleanupReason(r, NOW, { change: { state: "closed" } })).toBe("Its pull request is closed.");
     const old = (days: number) => run("done", { endedAt: new Date(NOW - days * DAY).toISOString() });
     expect(cleanupReason(old(14), NOW, nothing)).toBeNull();
     expect(cleanupReason(old(15), NOW, nothing)).toBe("It ended more than 14 days ago.");
-    expect(cleanupReason(run("working"), NOW, { disk: BIG_BYTES * 9, change: { state: "merged" } })).toBeNull();
+    expect(cleanupReason(run("working"), NOW, { change: { state: "merged" } })).toBeNull();
   });
 
-  it("is offered together when one is old or all are large", () => {
+  it("is offered together when one is old", () => {
     const fresh = run("done");
     const stale = run("stopped", { id: "r-stale", endedAt: new Date(NOW - 20 * DAY).toISOString() });
-    expect(bulkCleanup([fresh], NOW, 100)).toBeNull();
-    expect(bulkCleanup([fresh], NOW, null)).toBeNull();
-    expect(bulkCleanup([fresh], NOW, BIG_BYTES + 1)?.runs).toEqual([fresh]);
-    expect(bulkCleanup([fresh, stale, run("working", { id: "w" })], NOW, 0)?.runs).toEqual([fresh, stale]);
-    expect(bulkCleanup([run("done", { worktreeRemovedAt: "2026-09-01T00:00:00Z" })], NOW, BIG_BYTES * 2)).toBeNull();
+    expect(bulkCleanup([fresh], NOW)).toBeNull();
+    expect(bulkCleanup([fresh, stale, run("working", { id: "w" })], NOW)?.runs).toEqual([fresh, stale]);
+    expect(bulkCleanup([run("done", { worktreeRemovedAt: "2026-09-01T00:00:00Z" }), { ...stale, worktreeRemovedAt: "2026-09-01T00:00:00Z" }], NOW)).toBeNull();
   });
 
   it("reports what was removed and what Claude kept, in its words", () => {
@@ -164,7 +161,7 @@ describe("the mock settings", () => {
     const backend = new MockBackend();
     const older = { maxRuns: 2, terminal: "iTerm", draftOnFinish: false, reportResult: true, wallClockMinutes: 30, tokenCap: 100 } as const;
     await backend.runsSetSettings(older);
-    expect(await backend.runsSettings()).toEqual({ maxRuns: 2, terminal: "iTerm", notifications: "workstream" });
+    expect(await backend.runsSettings()).toEqual({ maxRuns: 2, terminal: "iTerm", notifications: "workstream", permissions: "auto" });
   });
 
   it("govern how many runs run at once: another waits for a slot", async () => {
@@ -180,13 +177,13 @@ describe("the mock settings", () => {
   it("clamps like the backend and returns what it kept", async () => {
     const backend = new MockBackend();
     const saved = await backend.runsSetSettings({ maxRuns: 40, terminal: "iTerm" });
-    expect(saved).toEqual({ maxRuns: 6, terminal: "iTerm", notifications: "workstream" });
+    expect(saved).toEqual({ maxRuns: 6, terminal: "iTerm", notifications: "workstream", permissions: "auto" });
     expect(await backend.runsSettings()).toEqual(saved);
   });
 });
 
 describe("what removes a run's worktree", () => {
-  const login = (instanceId: string, driver: "claude" | "codex", displayName: string) => ({ kind: "provider", id: instanceId, instanceId, driver, displayName }) as ConnectionInfo;
+  const login = (instanceId: string, driver: string, displayName: string) => ({ kind: "provider", id: instanceId, instanceId, driver, displayName }) as ConnectionInfo;
   const on = (instanceId: string) => ({ runsOn: { instanceId, model: "m" } });
 
   it("is the login's own tool while that login is listed", () => {

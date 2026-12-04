@@ -3,11 +3,9 @@ use std::sync::Arc;
 
 use super::*;
 use crate::runs::cli::ShortId;
-use crate::domain::{RefusedMode, RunFailure, RunSpec};
-use crate::runs::failure::Failure;
-use crate::runs::index::Entry;
-use crate::runs::rig::{ready, working_on_the_second_account, Rig};
-use crate::runs::testing::FakeCli;
+use crate::domain::RunFailure;
+use crate::runs::rig::{ready, Rig};
+use crate::runs::toolchain::Toolchain;
 
 fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("gossamr-control-{tag}-{}", std::process::id()));
@@ -15,209 +13,39 @@ fn tmp(tag: &str) -> PathBuf {
     d
 }
 
-async fn working() -> (Rig, Run) {
-    let rig = ready().await;
-    let run = rig.launched(1).await;
-    rig.poll().await;
-    let run = rig.get(&run).await;
-    assert_eq!(run.state, RunState::Working);
-    (rig, run)
+/// The script Open in Terminal writes, with no take back to guard against.
+fn write_attach_file(dir: &Path, login: Option<&ProviderEnv>, program: &Path, worktree: &Path, words: &[String]) -> Result<PathBuf> {
+    write_attach_guarded(dir, login, program, worktree, words, None)
 }
 
 #[tokio::test]
-async fn stop_cancels_a_queued_run_and_is_refused_while_one_launches() {
+async fn stop_cancels_a_queued_run_that_has_no_session_without_asking_anything() {
     let rig = ready().await;
     let queued = rig.queued(1).await;
     let cancelled = rig.svc.stop(&queued.id).await.unwrap();
-    assert_eq!((cancelled.state, cancelled.error.as_deref(), cancelled.short_id.is_none()), (RunState::Stopped, Some(NOT_STARTED), true));
+    assert_eq!((cancelled.state, cancelled.error.as_deref(), cancelled.harness_session.is_none()), (RunState::Stopped, Some(NOT_STARTED), true));
     assert!(cancelled.ended_at.is_some());
     assert_eq!(rig.get(&queued).await.state, RunState::Stopped);
     assert!(rig.svc.start_now(&queued.id).await.is_err(), "a cancelled run never starts");
     assert!(rig.svc.launch_waiting().await.unwrap().is_empty());
-    let launching = rig.launched(2).await;
-    assert_eq!(launching.state, RunState::Launching);
-    assert!(rig.svc.stop(&launching.id).await.unwrap_err().to_string().contains("once it is working"));
     assert!(rig.cli.0.lock().unwrap().stops.is_empty());
 }
 
 #[tokio::test]
-async fn stopping_a_run_waiting_for_a_slot_marks_it_stopped_without_asking_claude() {
-    let rig = crate::runs::rig::ready_with(|s| s.with_cap(1)).await;
-    let (running, ws) = rig.launched_in_workstream(1).await;
-    let waiting = rig.fx.core.queue_test_run(RunSpec { workstream: Some(ws.clone()), ..rig.spec(2) }, Some(rig.fx.item("CA-1"))).await.unwrap();
-    rig.svc.start_now(&waiting.id).await.unwrap();
-    assert!(rig.get(&waiting).await.slot_wait_since.is_some());
-
-    let stopped = rig.svc.stop(&waiting.id).await.unwrap();
-    assert_eq!((stopped.state, stopped.error.as_deref(), stopped.slot_wait_since), (RunState::Stopped, Some(NOT_STARTED), None));
-    assert!(stopped.ended_at.is_some());
-    assert!(rig.cli.0.lock().unwrap().stops.is_empty(), "no CLI stop for a run with no session");
-    assert_eq!(rig.get(&waiting).await.state, RunState::Stopped);
-    assert_eq!(rig.run_actions(&ws).await, [("run_stopped".to_string(), Some(waiting.id.clone()), None)]);
-    assert_eq!(rig.get(&running).await.state, RunState::Launching, "the running one goes on");
-    assert!(rig.svc.launch_waiting().await.unwrap().is_empty(), "a stopped run never starts");
-
-    let plain = rig.queued(3).await;
-    let cancelled = rig.svc.stop(&plain.id).await.unwrap();
-    assert_eq!((cancelled.state, cancelled.error.as_deref()), (RunState::Stopped, Some(NOT_STARTED)), "a queued run not waiting for a slot is cancelled the same way");
-    assert!(rig.cli.0.lock().unwrap().stops.is_empty(), "and no CLI stop for it either");
-}
-
-#[tokio::test]
-async fn stopping_a_working_run_stops_its_session_and_keeps_the_worktree() {
-    let (rig, run) = working().await;
-    let stopped = rig.svc.stop(&run.id).await.unwrap();
-    assert_eq!((stopped.state, stopped.error), (RunState::Stopped, None));
-    assert!(stopped.ended_at.is_some());
-    assert_eq!(rig.cli.0.lock().unwrap().stops, [run.short_id.as_ref().unwrap().to_string()]);
-    assert_eq!(rig.get(&run).await.state, RunState::Stopped);
-    assert!(rig.svc.index.live().is_empty());
-    assert!(rig.svc.stop(&run.id).await.unwrap_err().to_string().contains("nothing to stop"));
-    rig.poll().await;
-    assert_eq!(rig.get(&run).await.state, RunState::Stopped, "the tracker agrees");
-}
-
-#[tokio::test]
-async fn stopping_a_workstream_run_is_recorded_in_its_audit_and_a_refused_stop_is_not() {
+async fn a_run_an_earlier_release_started_is_neither_stopped_nor_opened_in_terminal_by_the_old_path() {
     let rig = ready().await;
-    let (run, ws) = rig.launched_in_workstream(1).await;
-    assert!(rig.svc.stop(&run.id).await.is_err(), "still launching");
-    assert!(rig.run_actions(&ws).await.is_empty());
-    rig.poll().await;
-    rig.svc.stop(&run.id).await.unwrap();
-    assert_eq!(rig.run_actions(&ws).await, [("run_stopped".to_string(), Some(run.id.clone()), None)]);
-}
-
-#[tokio::test]
-async fn stopping_a_workstream_holds_it_and_stops_only_its_stoppable_runs() {
-    let rig = ready().await;
-    let (first, ws) = rig.launched_in_workstream(1).await;
-    let (second, same) = rig.launched_in_workstream(2).await;
-    assert_eq!(ws, same);
-    let outside = rig.launched(3).await;
-    rig.poll().await;
-    let queued = rig.fx.core.queue_test_run(RunSpec { workstream: Some(ws.clone()), ..rig.spec(4) }, Some(rig.fx.item("CA-1"))).await.unwrap();
-    assert_eq!(rig.get(&queued).await.state, RunState::Queued);
-
-    let tally = rig.svc.stop_workstream(&rig.fx.scope, &ws).await.unwrap();
-    assert_eq!(tally, StopAll { stopped: 2, failed: 0, waiting: 0 });
-    let mut stops = rig.cli.0.lock().unwrap().stops.clone();
-    stops.sort();
-    let mut expected = [first.short_id.clone().unwrap().to_string(), second.short_id.clone().unwrap().to_string()];
-    expected.sort();
-    assert_eq!(stops, expected);
-    assert_eq!((rig.get(&first).await.state, rig.get(&second).await.state), (RunState::Stopped, RunState::Stopped));
-    assert_eq!(rig.get(&outside).await.state, RunState::Working, "a run outside the workstream goes on");
-    assert_eq!(rig.get(&queued).await.state, RunState::Queued, "a queued one is left for the pause to keep");
-    let view = rig.fx.core.workstream(&rig.fx.scope, &ws).await.unwrap().unwrap();
-    assert_eq!(view.workstream.paused_reason, Some(crate::domain::workstream::PauseReason::Person));
-    let events = rig.fx.core.workstream_events(&rig.fx.scope, &ws).await.unwrap();
-    let paused: Vec<_> = events.iter().filter(|e| e.action == "paused").map(|e| (e.actor, e.detail.as_deref())).collect();
-    assert_eq!(paused, [(Actor::Person, Some("person"))]);
-    assert_eq!(rig.run_actions(&ws).await.iter().filter(|(a, _, _)| a == "run_stopped").count(), 2);
-
-    assert_eq!(rig.svc.stop_workstream(&rig.fx.scope, &ws).await.unwrap(), StopAll::default(), "nothing is left to stop");
-    assert!(rig.svc.stop_workstream(&rig.fx.scope, "nope").await.is_err());
-}
-
-#[tokio::test]
-async fn a_run_waiting_on_the_person_can_be_stopped() {
-    let (rig, run) = working().await;
-    rig.session(&run, |e| {
-        e.state = Some("blocked".into());
-        e.pid = None;
-    });
-    rig.poll().await;
-    assert_eq!(rig.get(&run).await.state, RunState::NeedsAnswer);
-    assert_eq!(rig.svc.stop(&run.id).await.unwrap().state, RunState::Stopped);
-}
-
-fn other_account(run_id: &str, id: &str) -> Entry {
-    Entry { run_id: run_id.into(), expected_worktree: format!("/elsewhere/{run_id}").into(), short_id: ShortId::parse(id), terminal: false, instance_id: "claude".into(), process: None }
-}
-
-#[tokio::test]
-async fn stop_all_stops_only_runs_in_the_index_of_any_account_and_never_a_foreign_session() {
-    let (rig, mine) = working().await;
-    rig.cli.with(|s| {
-        s.sessions.push(FakeCli::session("f0f0f0f0", Path::new("/tmp/foreign")));
-        s.sessions.push(FakeCli::session("0ddba11e", Path::new("/elsewhere/other-1")));
-    });
-    rig.svc.index.record(other_account("other-1", "0ddba11e")).unwrap();
-
-    let tally = rig.svc.stop_all().await.unwrap();
-    assert_eq!(tally, StopAll { stopped: 2, failed: 0, waiting: 0 });
-    let stops = rig.cli.0.lock().unwrap().stops.clone();
-    let mut expected = vec![mine.short_id.as_ref().unwrap().to_string(), "0ddba11e".to_string()];
-    expected.sort();
-    let mut stops_sorted = stops.clone();
-    stops_sorted.sort();
-    assert_eq!(stops_sorted, expected);
-    assert!(!stops.contains(&"f0f0f0f0".to_string()));
-    assert_eq!(rig.get(&mine).await.state, RunState::Stopped);
-    assert!(rig.svc.index.live().is_empty());
-    let sessions = rig.cli.0.lock().unwrap().sessions.clone();
-    let foreign = sessions.iter().find(|e| e.id.as_deref() == Some("f0f0f0f0")).unwrap();
-    assert_eq!(foreign.state.as_deref(), Some("working"));
-}
-
-#[tokio::test]
-async fn stop_all_counts_what_it_could_not_stop_and_skips_finished_runs() {
-    let rig = ready().await;
-    let launching = rig.launched(1).await;
-    let (working_run, done_run) = (rig.launched(2).await, rig.launched(3).await);
-    rig.session(&working_run, |_| {});
-    rig.set(&working_run, |r| r.state = RunState::Working).await;
-    rig.set(&done_run, |r| r.state = RunState::Done).await;
-    rig.svc.index.record(other_account("other-no-id", "00000000")).unwrap();
-    rig.svc.index.record(Entry { short_id: None, ..other_account("other-unlaunched", "00000000") }).unwrap();
-
-    let tally = rig.svc.stop_all().await.unwrap();
-    assert_eq!(tally, StopAll { stopped: 2, failed: 2, waiting: 0 }, "the launching run and the unlaunched one count as failed");
-    assert_eq!(rig.get(&launching).await.state, RunState::Launching);
-    assert_eq!(rig.get(&done_run).await.state, RunState::Done);
-    assert!(!rig.svc.index.live().iter().any(|e| e.run_id == done_run.id));
-}
-
-#[tokio::test]
-async fn stop_all_records_each_stop_in_the_run_s_workstream_as_the_person_s() {
-    let rig = ready().await;
-    let (run, ws) = rig.launched_in_workstream(1).await;
-    rig.poll().await;
-    rig.svc.stop_all().await.unwrap();
-    assert_eq!(rig.get(&run).await.state, RunState::Stopped);
-    assert_eq!(rig.run_actions(&ws).await, [("run_stopped".to_string(), Some(run.id.clone()), None)]);
-}
-
-#[tokio::test]
-async fn stop_all_stops_the_runs_waiting_for_a_slot_so_none_takes_a_freed_one() {
-    let rig = crate::runs::rig::ready_with(|s| s.with_cap(1)).await;
-    let running = rig.launched(1).await;
-    rig.poll().await;
-    let (loose, plain) = (rig.queued(2).await, rig.queued(4).await);
-    rig.svc.start_now(&loose.id).await.unwrap();
-    let (in_ws, ws) = rig.launched_in_workstream(3).await;
-    for waiting in [&loose, &in_ws] {
-        assert!(rig.get(waiting).await.slot_wait_since.is_some(), "{} waits for a slot", waiting.id);
-    }
-    let launches = rig.cli.launches();
-
-    let tally = rig.svc.stop_all().await.unwrap();
-    assert_eq!((tally.stopped, tally.waiting), (1, 2), "{tally:?}");
-    assert_eq!(rig.get(&running).await.state, RunState::Stopped);
-    for waiting in [&loose, &in_ws] {
-        let run = rig.get(waiting).await;
-        assert_eq!((run.state, run.error.as_deref(), run.slot_wait_since), (RunState::Stopped, Some(NOT_STARTED), None), "{}", run.id);
-    }
-    assert!(rig.svc.launch_waiting().await.unwrap().is_empty(), "nothing is left to take the freed slot");
-    rig.poll().await;
-    assert_eq!(rig.cli.launches(), launches, "Stop all launched nothing");
-    assert_eq!(rig.get(&plain).await.state, RunState::Queued, "a queued run not waiting for a slot doesn't start on its own, so it is left");
-    assert!(rig.run_actions(&ws).await.iter().any(|(a, run, _)| a == "run_stopped" && run.as_deref() == Some(in_ws.id.as_str())));
+    let run = rig.set(&rig.queued(1).await, |r| {
+        r.state = RunState::Working;
+        r.short_id = ShortId::parse("0123abcd");
+    })
+    .await;
+    assert!(rig.svc.stop(&run.id).await.unwrap_err().to_string().contains("no session to stop"));
+    assert!(rig.svc.attach(&run.id).await.unwrap_err().to_string().contains("no session to open"));
+    assert!(rig.cli.0.lock().unwrap().stops.is_empty() && rig.opened.0.lock().unwrap().is_empty());
 }
 
 fn attach_words(id: &ShortId) -> Vec<String> {
-    vec!["attach".into(), id.to_string()]
+    vec!["--resume".into(), id.to_string()]
 }
 
 fn ids() -> (ShortId, PathBuf) {
@@ -225,7 +53,7 @@ fn ids() -> (ShortId, PathBuf) {
 }
 
 #[test]
-fn the_attach_file_is_exactly_three_lines_and_private() {
+fn the_terminal_file_is_exactly_three_lines_and_private() {
     let dir = tmp("attach-file");
     let (id, claude) = ids();
     let worktree = Path::new("/Users/me/My Code/webshop/.claude/worktrees/ce-1-fix-cart-0a1b");
@@ -235,7 +63,7 @@ fn the_attach_file_is_exactly_three_lines_and_private() {
     assert!(name.starts_with("1a2b3c4d-") && name.ends_with(".command"), "{name}");
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
-        "#!/bin/zsh\ncd '/Users/me/My Code/webshop/.claude/worktrees/ce-1-fix-cart-0a1b'\nexec '/opt/fake/bin/claude' attach 1a2b3c4d\n"
+        "#!/bin/zsh\ncd '/Users/me/My Code/webshop/.claude/worktrees/ce-1-fix-cart-0a1b'\nexec '/opt/fake/bin/claude' --resume 1a2b3c4d\n"
     );
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
@@ -305,18 +133,6 @@ fn terminal_is_opened_with_the_file_as_its_own_argument() {
 }
 
 #[tokio::test]
-async fn attach_writes_the_file_for_the_stored_run_and_opens_it() {
-    let (rig, run) = working().await;
-    rig.svc.attach(&run.id).await.unwrap();
-    let opened = rig.opened.0.lock().unwrap().clone();
-    let [expected] = opened.as_slice() else { panic!("{opened:?}") };
-    assert_eq!(expected.parent(), Some(rig.fx.core.data_dir().join("attach").as_path()));
-    assert!(expected.file_name().unwrap().to_str().unwrap().starts_with(&format!("{}-", run.short_id.as_ref().unwrap())));
-    let script = std::fs::read_to_string(expected).unwrap();
-    assert_eq!(script, format!("#!/bin/zsh\ncd '{}'\nexec '/opt/fake/bin/claude' attach {}\n", run.expected_worktree.display(), run.short_id.as_ref().unwrap()));
-}
-
-#[tokio::test]
 async fn a_fix_opens_in_the_terminal_the_person_chose_from_a_private_script_with_no_apple_events() {
     let rig = ready().await;
     rig.svc.set_settings(crate::config::AgentSettings { terminal: TerminalChoice::ITerm, ..Default::default() }).unwrap();
@@ -337,18 +153,6 @@ async fn a_fix_with_anything_but_plain_words_is_never_written_or_opened() {
     assert!(rig.opened.0.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn attach_refuses_a_run_without_a_session_or_with_a_hostile_stored_path() {
-    let rig = ready().await;
-    let queued = rig.queued(1).await;
-    assert!(rig.svc.attach(&queued.id).await.unwrap_err().to_string().contains("no session"));
-    let run = rig.launched(2).await;
-    rig.set(&run, |r| r.expected_worktree = PathBuf::from("/work/it's; rm -rf ~")).await;
-    assert!(rig.svc.attach(&run.id).await.is_err());
-    assert!(rig.opened.0.lock().unwrap().is_empty());
-    assert!(rig.svc.attach("no-such-run").await.is_err());
-}
-
 #[test]
 fn old_attach_files_are_removed_and_recent_ones_and_other_files_stay() {
     let dir = tmp("attach-clean");
@@ -367,47 +171,6 @@ fn old_attach_files_are_removed_and_recent_ones_and_other_files_stay() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
-async fn disk_counts_the_runs_own_job_folder_only() {
-    let (rig, run) = working().await;
-    let jobs = rig.fx.dir.join("claude-config/jobs");
-    let mine = jobs.join(run.short_id.as_ref().unwrap().as_str());
-    std::fs::create_dir_all(mine.join("tmp/deep")).unwrap();
-    std::fs::write(mine.join("state.json"), vec![0u8; 1_000]).unwrap();
-    std::fs::write(mine.join("tmp/deep/big"), vec![0u8; 24_000]).unwrap();
-    std::fs::create_dir_all(jobs.join("someone-else")).unwrap();
-    std::fs::write(jobs.join("someone-else/huge"), vec![0u8; 500_000]).unwrap();
-    std::os::unix::fs::symlink(jobs.join("someone-else"), mine.join("link")).unwrap();
-    assert_eq!(rig.svc.disk(&run.id).await.unwrap(), 25_000);
-}
-
-#[test]
-fn the_disk_count_stops_at_its_time_limit_on_a_large_tree() {
-    let dir = tmp("disk-big");
-    for d in 0..40 {
-        let sub = dir.join(format!("d{d}"));
-        std::fs::create_dir_all(&sub).unwrap();
-        for f in 0..50 {
-            std::fs::write(sub.join(format!("f{f}")), [0u8; 10]).unwrap();
-        }
-    }
-    assert_eq!(size_within(&dir, Duration::from_secs(10)), 20_000);
-    let started = std::time::Instant::now();
-    let partial = size_within(&dir, Duration::ZERO);
-    assert!(partial < 20_000 && started.elapsed() < Duration::from_secs(1));
-    assert_eq!(size_within(&dir.join("missing"), Duration::from_secs(1)), 0);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[tokio::test]
-async fn keep_running_counts_live_runs_of_every_account() {
-    let (rig, _run) = working().await;
-    rig.svc.index.record(other_account("other-1", "0ddba11e")).unwrap();
-    assert_eq!(rig.svc.keep_running(), 2);
-    rig.svc.stop_all().await.unwrap();
-    assert_eq!(rig.svc.keep_running(), 0);
-}
-
 fn home(tag: &str) -> PathBuf {
     let home = tmp(&format!("home-{tag}"));
     std::fs::create_dir_all(&home).unwrap();
@@ -421,20 +184,18 @@ fn clone_in(home: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
-fn the_trust_and_sign_in_files_are_exactly_three_lines_named_by_a_digest_and_private() {
-    let (dir, home) = (tmp("trust-file"), home("file"));
+fn the_sign_in_file_is_exactly_three_lines_named_by_a_digest_and_private() {
+    let (dir, home) = (tmp("signin-file"), home("file"));
     let clone = clone_in(&home, "My Code");
     let claude = Path::new("/opt/fake/bin/claude");
     let script = format!("#!/bin/zsh\ncd '{}'\nexec '/opt/fake/bin/claude'\n", clone.display());
-    for (purpose, prefix) in [(Purpose::Trust, "trust-"), (Purpose::SignIn, "signin-")] {
-        let file = write_claude_file(&dir, None, purpose, claude, &[], &clone, Some(&home)).unwrap();
-        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
-        let digest = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(".command")).unwrap();
-        assert!(digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), script);
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(write_claude_file(&dir, None, purpose, claude, &[], &clone, Some(&home)).unwrap(), file, "writing again replaces it");
-    }
+    let file = write_sign_in_file(&dir, None, claude, &[], &clone, Some(&home)).unwrap();
+    let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+    let digest = name.strip_prefix("signin-").and_then(|n| n.strip_suffix(".command")).unwrap();
+    assert!(digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), script);
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(write_sign_in_file(&dir, None, claude, &[], &clone, Some(&home)).unwrap(), file, "writing again replaces it");
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(home);
@@ -447,7 +208,7 @@ fn zsh_reads_a_hostile_but_quotable_folder_back_as_the_same_path_and_runs_nothin
     let bin = home.join("fake-claude");
     std::fs::write(&bin, "#!/bin/zsh\nprint -rn -- \"$PWD|$#\" > \"$GOSSAMR_OUT\"\n").unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let file = write_claude_file(&dir, None, Purpose::Trust, &bin, &[], &clone, Some(&home)).unwrap();
+    let file = write_sign_in_file(&dir, None, &bin, &[], &clone, Some(&home)).unwrap();
 
     let out = home.join("out.txt");
     let status = std::process::Command::new("/bin/zsh").arg(&file).env("GOSSAMR_OUT", &out).status().unwrap();
@@ -483,101 +244,60 @@ fn a_folder_that_is_not_a_plain_clone_inside_home_gets_no_file() {
         (Path::new("relative/path"), "relative"),
     ];
     for (folder, why) in cases {
-        assert!(write_claude_file(&dir, None, Purpose::Trust, claude, &[], folder, Some(&home)).is_err(), "{why}");
+        assert!(write_sign_in_file(&dir, None, claude, &[], folder, Some(&home)).is_err(), "{why}");
     }
-    assert!(write_claude_file(&dir, None, Purpose::Trust, claude, &[], &real, None).is_err(), "no home to compare with");
-    assert!(write_claude_file(&dir, None, Purpose::Trust, Path::new("/opt/it's/claude"), &[], &real, Some(&home)).is_err(), "a hostile claude path");
+    assert!(write_sign_in_file(&dir, None, claude, &[], &real, None).is_err(), "no home to compare with");
+    assert!(write_sign_in_file(&dir, None, Path::new("/opt/it's/claude"), &[], &real, Some(&home)).is_err(), "a hostile claude path");
     assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing was written");
     let _ = std::fs::remove_dir_all(outside.parent().unwrap());
     let _ = std::fs::remove_dir_all(home);
 }
 
-async fn untrusted() -> (Rig, Run) {
-    let rig = ready().await;
-    rig.cli.with(|s| s.outcome = crate::runs::testing::Outcome::Untrusted);
-    let run = rig.queued(1).await;
-    rig.svc.start_now(&run.id).await.unwrap();
-    let run = rig.get(&run).await;
-    assert_eq!((run.state, run.failure.clone()), (RunState::Failed, Some(RunFailure::UntrustedFolder { path: rig.clone.clone() })));
-    (rig, run)
+/// A run that failed because its login isn't signed in.
+async fn signed_out(rig: &Rig, n: u32) -> Run {
+    rig.set(&rig.queued(n).await, |r| {
+        r.state = RunState::Failed;
+        r.failure = Some(RunFailure::NotSignedIn);
+    })
+    .await
 }
 
 fn nothing_opened(rig: &Rig) {
     assert!(rig.opened.0.lock().unwrap().is_empty());
-    assert!(!rig.fx.core.data_dir().join("attach").exists() || std::fs::read_dir(rig.fx.core.data_dir().join("attach")).unwrap().next().is_none());
 }
 
 #[tokio::test]
-async fn trusting_a_folder_opens_terminal_in_the_clone_of_the_stored_run_with_plain_claude() {
-    let (rig, run) = untrusted().await;
-    rig.svc.open_claude(&run.id, Purpose::Trust).await.unwrap();
-    let opened = rig.opened.0.lock().unwrap().clone();
-    assert_eq!(opened.len(), 1);
-    assert!(opened[0].starts_with(rig.fx.core.data_dir().join("attach")));
-    assert_eq!(std::fs::read_to_string(&opened[0]).unwrap(), format!("#!/bin/zsh\ncd '{}'\nexec '/opt/fake/bin/claude'\n", rig.clone.display()));
-    assert_eq!(rig.get(&run).await, run, "opening Terminal changes nothing about the run");
-    assert!(rig.svc.open_claude(&run.id, Purpose::SignIn).await.is_err(), "this run isn't about signing in");
-}
-
-#[tokio::test]
-async fn a_permission_mode_claude_refuses_is_reported_in_its_words_and_opens_claude_in_that_mode_in_terminal() {
+async fn sign_in_opens_terminal_in_the_clone_of_the_stored_run_only_for_a_run_that_failed_signed_out() {
     let rig = ready().await;
-    rig.cli.with(|s| s.outcome = crate::runs::testing::Outcome::AutoRefused);
-    let run = rig.queued(1).await;
-    rig.svc.start_now(&run.id).await.unwrap();
-    let run = rig.get(&run).await;
-    let said = "--bg with auto mode requires opting in first. Run `claude --permission-mode auto` once interactively.";
-    assert_eq!((run.state, run.failure.clone(), run.error.as_deref()), (RunState::Failed, Some(RunFailure::ModeRefused { mode: RefusedMode::Auto }), Some(said)));
-
-    assert!(rig.svc.open_claude(&run.id, Purpose::Trust).await.is_err() && rig.svc.open_claude(&run.id, Purpose::Mode(RefusedMode::Bypass)).await.is_err());
-    nothing_opened(&rig);
-    rig.svc.open_claude(&run.id, Purpose::Mode(RefusedMode::Auto)).await.unwrap();
-    let opened = rig.opened.0.lock().unwrap().clone();
-    assert_eq!(std::fs::read_to_string(&opened[0]).unwrap(), format!("#!/bin/zsh\ncd '{}'\nexec '/opt/fake/bin/claude' --permission-mode auto\n", rig.clone.display()));
-    assert_eq!(rig.get(&run).await, run, "opening Terminal changes nothing about the run");
-}
-
-#[tokio::test]
-async fn trusting_is_refused_unless_the_run_failed_because_the_folder_is_untrusted() {
-    let rig = ready().await;
-    let untrusted = RunFailure::UntrustedFolder { path: rig.clone.clone() };
-    let mut n = 0;
-    let mut run_in = |state: RunState, failure: Option<RunFailure>| {
+    let mut n = 1;
+    for (state, failure) in [
+        (RunState::Queued, Some(RunFailure::NotSignedIn)),
+        (RunState::Working, Some(RunFailure::NotSignedIn)),
+        (RunState::Done, Some(RunFailure::NotSignedIn)),
+        (RunState::Failed, None),
+        (RunState::Failed, Some(RunFailure::Other)),
+        (RunState::Failed, Some(RunFailure::UntrustedFolder { path: rig.clone.clone() })),
+        (RunState::Failed, Some(RunFailure::ClaudeMissing)),
+        (RunState::Failed, Some(RunFailure::Interrupted)),
+    ] {
         n += 1;
-        (rig.queued(n), state, failure)
-    };
-    let cases = [
-        run_in(RunState::Queued, Some(untrusted.clone())),
-        run_in(RunState::Launching, Some(untrusted.clone())),
-        run_in(RunState::Working, Some(untrusted.clone())),
-        run_in(RunState::Done, Some(untrusted.clone())),
-        run_in(RunState::Stopped, Some(untrusted.clone())),
-        run_in(RunState::Failed, None),
-        run_in(RunState::Failed, Some(RunFailure::Other)),
-        run_in(RunState::Failed, Some(RunFailure::NotSignedIn)),
-        run_in(RunState::Failed, Some(RunFailure::ClaudeMissing)),
-        run_in(RunState::Failed, Some(RunFailure::NoClone)),
-        run_in(RunState::Failed, Some(RunFailure::CapReached)),
-        run_in(RunState::Failed, Some(RunFailure::ModeRefused { mode: RefusedMode::Auto })),
-    ];
-    for (run, state, failure) in cases {
-        let run = rig.set(&run.await, |r| {
-            r.state = state;
-            r.failure = failure.clone();
-        }).await;
-        assert!(rig.svc.open_claude(&run.id, Purpose::Trust).await.is_err(), "{state:?} {failure:?}");
-        let may_sign_in = state == RunState::Failed && failure == Some(RunFailure::NotSignedIn);
-        assert_eq!(rig.svc.open_claude(&run.id, Purpose::SignIn).await.is_ok(), may_sign_in, "{state:?} {failure:?}");
+        let run = rig.set(&rig.queued(n).await, |r| (r.state, r.failure) = (state, failure.clone())).await;
+        assert!(rig.svc.open_sign_in(&run.id).await.is_err(), "{state:?} {failure:?}");
     }
-    assert!(rig.svc.open_claude("no-such-run", Purpose::Trust).await.is_err());
-    assert_eq!(rig.opened.0.lock().unwrap().len(), 1, "only the one sign-in for a run that needs it");
+    nothing_opened(&rig);
+    let run = signed_out(&rig, 1).await;
+    rig.svc.open_sign_in(&run.id).await.unwrap();
+    let file = rig.opened.0.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), format!("#!/bin/zsh\ncd '{}'\nexec '/opt/fake/bin/claude'\n", rig.clone.display()));
+    assert!(rig.svc.open_sign_in("no-such-run").await.is_err());
 }
 
 #[tokio::test]
 async fn the_folder_comes_from_the_stored_spec_and_a_hostile_one_is_refused() {
-    let (rig, run) = untrusted().await;
+    let rig = ready().await;
+    let run = signed_out(&rig, 1).await;
     let home = rig.fx.home.canonicalize().unwrap();
-    let outside = tmp("trust-svc-outside");
+    let outside = tmp("signin-svc-outside");
     std::fs::create_dir_all(outside.join(".git")).unwrap();
     let link = home.join("link");
     std::os::unix::fs::symlink(&rig.clone, &link).unwrap();
@@ -585,8 +305,7 @@ async fn the_folder_comes_from_the_stored_spec_and_a_hostile_one_is_refused() {
     let quoted = clone_in(&home, "it's; rm -rf ~");
     for bad in [outside.canonicalize().unwrap(), link, home.join("not-a-clone"), quoted, home.join("gone"), PathBuf::from("relative")] {
         rig.set(&run, |r| r.spec.clone_path = bad.clone()).await;
-        let refused = rig.svc.open_claude(&run.id, Purpose::Trust).await;
-        assert!(refused.is_err(), "{}", bad.display());
+        assert!(rig.svc.open_sign_in(&run.id).await.is_err(), "{}", bad.display());
     }
     nothing_opened(&rig);
     let _ = std::fs::remove_dir_all(outside);
@@ -594,37 +313,16 @@ async fn the_folder_comes_from_the_stored_spec_and_a_hostile_one_is_refused() {
 
 #[tokio::test]
 async fn nothing_opens_when_agents_are_off() {
-    let (rig, run) = untrusted().await;
-    let off = RunService::new(rig.fx.core.clone(), Arc::new(crate::runs::toolchain::FixedToolchain(Err(crate::runs::toolchain::ToolchainError::NoEnvironment("agents are off".into())))), crate::runs::index::RunIndex::load(&tmp("off-trust")), Arc::new(|_| {}));
-    assert!(off.open_claude(&run.id, Purpose::Trust).await.is_err());
+    let rig = ready().await;
+    let run = signed_out(&rig, 1).await;
+    let off = RunService::new(rig.fx.core.clone(), Arc::new(crate::runs::toolchain::FixedToolchain(Err(crate::runs::toolchain::ToolchainError::NoEnvironment("agents are off".into())))), Arc::new(|_| {}));
+    assert!(off.open_sign_in(&run.id).await.is_err());
 }
 
 #[test]
 fn iterm_is_opened_the_same_way_with_its_own_name() {
     let file = Path::new("/data/attach/1a2b3c4d.command");
     assert_eq!(open_args(file, TerminalChoice::ITerm), [OsString::from("-a"), "iTerm".into(), file.as_os_str().to_owned()]);
-}
-
-#[tokio::test]
-async fn attach_opens_the_terminal_the_person_chose() {
-    let (rig, run) = working().await;
-    rig.svc.attach(&run.id).await.unwrap();
-    rig.svc.set_settings(crate::config::AgentSettings { terminal: TerminalChoice::ITerm, ..Default::default() }).unwrap();
-    rig.svc.attach(&run.id).await.unwrap();
-    assert_eq!(*rig.opened.1.lock().unwrap(), [TerminalChoice::Terminal, TerminalChoice::ITerm]);
-}
-
-#[tokio::test]
-async fn a_run_of_a_connection_that_was_turned_off_can_still_be_seen_and_stopped() {
-    let (rig, run, second) = working_on_the_second_account().await;
-    rig.fx.core.set_instance_enabled("jira_2", false).await.unwrap();
-    let listed = rig.fx.core.runs_list(&RunQuery::default()).await.unwrap();
-    assert_eq!(listed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [run.id.as_str()]);
-
-    let stopped = rig.svc.stop(&run.id).await.unwrap();
-    assert_eq!((stopped.state, stopped.connection_id), (RunState::Stopped, second.connection_id));
-    assert_eq!(rig.cli.0.lock().unwrap().stops.len(), 1);
-    assert_eq!(rig.get(&run).await.state, RunState::Stopped);
 }
 
 fn folder_login() -> crate::runs::provider_env::ProviderEnv {
@@ -644,7 +342,7 @@ fn login_in(driver: crate::connections::Driver, folder: &str) -> crate::runs::pr
         extra: Default::default(),
     };
     let places = Places { home: Some(Path::new("/Users/me")), data_dir: Path::new("/Users/me/data") };
-    match states(&[instance], &places, Some(&crate::runs::env::RunEnv::from_pairs([("PATH", "/bin")]))).remove(0).1 {
+    match states(&[instance.login()], &places, Some(&crate::runs::env::RunEnv::from_pairs([("PATH", "/bin")]))).remove(0).1 {
         ProviderState::Ready(login) => login,
         other => panic!("{other:?}"),
     }
@@ -660,13 +358,13 @@ fn a_script_for_an_instance_with_a_folder_removes_the_other_logins_and_sets_the_
     assert_eq!(lines[0], "#!/bin/zsh");
     let unset: Vec<_> = lines[1].strip_prefix("unset ").expect("an unset line").split(' ').collect();
     assert_eq!(unset, crate::connections::Driver::Claude.login_variables()[1..], "every login variable but the folder's");
-    assert_eq!(lines[2..], ["export CLAUDE_CONFIG_DIR='/Users/me/.claude-work'", "cd '/work/ok'", "exec '/opt/fake/bin/claude' attach 1a2b3c4d"]);
+    assert_eq!(lines[2..], ["export CLAUDE_CONFIG_DIR='/Users/me/.claude-work'", "cd '/work/ok'", "exec '/opt/fake/bin/claude' --resume 1a2b3c4d"]);
 
     let home = dir.join("home");
     let clone = clone_in(&home, "webshop");
-    let trust = std::fs::read_to_string(write_claude_file(&dir, Some(&login), Purpose::Trust, &claude, &[], &clone, Some(&home)).unwrap()).unwrap();
-    assert!(trust.starts_with(&format!("#!/bin/zsh\n{}\nexport CLAUDE_CONFIG_DIR='/Users/me/.claude-work'\ncd '", lines[1])), "{trust}");
-    assert!(trust.ends_with("exec '/opt/fake/bin/claude'\n"), "{trust}");
+    let sign_in = std::fs::read_to_string(write_sign_in_file(&dir, Some(&login), &claude, &[], &clone, Some(&home)).unwrap()).unwrap();
+    assert!(sign_in.starts_with(&format!("#!/bin/zsh\n{}\nexport CLAUDE_CONFIG_DIR='/Users/me/.claude-work'\ncd '", lines[1])), "{sign_in}");
+    assert!(sign_in.ends_with("exec '/opt/fake/bin/claude'\n"), "{sign_in}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -693,9 +391,8 @@ async fn terminal_opens_as_the_login_of_the_toolchain_the_run_goes_through() {
         svc
     })
     .await;
-    let run = rig.launched(1).await;
-    rig.poll().await;
-    rig.svc.attach(&run.id).await.unwrap();
+    let run = signed_out(&rig, 1).await;
+    rig.svc.open_sign_in(&run.id).await.unwrap();
     let file = rig.opened.0.lock().unwrap().last().cloned().unwrap();
     let script = std::fs::read_to_string(file).unwrap();
     assert!(script.contains("export CLAUDE_CONFIG_DIR='/Users/me/.claude-work'\ncd '"), "{script}");
@@ -707,31 +404,18 @@ fn the_same_clone_opened_as_two_instances_gets_two_files_so_one_cannot_replace_t
     let clone = clone_in(&home, "webshop");
     let (id, claude) = ids();
     let login = folder_login();
-    for purpose in [Purpose::Trust, Purpose::SignIn, Purpose::Mode(RefusedMode::Auto)] {
-        let plain = write_claude_file(&dir, None, purpose, &claude, &[], &clone, Some(&home)).unwrap();
-        let personal = write_claude_file(&dir, Some(&login), purpose, &claude, &[], &clone, Some(&home)).unwrap();
-        assert_ne!(plain, personal, "{purpose:?}");
-        assert!(!std::fs::read_to_string(&plain).unwrap().contains("CLAUDE_CONFIG_DIR"));
-        assert!(std::fs::read_to_string(&personal).unwrap().contains("export CLAUDE_CONFIG_DIR="));
-    }
+    let plain = write_sign_in_file(&dir, None, &claude, &[], &clone, Some(&home)).unwrap();
+    let personal = write_sign_in_file(&dir, Some(&login), &claude, &[], &clone, Some(&home)).unwrap();
+    assert_ne!(plain, personal);
+    assert!(!std::fs::read_to_string(&plain).unwrap().contains("CLAUDE_CONFIG_DIR"));
+    assert!(std::fs::read_to_string(&personal).unwrap().contains("export CLAUDE_CONFIG_DIR="));
     let worktree = Path::new("/work/ok");
     let plain = write_attach_file(&dir, None, &claude, worktree, &attach_words(&id)).unwrap();
     let personal = write_attach_file(&dir, Some(&login), &claude, worktree, &attach_words(&id)).unwrap();
-    assert_ne!(plain, personal, "two daemons can hand out the same short id");
+    assert_ne!(plain, personal, "two logins can name the same session");
     assert!(!std::fs::read_to_string(&plain).unwrap().contains("CLAUDE_CONFIG_DIR"));
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(home);
-}
-
-#[test]
-fn a_failed_call_as_an_instance_with_a_folder_says_so_and_one_without_does_not() {
-    let plain = Toolchain::new(Arc::new(FakeCli::new()), Arc::new(crate::runs::env::RunEnv::from_pairs([("PATH", "/bin")])));
-    let personal = plain.clone().into_instance("claude", "Claude personal", Some(folder_login()));
-    let folder = Path::new("/Users/me/Code/webshop");
-    let untrusted = || crate::runs::cli::CliError::Failed { code: Some(1), stderr: "Workspace not trusted".into() };
-    assert!(matches!(Failure::from_cli(untrusted(), folder, &plain.instance_name, plain.has_own_folder()), Failure::NeedsTrust { own_folder: false, .. }));
-    assert!(matches!(Failure::from_cli(untrusted(), folder, &personal.instance_name, personal.has_own_folder()), Failure::NeedsTrust { own_folder: true, .. }));
-    assert!(personal.has_own_folder() && !plain.has_own_folder());
 }
 
 #[test]
@@ -760,7 +444,7 @@ fn the_sign_in_script_of_an_instance_with_a_folder_removes_the_other_logins_sets
 fn the_sign_in_script_of_an_instance_without_a_folder_is_only_the_exec_line() {
     use crate::connections::Driver;
     let dir = tmp("signin-plain");
-    for (driver, binary, line) in [(Driver::Claude, "/opt/fake/bin/claude", "exec '/opt/fake/bin/claude' auth login"), (Driver::Codex, "/opt/fake/bin/codex", "exec '/opt/fake/bin/codex' login")] {
+    for (driver, binary, line) in [(Driver::Claude, "/opt/fake/bin/claude", "exec '/opt/fake/bin/claude' auth login"), (Driver::Codex, "/opt/fake/bin/codex", "exec '/opt/fake/bin/codex' login"), (Driver::Gemini, "/opt/fake/bin/agy", "exec '/opt/fake/bin/agy'")] {
         let file = write_provider_signin(&dir, driver, Path::new(binary), None).unwrap();
         assert_eq!(std::fs::read_to_string(file).unwrap(), format!("#!/bin/zsh\n{line}\n"));
     }
@@ -823,60 +507,12 @@ async fn opening_a_providers_sign_in_writes_its_script_and_opens_it_in_terminal(
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
-async fn stopping_a_run_on_the_second_login_calls_only_that_logins_claude() {
-    let rig = ready().await;
-    let (svc, second, run) = crate::runs::rig::working_on_second_login(&rig, false).await;
-
-    let stopped = svc.stop_as(&run.id, Actor::Person).await.unwrap();
-    assert_eq!(stopped.state, RunState::Stopped);
-    assert_eq!(second.0.lock().unwrap().stops, ["abc12345"]);
-    assert!(rig.cli.0.lock().unwrap().stops.is_empty());
-}
-
-#[tokio::test]
-async fn a_run_on_a_login_that_is_off_can_still_be_stopped() {
-    let rig = ready().await;
-    let (svc, second, run) = crate::runs::rig::working_on_second_login(&rig, true).await;
-
-    assert_eq!(svc.stop_as(&run.id, Actor::Person).await.unwrap().state, RunState::Stopped);
-    assert_eq!(second.0.lock().unwrap().stops, ["abc12345"]);
-}
-
-#[tokio::test]
-async fn stop_all_stops_each_run_through_its_own_logins_claude() {
-    let rig = ready().await;
-    let (svc, second, _) = crate::runs::rig::working_on_second_login(&rig, false).await;
-    let first = rig.launched(2).await;
-    rig.poll().await;
-    let first = rig.get(&first).await;
-    assert_eq!(first.state, RunState::Working);
-    svc.remember(&first);
-    rig.cli.with(|s| s.sessions.push(FakeCli::session("abc12345", std::path::Path::new("/elsewhere"))));
-
-    let tally = svc.stop_all().await.unwrap();
-    assert_eq!((tally.stopped, tally.failed), (2, 0));
-    assert_eq!(second.0.lock().unwrap().stops, ["abc12345"]);
-    assert_eq!(rig.cli.0.lock().unwrap().stops, [first.short_id.unwrap().to_string()]);
-}
-
-#[tokio::test]
-async fn the_disk_of_a_run_on_the_second_login_is_read_from_that_logins_folder() {
-    let rig = ready().await;
-    let (svc, _, run) = crate::runs::rig::working_on_second_login(&rig, false).await;
-    let jobs = rig.fx.dir.join("claude-config-2/jobs/abc12345");
-    std::fs::create_dir_all(&jobs).unwrap();
-    std::fs::write(jobs.join("big"), vec![0u8; 4096]).unwrap();
-
-    assert!(svc.disk(&run.id).await.unwrap() >= 4096);
-}
-
 #[test]
-fn an_attach_word_with_a_quote_or_a_space_is_refused_before_a_script_is_written() {
+fn a_word_with_a_quote_or_a_space_is_refused_before_a_script_is_written() {
     let dir = tmp("attach-words");
     let (_, claude) = ids();
     for bad in ["it's", "two words", "$(touch pwned)", "a;b", "a`b`", "line\nbreak", "", "--flag=value", "../x"] {
-        for words in [vec!["attach".to_owned(), bad.to_owned()], vec![bad.to_owned()]] {
+        for words in [vec!["--resume".to_owned(), bad.to_owned()], vec![bad.to_owned()]] {
             assert!(write_attach_file(&dir, None, &claude, Path::new("/work/ok"), &words).is_err(), "{bad:?}");
         }
     }
@@ -884,9 +520,22 @@ fn an_attach_word_with_a_quote_or_a_space_is_refused_before_a_script_is_written(
     assert!(std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none()));
     let (dir2, home) = (tmp("claude-words"), home("claude-words"));
     let clone = clone_in(&home, "webshop");
-    assert!(write_claude_file(&dir2, None, Purpose::Trust, &claude, &["it's".to_owned()], &clone, Some(&home)).is_err());
+    assert!(write_sign_in_file(&dir2, None, &claude, &["it's".to_owned()], &clone, Some(&home)).is_err());
     assert!(std::fs::read_dir(&dir2).map_or(true, |mut entries| entries.next().is_none()));
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn hand_over_resume_line_is_the_attach_files_command_with_each_word_quoted_on_the_runs_login() {
+    let words = ["--resume".to_owned(), "1b2c3d4e-0000-4000-8000-000000000001".to_owned()];
+    let line = resume_line(Some(&folder_login()), Path::new("/opt/bin/claude"), Path::new("/work/it's here"), &words).unwrap();
+    let (cd, rest) = line.split_once(" && ").unwrap();
+    assert_eq!(cd, "cd '/work/it'\\''s here'", "a quote in the path stays one word");
+    assert!(rest.ends_with("'/opt/bin/claude' '--resume' '1b2c3d4e-0000-4000-8000-000000000001'"), "{line}");
+    assert!(line.contains("CLAUDE_CONFIG_DIR='/Users/me/.claude-work' '/opt/bin/claude'"), "on the run's own login folder: {line}");
+    let plain = resume_line(None, Path::new("/opt/bin/claude"), Path::new("/work/w"), &words).unwrap();
+    assert_eq!(plain, "cd '/work/w' && '/opt/bin/claude' '--resume' '1b2c3d4e-0000-4000-8000-000000000001'", "the usual login sets nothing");
+    assert_eq!(crate::runs::shell::commands(&plain), [vec!["cd", "/work/w"], vec!["/opt/bin/claude", "--resume", "1b2c3d4e-0000-4000-8000-000000000001"]], "a shell reads it as two commands, each word whole");
 }

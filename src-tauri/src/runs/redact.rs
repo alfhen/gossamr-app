@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-pub(crate) const MASK: &str = "[redacted]";
+pub const MASK: &str = "[redacted]";
 const SECRET_NAMES: [&str; 8] = ["secret", "token", "password", "passwd", "api_key", "api-key", "apikey", "private"];
 const HEADERS: [&str; 4] = ["authorization:", "cookie:", "x-api-key:", "x-auth-token:"];
 
@@ -62,6 +62,13 @@ fn words(s: &str) -> Vec<Range<usize>> {
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SECRET_NAMES.iter().any(|n| lower.contains(n))
+}
+
+/// Whether a JSON key names a secret: a secret-looking name, or a header that carries one (`Authorization`, `Cookie`).
+/// The text rules see a header only with its colon, so a key holding the header's name alone needs this.
+pub(super) fn is_secret_key(key: &str) -> bool {
+    let header = key.trim().trim_end_matches(':');
+    is_secret_name(key) || HEADERS.iter().map(|h| h.trim_end_matches(':')).chain(["set-cookie", "proxy-authorization"]).any(|h| h.eq_ignore_ascii_case(header))
 }
 
 fn word_spans(body: &str, spans: &mut Vec<Range<usize>>) {

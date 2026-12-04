@@ -1,33 +1,22 @@
-//! Gossamr's one MCP server (streamable HTTP, JSON responses only), for Pip and for the agents it runs.
+//! Pip's tools.
 //!
-//! Pip gets read tools, draft tools and agent tools. A draft is stored for the user to approve; nothing here writes
-//! to a tracker. That keeps "Pip never changes a tracker without your approval" true regardless of what the model
-//! decides. Starting, messaging and stopping agents are not drafts: they are Pip's own actions, recorded as Pip's. An
-//! agent gets four tools of its own (`agent_tools`) and never sees Pip's.
+//! Pip gets read tools, draft tools and agent tools, as client tools of its locked harness session (`PipTools`). A
+//! draft is stored for the user to approve; nothing here writes to a tracker. That keeps "Pip never changes a tracker
+//! without your approval" true regardless of what the model decides. Starting, messaging and stopping agents are not
+//! drafts: they are Pip's own actions, recorded as Pip's. An agent gets two tools of its own (`agent_tools`) and never
+//! sees Pip's.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
 use serde_json::{json, Value};
-use tokio::sync::Semaphore;
 
 use crate::auth::Scope;
-use crate::error::{Error, Result};
-use super::agent_tools::{self, AgentSide};
 use super::context::draft_line;
-use super::{AgentDriver, McpEndpoint};
-use crate::domain::{ASK_TOOL, ContainerRef, DiffSide, Doc, Filter, Intent, ItemKind, ItemRef, LinkKind, NewItem, Origin, Patch, Proposal, ProposalQuery, ReviewComment, StateKind, Transitions};
+use super::AgentDriver;
+use crate::domain::{ContainerRef, DiffSide, Doc, Filter, Intent, ItemKind, ItemRef, LinkKind, NewItem, Origin, Patch, ProjectContent, Proposal, ProposalQuery, ReviewComment, StateKind, Transitions};
 use crate::inbox::{Core, TextSeen};
 use crate::model::CachedTicket;
 use crate::proposals::{self, Draft};
-use crate::runs::agent_config::AgentChannel;
-use crate::runs::report::well_formed;
 
 const SEARCH_LIMIT: usize = 50;
 const SEARCH_DEFAULT: usize = 20;
@@ -108,13 +97,8 @@ impl PipRun {
 /// mid-run can't hand the agent another account's tickets.
 pub type PipRuns = Arc<std::sync::Mutex<std::collections::HashMap<String, PipRun>>>;
 
-/// The bearer token of each of Pip's requests in progress, by request id. A token exists only between `endpoint` and
-/// `revoke`.
-type Tokens = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
-
 pub(super) struct McpState {
     pub core: Arc<Core>,
-    pub tokens: Tokens,
     pub sink: ChangeSink,
     /// Told the connection id whenever a workstream changed, so the page re-reads it.
     pub workstreams: ChangeSink,
@@ -123,228 +107,37 @@ pub(super) struct McpState {
     pub driver: Arc<dyn AgentDriver>,
 }
 
-/// One server, two kinds of caller. Pip reaches its tools at `/mcp/{request_id}` with a token that lives in memory for
-/// one turn; an agent reaches its own tools at `/agent/{run_id}` with a token stored as a hash, which stays valid across
-/// restarts. Neither kind of token opens the other's route, and every request is authenticated on its own, so a restart
-/// on the same port is invisible to a session that outlives it.
-struct Serving {
-    pip: Arc<McpState>,
-    agents: AgentSide,
-    port: u16,
-    pip_slots: Semaphore,
-    agent_slots: Semaphore,
-    ask_slots: Semaphore,
-}
+/// Pip's tools, which each of its turns declares to its locked harness session as client tools and answers here, in
+/// the app: no server, port or token of the app's own carries them. A call names its turn, and a turn that has ended
+/// gets nothing.
+#[derive(Clone)]
+pub struct PipTools(Arc<McpState>);
 
-/// Pip's turns are one at a time per conversation; an agent's quick calls are a report or a read.
-const PIP_IN_FLIGHT: usize = 16;
-const AGENT_IN_FLIGHT: usize = 4;
-/// Pending `ask` calls wait for minutes, so they are counted apart from the quick ones.
-const ASKS_IN_FLIGHT: usize = 16;
-/// A plan is up to 24,000 characters, which is under 100 KB as UTF-8.
-const BODY_LIMIT_BYTES: usize = 128 * 1024;
-const PORT_FILE: &str = "port";
-
-/// A listener on loopback and what a launch needs to know about it. Bound first so the run service can be given the
-/// port before the server that needs the run service is started.
-pub struct Bound {
-    listener: tokio::net::TcpListener,
-    channel: Arc<AgentChannel>,
-}
-
-impl Bound {
-    pub fn channel(&self) -> Arc<AgentChannel> {
-        self.channel.clone()
-    }
-}
-
-/// Binds loopback on the port used last time when it is free, so a session that outlives a restart still finds the
-/// server; any other port is remembered for next time. `dir` holds the port file and the per-run config files.
-pub async fn bind(dir: PathBuf) -> std::io::Result<Bound> {
-    std::fs::create_dir_all(&dir)?;
-    let remembered = std::fs::read_to_string(dir.join(PORT_FILE)).ok().and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p != 0);
-    let listener = match remembered {
-        Some(port) => match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(listener) => listener,
-            Err(e) => {
-                eprintln!("the MCP server couldn't take its last port {port} ({e}), so it uses another; sessions started before keep the old address");
-                tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?
-            }
-        },
-        None => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
-    };
-    let port = listener.local_addr()?.port();
-    if remembered != Some(port) {
-        if let Err(e) = std::fs::write(dir.join(PORT_FILE), port.to_string()) {
-            eprintln!("couldn't remember the MCP server's port: {e}");
-        }
-    }
-    Ok(Bound { listener, channel: Arc::new(AgentChannel::new(port, dir)) })
-}
-
-pub struct McpServer {
-    pub port: u16,
-    pub runs: PipRuns,
-    tokens: Tokens,
-}
-
-impl McpServer {
-    /// A server on any free port, with nothing remembered.
-    #[cfg(test)]
-    pub async fn start(core: Arc<Core>, driver: Arc<dyn AgentDriver>, sink: ChangeSink, view: ViewSink) -> std::io::Result<Self> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-        let port = listener.local_addr()?.port();
-        let channel = Arc::new(AgentChannel::new(port, std::env::temp_dir().join(format!("gossamr-agents-{port}"))));
-        Self::start_on(Bound { listener, channel }, core, driver, sink, Arc::new(|_| {}), view)
+impl PipTools {
+    pub fn new(core: Arc<Core>, driver: Arc<dyn AgentDriver>, sink: ChangeSink, workstreams: ChangeSink, view: ViewSink) -> Self {
+        PipTools(Arc::new(McpState { core, sink, workstreams, view, runs: PipRuns::default(), driver }))
     }
 
-    pub fn start_on(bound: Bound, core: Arc<Core>, driver: Arc<dyn AgentDriver>, sink: ChangeSink, workstreams: ChangeSink, view: ViewSink) -> std::io::Result<Self> {
-        let Bound { listener, channel } = bound;
-        let port = channel.port();
-        let runs: PipRuns = Arc::default();
-        let tokens = Tokens::default();
-        let pip = Arc::new(McpState { core: core.clone(), tokens: tokens.clone(), sink, workstreams, view, runs: runs.clone(), driver });
-        let state = Arc::new(Serving {
-            pip,
-            agents: AgentSide::new(core),
-            port,
-            pip_slots: Semaphore::new(PIP_IN_FLIGHT),
-            agent_slots: Semaphore::new(AGENT_IN_FLIGHT),
-            ask_slots: Semaphore::new(ASKS_IN_FLIGHT),
-        });
-        let router = Router::new()
-            .route("/mcp/{request_id}", post(pip_endpoint))
-            .route("/agent/{run_id}", post(agent_endpoint))
-            .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
-            .with_state(state);
-        tauri::async_runtime::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        Ok(Self { port, runs, tokens })
+    /// Tells the page a workstream of `connection_id` changed, so it re-reads it.
+    pub(super) fn workstreams_changed(&self, connection_id: &str) {
+        (self.0.workstreams)(connection_id);
     }
 
-    /// Mints a fresh token for this run, valid until `revoke`. A second call for the same run replaces the first.
-    pub fn endpoint(&self, request_id: &str) -> Result<McpEndpoint> {
-        let token = random_token().map_err(|e| Error::Claude(format!("no randomness available: {e}")))?;
-        self.tokens.lock().expect("lock poisoned").insert(request_id.to_string(), token.clone());
-        Ok(McpEndpoint { url: format!("http://127.0.0.1:{}/mcp/{request_id}", self.port), token })
+    /// The turns that may call the tools now, with what each was handed and read.
+    pub fn runs(&self) -> &PipRuns {
+        &self.0.runs
     }
 
-    pub fn revoke(&self, request_id: &str) {
-        self.tokens.lock().expect("lock poisoned").remove(request_id);
+    /// The tools, as MCP's `tools/list` gives them.
+    pub fn list(&self) -> Vec<Value> {
+        tool_list()
     }
-}
 
-fn random_token() -> std::result::Result<String, getrandom::Error> {
-    let mut bytes = [0u8; 24];
-    getrandom::fill(&mut bytes)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Pip's request is honoured only with the token issued for the request named in its path.
-fn authorized(headers: &HeaderMap, tokens: &Tokens, request_id: &str) -> bool {
-    let Some(token) = tokens.lock().expect("lock poisoned").get(request_id).cloned() else {
-        return false;
-    };
-    let token = token.as_str();
-    let given = bearer(headers).unwrap_or_default();
-    // Constant-time so the token can't be guessed byte by byte by another local process.
-    given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
-fn is_loopback_host(host: &str, port: u16) -> bool {
-    [format!("127.0.0.1:{port}"), format!("localhost:{port}")].iter().any(|h| h.eq_ignore_ascii_case(host))
-}
-
-fn is_loopback_origin(origin: &str) -> bool {
-    let Some(rest) = origin.strip_prefix("http://") else { return false };
-    let host = rest.split([':', '/']).next().unwrap_or_default();
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
-}
-
-/// A browser page can be made to post here; the Host check stops DNS rebinding and an Origin that isn't loopback stops
-/// the page itself. The CLI sends neither a foreign Host nor a foreign Origin.
-fn local_request(headers: &HeaderMap, port: u16) -> bool {
-    let host_ok = headers.get("host").and_then(|h| h.to_str().ok()).is_some_and(|h| is_loopback_host(h, port));
-    let origin_ok = headers.get("origin").is_none_or(|o| o.to_str().is_ok_and(is_loopback_origin));
-    host_ok && origin_ok
-}
-
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
-}
-
-/// The JSON-RPC message in `body`, or the status to refuse it with.
-fn message(body: &Bytes) -> std::result::Result<Value, StatusCode> {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(msg) if msg.is_object() => Ok(msg),
-        _ => Err(StatusCode::BAD_REQUEST),
+    /// Calls `name` for turn `request_id`: the text the tool gives back, and whether it is an error.
+    pub async fn call(&self, request_id: &str, name: &str, input: &Value) -> (String, bool) {
+        let reply = call_tool(&self.0, request_id, &json!({ "name": name, "arguments": input })).await;
+        (reply["content"][0]["text"].as_str().unwrap_or_default().to_owned(), reply["isError"].as_bool().unwrap_or(true))
     }
-}
-
-/// Answers `msg` as an MCP server with `tools`; a `tools/call` is `call`'s to answer.
-async fn rpc(msg: Value, tools: impl FnOnce() -> Vec<Value>, call: impl std::future::Future<Output = Value>) -> Response {
-    // Notifications carry no id and get no body.
-    let Some(id) = msg.get("id").cloned() else {
-        return StatusCode::ACCEPTED.into_response();
-    };
-    let result = match msg["method"].as_str().unwrap_or_default() {
-        "initialize" => Ok(json!({
-            "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "gossamr", "version": env!("CARGO_PKG_VERSION") }
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => Ok(call.await),
-        _ => Err(json!({ "code": -32601, "message": "Method not found" })),
-    };
-    let reply = match result {
-        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
-        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
-    };
-    Json(reply).into_response()
-}
-
-async fn pip_endpoint(State(st): State<Arc<Serving>>, Path(request_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(_slot) = st.pip_slots.try_acquire() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
-    if !local_request(&headers, st.port) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if !authorized(&headers, &st.pip.tokens, &request_id) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let msg = match message(&body) {
-        Ok(msg) => msg,
-        Err(status) => return status.into_response(),
-    };
-    let params = msg["params"].clone();
-    rpc(msg, tool_list, call_tool(&st.pip, &request_id, &params)).await
-}
-
-async fn agent_endpoint(State(st): State<Arc<Serving>>, Path(run_id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(quick) = st.agent_slots.try_acquire() else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
-    if !local_request(&headers, st.port) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    // Only a missing or malformed bearer is a 401; a client that sees one for a legitimate session may start OAuth.
-    let Some(token) = bearer(&headers).filter(|t| well_formed(t)) else { return StatusCode::UNAUTHORIZED.into_response() };
-    let msg = match message(&body) {
-        Ok(msg) => msg,
-        Err(status) => return status.into_response(),
-    };
-    let params = msg["params"].clone();
-    let asking = msg["method"] == "tools/call" && params["name"] == ASK_TOOL;
-    let _held = if asking {
-        drop(quick);
-        match st.ask_slots.try_acquire() {
-            Ok(slot) => slot,
-            Err(_) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
-        }
-    } else {
-        quick
-    };
-    rpc(msg, agent_tools::tools, st.agents.call(&run_id, token, &params)).await
 }
 
 pub(super) fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -358,6 +151,11 @@ pub(super) fn tool(name: &str, description: &str, properties: Value, required: &
 const FILTER_HELP: &str = "A filter object, e.g. {\"type\":\"and\",\"filters\":[{\"type\":\"mine\"},{\"type\":\"status\",\"name\":\"In Review\"}]}. \
 Types: needsMe, mine, unassigned, blocked, open, status{name}, category{category: todo|active|done}, stale{days}, label{label}, \
 text{text}, container{container:{connectionId,externalId}}, parent{item}, assignee{person}, items{items}, and{filters}.";
+
+#[cfg(test)]
+pub(super) fn tool_names() -> Vec<String> {
+    tool_list().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect()
+}
 
 fn tool_list() -> Vec<Value> {
     let key = json!({ "type": "string", "description": "Item key, e.g. CA-412" });
@@ -376,7 +174,7 @@ fn tool_list() -> Vec<Value> {
     vec![
         tool(
             "draft",
-            "Save one write for the person to approve, edit or skip. Nothing is posted. A newer pending draft of the same kind and target replaces the older one unless the person edited it. For github_review name the reviewer run and the exact reviewed_sha, summary and optional inline comments; lines outside that commit's diff go into the summary. For rewrite, read the ticket with get_item first and give its complete new description. Use item_kind for the type of a new ticket, link_kind for a link, and patch for update fields.",
+            "Save one write for the person to approve, edit or skip. Nothing is posted. A newer pending draft of the same kind and target replaces the older one unless the person edited it. For github_review name the reviewer run and the exact reviewed_sha, summary and optional inline comments; lines outside that commit's diff go into the summary. For rewrite, read the ticket with get_item first and give its complete new description. Use item_kind for the type of a new ticket, link_kind for a link, and patch for update fields. A GitHub Project draft issue takes no comments.",
             json!({
                 "kind": { "type": "string", "enum": ["comment", "transition", "create", "update", "rewrite", "link", "subtasks", "github_review"] },
                 "key": key, "body": text("Comment text"), "status_id": text("Target status from list_next_statuses"),
@@ -421,7 +219,7 @@ fn tool_list() -> Vec<Value> {
         ),
         tool(
             "propose_comment",
-            "Suggest a comment. The user sees it as a draft they can edit, post or skip. It is not posted by this call.",
+            "Suggest a comment. The user sees it as a draft they can edit, post or skip. It is not posted by this call. A GitHub Project draft issue takes no comments, so never offer one there.",
             json!({ "key": key, "body": text("Plain text. Blank lines separate paragraphs.") }),
             &["key", "body"],
         ),
@@ -476,6 +274,7 @@ fn tool_list() -> Vec<Value> {
     .chain(super::github::tools())
     .chain(super::runs::tools())
     .chain(super::workstream::tools())
+    .chain(super::waves::tools())
     .collect()
 }
 
@@ -567,6 +366,14 @@ pub(super) async fn call_tool(st: &McpState, request_id: &str, params: &Value) -
     }
 }
 
+/// The tools that read or draft on a tracker's tickets, which a workstream in a GitHub account's scope doesn't have.
+const TRACKER_TOOLS: &[&str] = &[
+    "get_item", "find_containers", "list_containers", "get_workflow", "list_next_statuses", "draft_update", "draft_link",
+    "propose_comment", "propose_subtasks", "propose_transition", "propose_description_edit", "propose_create",
+];
+const INSTEAD_OF_A_COMMENT: &str = "You may draft a move to another status. To comment, the person first makes it an issue from its peek.";
+const NO_TRACKER: &str = "This workstream has no tracker, so it has no tickets to read or draft on. If the person wants a ticket's work, they can add a GitHub Project or a Jira account in Settings and open that ticket's workstream.";
+
 fn refuse_off(core: &Core, scope: &Scope) -> std::result::Result<(), String> {
     match core.off_name(&scope.connection_id) {
         Some(name) => Err(format!("{name} is off, so its tickets are hidden from you. The person can turn it on in Settings.")),
@@ -626,6 +433,9 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
     } else {
         (name, args)
     };
+    if crate::inbox::code::is_code_connection(&scope.connection_id) && TRACKER_TOOLS.contains(&name) {
+        return Err(NO_TRACKER.into());
+    }
     match name {
         "draft_update" => {
             let key = required(args, "key")?;
@@ -670,6 +480,9 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
             };
             let limit = args["limit"].as_u64().map_or(SEARCH_DEFAULT, |n| (n as usize).clamp(1, SEARCH_LIMIT));
             let found = core.search_cached(scope, &filter).await.map_err(|e| format!("Search failed: {e}"))?;
+            if found.is_empty() && crate::inbox::code::is_code_connection(&scope.connection_id) {
+                return Ok(format!("0 items match. {NO_TRACKER}"));
+            }
             let mut out = format!("{} items match", found.len());
             if found.len() > limit {
                 out.push_str(&format!(", showing {limit}"));
@@ -760,6 +573,9 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
             let key = required(args, "key")?;
             reachable(st, run, key).await?;
             let body = required(args, "body")?;
+            if core.work_item(scope, key).await.is_ok_and(|i| i.project.is_some_and(|p| p.content == ProjectContent::DraftIssue)) {
+                return Err(format!("{key} is a GitHub Project draft issue, which takes no comments, so nothing was drafted. Don't offer one. {INSTEAD_OF_A_COMMENT}"));
+            }
             let intent = Intent::Comment { item: item_ref(scope, key), body: Doc::from_text(body, &[]) };
             propose(st, run, run_id, intent, None).await
         }
@@ -818,6 +634,7 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
                 parent: opt(args, "parent").map(|k| item_ref(scope, k)),
                 priority: None,
                 labels: vec![],
+                repo: None,
             };
             propose(st, run, run_id, Intent::Create { container: found, fields, link: None }, None).await
         }
@@ -882,7 +699,10 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
                 Some(reply) => reply,
                 None => match super::workstream::run(st, run, other, args).await {
                     Some(reply) => reply,
-                    None => Err(format!("Unknown tool {other}")),
+                    None => match super::waves::run(st, run, other, args).await {
+                        Some(reply) => reply,
+                        None => Err(format!("Unknown tool {other}")),
+                    },
                 },
             },
         },
@@ -980,7 +800,7 @@ pub fn tool_label(name: &str, input: &Value) -> Option<String> {
         "propose_description_edit" => format!("Drafted a text edit for {}", s("key")),
         "revise_proposal" => "Updated a draft".into(),
         "retire_proposal" => "Withdrew a draft".into(),
-        _ => return super::runs::label(name).or_else(|| super::workstream::label(name)).or_else(|| super::github::label(name, input)),
+        _ => return super::runs::label(name).or_else(|| super::workstream::label(name)).or_else(|| super::waves::label(name)).or_else(|| super::github::label(name, input)),
     })
 }
 
@@ -1007,7 +827,7 @@ pub fn describe_with(t: &CachedTicket, description: &str) -> String {
         .take(15)
         .flat_map(|h| h.items.iter().map(move |i| json!({ "at": h.at, "by": h.author.name, "field": i.field, "from": i.from, "to": i.to })))
         .collect();
-    serde_json::to_string_pretty(&json!({
+    let mut described = json!({
         "key": t.key,
         "summary": t.summary,
         "type": t.issue_type,
@@ -1021,8 +841,16 @@ pub fn describe_with(t: &CachedTicket, description: &str) -> String {
         "subtasks": t.subtasks.iter().map(|s| json!({ "key": s.key, "summary": s.summary, "done": s.done })).collect::<Vec<_>>(),
         "recentComments": comments,
         "recentHistory": history,
-    }))
-    .unwrap_or_default()
+    });
+    if is_draft_issue(t) {
+        described["note"] = json!(format!("A GitHub Project draft issue: it takes no comments, so don't offer or draft one. {INSTEAD_OF_A_COMMENT}"));
+    }
+    serde_json::to_string_pretty(&described).unwrap_or_default()
+}
+
+/// A GitHub Project item's ticket carries its content kind as its type, spelled as the tracker spells it.
+fn is_draft_issue(t: &CachedTicket) -> bool {
+    t.issue_type == format!("{:?}", ProjectContent::DraftIssue)
 }
 
 #[cfg(test)]
@@ -1037,7 +865,7 @@ mod tests {
 
     #[test]
     fn neither_pips_tools_nor_the_agents_can_trust_a_folder() {
-        for tool in tool_list().iter().chain(agent_tools::tools().iter()) {
+        for tool in tool_list().iter().chain(super::super::agent_tools::tools().iter()) {
             let name = tool["name"].as_str().unwrap();
             assert!(!name.to_lowercase().contains("trust"), "{name}");
             assert!(!tool["description"].as_str().unwrap_or_default().to_lowercase().contains("hastrustdialogaccepted"), "{name}");
@@ -1066,7 +894,7 @@ mod tests {
         let seen = views.clone();
         let runs: PipRuns = Arc::default();
         runs.lock().unwrap().insert("run-1".into(), PipRun::new(fx.scope.clone()));
-        let st = McpState { core: fx.core.clone(), tokens: Tokens::default(), sink: Arc::new(move |_| { counter.fetch_add(1, Ordering::SeqCst); }), workstreams: Arc::new(|_| {}), view: Arc::new(move |run, f, note| seen.lock().unwrap().push((run.into(), f.clone(), note.into()))), runs, driver: crate::agent::runs::testing::FakePlanner::unused() };
+        let st = McpState { core: fx.core.clone(), sink: Arc::new(move |_| { counter.fetch_add(1, Ordering::SeqCst); }), workstreams: Arc::new(|_| {}), view: Arc::new(move |run, f, note| seen.lock().unwrap().push((run.into(), f.clone(), note.into()))), runs, driver: crate::agent::runs::testing::FakePlanner::unused() };
         Rig { fx, st, changes, views }
     }
 
@@ -1142,62 +970,6 @@ mod tests {
         reply.split("proposal ").nth(1).unwrap().split(')').next().unwrap().to_string()
     }
 
-    async fn status(url: &str, token: &str) -> u16 {
-        let rpc = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-        reqwest::Client::new().post(url).bearer_auth(token).json(&rpc).send().await.unwrap().status().as_u16()
-    }
-
-    async fn server() -> McpServer {
-        let fx = fixture().await;
-        McpServer::start(fx.core.clone(), crate::agent::runs::testing::FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_, _, _| {})).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn each_run_gets_its_own_token_which_dies_with_the_run() {
-        let server = server().await;
-        let a = server.endpoint("run-a").unwrap();
-        let b = server.endpoint("run-b").unwrap();
-        assert_ne!(a.token, b.token);
-        assert_eq!(status(&a.url, &a.token).await, 200);
-        assert_eq!(status(&b.url, &b.token).await, 200);
-        assert_eq!(status(&b.url, &a.token).await, 401, "a token opens only its own run");
-        server.revoke("run-a");
-        assert_eq!(status(&a.url, &a.token).await, 401, "a revoked token is refused");
-        assert_eq!(status(&b.url, &b.token).await, 200, "another run is unaffected");
-    }
-
-    #[tokio::test]
-    async fn an_unknown_token_or_run_is_refused() {
-        let server = server().await;
-        let a = server.endpoint("run-a").unwrap();
-        assert_eq!(status(&a.url, "not-the-token").await, 401);
-        assert_eq!(status(&a.url, "").await, 401);
-        let nobody = a.url.replace("run-a", "never-started");
-        assert_eq!(status(&nobody, &a.token).await, 401);
-    }
-
-    #[tokio::test]
-    async fn a_new_token_for_a_run_replaces_the_old_one() {
-        let server = server().await;
-        let first = server.endpoint("run-a").unwrap();
-        let second = server.endpoint("run-a").unwrap();
-        assert_eq!(status(&first.url, &first.token).await, 401);
-        assert_eq!(status(&second.url, &second.token).await, 200);
-    }
-
-    #[test]
-    fn checks_the_bearer_token_against_the_one_issued_for_that_run() {
-        let tokens = Tokens::default();
-        tokens.lock().unwrap().insert("r1".into(), "abc".into());
-        let mut h = HeaderMap::new();
-        assert!(!authorized(&h, &tokens, "r1"));
-        h.insert("authorization", "Bearer abd".parse().unwrap());
-        assert!(!authorized(&h, &tokens, "r1"));
-        h.insert("authorization", "Bearer abc".parse().unwrap());
-        assert!(authorized(&h, &tokens, "r1"));
-        assert!(!authorized(&h, &tokens, "r2"));
-    }
-
     #[test]
     fn the_tools_are_the_neutral_set_and_none_of_them_writes() {
         let mut names: Vec<String> = tool_list().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
@@ -1212,10 +984,11 @@ mod tests {
         .chain(crate::agent::github::NAMES.map(String::from))
         .chain(crate::agent::runs::NAMES.map(String::from))
         .chain(crate::agent::workstream::NAMES.map(String::from))
+        .chain(crate::agent::waves::NAMES.map(String::from))
         .collect::<Vec<_>>();
         want.sort();
         assert_eq!(names, want);
-        for forbidden in ["start_run", "stop_run", "answer_run", "attach_run", "rm_run", "approve_run", "launch_run"] {
+        for forbidden in ["start_run", "stop_run", "answer_run", "attach_run", "rm_run", "approve_run", "launch_run", "start_wave", "resume_wave"] {
             assert!(!names.iter().any(|n| n == forbidden), "{forbidden}");
         }
         assert!(names.iter().any(|n| n == "list_review_comments"), "Pip reads a pull request's review comments");
@@ -1263,6 +1036,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_a_workstream_with_github_alone_the_ticket_tools_say_there_is_no_tracker() {
+        let r = rig_on(crate::inbox::testing::fixture_watching(&["acme/webshop"]).await).await;
+        r.fx.without_trackers().await;
+        let scope = r.fx.core.scope().await.unwrap();
+        assert!(scope.connection_id.starts_with("github:"), "{scope:?}");
+        r.st.runs.lock().unwrap().insert("run-1".into(), PipRun::new(scope));
+        let found = r.ok("search_items", json!({ "text": "ticket" })).await;
+        assert!(found.starts_with("0 items match. This workstream has no tracker"), "{found}");
+        for (tool, args) in [
+            ("get_item", json!({ "key": "CA-1" })),
+            ("list_containers", json!({})),
+            ("draft", json!({ "kind": "comment", "key": "CA-1", "body": "Hi" })),
+            ("draft", json!({ "kind": "create", "container": "CA", "title": "New" })),
+        ] {
+            assert!(r.err(tool, args.clone()).await.starts_with("This workstream has no tracker"), "{tool} {args}");
+        }
+    }
+
+    #[tokio::test]
     async fn set_view_filter_hands_the_filter_to_the_page_and_writes_nothing() {
         let r = rig().await;
         r.ok("set_view_filter", json!({ "filter": { "type": "and", "filters": [{ "type": "stale", "days": 5 }, { "type": "blocked" }] }, "note": "Stale and blocked" })).await;
@@ -1284,6 +1076,40 @@ mod tests {
         assert_eq!(d["status"], "In Review");
         assert_eq!(d["recentComments"][0]["author"], "Sam");
         assert_eq!(d["recentHistory"][0]["to"], "In Review");
+    }
+
+    #[test]
+    fn a_github_project_draft_issue_is_described_as_taking_no_comments_and_a_ticket_is_not() {
+        let mut draft_issue = sample_ticket();
+        draft_issue.issue_type = "DraftIssue".into();
+        let note = serde_json::from_str::<Value>(&describe(&draft_issue)).unwrap()["note"].as_str().unwrap().to_string();
+        assert!(note.contains("takes no comments") && note.contains("makes it an issue from its peek"), "{note}");
+        assert!(serde_json::from_str::<Value>(&describe(&sample_ticket())).unwrap().get("note").is_none());
+    }
+
+    #[tokio::test]
+    async fn pip_is_told_a_draft_issue_takes_no_comments_and_a_comment_on_one_is_refused_with_what_it_can_do() {
+        let r = rig().await;
+        r.fx.edit_item("CA-1", |i| {
+            i.project = Some(crate::domain::ProjectItem { content: ProjectContent::DraftIssue, reference: None, url: None, state: None, archived: false, fields: vec![] });
+            i.extra["issue_type"] = json!("DraftIssue");
+        })
+        .await;
+        assert!(r.ok("get_item", json!({ "key": "CA-1" })).await.contains("it takes no comments, so don't offer or draft one"));
+
+        for (tool, args) in [
+            ("propose_comment", json!({ "key": "CA-1", "body": "Hi" })),
+            ("draft", json!({ "kind": "comment", "key": "CA-1", "body": "Hi" })),
+        ] {
+            let refused = r.err(tool, args).await;
+            assert!(refused.contains("CA-1 is a GitHub Project draft issue, which takes no comments, so nothing was drafted"), "{tool}: {refused}");
+            assert!(refused.contains("a move to another status") && refused.contains("makes it an issue from its peek"), "{tool}: {refused}");
+        }
+        assert!(r.drafts().await.is_empty());
+
+        r.ok("propose_transition", json!({ "key": "CA-1", "status_id": "10001" })).await;
+        r.ok("propose_comment", json!({ "key": "CA-2", "body": "Hi" })).await;
+        assert_eq!(r.drafts().await.len(), 2, "a move on it and a comment on a ticket are still drafted");
     }
 
     #[tokio::test]
@@ -1629,7 +1455,7 @@ mod tests {
 
     async fn new_ticket_from(r: &Rig, origin: Origin, by: CreatedBy) -> Proposal {
         let container = r.fx.core.containers_in(&r.fx.scope).await.unwrap()[0].container_ref.clone();
-        let fields = NewItem { title: "Backoff".into(), body: Doc::from_text("It loops.", &[]), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] };
+        let fields = NewItem { title: "Backoff".into(), body: Doc::from_text("It loops.", &[]), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
         let draft = Draft { origin, created_by: by, intent: Intent::Create { container, fields, link: None }, label: None, basis: None };
         r.fx.core.propose(&r.fx.scope, draft).await.unwrap()
     }
@@ -1665,7 +1491,7 @@ mod tests {
         let by_hand = new_ticket_from(&r, Origin::Board, CreatedBy::User).await;
         let before = r.stored(&by_hand.id).await;
         assert!(r.err("revise_proposal", json!({ "id": by_hand.id, "title": "hijacked" })).await.contains("wasn't made by Pip"));
-        let intent = Intent::Create { container: ContainerRef { connection_id: "c".into(), external_id: "x".into() }, fields: NewItem { title: "x".into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] }, link: None };
+        let intent = Intent::Create { container: ContainerRef { connection_id: "c".into(), external_id: "x".into() }, fields: NewItem { title: "x".into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None }, link: None };
         assert!(r.fx.core.revise_as_pip(&r.fx.scope, None, &by_hand.id, intent).await.is_err(), "the rule lives in Core too");
         assert_eq!(r.stored(&by_hand.id).await, before);
     }

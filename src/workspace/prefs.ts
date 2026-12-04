@@ -64,6 +64,20 @@ export function applyTransparency(reduce: boolean, root: HTMLElement = document.
   else root.removeAttribute("data-transparency");
 }
 
+/** Keeps `data-page-hidden` on the root while the page is hidden, as it is when the window sits behind others. Returns a function that stops and clears it. */
+export function followPageHidden(page: Pick<Document, "hidden" | "addEventListener" | "removeEventListener"> = document, root: HTMLElement = document.documentElement) {
+  const apply = () => {
+    if (page.hidden) root.dataset.pageHidden = "";
+    else root.removeAttribute("data-page-hidden");
+  };
+  page.addEventListener("visibilitychange", apply);
+  apply();
+  return () => {
+    page.removeEventListener("visibilitychange", apply);
+    root.removeAttribute("data-page-hidden");
+  };
+}
+
 /** Keeps `data-transparency` in step with the system's Reduce transparency. Returns a function that stops and clears it. */
 export function followTransparency(backend: Pick<Backend, "reduceTransparency" | "onDisplayChanged">, root: HTMLElement = document.documentElement) {
   let latest = 0;

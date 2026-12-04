@@ -1,5 +1,6 @@
 import { reviewText, SAMPLE_REVIEW_COMMENTS, SAMPLE_REVIEW_SUMMARY } from "./mockReviewDraft";
-import type { ClearFilter } from "../types";
+import PROVIDER_KINDS from "./providerKinds.json";
+import type { ClearFilter, LandingMode, RepoLanding, Wave, WaveAction, WaveState } from "../types";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
@@ -30,7 +31,10 @@ import type {
   Run,
   RunQuery,
   RunsChanged,
+  RunText,
   AgentSettings,
+  HarnessAction,
+  HarnessServer,
   ModelChoice,
   ModelDefaults,
   Snapshot,
@@ -45,6 +49,7 @@ import { stepOf } from "../lib/roles";
 import { fold } from "../lib/mentions";
 import { nameProblem } from "../lib/connectionName";
 import { GH_LOGIN_COMMAND } from "../lib/githubUrl";
+import { landingFormProblem } from "../lib/landing";
 import { docFromText, docText } from "../lib/docs";
 import { ticketBlockText } from "./mockTicket";
 import { bodyChange, docFromMarkdown, markdownOf } from "./mockMarkdown";
@@ -85,13 +90,15 @@ import { MockRuns, STOPPABLE } from "./mockRuns";
 import { MockModels } from "./mockModels";
 import { seedDrafts } from "./mockDrafts";
 import { exposeMockClock, type MockOptions, type TicketEdit } from "./mockWatch";
-import { GITHUB_CONNECTION, MockGithub } from "./mockGithub";
+import { GITHUB_CONNECTION, GITHUB_LOGIN, MockGithub } from "./mockGithub";
 import { isJira } from "../workspace/domains";
 import { jiraSnapshot, mockCloudId, mockJiraHost, mockJiraStatus } from "./mockProbes";
 import { MockProviders } from "./mockProviders";
+import { MockHarness } from "./mockHarness";
 import type { Driver } from "../lib/models";
 import type { AuthStatus, TokenSignIn } from "./auth";
 import type { Backend, ReadScope } from "./types";
+import { MockProject } from "./mockProject";
 
 export type { MockOptions };
 
@@ -396,6 +403,8 @@ export class MockBackend implements Backend {
   private jiraToken: MockOptions["jiraToken"];
   private jiraAccount: AuthStatus;
   private jiraEnabled = true;
+  /** GitHub alone: the sample Jira site is gone, so only GitHub and the projects added show. */
+  private githubOnly = false;
   /** The Jira accounts after the first, in the order they were added; `?jira=2` starts with one. */
   private readonly accounts: SampleJiraAccount[] = [];
   private nextJira = 2;
@@ -413,6 +422,7 @@ export class MockBackend implements Backend {
     const several = options.jira === 2;
     this.jiraAccount = options.jiraToken || several ? mockJiraStatus("acme.atlassian.net", "alf@acme.com", "2027-10-30") : { site: null, me: null, email: null, expiresOn: null };
     if (several) this.addAccount(mockJiraStatus("beta.atlassian.net", "alf@beta.example", "2027-10-30"), true);
+    if (options.githubOnly) this.useGithubOnly();
     if (options.githubProbe) this.github.setProbe(options.githubProbe);
     if (options.claudeProbe) this.providers.setDefaultProbe(options.claudeProbe);
     this.github.holdRecheck = options.githubRecheck === "hold";
@@ -424,9 +434,13 @@ export class MockBackend implements Backend {
     );
     this.runs.workstreams = this.workstreams;
     this.runs.providers = this.providers;
+    // Codex runs need their instance: a ready Codex whose version the harness was not tested on.
+    if (options.runs?.seed === "codex") Object.assign(this.providers.add("codex", "Codex"), { probe: "ready", version: "0.180.0" });
+    // Gemini runs need theirs: one login, your usual setup.
+    if (options.runs?.seed === "gemini") Object.assign(this.providers.add("gemini", "Gemini"), { probe: "ready" });
     this.runs.choiceFor = (workstream) => (workstream ? this.workstreams.get(workstream)?.workstream.agentsModel : null) ?? this.models.get().agents;
     // A draft made, approved or skipped in a workstream goes in its audit, by whoever did it.
-    this.proposals.hasConnection = (id) => this.connectorFor(id) !== undefined;
+    this.proposals.hasConnection = (id) => this.connectorFor(id) !== undefined || this.projects.has(id);
     this.proposals.runRole = (id) => this.runs.get(id)?.spec.role ?? null;
     this.proposals.audit = (p, actor, action, detail, workstream) => void this.workstreams.record(workstream ?? workstreamOf(p), actor, action, { proposalId: p.id, ...(detail ? { detail } : {}) });
     this.workstreams.pendingDrafts = () => this.proposals.list({ states: ["pending"] });
@@ -454,6 +468,8 @@ export class MockBackend implements Backend {
     this.runs.onPullRequest = (change) => this.github.code.addPullRequest(change);
     this.workstreams.prOf = (runId) => this.runs.pullRequestOf(runId);
     this.workstreams.ticketOf = (key) => this.connector.item(itemRef(key));
+    // GitHub alone keeps a workstream with no ticket in GitHub's scope until a project is added, as the desktop does.
+    this.workstreams.homeConnection = () => (this.githubOnly ? ([...this.projects.values()].find((p) => p.enabled)?.connectionId ?? GITHUB_CONNECTION) : MOCK_CONNECTION);
     // What the person just wrote is the workstream's basis now, so the supervisor doesn't take an approved write for a change.
     this.proposals.onWritten = (p) => {
       const ws = workstreamOf(p);
@@ -474,6 +490,7 @@ export class MockBackend implements Backend {
       pip: { hold: holdMockPip, idle: mockPipIdle },
       tickets: { edit: (item, change) => this.editTicket(item, change) },
       jira: { fail: (instanceId, problem) => this.failJira(instanceId, problem) },
+      harness: { reach: () => this.harness.reach() },
       terminals: this.terminals,
       providers: { addClaude: (name, folder, state) => { this.providers.add("claude", name, folder).probe = state; this.connectionsListeners.forEach((l) => l()); } },
       revealedFolders: this.revealedFolders,
@@ -488,6 +505,12 @@ export class MockBackend implements Backend {
   /** Drafts live in memory; `proposals.draft` stands in for the assistant. */
   readonly proposals = new MockProposals(async (intent, already) => {
     if (this.applyToConnector(intent, already)) return this.appliedToConnector;
+    const project = this.projectOf(intent);
+    if (project) {
+      const made = project.apply(intent);
+      this.cacheListeners.forEach((l) => l({ connectionId: project.connectionId }));
+      return made;
+    }
     switch (intent.type) {
       case "comment":
         await this.comment(intent.item.key, docText(intent.body));
@@ -527,8 +550,15 @@ export class MockBackend implements Backend {
     return this.workstreams.setModel(id, choice);
   }
 
+  /** The connections whose workstreams are listed, as `Core::scopes` reads them: the trackers, then each GitHub account. */
+  private get scopeIds(): Set<string> {
+    const trackers = [...(this.githubOnly ? [] : [MOCK_CONNECTION]), ...this.accounts.map((a) => a.connector.connectionId), ...this.projects.keys()];
+    return new Set([...trackers, ...(this.github.connected ? [GITHUB_CONNECTION] : [])]);
+  }
+
   async workstreamsList(includeClosed = false) {
-    return this.workstreams.list(includeClosed);
+    const ids = this.scopeIds;
+    return this.workstreams.list(includeClosed).filter((v) => ids.has(v.workstream.connectionId));
   }
 
   async workstreamsClose(id: string) {
@@ -614,12 +644,12 @@ export class MockBackend implements Backend {
     return this.runs.setModel(id, choice);
   }
 
-  async runsAnswer(id: string, text: string) {
-    return this.runs.answer(id, text);
+  async runsAnswer(id: string, text: string, options?: { tookBack?: boolean }) {
+    return this.runs.answer(id, text, "person", !!options?.tookBack);
   }
 
-  async runsAdoptSession(id: string, session: string) {
-    return this.runs.adoptSession(id, session);
+  async runsAnswerPermission(id: string, request: string, decision: "allow" | "deny"): Promise<Run> {
+    return this.runs.answerPermission(id, request, decision);
   }
 
   async runsStopAll() {
@@ -630,12 +660,16 @@ export class MockBackend implements Backend {
     this.runs.attach(id);
   }
 
-  async runsTrustFolder(id: string) {
-    this.runs.trustFolder(id);
+  async runsTakeOver(id: string) {
+    this.runs.attach(id, true);
   }
 
-  async runsAcceptMode(id: string, mode: "auto" | "bypass") {
-    this.runs.acceptMode(id, mode);
+  async runsResumeCommand(id: string) {
+    return this.runs.resumeCommand(id);
+  }
+
+  async runsTakeBack(id: string) {
+    return this.runs.takeBack(id);
   }
 
   async runsSignIn(id: string) {
@@ -664,10 +698,6 @@ export class MockBackend implements Backend {
 
   async runsRevealWorkFolder() {
     this.runs.workFolderReveals += 1;
-  }
-
-  async runsDisk(id: string) {
-    return this.runs.disk(id);
   }
 
   async runsSettings() {
@@ -725,12 +755,16 @@ export class MockBackend implements Backend {
     return this.runs.deleteArchived(id, removeWorktree);
   }
 
-  async runsRetryLaunch(id: string, options?: { trust?: boolean }) {
-    return this.runs.retryLaunch(id, options);
+  async runsRetryLaunch(id: string) {
+    return this.runs.retryLaunch(id);
   }
 
   onRunsChanged(listener: (c: RunsChanged) => void) {
     return this.runs.onChanged(listener);
+  }
+
+  onRunText(listener: (live: RunText) => void) {
+    return this.runs.onText(listener);
   }
 
   onOpenRun(listener: (runId: string) => void) {
@@ -741,12 +775,21 @@ export class MockBackend implements Backend {
     return Promise.resolve(this.proposals.list(query));
   }
 
+  /** The project a draft writes to, for a draft on one of its items or a new item in it. */
+  private projectOf(intent: Intent) {
+    return this.projects.get(intent.type === "create" ? intent.container.connectionId : (targetOf(intent)?.connectionId ?? ""));
+  }
+
   proposalsCreate(intent: Intent, label: string | null = null) {
+    const refused = this.projectOf(intent)?.refusal(intent);
+    if (refused) return Promise.reject(new Error(refused));
     return this.proposals.create(intent, label);
   }
 
   /** Stores a draft the way the assistant would, for the scripted Pip. */
   async pipDraft(intent: Intent, label: string | null, requestId: string) {
+    const refused = this.projectOf(intent)?.refusal(intent);
+    if (refused) throw new Error(refused);
     return this.proposals.draft(intent, label, requestId, this.workstreamOfDraft(requestId, intent));
   }
 
@@ -901,9 +944,9 @@ export class MockBackend implements Backend {
     return this.runs.stop(runId, "pip");
   }
 
-  /** The person wrote in workstream `workstream`'s conversation: the question Pip had open there is answered. */
-  pipAskAnswered(workstream: string) {
-    return this.workstreams.clearAsk(workstream, "answered");
+  /** The person answered the question Pip asked in workstream `workstream` on audit line `asked`. */
+  pipAskAnswered(workstream: string, asked: number) {
+    return this.workstreams.clearAsk(workstream, "answered", asked);
   }
 
   pipAskPerson(workstream: string, question: string) {
@@ -914,7 +957,13 @@ export class MockBackend implements Backend {
     return this.proposals.list().some((p) => p.origin.type === "chat" && p.origin.requestId === requestId);
   }
 
-  proposalsEdit(id: string, edit: ProposalEdit) {
+  async proposalsEdit(id: string, edit: ProposalEdit) {
+    const current = this.proposals.list().find((p) => p.id === id);
+    const project = current && this.projectOf(current.intent);
+    if (project && edit.type === "create" && edit.repo && current.intent.type === "create") {
+      const refused = project.refusal({ ...current.intent, fields: { ...current.intent.fields, repo: edit.repo } });
+      if (refused) throw new Error(refused);
+    }
     return this.proposals.edit(id, edit);
   }
 
@@ -1066,14 +1115,19 @@ export class MockBackend implements Backend {
   }
 
   async cacheSearch(filter: WorkFilter, opts: ReadScope = {}) {
-    return this.onConnectors.flatMap((c) => c.search(filter, opts.includeUnwatched)).sort((a, b) => b.updated.localeCompare(a.updated));
+    const projects = [...this.projects.values()].filter((p) => p.enabled).flatMap((p) => p.search(filter));
+    return [...this.onConnectors.flatMap((c) => c.search(filter, opts.includeUnwatched)), ...projects].sort((a, b) => b.updated.localeCompare(a.updated));
   }
 
   async cacheItem(ref: ItemRef) {
+    const project = this.projects.get(ref.connectionId);
+    if (project) return project.enabled ? project.item(ref) : null;
     return this.connectorFor(ref.connectionId)?.cacheItem(ref) ?? null;
   }
 
   async peekItem(ref: ItemRef) {
+    const project = this.projects.get(ref.connectionId);
+    if (project) return project.item(ref);
     const connector = this.connectorFor(ref.connectionId);
     if (!connector) return null;
     return connector.peek(ref) ?? (connector === this.connector ? this.pastTicket(ref) : null);
@@ -1113,7 +1167,7 @@ export class MockBackend implements Backend {
   }
 
   async cacheContainers(opts: ReadScope = {}) {
-    return this.onConnectors.flatMap((c) => c.listContainers(opts.includeUnwatched));
+    return [...this.onConnectors.flatMap((c) => c.listContainers(opts.includeUnwatched)), ...[...this.projects.values()].filter((p) => p.enabled).map((p) => p.container)];
   }
 
   async watchGet(): Promise<WatchState[]> {
@@ -1187,11 +1241,17 @@ export class MockBackend implements Backend {
   }
 
   async cacheMe() {
+    // As Core::cache_me: you on each tracker that is on, the projects' logins after the Jira accounts.
     const [first, ...rest] = this.onConnectors.map((c) => c.identity());
-    return first ? { ...first, accounts: [first, ...rest].flatMap((i) => i.accounts) } : this.connector.identity();
+    const projects = [...this.projects.values()].filter((p) => p.enabled).map((p) => ({ displayName: p.login, accounts: [{ connectionId: p.connectionId, accountId: p.login.toLowerCase() }] }));
+    const lead = first ?? projects[0];
+    if (lead) return { ...lead, accounts: [...(first ? [first, ...rest] : []), ...projects].flatMap((i) => i.accounts) };
+    return this.githubOnly ? { displayName: this.github.info().workspace, accounts: [] } : this.connector.identity();
   }
 
   async cacheComments(ref: ItemRef) {
+    const project = this.projects.get(ref.connectionId);
+    if (project) return project.commentsOf(ref);
     return this.connectorFor(ref.connectionId)?.comments(ref) ?? [];
   }
 
@@ -1201,6 +1261,8 @@ export class MockBackend implements Backend {
 
   /** The commands Terminal was opened on, oldest first. */
   readonly terminals: string[] = [];
+  /** GitHub Projects added, by connection id. */
+  private readonly projects = new Map<string, MockProject>();
   readonly revealedFolders: string[] = [];
   private readonly names = new Map<string, string>();
   /** The provider instances: the default Claude, until it is removed, and the ones added. */
@@ -1208,6 +1270,10 @@ export class MockBackend implements Backend {
   /** Set to show the placeholder row the real backend returns when the providers list can't be read. */
   providersProblem: string | null = null;
   private readonly models = new MockModels((instanceId) => this.providers.driverOf(instanceId));
+
+  async providerKinds() {
+    return structuredClone(PROVIDER_KINDS);
+  }
 
   async providerModels(instanceId: string) {
     return this.models.list(instanceId);
@@ -1269,6 +1335,13 @@ export class MockBackend implements Backend {
       this.connectionsListeners.forEach((l) => l());
       return;
     }
+    const project = this.projects.get(target.id);
+    if (project) {
+      project.enabled = enabled;
+      this.connectionsListeners.forEach((l) => l());
+      this.cacheListeners.forEach((l) => l({ connectionId: target.id }));
+      return;
+    }
     if (target.kind === "jira") {
       const account = this.accounts.find((a) => a.instanceId === instanceId);
       if (account) account.enabled = enabled;
@@ -1287,6 +1360,13 @@ export class MockBackend implements Backend {
     const target = (await this.connectionsList()).find((c) => c.instanceId === instanceId);
     if (!target) throw new Error("This connection is gone. Reopen Settings.");
     if (target.kind === "mock") throw new Error("The sample data is built in, so it can't be removed.");
+    if (target.kind === "githubProject") {
+      this.retireDraftsOf(target.id, `${target.displayName} was removed.`, target.displayName);
+      this.projects.delete(target.id);
+      this.connectionsListeners.forEach((l) => l());
+      this.cacheListeners.forEach((l) => l({ connectionId: target.id }));
+      return;
+    }
     const account = this.accounts.findIndex((a) => a.instanceId === instanceId);
     if (account >= 0) {
       this.retireDraftsOf(target.id, `${target.displayName} was removed.`, target.displayName);
@@ -1350,7 +1430,8 @@ export class MockBackend implements Backend {
     });
     const claude = this.providers.rows();
     const unreadable: ConnectionInfo[] = this.providersProblem ? [{ ...sample, id: "providers", instanceId: "providers", displayName: "Models", enabled: false, kind: "provider", workspace: "", url: "", account: "", error: this.providersProblem, reauth: false, status: null }] : [];
-    const all = [sample, ...accounts, ...(this.github.connected ? [this.github.info()] : []), ...claude, ...unreadable];
+    const projects = [...this.projects.values()].map((p) => p.info());
+    const all = [...(this.githubOnly ? [] : [sample]), ...accounts, ...projects, ...(this.github.connected ? [this.github.info()] : []), ...claude, ...unreadable];
     return all.map((c) => ({ ...c, displayName: this.names.get(c.instanceId) ?? c.displayName }));
   }
 
@@ -1390,8 +1471,67 @@ export class MockBackend implements Backend {
     if (!this.github.isWatched(repo)) throw new Error(`${repo} isn't one of the repositories you watch, so it isn't read.`);
   }
 
+  /** As a first run on GitHub alone: connects gh's login and drops the sample Jira site. */
+  useGithubOnly() {
+    this.github.connect();
+    this.githubOnly = true;
+    this.jiraEnabled = false;
+    this.connectionsListeners.forEach((l) => l());
+    this.cacheListeners.forEach((l) => l({ connectionId: MOCK_CONNECTION }));
+  }
+
   async githubConnect(login?: string) {
     return this.github.connect(login);
+  }
+
+  /** As `Core::add_github_project`: a sample project read with `read:project` alone, refused once it is there. */
+  async githubProjectAdd(login: string, owner: string, number: number) {
+    // A new issue goes in a repository the login's GitHub connection watches, as the desktop's `project_repos`.
+    const project = new MockProject(login, owner, number, () => (login.toLowerCase() === GITHUB_LOGIN ? this.github.watchedRepos() : []));
+    project.readOnly = this.options.projectScope === "read";
+    if (this.projects.has(project.connectionId)) throw new Error(`You already have ${owner}/${number} as ${login}.`);
+    this.projects.set(project.connectionId, project);
+    this.connectionsListeners.forEach((l) => l());
+    this.cacheListeners.forEach((l) => l({ connectionId: project.connectionId }));
+    return project.connectionId;
+  }
+
+  async githubProjectField(connectionId: string, field: string | null) {
+    const project = this.projects.get(connectionId);
+    if (!project) throw new Error("That isn't a GitHub Project.");
+    project.field = field?.trim() || null;
+    this.connectionsListeners.forEach((l) => l());
+  }
+
+  private landing = new Map<string, RepoLanding[]>();
+  /** Waves Pip proposed; the mock's Pip proposes none by itself, so tests add them. */
+  waves: Wave[] = [];
+
+  async wavesList() {
+    return this.waves.map((w) => ({ ...w, entries: [...w.entries] }));
+  }
+
+  async wavesAct(id: string, action: WaveAction) {
+    const wave = this.waves.find((w) => w.id === id);
+    const from: readonly WaveState[] = action === "resume" ? ["interrupted", "blocked"] : ["proposed"];
+    if (!wave || !from.includes(wave.state)) throw new Error(action === "resume" ? "Only a wave that was cut short or is blocked can be resumed." : "This wave was already started or declined.");
+    wave.state = action === "decline" ? "declined" : "running";
+    wave.decidedAt ??= new Date().toISOString();
+    this.workstreams.changed();
+  }
+
+  async landingSettings(connectionId: string) {
+    return (this.landing.get(connectionId) ?? []).map((r) => ({ ...r }));
+  }
+
+  async setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null) {
+    const bot = reviewBot?.trim() || null;
+    const problem = landingFormProblem(mode, bot ?? "");
+    if (problem) throw new Error(problem);
+    const key = repo.trim().toLowerCase();
+    const rows = (this.landing.get(connectionId) ?? []).filter((r) => r.repo !== key);
+    const was = this.landing.get(connectionId)?.find((r) => r.repo === key);
+    this.landing.set(connectionId, [...rows, { repo: key, mode, reviewBot: bot, personLandedAt: was?.personLandedAt ?? null }]);
   }
 
   async githubAccounts() {
@@ -1565,5 +1705,23 @@ export class MockBackend implements Backend {
   async openUrl(url: string) {
     if (isTauri()) await openUrl(url);
     else window.open(url, "_blank", "noopener");
+  }
+
+  private harnessMock: MockHarness | null = null;
+
+  private get harness() {
+    return (this.harnessMock ??= new MockHarness(this.options.harness));
+  }
+
+  async harnessStatus(action?: HarnessAction) {
+    return this.harness.act(action);
+  }
+
+  async harnessHome(server: HarnessServer | null, token?: string) {
+    return this.harness.home(server, token);
+  }
+
+  onHarnessChanged(listener: () => void) {
+    return this.harness.onChanged(listener);
   }
 }

@@ -4,6 +4,7 @@ import { containerKey, forBackend } from "../lib/filter";
 import { FILTER_LABEL, type InboxFilter } from "./activityLogic";
 import { applyFilters, isFiltered, summaryLine, type AgentFilters, type NeedsScope } from "./agentsLogic";
 import { VIEW_LABEL, type Route, type Tab } from "./tabsStore";
+import { shownKey } from "../lib/shownKey";
 
 export interface Screen {
   route: Route;
@@ -117,7 +118,7 @@ export function contextLabel(ctx: ScreenContext, quote: string | null, titleOf: 
   const plus = quote ? " + selection" : "";
   if (ctx.item) {
     const title = titleOf(ctx.item);
-    return { kind: "Ticket", label: `${ctx.item.key}${onSite(siteOf?.(ctx.item))}${title ? ` · ${title}` : ""}${plus}` };
+    return { kind: "Ticket", label: `${shownKey(ctx.item)}${onSite(siteOf?.(ctx.item))}${title ? ` · ${title}` : ""}${plus}` };
   }
   const run = ctx.run ? runOf?.(ctx.run) : null;
   if (run) return { kind: "Agent run", label: `${run}${plus}` };

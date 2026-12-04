@@ -1,17 +1,20 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CODEX_MODELS, defaultModelDefaults, DRIVERS, modelList, validModelId, type Driver } from "./models";
+import { defaultModelDefaults, modelList, validModelId } from "./models";
+import { providerKind, providerKinds } from "./providerKinds";
 
-describe("DRIVERS", () => {
-  it("say what Rust says each driver can run", () => {
-    const rust = readFileSync("src-tauri/src/connections.rs", "utf8");
-    const runs = (flag: string, driver: Driver) => {
-      const variants = new RegExp(`fn ${flag}\\(self\\) -> bool \\{\\s*matches!\\(self, ([^)]*)\\)`).exec(rust)?.[1] ?? "";
-      return variants.split("|").some((v) => v.trim() === `Self::${DRIVERS[driver].label}`);
-    };
-    for (const driver of Object.keys(DRIVERS) as Driver[]) {
-      expect({ runsPip: DRIVERS[driver].runsPip, runsAgents: DRIVERS[driver].runsAgents }).toEqual({ runsPip: runs("runs_pip", driver), runsAgents: runs("runs_agents", driver) });
-    }
+describe("the provider table", () => {
+  it("is what the app sends, and the page keeps none of its own", () => {
+    expect(providerKinds().map((k) => [k.id, k.runsPip, k.folder !== null])).toEqual([
+      ["claude", true, true],
+      ["codex", false, true],
+      ["gemini", false, false],
+    ]);
+    expect(readFileSync("src/lib/models.ts", "utf8")).not.toMatch(/gpt-|claude-fable/);
+  });
+
+  it("gives a driver this build doesn't know only Default", () => {
+    expect(modelList(["mine"], "llama").map((m) => m.id)).toEqual(["default", "mine"]);
   });
 });
 
@@ -39,7 +42,7 @@ describe("the default choices", () => {
   });
 
   it("lists Default and the built-in Codex models for a Codex instance, then its added ids", () => {
-    expect(modelList(["gpt-next", "GPT-5.5"], "codex").map((m) => m.id)).toEqual([...CODEX_MODELS.map((m) => m.id), "gpt-next"]);
+    expect(modelList(["gpt-next", "GPT-5.5"], "codex").map((m) => m.id)).toEqual([...providerKind("codex")!.models.map((m) => m.id), "gpt-next"]);
     expect(modelList([], "codex")[0]).toEqual({ id: "default", label: "Default" });
   });
 });

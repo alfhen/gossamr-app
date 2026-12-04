@@ -20,7 +20,7 @@ import { dayBreaks } from "./activityLogic";
 import { useToday } from "./useNow";
 import { useDecisionShown } from "./decisionShown";
 import { LiveDraftPreview, openLiveDraft } from "./DraftPreview";
-import { GENERAL_INTRO, TurnView, workstreamIntro } from "./PipConversation";
+import { TurnView, useGeneralIntro, workstreamIntro } from "./PipConversation";
 import { openNeed } from "./needsActions";
 import { isTypingTarget } from "../lib/keys";
 import { useReviewVerdicts } from "./reviewVerdicts";
@@ -30,6 +30,7 @@ import { PipRunCard } from "./PipRunCard";
 import { TimelineFilterBar, showAllRuns } from "./TimelineFilterBar";
 import { useWorkstreams } from "./workstreamsStore";
 import { Button } from "../components/Button";
+import { shownKeyOf } from "../lib/shownKey";
 
 const NO_TURNS: Turn[] = [];
 const NO_EVENTS: readonly WorkstreamEvent[] = [];
@@ -96,7 +97,11 @@ export function openEntry(e: Pick<TimelineEntry, "target">, byId: Lookup, root: 
 }
 
 /** `text` with the ticket it is about in front, unless it says so already: a row read alone names its ticket. */
-export const withTicket = (text: string, ticketKey: string | null | undefined) => (ticketKey && !text.includes(ticketKey) ? `${ticketKey}: ${text}` : text);
+export const withTicket = (text: string, ticketKey: string | null | undefined) => {
+  if (!ticketKey) return text;
+  const shown = shownKeyOf(ticketKey);
+  return text.includes(ticketKey) || text.includes(shown) ? text : `${shown}: ${text}`;
+};
 
 /** The spoken name of a timeline entry: none for what is said in the conversation, the sentence with its ticket otherwise. */
 export function entryLabel(e: Pick<TimelineEntry, "kind" | "text"> & { ticketKey?: string | null }): string | undefined {
@@ -191,6 +196,7 @@ export function TimelineView({
   const today = useToday();
   const days = useMemo(() => dayBreaks(shown, new Date()), [shown, today]);
   const ref = useRef<HTMLDivElement>(null);
+  const intro = useGeneralIntro();
   /** The drafts this timeline has shown waiting: one retired since keeps its card, collapsed with why, rather than vanishing. */
   const seenWaiting = useRef(new Set<string>());
   for (const p of byId.drafts.values()) if (p.state.type === "pending") seenWaiting.current.add(p.id);
@@ -317,7 +323,7 @@ export function TimelineView({
               {workstreamIntro(workstream.workstream)}
             </p>
           ) : (
-            <p className="m-0 text-ws-ink2">{GENERAL_INTRO}</p>
+            <p className="m-0 text-ws-ink2">{intro}</p>
           ))}
         {shown.length === 0 && filter !== "all" && (
           <p data-timeline-empty className="m-0 text-sm text-ws-ink3">

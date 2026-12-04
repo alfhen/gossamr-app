@@ -112,7 +112,7 @@ export function waitingForPr(runs: readonly Run[], prOf: (runId: string) => numb
 export function openPipAsk(events: readonly WorkstreamEvent[]): PipQuestion | null {
   let open: PipQuestion | null = null;
   for (const e of events) {
-    if (e.action === "pip_asked") open = { question: e.detail ?? "", at: e.at };
+    if (e.action === "pip_asked") open = { question: e.detail ?? "", at: e.at, seq: e.seq };
     else if (e.action === "pip_ask_cleared") open = null;
   }
   return open;
@@ -164,6 +164,8 @@ export class MockWorkstreams {
   prOf: (runId: string) => number | null = () => null;
   /** A cached ticket as it is now, by key, which a workstream's basis is taken from; set by the backend that owns the tickets. */
   ticketOf: (key: string) => BasisTicket | null = () => null;
+  /** The connection a workstream with no ticket opens in, as `Core::scope` picks it; set by the backend that owns the connections. */
+  homeConnection: () => string = () => CONNECTION;
   /** The pending drafts there are, which Bring them here counts; set by the backend that owns the drafts. */
   pendingDrafts: () => readonly Proposal[] = () => [];
   /** Puts run `id` in workstream `workstream`, or back in General with null; set by the backend that owns the runs. */
@@ -243,7 +245,7 @@ export class MockWorkstreams {
     const at = this.now().toISOString();
     const ws: Workstream = {
       id: `ws-${++this.seq}`,
-      connectionId: CONNECTION,
+      connectionId: item ? CONNECTION : this.homeConnection(),
       itemKey,
       repo: null,
       title: [...made].slice(0, TITLE_LIMIT).join(""),
@@ -517,13 +519,17 @@ export class MockWorkstreams {
   pipAsks(id: string, question: string): PipQuestion {
     this.owned(id);
     const event = this.record(id, "pip", "pip_asked", { detail: flat(question).slice(0, PIP_ASK_LIMIT) })!;
-    return { question: event.detail ?? "", at: event.at };
+    return { question: event.detail ?? "", at: event.at, seq: event.seq };
   }
 
-  /** Ends the open question of workstream `id` (`how`: `answered` or `dismissed`), as `clear_pip_ask`; false when none was open. */
-  clearAsk(id: string, how: "answered" | "dismissed"): boolean {
+  /**
+   * Ends the open question of workstream `id` (`how`: `answered` or `dismissed`), as `clear_pip_ask`; false when none was
+   * open. An answer names the question it answers by its `seq`, as `answer_pip_ask` does, and leaves a newer one open.
+   */
+  clearAsk(id: string, how: "answered" | "dismissed", asked?: number): boolean {
     this.owned(id);
-    if (!openPipAsk(this.events(id))) return false;
+    const open = openPipAsk(this.events(id));
+    if (!open || (asked !== undefined && asked !== open.seq)) return false;
     this.record(id, "person", "pip_ask_cleared", { detail: how });
     return true;
   }

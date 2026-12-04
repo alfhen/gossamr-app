@@ -1,0 +1,55 @@
+[package]
+name = "harness"
+version = "0.1.0"
+description = "Gossamr's agent harness: a program beside the app that runs agent sessions"
+authors = ["Alf Henderson"]
+edition = "2024"
+# `File::try_lock` is stable from 1.89.
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+aho-corasick = "1.1.5"
+# Only to make the harness's TLS key at each start (`tls`); rustls already builds on it.
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+bytes = "1.12.1"
+dirs = "7.0.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4.3"
+hmac = "0.12.1"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.11.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+libc = "0.2.189"
+regex = "1.13.1"
+# The lazy DFA `regex` already builds, to tell whether streamed text could still grow into a secret.
+regex-automata = { version = "0.4.18", default-features = false, features = ["std", "syntax", "hybrid"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+subtle = "2.6.1"
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[features]
+# Test helpers for crates that use these modules: a fake git and constructors of test values. It adds items only.
+testing = []
+
+[[bin]]
+name = "wire-replay"
+path = "test-support/wire-replay/main.rs"
+required-features = ["testing"]
+
+[[bin]]
+name = "fake-codex-app-server"
+path = "test-support/fake-codex-app-server/main.rs"
+required-features = ["testing"]
+
+[dev-dependencies]
+# Its own fakes (`testing`) for the integration tests.
+harness = { path = ".", features = ["testing"] }
+tempfile = "3.27.0"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "test-util"] }

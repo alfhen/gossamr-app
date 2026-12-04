@@ -6,6 +6,7 @@ import type { CatalogEntry, ConnectionInfo, Footprint, WatchChange, WatchState }
 import { useWorkspace } from "../workspaceStore";
 import { ArchivedBadge, Badge, CatalogError, ChooseWatch, OfflineNote, PermissionBadge, RepoName, ScrollSentinel, SearchBox } from "./WatchPicker";
 import { unwatchWithUndo } from "./unwatch";
+import { RepoLandingPanel } from "./LandingSettings";
 import { useCatalog, type Catalog } from "./useCatalog";
 import { codeWatch, workWatch } from "./domains";
 import { activityHint, agoText, count, matchesQuery, nounFor, repoParts, settingsRows, suggestionChips, type Noun, type SettingsRow } from "./watchLogic";
@@ -21,6 +22,7 @@ export interface SettingsRowViewProps {
 
 export function SettingsRowView({ row, noun, pinOnly, onPin, onUnwatch }: SettingsRowViewProps) {
   const code = noun.domain === "code";
+  const [landing, setLanding] = useState(false);
   const synced = code ? `${row.cachedItems} ${row.cachedItems === 1 ? "change" : "changes"} synced` : `${row.cachedItems} ${row.cachedItems === 1 ? "ticket" : "tickets"} synced`;
   return (
     <li className={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-b border-ws-sep px-1 py-2 last:border-b-0 `}>
@@ -61,12 +63,18 @@ export function SettingsRowView({ row, noun, pinOnly, onPin, onUnwatch }: Settin
             <span aria-hidden>{row.pinned ? "★" : "☆"}</span>
           </Button>
         )}
+        {code && (
+          <Button variant="plain" size="sm" aria-label={`Choose who merges in ${row.key}`} aria-expanded={landing} onClick={() => setLanding((v) => !v)}>
+            Choose who merges
+          </Button>
+        )}
         {!pinOnly && (
           <Button variant="plain" size="sm" aria-label={`Unwatch ${row.name}`} onClick={onUnwatch}>
             Unwatch
           </Button>
         )}
       </div>
+      {code && landing && <RepoLandingPanel connectionId={row.container.connectionId} repo={row.key} onClose={() => setLanding(false)} />}
     </li>
   );
 }
@@ -148,7 +156,11 @@ export function WatchCardView(p: WatchCardViewProps) {
   const selected = p.state.chosen;
   const shown = p.rows.filter((r) => matchesQuery(r, p.query));
   const listed = new Set(p.rows.map((r) => r.container.externalId));
-  const found = p.find.entries.filter((e) => !listed.has(e.ref.externalId));
+  // While a search loads, the entries are the previous query's, so none are listed until its own arrive.
+  const finding = p.find.status === "loading";
+  // A failed search leaves the previous query's entries and next page behind, so the error replaces the whole list.
+  const failed = p.find.status === "error";
+  const found = finding ? [] : p.find.entries.filter((e) => !listed.has(e.ref.externalId));
   const watched = p.rows.length;
   const code = p.noun.domain === "code";
   return (
@@ -199,16 +211,16 @@ export function WatchCardView(p: WatchCardViewProps) {
       {selected && (
         <div className="grid gap-1.5">
           <h3 className="m-0 text-sm font-semibold text-ws-ink2">{p.query.trim() ? `Other ${p.noun.many} matching “${p.query.trim()}”` : `Add ${p.noun.many}`}</h3>
-          {p.find.offline && <OfflineNote />}
+          {p.find.offline && !failed && <OfflineNote />}
           <div className="max-h-64 overflow-y-auto rounded-[10px] border border-ws-sep">
-            {p.find.status === "error" && p.find.entries.length === 0 ? (
+            {failed ? (
               <CatalogError error={p.find.error} onRetry={p.onRetry} />
             ) : (
               <ul aria-label={`${p.noun.many} you don't watch`} className="m-0 list-none p-0">
                 {found.map((e) => (
                   <FindRow key={e.ref.externalId} entry={e} code={code} now={p.now} onWatch={() => p.onWatch(e)} />
                 ))}
-                {p.find.status === "loading" && found.length === 0 && (
+                {finding && (
                   <li role="status" className="px-3 py-4 text-center text-ws-ink3">
                     Loading {p.noun.many}…
                   </li>
@@ -218,7 +230,7 @@ export function WatchCardView(p: WatchCardViewProps) {
                     {p.query.trim() ? `No other ${p.noun.many} match.` : `You're watching every ${p.noun.one} there is.`}
                   </li>
                 )}
-                {p.find.hasMore && <ScrollSentinel busy={p.find.loadingMore} onVisible={p.onLoadMore} />}
+                {p.find.hasMore && !finding && <ScrollSentinel busy={p.find.loadingMore} onVisible={p.onLoadMore} />}
               </ul>
             )}
           </div>

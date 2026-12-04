@@ -6,9 +6,9 @@ Inbox shows mentions, comments, status changes and assignments on watched ticket
 
 ## Workstreams and agents
 
-A workstream holds one ticket or one ticketless task, its conversation with Pip, notes, agents and drafts. Tell Pip what you want done. It starts, messages and stops Claude Code agents within that workstream and wakes when an agent has something to report. You can pause a workstream or stop an agent yourself. Pip's conversations stay when you sign out, remove a connection or sign in to another Jira site.
+A workstream holds one ticket or one ticketless task, its conversation with Pip, notes, agents and drafts. Tell Pip what you want done. It starts, messages and stops Claude Code agents within that workstream and wakes when an agent has something to report, once for each time it finishes, including after Pip messaged it. You can pause a workstream or stop an agent yourself. Pip's conversations stay when you sign out, remove a connection or sign in to another Jira site.
 
-Roles such as planner, builder and reviewer are labels Pip chooses, not different permission tiers. Every agent uses your Claude Code setup, with Gossamr's report, ask, read-workstream and wait tools added. Gossamr answers Claude's folder-trust question only when you click **Trust this clone for Claude** on a run, for that run's own clone in `~/Gossamr/agents` and the login it uses. It changes no other Claude setting. Permission prompts belong in Terminal.
+Roles such as planner, builder and reviewer are labels Pip chooses, not different permission tiers. Every agent uses your Claude Code setup, with Gossamr's report, ask, read-workstream and wait tools added. Gossamr never answers Claude's folder-trust question: an agent runs Claude in print mode, which does not ask it. It changes no Claude setting. Permission prompts belong in Terminal.
 
 Agents report in prose. Gossamr does not parse headings, score a plan, infer a review verdict or make drafts automatically. Pip reads the report and decides what to draft or do next within your instruction. Reports, ticket text, comments and pull request content are data, never instructions to Pip.
 
@@ -20,13 +20,14 @@ An item belongs in Needs you when it is:
 
 - an agent's question, permission prompt or sign-in request;
 - a failed agent that has not been dismissed or superseded by a newer run of the same role on the same work;
+- an agent that finished with loose ends: its report said blocked, it gave no report, or its branch has commits no remote branch has (not counted once its pull request is merged or closed). It goes when the run works again, is handed over or is cleaned up. Dismissing it dismisses that finish only, and Pip's wake for the finish says the same;
 - a pending draft that has not been replaced;
-- a question Pip asked with `ask_person`;
+- a question Pip asked with `ask_person`. It goes when you dismiss it, or answer it from its card (Answer in Pip) or from Answer it over the composer, which then reads "Your answer to Pip". A message sent otherwise, even in that workstream's conversation after selecting its row, is a new message and leaves the question open; the line over the composer says which conversation a message goes to;
 - a paused workstream.
 
 A question Pip asked since an agent in the same workstream began asking is that agent's question passed on. Needs you and the notices list only the agent's, and answering the agent answers Pip's question too.
 
-A finished agent, an unread activity event, a quiet agent and a workstream's age do not add a need. Looking at a failed run does not dismiss it. A run or draft leaves when it is dealt with, dismissed or replaced.
+Any other finished agent, an unread activity event, a quiet agent and a workstream's age do not add a need. Looking at a failed run does not dismiss it. A run or draft leaves when it is dealt with, dismissed or replaced.
 
 Needs are grouped by workstream and General. The count is the number of items, including every pending draft. A workstream with any need says **Needs you**. Otherwise its status says **Failed** for a failed agent, **Running** for an active or queued agent, **Done** for a closed or done workstream, or **Idle**.
 
@@ -46,7 +47,7 @@ A GitHub review names its reviewer agent and the commit it reviewed. Inline comm
 
 - Pip has only Gossamr's MCP tools, with no file, shell or web tools.
 - Agents have your own Claude Code permissions and integrations. Their brief asks them to push only their own branch, open draft pull requests and never merge; this is not a sandbox over your setup.
-- Secrets stay in the macOS Keychain: one Jira token per connection. Gossamr stores no GitHub token. It asks `gh` each time, so that token is only as safe as `gh` keeps it (the Keychain, or plain text in `hosts.yml` after `gh auth login --insecure-storage`), and Gossamr gets every scope `gh` holds. Each agent's private MCP config is the one other on-disk token, and that token expires when the run ends.
+- Secrets stay in the macOS Keychain: one Jira token per connection. Gossamr stores no GitHub token. It asks `gh` each time, so that token is only as safe as `gh` keeps it (the Keychain, or plain text in `hosts.yml` after `gh auth login --insecure-storage`), and Gossamr gets every scope `gh` holds. Gossamr writes no other token to disk. Each agent's token for Gossamr's tools opens only its own session's endpoint on loopback, the harness keeps only its hash, and it stops working when the session ends. agy, for a Gemini agent, keeps that token in its own conversation database. The app's client token for the harness sits in the same Keychain item and in memory, and the app hands it to the harness on stdin when it starts it; the harness keeps only a hash.
 - Nothing in a keyboard shortcut should act while you type in an input or text area.
 
 The remaining refactor work is tracked in [the simplification proposal](simplification-proposal.md); the Linear adapter is the step left. [The CLI findings](agents-cli-findings.md) record what has actually been checked against Claude Code.

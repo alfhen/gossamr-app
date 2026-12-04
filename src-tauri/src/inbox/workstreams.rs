@@ -733,8 +733,7 @@ impl Core {
     }
 
     /// Records a question Pip asks the person in open workstream `id`: the sanitised question, cut to `PIP_ASK_LIMIT`.
-    /// It stays open until the person answers it in the workstream's conversation or dismisses it, and a newer one
-    /// replaces it.
+    /// It stays open until the person answers it (`answer_pip_ask`) or dismisses it, and a newer one replaces it.
     pub async fn pip_asks_person(&self, scope: &Scope, id: &str, question: &str) -> Result<PipAsk> {
         let question = crate::domain::clip(&flat(question), PIP_ASK_LIMIT);
         if question.is_empty() {
@@ -744,8 +743,8 @@ impl Core {
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             open(db, &connection_id, id)?;
-            db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question))?;
-            Ok(PipAsk { question, at })
+            let stored = db.append_workstream_event(&WorkstreamEvent::new(id, Actor::Pip, PIP_ASKED, at).detail(&question))?;
+            Ok(PipAsk { question, at, seq: stored.seq })
         })
         .await
     }
@@ -753,7 +752,13 @@ impl Core {
     /// The person answered or dismissed what Pip asked in workstream `id`; nothing is recorded when none is open.
     /// `how` is `answered` or `dismissed`. Returns whether a question was open.
     pub async fn clear_pip_ask(&self, scope: &Scope, id: &str, how: &str) -> Result<bool> {
-        self.clear_open_ask(scope, id, how, None, |_| true).await
+        self.end_pip_ask(scope, id, how, None, None, |_| true).await
+    }
+
+    /// The person answered the question Pip asked in workstream `id` on audit line `asked` (`PipAsk::seq`). A newer
+    /// question, or none, stays as it is: the answer was to a question no longer open. Returns whether it was cleared.
+    pub async fn answer_pip_ask(&self, scope: &Scope, id: &str, asked: u32) -> Result<bool> {
+        self.end_pip_ask(scope, id, "answered", Some(asked), None, |_| true).await
     }
 
     /// You answered `run`'s question, which it began asking at `since`. The question Pip passed on from it in its
@@ -762,16 +767,17 @@ impl Core {
     pub async fn clear_pip_ask_answered_in_run(&self, run: &Run, since: DateTime<Utc>) -> Result<bool> {
         let Some(id) = run.spec.workstream.as_deref() else { return Ok(false) };
         let Ok(scope) = self.scope_of(&run.connection_id).await else { return Ok(false) };
-        self.clear_open_ask(&scope, id, "answered", Some(&run.id), |ask| passes_on(ask, since)).await
+        self.end_pip_ask(&scope, id, "answered", None, Some(&run.id), |ask| passes_on(ask, since)).await
     }
 
-    async fn clear_open_ask(&self, scope: &Scope, id: &str, how: &str, run_id: Option<&str>, clears: impl FnOnce(&PipAsk) -> bool) -> Result<bool> {
+    async fn end_pip_ask(&self, scope: &Scope, id: &str, how: &str, asked: Option<u32>, run_id: Option<&str>, clears: impl FnOnce(&PipAsk) -> bool) -> Result<bool> {
         let connection_id = scope.connection_id.clone();
         let at = Utc::now();
         self.with_app_db_atomically_for(scope, |db| {
             owned(db, &connection_id, id)?;
-            if !open_pip_ask(&db.workstream_events(id)?).is_some_and(|ask| clears(&ask)) {
-                return Ok(false);
+            match open_pip_ask(&db.workstream_events(id)?) {
+                Some(open) if asked.is_none_or(|asked| asked == open.seq) && clears(&open) => {}
+                _ => return Ok(false),
             }
             let mut event = WorkstreamEvent::new(id, Actor::Person, PIP_ASK_CLEARED, at).detail(how);
             if let Some(run_id) = run_id {
@@ -998,20 +1004,6 @@ mod tests {
         assert!(fx.core.reopen_workstream(&fx.scope, &ws.id).await.unwrap().closed_at.is_none());
         let events = fx.core.with_db_for(&fx.scope, |db| db.workstream_events(&ws.id)).await.unwrap();
         assert_eq!(events.iter().filter(|e| e.action == "reopened").count(), 1);
-    }
-
-    #[tokio::test]
-    async fn what_the_tracker_saw_while_a_run_was_brought_in_keeps_it_where_it_was_put() {
-        let fx = fixture().await;
-        let run = insert_run(&fx, "r1", None, "plan", RunState::Working).await;
-        let ws = fx.core.open_workstream(&fx.scope, Some(fx.item("CA-1")), None).await.unwrap();
-        // The tracker read the run before the person brought it in, and saves what it saw after.
-        let seen = Run { state: RunState::Done, ..run.clone() };
-        fx.core.adopt_into_workstream(&fx.scope, &ws.id).await.unwrap();
-        fx.core.save_observed_run(&seen).await.unwrap();
-        assert_eq!(workstream_of_run(&fx, &run.id).await.as_deref(), Some(ws.id.as_str()), "the move stands");
-        let stored = fx.core.with_db_for(&fx.scope, |db| db.run(&run.id)).await.unwrap().unwrap();
-        assert_eq!(stored.state, RunState::Done, "and what the tracker saw is saved");
     }
 
     #[tokio::test]

@@ -5,17 +5,22 @@ import type { ModelChoice, Run } from "../types";
 import { Icon, STATE_ICON } from "./AgentIcons";
 import { useDecisionShown } from "./decisionShown";
 import { CloneActions } from "./CloneActions";
+import { FailureStep } from "./FailureSteps";
 import { failureHelp, retryEnabled, type FailureAct } from "./failureHelp";
 import { createdFrom, stopControl } from "./runSheetLogic";
 import { ownKey } from "./agentKeys";
 import { useRuns } from "./runsStore";
 import { useWorkstreams } from "./workstreamsStore";
 import { PermissionAsk } from "./PermissionAsk";
+import { AgentQuestion } from "./AgentQuestion";
+import { PermissionRequests, useClosingIn } from "./PermissionRequests";
+import { openPermissions, permissionsRow } from "./permissionLogic";
 import { useStateView } from "./useStateView";
-import { permissionRequest, progressText, quietMinutes, quietText, resultHeadline, slotQueue, stoppedText, type Tone } from "./agentsLogic";
+import { permissionRequest, progressText, quietMinutes, quietText, resultHeadline, slotQueue, stoppedText, streamedLine, type Tone } from "./agentsLogic";
 import { Button } from "../components/Button";
 import { CommitsAs } from "./CommitsAs";
-import { runsOnText, useRunInstance, type RunInstance } from "./runInstance";
+import { runsOnText, useOpensInTerminal, useRunInstance, type RunInstance } from "./runInstance";
+import { unclearHint } from "./providerLogic";
 import { useModelOptions } from "./useModelOptions";
 
 export const TONE: Record<Tone, { text: string; soft: string; color: string }> = {
@@ -49,19 +54,26 @@ export function Dot({ tone, live }: { tone: Tone; live: boolean }) {
   return <span aria-hidden className={`size-2 shrink-0 rounded-full bg-current ${TONE[tone].text} ${live ? "ws-live" : ""}`} />;
 }
 
+/** Its children, only where the run's provider can open its session in Terminal. */
+export function TerminalGate({ run, children }: { run: Run; children: ReactNode }) {
+  return useOpensInTerminal(run) ? <>{children}</> : null;
+}
+
 /** The one way to answer anything from here: Terminal, where the person's own Claude asks. */
 export function OpenInTerminal({ run, onOpen, filled = true }: { run: Run; onOpen(): void; filled?: boolean }) {
   return (
-    <Button
-      variant={filled ? "primary" : "plain"}
-      size="sm"
-      disabled={!run.shortId}
-      title={run.shortId ? undefined : "There is no session to open yet"}
-      onClick={(ev) => (ev.stopPropagation(), onOpen())}
-    >
-      <Icon name="term" />
-      Open in Terminal
-    </Button>
+    <TerminalGate run={run}>
+      <Button
+        variant={filled ? "primary" : "plain"}
+        size="sm"
+        disabled={!run.shortId && !run.harnessSession}
+        title={run.shortId || run.harnessSession ? undefined : "There is no session to open yet"}
+        onClick={(ev) => (ev.stopPropagation(), onOpen())}
+      >
+        <Icon name="term" />
+        Open in Terminal
+      </Button>
+    </TerminalGate>
   );
 }
 
@@ -72,7 +84,8 @@ const BODY_HAS_TERMINAL: readonly Run["state"][] = ["needsAnswer", "needsPermiss
 export function RowActions({ run, now, onAttach, onStop }: { run: Run; now: number; onAttach(): void; onStop(): void }) {
   const [asking, setAsking] = useState(false);
   const stop = stopControl(run);
-  const terminal = !BODY_HAS_TERMINAL.includes(run.state) && quietMinutes(run, now) === null;
+  const opens = useOpensInTerminal(run);
+  const terminal = opens && !BODY_HAS_TERMINAL.includes(run.state) && quietMinutes(run, now) === null;
   if (!terminal && !stop.shown) return null;
   return (
     <>
@@ -116,59 +129,34 @@ export interface FailureActions {
   copied(): void;
 }
 
-/** Where trusting the run's clone stands: under way, or why Gossamr wouldn't. */
-export interface TrustState {
-  trusting: boolean;
-  refused: string | null;
-}
-
 export interface FailureState {
   /** Terminal was opened for this run, or its command copied. */
   opened: boolean;
-  trust?: TrustState;
   on: FailureActions;
 }
 
 const RETRY_WAITS = "Do the step above first, then retry";
 
-const ACT_ICONS = { terminal: "term", install: "ext", trust: "shield" } as const;
-
 export function FailureNext({ run, failure }: { run: Run; failure: FailureState }) {
-  const { trusting = false, refused = null } = failure.trust ?? {};
-  const help = failureHelp(run, refused, useRunInstance(run));
+  const help = failureHelp(run, useRunInstance(run));
   if (!help) return null;
   const ready = retryEnabled(help, failure.opened);
   const next = help.primary && !(help.retryNeedsTerminal && failure.opened);
   const why = `retry-waits-${run.id}`;
   return (
-    <div className="grid gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        {help.kind === "outsideWorkFolder" && <CloneActions run={run} />}
-        {[help.primary, help.secondary].map(
-          (step, i) =>
-            step && (
-              <Button key={step.act} variant={i === 0 && next ? "primary" : "secondary"} size="sm" disabled={step.act === "trust" && trusting} onClick={(ev) => (ev.stopPropagation(), failure.on.act(step.act))}>
-                <Icon name={ACT_ICONS[step.act]} />
-                {step.act === "trust" && trusting ? "Trusting…" : step.label}
-              </Button>
-            ),
-        )}
-        {help.retry && (
-          <Button variant={ready && !next ? "primary" : "secondary"} size="sm" disabled={!ready} aria-describedby={ready ? undefined : why} onClick={(ev) => (ev.stopPropagation(), failure.on.retry())}>
-            <Icon name="retry" />
-            Retry
-          </Button>
-        )}
-        {!ready && (
-          <span id={why} className="text-xs text-ws-ink2">
-            {RETRY_WAITS}
-          </span>
-        )}
-      </div>
-      {help.refusal && (
-        <p role="status" className="m-0 text-xs text-ws-blocked">
-          {help.refusal}
-        </p>
+    <div className="flex flex-wrap items-center gap-2">
+      {help.kind === "outsideWorkFolder" && <CloneActions run={run} />}
+      {[help.primary, help.secondary].map((step, i) => step && <FailureStep key={step.act} run={run} step={step} primary={i === 0 && !!next} size="sm" onAct={failure.on.act} />)}
+      {help.retry && (
+        <Button variant={ready && !next ? "primary" : "secondary"} size="sm" disabled={!ready} aria-describedby={ready ? undefined : why} onClick={(ev) => (ev.stopPropagation(), failure.on.retry())}>
+          <Icon name="retry" />
+          Retry
+        </Button>
+      )}
+      {!ready && (
+        <span id={why} className="text-xs text-ws-ink2">
+          {RETRY_WAITS}
+        </span>
       )}
     </div>
   );
@@ -189,6 +177,19 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
   const quiet = quietMinutes(run, now);
   const shown = useDecisionShown();
   const instance = useRunInstance(run);
+  // A request that closed under the pointer keeps its place until the pointer leaves, so the card below doesn't move up.
+  const closing = useClosingIn(run, "card");
+  if (openPermissions(run).length || closing) {
+    // The one Needs you shows is answered there; the run's others stay here.
+    const there = shown.need?.runId === run.id && shown.need.kind === "permission" ? shown.need.requestId : undefined;
+    if (!closing && there && openPermissions(run).every((p) => p.id === there)) return <p className="m-0 text-ws-ink2">Asking you in Needs you, in the open workstream.</p>;
+    return (
+      <div className="grid gap-2 rounded-lg border border-ws-sep bg-ws-win px-2.5 py-2">
+        {there && <p className="m-0 text-sm text-ws-ink2">One more is open in Needs you.</p>}
+        <PermissionRequests run={run} size="sm" except={there} where="card" />
+      </div>
+    );
+  }
   switch (run.state) {
     case "needsPermission":
       // Asked once: the open workstream's Needs you holds the buttons, so the card does not repeat them (nor take the keyboard when they are pressed).
@@ -201,7 +202,8 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
     case "needsAnswer":
       return (
         <div className="grid gap-2 rounded-lg border border-ws-sep bg-ws-win px-2.5 py-2">
-          <q className={`${clamp(3)} [quotes:none] text-ws-ink`}>{run.needs?.trim() || "It is waiting for you"}</q>
+          <AgentQuestion text={run.needs?.trim() || "It is waiting for you"} lines={3} className="text-ws-ink" />
+          {run.handedOver && <p className="m-0 text-xs text-ws-ink2">Handed over to Terminal</p>}
           <div className="flex flex-wrap items-center gap-2">
             <OpenInTerminal run={run} onOpen={onAttach} />
           </div>
@@ -220,29 +222,30 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
     case "unknown":
       return (
         <div className="grid gap-2">
-          <p className="m-0 text-ws-ink2">{run.needs?.trim() || run.lastDetail?.trim() || "Open in Terminal to look"}</p>
+          <p className="m-0 text-ws-ink2">{run.needs?.trim() || run.lastDetail?.trim() || unclearHint(instance)}</p>
           <div className="flex flex-wrap items-center gap-2">
             <OpenInTerminal run={run} onOpen={onAttach} filled={false} />
           </div>
         </div>
       );
     case "failed": {
-      const help = failureHelp(run, failure.trust?.refused ?? null, instance);
-      const offersTrust = [help?.primary, help?.secondary].some((step) => step?.act === "trust");
+      const help = failureHelp(run, instance);
       return (
         <div className="grid gap-2">
           <p className="m-0 flex items-start gap-1.5 text-ws-blocked">
             <Icon name="alert" className="mt-0.5 size-3.5" />
             <span className={`${clamp(3)} min-w-0 [overflow-wrap:anywhere]`}>{help?.summary ?? (run.error?.trim() || "It didn't start")}</span>
           </p>
-          {offersTrust && <p data-trust-detail className="m-0 text-xs text-ws-ink2">{help?.detail}</p>}
           {help && <FailureNext run={run} failure={failure} />}
         </div>
       );
     }
     case "done":
       return (
-        <p className={`${clamp(2)} m-0 min-w-0 text-ws-ink2 [overflow-wrap:anywhere]`}>{createdFrom(run) ?? resultHeadline(run.summary ?? run.result) ?? "Finished"}</p>
+        <>
+          <p className={`${clamp(2)} m-0 min-w-0 text-ws-ink2 [overflow-wrap:anywhere]`}>{createdFrom(run) ?? resultHeadline(run.summary ?? run.result) ?? "Finished"}</p>
+          {run.handedOver && <p className="m-0 text-xs text-ws-ink2">Handed over to Terminal</p>}
+        </>
       );
     case "stopped":
       return (
@@ -258,7 +261,7 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
             </p>
           )}
           <p data-slot-wait={run.slotWaitSince ? "" : undefined} className={`${clamp(2)} m-0 min-w-0 text-ws-ink2 [overflow-wrap:anywhere]`}>
-            {progressText(run, runs)}
+            <Progress run={run} runs={runs} />
           </p>
           <RunsOnLine run={run} />
           <CommitsAs run={run} />
@@ -273,6 +276,12 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
   }
 }
 
+/** What a working run is doing: the last line of the block its agent is writing as it streams, else its last update. */
+function Progress({ run, runs }: { run: Run; runs?: readonly Run[] }) {
+  const streamed = useRuns((s) => (run.state === "working" && !s.live[run.id]?.ended ? s.live[run.id]?.text : undefined));
+  return <>{(streamed && streamedLine(streamed)) || progressText(run, runs)}</>;
+}
+
 /** `rowText` as an element, placing a run waiting for a slot in line among every run (`useSlotQueue`). */
 export function RowText({ run, now }: { run: Run; now: number }) {
   return <>{rowText(run, now, useSlotQueue(), useRunInstance(run))}</>;
@@ -281,6 +290,7 @@ export function RowText({ run, now }: { run: Run; now: number }) {
 /** The single line a list row shows after the state chip; `runs` places a run waiting for a slot in line. */
 export function rowText(run: Run, now: number, runs?: readonly Run[], instance: RunInstance | null = null): string {
   const quiet = quietMinutes(run, now);
+  if (openPermissions(run).length) return permissionsRow(openPermissions(run));
   switch (run.state) {
     case "needsPermission":
       return permissionRequest(run.needs)?.command ?? "Waiting for permission";
@@ -289,9 +299,9 @@ export function rowText(run: Run, now: number, runs?: readonly Run[], instance: 
     case "systemBlocked":
       return "Claude needs you to sign in";
     case "unknown":
-      return "Open in Terminal to look";
+      return unclearHint(instance ?? { driver: "claude" });
     case "failed":
-      return failureHelp(run, null, instance)?.summary ?? (run.error?.trim() || "It didn't start");
+      return failureHelp(run, instance)?.summary ?? (run.error?.trim() || "It didn't start");
     case "done":
       return createdFrom(run) ?? resultHeadline(run.summary ?? run.result) ?? "Finished";
     case "stopped":

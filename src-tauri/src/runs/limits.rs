@@ -3,27 +3,7 @@
 use super::service::RunService;
 use crate::config::AgentSettings;
 use crate::error::Result;
-use serde::Serialize;
-
-/// What git does in Gossamr's work folder, for Settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkFolderGit {
-    /// The address in the person's global git settings; none when there is none.
-    pub global_email: Option<String>,
-    /// The address git commits with inside the newest clone of each owner. Empty until Gossamr has made a clone.
-    pub owners: Vec<OwnerAddress>,
-    /// Their git settings choose an address by folder, and no clone in the work folder gets anything but the global one.
-    pub include_if: bool,
-}
-
-/// Who git commits as inside one owner's clones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OwnerAddress {
-    pub owner: String,
-    pub commit_email: Option<String>,
-}
+pub use harness::repo::WorkFolderGit;
 
 impl RunService {
     pub fn settings(&self) -> AgentSettings {
@@ -40,6 +20,10 @@ impl RunService {
         let mut live = self.settings.lock().expect("settings lock poisoned");
         self.update_config(|config| config.agents = settings)?;
         *live = settings;
+        // Sent to agents already started at once; one the harness cannot reach takes it with its next message.
+        if let Some(on) = &self.harness {
+            on.link.choose_permissions(settings.permissions);
+        }
         Ok(settings)
     }
 }

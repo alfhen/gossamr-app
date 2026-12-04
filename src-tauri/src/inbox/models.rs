@@ -11,7 +11,6 @@ use crate::connections::{self, Driver, ProviderInstance};
 use crate::error::{Error, Result};
 use crate::model_choice::{self, Found, ModelChoice, ModelDefaults, ModelOption, Reason, Resolution, Standing, Use};
 use crate::probe::State;
-use crate::runs::binary::find_binary;
 use crate::runs::codex_models;
 use crate::runs::provider_env::ProviderState;
 
@@ -92,19 +91,19 @@ impl Core {
     pub async fn provider_models(&self, instance_id: &str) -> Result<Vec<ModelOption>> {
         let config = AppConfig::load(&self.data_dir);
         let provider = config.providers.iter().find(|p| p.id == instance_id).ok_or_else(not_a_provider)?;
-        if provider.driver == Driver::Codex && !self.codex_models.fresh(instance_id) {
-            let listed = self.ask_codex_models(instance_id).await;
+        if provider.driver.lists_models() && !self.codex_models.fresh(instance_id) {
+            let listed = self.ask_codex_models(instance_id, provider.driver).await;
             self.codex_models.keep(instance_id, listed);
         }
         Ok(model_choice::model_list(provider, &self.codex_models.found()))
     }
 
     /// Runs nothing for an instance that is off, in error or unavailable (6.5), and nothing without a `codex` to run.
-    async fn ask_codex_models(&self, instance_id: &str) -> Option<Vec<ModelOption>> {
+    async fn ask_codex_models(&self, instance_id: &str, driver: Driver) -> Option<Vec<ModelOption>> {
         let ProviderState::Ready(login) = self.provider_states().await.into_iter().find(|(id, _)| id == instance_id)?.1 else { return None };
         let shell = self.shell.get().await.ok()?;
-        let on = shell.clone();
-        let binary = tokio::task::spawn_blocking(move || find_binary(Driver::Codex, &on)).await.ok().flatten()?;
+        let (on, places) = (shell.clone(), self.places.clone());
+        let binary = tokio::task::spawn_blocking(move || places.find(driver, &on)).await.ok().flatten()?;
         codex_models::discover(&binary, &login.over(&shell)).await
     }
 
@@ -153,7 +152,6 @@ mod tests {
     use super::*;
     use crate::inbox::testing::fixture_with_shell;
     use crate::runs::env::ShellCapture;
-    use std::os::unix::fs::PermissionsExt;
 
     fn pick(instance: &str, model: &str) -> ModelChoice {
         ModelChoice { instance_id: instance.into(), model: model.into(), effort: None }
@@ -172,11 +170,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let codex = dir.join("bin/codex");
         let body = if fails { "exit 1".to_string() } else { format!("cat <<'JSON'\n{CATALOG}\nJSON") };
-        std::fs::write(&codex, format!("#!/bin/sh\necho run >> '{}'\n{body}\n", dir.join("runs").display())).unwrap();
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let shell = dir.join("fakeshell");
-        std::fs::write(&shell, format!("#!/bin/sh\nprintf '\\0GOSSAMR_ENV_BEGIN\\0PATH={}:/usr/bin:/bin\\0'\n", dir.join("bin").display())).unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        harness::testing::fake_cli(&codex, &format!("echo run >> '{}'\n{body}", dir.join("runs").display()));
+        let shell = harness::testing::fake_cli(&dir.join("fakeshell"), &format!("printf '\\0GOSSAMR_ENV_BEGIN\\0PATH={}:/usr/bin:/bin\\0'", dir.join("bin").display()));
         let fx = fixture_with_shell(ShellCapture::with_shell(&shell.display().to_string())).await;
         AppConfig::update(&fx.core.data_dir(), |config| {
             config.providers.push(connections::ProviderInstance { id: "codex".into(), driver: connections::Driver::Codex, display_name: "Codex".into(), config: connections::ProviderConfig { config_dir: Some("~/.codex-work".into()), ..Default::default() }, ..connections::default_claude() });

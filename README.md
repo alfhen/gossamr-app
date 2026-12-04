@@ -42,6 +42,17 @@ Gossamr signs in through `gh`. It never asks for a GitHub token and never stores
 
 The token is only as safe as `gh` keeps it: in the macOS Keychain, or in plain text in `hosts.yml` if you signed in to `gh` with `--insecure-storage`. Gossamr also gets every scope `gh` holds. If `gh` has no login for the account, or isn't installed, the connection shows **Not signed in** or **Not found** with the command to run in its details, and a banner says so. Gossamr never signs out or switches accounts. **Open Terminal** opens Terminal running `gh auth login -h github.com` for you to finish, and signing in a new account makes it `gh`'s active account; `gh auth switch` changes it back. Your agents run with your shell environment and git setup, so they clone and push with whatever credentials git and `gh` find there (git's credential helper or SSH key, an exported `GH_TOKEN`, otherwise `gh`'s active account). That may not be the account a Gossamr connection reads, and when it is the same account, GitHub's audit log can't tell what you approved in Gossamr from what an agent did on its own.
 
+## Connecting a GitHub Project
+
+A GitHub Project (Projects v2) can stand in for a Jira project. Gossamr reads it through `gh` as one login. It changes the project only through drafts you approve: a move to another column, a comment on an item's issue or pull request, a new item, and turning a draft issue into an issue. A new item is a draft issue unless you pick a repository for it; that repository, like the one a draft issue becomes an issue in, must be one that login's GitHub connection watches and can write to. Each draft says which it makes before you approve it. If GitHub's answer to a new item is lost, approving that draft again waits until GitHub has had two minutes to list the item, then takes the item that login made with that title since the draft instead of making a second one. Only a draft whose last approval may have gone through looks for one: two drafts with the same title make two items. It never takes an item another draft made. Until it is approved or skipped, its title and where it goes stay as they were sent, and Pip can't revise it. An item's peek shows the comments on its issue or pull request, read from GitHub when you open it. Agents can still run `gh` themselves with your own setup, without asking in Auto.
+
+You don't need Jira. When `gh` is signed in, the first-run screen offers **Continue with GitHub**: it connects the account `gh` is using and opens the workspace. Until you add a GitHub Project or a Jira account, Tickets says so and Pip asks you to add one.
+
+1. Make sure that login's token has the `read:project` scope to read, or `project` to also approve drafts that change the project. If it doesn't, run `gh auth switch -u <login>`, then `gh auth refresh -s project`, in Terminal. Gossamr never runs either command.
+2. In Settings › Connections, choose **+ Add**, then **GitHub Project**. Pick one of the logins `gh` holds, and enter the project as `owner/number` or as its link.
+
+The project's Status field gives the board's columns, plus **No Status** for items with no value. A project without a Status field asks you to pick another single-select field under **Columns**. Each sync reads every item, archived ones included, and slows down when the login's GitHub points run low. An item keeps its place when a draft issue becomes an issue, along with its workstream, Pip's conversation and its drafts.
+
 ## The workspace
 
 The app opens in the workspace, with Inbox, Board, List and Work over the local cache, with a rail of projects and saved views, tabs, a command palette (`⌘K`), a peek sheet for one ticket and Pip, the assistant, docked on the right (`⌘J`). `⌘R` (View > Reload) reloads the window; it only redraws the page and restarts nothing in the app. Everything is read from the local cache, so it starts with the last data when offline. The assistant only proposes: dropping a card on a column, a comment written in the peek sheet and Pip's suggestions all become drafts, and nothing is written to Jira until you approve one.
@@ -73,7 +84,11 @@ Press `⌘J` from any screen to open Pip, the drawer on the right (`Esc` closes 
 
 Pip runs your installed Claude Code headlessly (`claude -p`) on the Claude login and model chosen in **Pip uses** (or in Pip's drawer), so it uses that subscription. It runs in an empty folder inside the app's data directory. It does not load your CLAUDE.md, memory, skills, hooks, plugins or other MCP servers, and it has no built-in Claude Code tools: it can't read local files, run commands, browse the web or write files. It acts only through tools on a local MCP server the app runs. It can't change Jira or GitHub either: comments, transitions, subtasks, new tickets, new titles or descriptions and pull request reviews come back as drafts you approve, edit or skip.
 
+**Waves.** Pip can propose a wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Only you start one, from Needs you, and a repo needs `docs/goals.md` and `.github/pipeline.json` on its default branch first. Gossamr stops an agent that begins a workflow or another agent CLI without being a wave, and a wave's agent that begins a merge or a push to the default branch or by force. That guard is best effort, and only while the app runs: an agent can still start a wave, merge or push through a process Gossamr can't see (the wave's workflow runs its own agents), and nothing is watched while the app is closed. Only branch protection on the default branch, with a required review and no direct pushes, makes "nothing merges without you" certain.
+
 Agents are Claude Code background sessions (`claude --bg --worktree`) with your own Claude setup: your settings, CLAUDE.md, skills and MCP servers. Gossamr adds only its own MCP server, with four tools (report, ask, read_workstream and read_ticket), and a short brief: the agent's role, the ticket as data, and to push only its own branch, open draft pull requests and never merge. When an agent asks for a permission, its run shows the command and an **Open in Terminal** button, where you answer Claude yourself.
+
+A Claude agent on the harness runs in Claude Code's auto mode by default: Claude decides which steps are safe and runs them without asking you, a push, a force push or `gh` included. Choose **Ask for each step** in Agent settings to allow or deny each step that needs it yourself, in Needs you. A change there reaches agents already running.
 
 Agents work only in Gossamr's own clones, in `~/Gossamr/agents/<owner>/<repo>`, one per repository, each agent in its own worktree and branch. Gossamr clones a repository the first time an agent works on it, and fetches when an agent starts, at most once every two minutes per repository. It skips the fetch, and says so in the run's notes, when the clone's own git settings include anything Gossamr didn't write. Your clones in `~/Code` and other folders are not used or changed, so Claude Code, T3 Code and your own work there stay apart. The clones use the same git credentials as the agents' pushes: your credential helper or SSH key, an exported `GH_TOKEN`, otherwise `gh`'s active account. A run that was set up in one of your own clones before this change keeps working there until it finishes. If it never started, the run says so and **Ask Pip to start it again** makes a new one in Gossamr's clone.
 
@@ -84,6 +99,23 @@ A run's card and sheet say which login and model it uses: "Runs on <login> · <m
 Claude asks once per folder whether to trust it, because a cloned repository's own hooks, MCP servers and settings run with the agent. If Gossamr's clone isn't trusted yet, the run says so and shows what trusting allows. **Trust this clone for Claude** saves that one folder as trusted in the settings file of the login the run uses, then starts the agent. Gossamr does this only when you click, for that one clone, and it changes nothing else in the file. If it can't do this safely, the card says why and **Trust in Terminal** opens Terminal there with `claude`: accept the question, close Terminal, and Retry the run.
 
 A queued run on a Claude login that is signed out waits, with "Waits until <name> is signed in", and starts once Gossamr sees that login signed in. Failure help and the signed-out banner name that login and its sign-in command. For a Codex login that is `codex login`, and a Codex run that can't find `codex` links to Codex's install page. If you remove a Claude login, its finished runs can still be cleaned up. Gossamr then removes the worktree and branch with git alone, never forcing, so unpushed work stays. The run's Claude session is left behind in that login's folder, and the clean-up sheet says so.
+
+### Agents on your own server
+
+Agents can run on a Linux machine of yours instead of this Mac, so they keep working with the laptop closed. Pip's turns run there too, in a folder of the harness's own. One harness at a time: while a server is chosen, agents started on this Mac wait there until you move back. The server clones each repository itself and uses its own logins: a login with a folder, such as `~/.claude-work`, names that folder on the server (Gossamr still checks the name against its folder rules on this Mac), and Settings shows how each login stands there. Claude keeps a conversation on the machine that ran it, so Pip starts each conversation afresh after a move.
+
+On the server, install the `harness` binary (built in CI for Linux; `cargo build -p harness --release`), sign in once per provider you use (`claude setup-token`, `codex login --device-auth`, `agy acp --login`), then:
+
+```bash
+harness token first      # prints a client token once; copy it
+harness serve            # prints the socket path, e.g. /home/you/.local/share/gossamr-harness/harness.sock
+```
+
+Keep `harness serve` running after you log out, for example as a systemd user service with `loginctl enable-linger`. In Gossamr, open **Settings > Harness > Where agents run**, choose **Use your own server**, and give the SSH host, the socket path and the token. Gossamr keeps the token in the Keychain.
+
+Gossamr reaches the server with `ssh -N -L`, forwarding the harness's Unix socket to one in the local harness's folder. No port is opened. `ssh` runs with `BatchMode=yes`, so the host must take your key or agent without a prompt. Gossamr starts the forward when it needs it and stops it when you move back or quit. Through the forward it speaks TLS 1.3, and both sides prove the token bound to that TLS session (the `tls-exporter` value of RFC 9266), so a program relaying between them can't pass the proof on, and one posing as the harness is refused. The harness's TLS key is new at each start and never pinned: the token alone is what the app trusts, so whoever holds it, or the server's store, can pose as the harness. If the token leaks, on the server make a new one with `harness token new --token-stdin` (given a token it holds), give the new one in Settings, then revoke the old one with `harness token revoke <id> --token-stdin` (`harness token list --token-stdin` shows the ids).
+
+What an agent was given and what it wrote stay in the harness's store on the server until clean-up. The harness holds no Jira or GitHub secret: git and `gh` there use that machine's own credentials. While no Gossamr is connected, a call to one of the app's tools (such as `read_ticket`) fails at once with "the client is away", and the app reads the events it missed when it reconnects. A call an agent waits on fails at once when you move agents from this Mac to your server (once its harness has taken the token) or back to this Mac.
 
 ## Development
 
@@ -102,7 +134,7 @@ macOS ties Keychain access to the app's code signature. An unsigned dev build ge
 ./scripts/dev-signing/setup.sh
 ```
 
-It creates a throwaway signing certificate in its own keychain (`~/Library/Keychains/gossamr-dev.keychain-db`, empty password, nothing else in it). `cargo run` and `pnpm tauri dev` then sign the binary with it before launching, through the runner in `src-tauri/.cargo/config.toml`. Click **Always Allow** on the first prompt after setting it up and it stays quiet from then on. Without the identity (a fresh clone, CI) the runner just launches the binary unsigned.
+It creates a throwaway signing certificate in its own keychain (`~/Library/Keychains/gossamr-dev.keychain-db`, empty password, nothing else in it). `cargo run` and `pnpm tauri dev` then sign the binary with it before launching, through the runner in `.cargo/config.toml`. Click **Always Allow** on the first prompt after setting it up and it stays quiet from then on. Without the identity (a fresh clone, CI) the runner just launches the binary unsigned.
 
 To undo it, delete the keychain file.
 
@@ -110,11 +142,11 @@ Checks that CI runs:
 
 ```bash
 pnpm typecheck && pnpm test
-cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test
+mkdir -p dist && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
 Two tests run the real `claude` CLI and are skipped by default. With Claude Code installed and logged in:
 
 ```bash
-cd src-tauri && cargo test -- --ignored
+cargo test -p gossamr -- --ignored
 ```

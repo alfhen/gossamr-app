@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use super::{Core, Probe};
 use crate::connections::ProviderInstance;
 use crate::probe::{Snapshot, State};
-use crate::provider_probe::{self, Folder, Timeouts};
-use crate::runs::binary::find_binary_from;
+use harness::provider_probe::{self, Folder, Timeouts};
 use crate::runs::env::RunEnv;
+use crate::runs::link::Connect;
 use crate::runs::provider_env::ProviderState;
 use crate::runs::provider_folder;
 
@@ -30,9 +30,52 @@ pub(super) struct ProviderProbes {
     answers: Mutex<HashMap<String, Answer>>,
     /// One lock per instance, held while it is probed, so two triggers never run its CLI at once.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The harness agents run on, which answers for its own logins while it is on your server.
+    harness: std::sync::OnceLock<Arc<dyn Connect>>,
 }
 
 impl Core {
+    /// Agents and Pip run on the harness `connect` reaches.
+    pub fn set_harness(&self, connect: Arc<dyn Connect>) {
+        let _ = self.provider_probes.harness.set(connect);
+    }
+
+    /// The host of the server agents run on, while it is not this Mac.
+    pub fn agents_server(&self) -> Option<String> {
+        self.provider_probes.harness.get().and_then(|connect| connect.server())
+    }
+
+    /// How the login of `driver` in `folder`, as typed, stands on the server `host`, as its harness says: its CLI and
+    /// its folders are the server's, not this Mac's.
+    pub(crate) async fn server_standing(&self, driver: crate::connections::Driver, folder: Option<&str>, host: &str) -> Snapshot {
+        let asked = harness::providers::Asked { provider: driver.name().into(), folder: folder.map(str::to_owned) };
+        let answer = match self.provider_probes.harness.get() {
+            Some(connect) => match connect.connect().await {
+                Ok(mut client) => client.call(harness::api::Op::Providers { logins: vec![asked.clone()] }).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            },
+            None => Err("Gossamr has no harness".into()),
+        };
+        let standings: Vec<harness::providers::Standing> = match answer.map(|value| serde_json::from_value(value["logins"].clone())) {
+            Ok(Ok(standings)) => standings,
+            Ok(Err(e)) => return provider_probe::error(format!("The harness on {host} answered in a way Gossamr can't read: {e}")).into(),
+            Err(e) => return provider_probe::error(format!("Gossamr couldn't ask the harness on {host}: {e}")).into(),
+        };
+        let Some(standing) = standings.into_iter().find(|s| s.provider == asked.provider && s.folder == asked.folder) else {
+            return provider_probe::error(format!("The harness on {host} didn't say how this login stands.")).into();
+        };
+        let state = match standing.state.as_str() {
+            "ready" => provider_probe::State::Ready,
+            "not_signed_in" => provider_probe::State::NotSignedIn,
+            "not_found" => provider_probe::State::NotFound,
+            _ => provider_probe::State::Error,
+        };
+        // The fix is a command for the server's shell: said, never offered as a button that signs in on this Mac.
+        let fix = standing.fix.map(|fix| format!(" Run `{fix}` there.")).unwrap_or_default();
+        let message = format!("On {host}: {}{fix}", standing.message);
+        provider_probe::Snapshot { installed: standing.installed, version: standing.version, state, account: standing.account, message, fix: None }.into()
+    }
+
     /// Probes every provider instance at the same time and returns the ids whose answer changed. A refresh reports all
     /// of them, because the page shows when they were checked. A Jira or GitHub refusal says nothing about a CLI login.
     #[cfg(test)]
@@ -68,6 +111,11 @@ impl Core {
         let setup = self.provider_setup().await;
         let Some((instance, (_, state))) = setup.providers.into_iter().zip(setup.states).find(|(p, _)| p.id == instance_id) else { return };
         self.probe_provider(instance, state, setup.shell, Probe::Refresh).await;
+    }
+
+    /// What `--version` last said for `instance_id`.
+    pub(crate) fn provider_version(&self, instance_id: &str) -> Option<String> {
+        self.provider_snapshot(instance_id).and_then(|snapshot| snapshot.version)
     }
 
     /// The last answer for `instance_id`.
@@ -134,21 +182,26 @@ impl Core {
     /// Off and error instances spawn nothing.
     async fn provider_answer(&self, instance: &ProviderInstance, state: &ProviderState, shell: Option<&RunEnv>) -> Snapshot {
         let login = match state {
-            ProviderState::Off => return provider_probe::off(),
-            ProviderState::Error(problem) => return provider_probe::error(problem),
-            ProviderState::Unavailable(why) => return provider_probe::error(why.message()),
+            ProviderState::Off => return provider_probe::off().into(),
+            ProviderState::Error(problem) => return provider_probe::error(problem).into(),
+            ProviderState::Unavailable(why) => return provider_probe::error(why.message()).into(),
             ProviderState::Ready(login) => login,
         };
+        if let Some(host) = self.agents_server() {
+            return self.server_standing(instance.driver, instance.config.config_dir.as_deref(), &host).await;
+        }
         // Ready without a capture means the instance has a folder, which replaces every login variable the app's own
         // environment could have supplied.
         let base = shell.cloned().unwrap_or_else(|| RunEnv::from_pairs(std::env::vars_os()));
         let env = login.over(&base);
-        let binary = find_binary_from(self.home.as_deref(), instance.driver, &env);
+        let binary = self.places.find(instance.driver, &env);
         let typed = instance.config.config_dir.as_deref();
         let path = typed.map(|t| provider_folder::expand(t, self.home.as_deref().unwrap_or(Path::new(""))));
         let folder = typed.zip(path.as_deref()).map(|(typed, path)| Folder { typed, path });
         let ignored = shell.map(|shell| login.ignored(shell)).unwrap_or_default();
-        Snapshot { ignored, ..provider_probe::probe(instance.driver, binary.as_deref(), folder, &env, Timeouts::default()).await }
+        let seen: Snapshot = provider_probe::probe(instance.driver, binary.as_deref(), folder, &env, Timeouts::default()).await.into();
+        let warning = untested(instance.driver, seen.version.as_deref());
+        Snapshot { ignored, warning, ..seen }
     }
 
     #[cfg(test)]
@@ -165,21 +218,33 @@ impl Core {
     }
 }
 
+/// What Settings says of a Codex the harness's driver was not tested on: it still runs, as long as it passes the
+/// protocol check each session makes at its start.
+pub(crate) fn untested(driver: crate::connections::Driver, version: Option<&str>) -> Option<String> {
+    let version = version.filter(|_| driver == crate::connections::Driver::Codex)?;
+    (!harness::codex::driver::TESTED.contains(&version)).then(|| format!("Codex {version} has not been tested with Gossamr. Agents still run on it while it passes the harness's protocol check."))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_warn_of_a_codex_version_the_harness_was_not_tested_on_and_of_nothing_else() {
+        use crate::connections::Driver;
+        let tested = harness::codex::driver::TESTED[0];
+        assert_eq!(super::untested(Driver::Codex, Some(tested)), None);
+        assert_eq!(super::untested(Driver::Codex, Some("0.180.0")).as_deref(), Some("Codex 0.180.0 has not been tested with Gossamr. Agents still run on it while it passes the harness's protocol check."));
+        assert_eq!((super::untested(Driver::Codex, None), super::untested(Driver::Claude, Some("0.180.0"))), (None, None));
+    }
+
     use super::*;
     use crate::config::AppConfig;
     use crate::connections::{self, Driver, ProviderConfig};
     use crate::inbox::testing::{fixture_with_shell, Fixture};
     use crate::runs::env::ShellCapture;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     fn script(path: &Path, body: &str) -> String {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.display().to_string()
+        harness::testing::fake_cli(path, body).display().to_string()
     }
 
     /// A shell whose capture holds a PATH only, so the `claude` the tests install in the home folder is the one found.
@@ -229,6 +294,35 @@ mod tests {
         assert_eq!(runs(&calls), ["default sk-shell"]);
         let rows = fx.core.settings_rows().await.unwrap();
         assert_eq!(rows.last().and_then(|r| r.status.as_ref()).map(|s| s.state), Some(State::Ready));
+    }
+
+    #[tokio::test]
+    async fn on_your_server_each_login_is_asked_of_the_harness_there_and_this_macs_cli_never_runs() {
+        use crate::runs::link::served::{Direct, OnServer, Served};
+        let fx = fixture().await;
+        let calls = install_claude(&fx, IN);
+        add(&fx, "claude_2", Some("~/.claude-work"), true);
+        add(&fx, "claude_3", Some("~/.claude-mac-only"), true);
+        for folder in [".claude-work", ".claude-mac-only"] {
+            std::fs::create_dir_all(fx.home.join(folder)).unwrap();
+        }
+        let server = tempfile::tempdir().unwrap();
+        let (home, bin) = (server.path().join("home"), server.path().join("bin"));
+        std::fs::create_dir_all(home.join(".claude-work")).unwrap();
+        script(&bin.join("claude"), "[ \"$1\" = \"--version\" ] && { echo '2.1.316 (Claude Code)'; exit 0; }\necho '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"me@server.invalid\"}'");
+        let env = RunEnv::from_pairs([("PATH", format!("{}:/usr/bin:/bin", bin.display())), ("HOME", home.display().to_string())]);
+        let mut served = Served::idle();
+        served.serve_on(r#"{"prompt": null}"#, 4, harness::work::Setup::new(Some(home), server.path().join("data")).with_shell_env(env));
+        fx.core.set_harness(Arc::new(OnServer(Direct { dir: served.dir.clone(), token: served.token.clone() })));
+        fx.core.probe_providers(Probe::Launch).await;
+        assert!(runs(&calls).is_empty(), "this Mac's claude never ran: {:?}", runs(&calls));
+        for id in ["claude", "claude_2"] {
+            let seen = fx.core.provider_snapshot(id).unwrap();
+            assert_eq!((seen.state, seen.account.as_deref(), seen.message.as_str()), (State::Ready, Some("me@server.invalid"), "On build-box: Authenticated · me@server.invalid"), "{id}");
+        }
+        let missing = fx.core.provider_snapshot("claude_3").unwrap();
+        assert!(missing.state != State::Ready && missing.message.starts_with("On build-box: "), "a folder only this Mac has: {missing:?}");
+        served.shut_down().await;
     }
 
     #[tokio::test]

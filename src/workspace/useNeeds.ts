@@ -55,8 +55,12 @@ export function useNeedsYou(): Need[] {
   const items = useWorkspace((s) => s.items);
   const peeked = useWorkspace((s) => s.peeked);
   const connections = useWorkspace((s) => s.connections);
+  const waves = useWorkstreams((s) => s.waves);
   const pausedAt = usePausedTimes();
-  return useMemo(() => buildNeeds({ workstreams, runs, proposals: Object.values(proposals), dismissed, pausedAt, titleOf: titlesOf(items, peeked), connections }), [workstreams, runs, proposals, dismissed, pausedAt, items, peeked, connections]);
+  return useMemo(
+    () => buildNeeds({ workstreams, runs, proposals: Object.values(proposals), dismissed, pausedAt, titleOf: titlesOf(items, peeked), connections, waves }),
+    [workstreams, runs, proposals, dismissed, pausedAt, items, peeked, connections, waves],
+  );
 }
 
 /** A ticket's title by its connection and key; one peeked from outside the watched projects has its title in the peek. */
@@ -69,7 +73,8 @@ export function titlesOf(items: ReturnType<typeof useWorkspace.getState>["items"
 export function currentNeeds(): Need[] {
   const ws = useWorkspace.getState();
   const runs = useRuns.getState();
-  return buildNeeds({ workstreams: useWorkstreams.getState().list, runs: [...runs.runs, ...runs.archived], proposals: Object.values(ws.proposals), dismissed: runs.dismissed, pausedAt: lastRead, titleOf: titlesOf(ws.items, ws.peeked), connections: ws.connections });
+  const { list, waves } = useWorkstreams.getState();
+  return buildNeeds({ workstreams: list, runs: [...runs.runs, ...runs.archived], proposals: Object.values(ws.proposals), dismissed: runs.dismissed, pausedAt: lastRead, titleOf: titlesOf(ws.items, ws.peeked), connections: ws.connections, waves });
 }
 
 /** "1 thing needs you", "3 things need you": the one count, in the words the rail badge and the launcher say it. */

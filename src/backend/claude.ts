@@ -95,6 +95,12 @@ export interface AskRequest {
   connectionId?: string;
   /** `wake` for a turn the supervisor started; the sample backend's own wake turns are asked this way. */
   kind?: "user" | "wake";
+  /**
+   * The `seq` of the question Pip asked in this workstream (`PipQuestion.seq`), when the person sent this as their answer
+   * to it: from its card or the answer box. Only then is the question answered; without it the message is a new one and
+   * the question stays open.
+   */
+  answers?: number;
 }
 
 /** Sent in the `pip` event, as the turn's own, when Pip narrows the view the person is looking at. */

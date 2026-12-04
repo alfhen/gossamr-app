@@ -10,10 +10,30 @@ use crate::config::AppConfig;
 use crate::connections::{Driver, ProviderInstance};
 
 /// "Default" passes no `--model`, so the login folder's own setting applies.
-pub const DEFAULT_MODEL: &str = "default";
+pub use harness::provider::{valid_model_id, ModelOption, DEFAULT_MODEL, MODEL_ID_LIMIT};
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-const MODEL_ID_LIMIT: usize = 100;
 const CUSTOM_MODEL_LIMIT: usize = 20;
+
+/// Who settles a Claude agent's permission prompts first: Claude Code's auto mode (`auto`, the default) or you, for
+/// each step (`ask`). Pip's locked profile never changes with it.
+pub use harness::driver::Permissions as AgentPermissions;
+
+/// Reads `agents.permissions` of `config.json`, or of a save: a missing key is Auto, the string `"auto"` is Auto, and
+/// any other value asks for each step, the stricter choice. Only a string is read: serde would take `{"auto": null}`
+/// for the variant too.
+pub fn agent_permissions_of(stored: Option<&Value>) -> AgentPermissions {
+    match stored {
+        None => AgentPermissions::Auto,
+        Some(Value::String(word)) if word == "auto" => AgentPermissions::Auto,
+        Some(_) => AgentPermissions::Ask,
+    }
+}
+
+/// As `agent_permissions_of`, for a key that is there; a value it does not know leaves the other agent settings as
+/// they are.
+pub fn read_agent_permissions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<AgentPermissions, D::Error> {
+    Ok(agent_permissions_of(Some(&Value::deserialize(deserializer)?)))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,11 +51,6 @@ impl ModelChoice {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ModelOption {
-    pub id: String,
-    pub label: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Use {
@@ -44,24 +59,14 @@ pub enum Use {
 }
 
 impl Use {
+    /// Every provider of the table runs agents; Pip runs only where the table says.
     fn allowed_on(self, driver: Driver) -> bool {
-        match self {
-            Self::Pip => driver.runs_pip(),
-            Self::Agents => driver.runs_agents(),
-        }
+        self == Self::Agents || driver.runs_pip()
     }
 }
 
 fn option(id: &str, label: &str) -> ModelOption {
     ModelOption { id: id.into(), label: label.into() }
-}
-
-/// Letters, digits, `.`, `_`, `-`, `[` and `]`; starts with a letter or digit. The start rule keeps an id from reading as a flag.
-pub fn valid_model_id(id: &str) -> bool {
-    let mut chars = id.chars();
-    id.len() <= MODEL_ID_LIMIT
-        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | ']'))
 }
 
 /// What `codex debug models` last listed for each Codex instance, by instance id. Claude has no such command.
@@ -78,22 +83,9 @@ impl Found {
     }
 }
 
-/// Used when `codex debug models` can't be read. Ids from the catalog of codex-cli 0.165.
-const CODEX_FALLBACK: [(&str, &str); 4] = [("gpt-6.1-sol", "GPT-6.1-Sol"), ("gpt-6-sol", "GPT-6-Sol"), ("gpt-6-luna", "GPT-6-Luna"), ("gpt-5.5", "GPT-5.5")];
-
 /// "Default" passes no `-m` to Codex, so the `config.toml` in the login folder picks the model.
 fn built_in(provider: &ProviderInstance, found: &Found) -> Vec<ModelOption> {
-    match provider.driver {
-        Driver::Claude => vec![option(DEFAULT_MODEL, "Default"), option("claude-fable-5-1", "Fable"), option("opus", "Opus"), option("sonnet", "Sonnet"), option("haiku", "Haiku")],
-        Driver::Codex => {
-            let mut list = vec![option(DEFAULT_MODEL, "Default")];
-            match found.0.get(&provider.id) {
-                Some(listed) => list.extend(listed.iter().cloned()),
-                None => list.extend(CODEX_FALLBACK.map(|(id, label)| option(id, label))),
-            }
-            list
-        }
-    }
+    provider.driver.models(found.0.get(&provider.id).map(Vec::as_slice))
 }
 
 /// The instance's list: the driver's own (for Codex, what its CLI lists when that was read), then the ids added to it.
@@ -251,7 +243,7 @@ pub enum Resolution {
 /// Whether a saved choice may name `model`. Nothing is read from a Codex CLI after a restart until a picker asks, so
 /// until then any well-formed id passes and the CLI says if it does not know the model.
 fn accepts(provider: &ProviderInstance, model: &str, found: &Found) -> bool {
-    let unread_codex = provider.driver == Driver::Codex && !found.has_read(&provider.id);
+    let unread_codex = provider.driver.lists_models() && !found.has_read(&provider.id);
     model_list(provider, found).iter().any(|m| m.id == model) || (unread_codex && valid_model_id(model))
 }
 
@@ -383,9 +375,11 @@ mod tests {
     }
 
     #[test]
-    fn codex_runs_agents_and_never_pip() {
-        assert_eq!((Driver::Codex.runs_pip(), Driver::Codex.runs_agents()), (false, true));
-        assert_eq!((Driver::Claude.runs_pip(), Driver::Claude.runs_agents()), (true, true));
+    fn every_provider_runs_agents_and_only_claude_runs_pip() {
+        for driver in Driver::ALL {
+            assert!(Use::Agents.allowed_on(driver), "{driver:?}");
+            assert_eq!(Use::Pip.allowed_on(driver), driver == Driver::Claude, "{driver:?}");
+        }
     }
 
     #[test]

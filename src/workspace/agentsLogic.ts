@@ -1,4 +1,5 @@
 import { humanDuration } from "../lib/runNames";
+import { shownKey } from "../lib/shownKey";
 import { relativeTime } from "../lib/views";
 import { roleLabel, stepOf } from "../lib/roles";
 import { runLabels } from "../lib/workstreamStage";
@@ -67,19 +68,43 @@ export function runApproved(run: Pick<Run, "id" | "state"> & { spec: Pick<Run["s
   return main?.state.type === "applied";
 }
 
-/** What a run is called and coloured, with the quiet colour taking over from the working one. `approved` is `runApproved`: a done run reads "Approved" instead of "Ready to review". */
-export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince">, now: number, approved = false): StateView {
+/** What a done run that left loose ends reads, the worst of them first: "Finished, blocked". */
+export function unfinishedLabel(ends: NonNullable<Run["looseEnds"]>): string {
+  return ends.blocked ? "Finished, blocked" : (ends.unpushed ?? 0) > 0 ? "Finished, unpushed" : "Finished, no report";
+}
+
+/** What a done run reads while work it started in the background runs on: its finish isn't told to Pip yet. */
+export const BACKGROUND_LABEL = "Working in the background";
+
+/** How long a finish waits for its background work, as Rust's `BACKGROUND_WAKE_CAP`: past it Pip is woken all the same. */
+export const BACKGROUND_WAKE_CAP_MS = 30 * 60_000;
+
+/** Whether a done run's finish still waits for its background work: held, and not yet for longer than the cap. */
+export const heldForBackground = (run: Partial<Pick<Run, "state" | "backgroundHeld">>, now: number) => {
+  const since = run.state === "done" && run.backgroundHeld ? Date.parse(run.backgroundHeld) : NaN;
+  return !Number.isNaN(since) && now - since < BACKGROUND_WAKE_CAP_MS;
+};
+
+/**
+ * What a run is called and coloured, with the quiet colour taking over from the working one. `approved` is `runApproved`:
+ * a done run reads "Approved" instead of "Ready to review". `unfinished` is `leftUnfinished`: such a run reads what it
+ * left, in the warning tone, as Needs you lists it.
+ */
+export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "looseEnds" | "backgroundHeld">>, now: number, approved = false, unfinished = false): StateView {
   if (waitsForSlot(run)) return { ...VIEWS.queued, label: SLOT_WAIT };
+  if (heldForBackground(run, now)) return { ...VIEWS.working, label: BACKGROUND_LABEL, live: false };
+  if (unfinished && run.state === "done" && run.looseEnds) return { ...VIEWS.done, label: unfinishedLabel(run.looseEnds), tone: "warn", icon: "alert" };
   if (approved && run.state === "done") return { ...VIEWS.done, label: APPROVED_LABEL };
   const view = VIEWS[run.state];
   return quietMinutes(run, now) === null ? view : { ...view, tone: "warn", live: false };
 }
 
-/** What a stopped run says it was left at: that it may have carried on elsewhere, or where it stopped. */
-export function stoppedText(run: Pick<Run, "error" | "lastDetail" | "possibleContinuations"> & Partial<Pick<Run, "launchedAt">>): string {
+/** What a stopped run says it was left at: where it stopped. */
+export function stoppedText(run: Pick<Run, "error" | "lastDetail"> & Partial<Pick<Run, "launchedAt" | "handedOver">>): string {
   // Stopped while it waited for a slot: it never had a session, and the reason says so.
   if (run.launchedAt === null && run.error?.trim()) return run.error.trim();
-  return run.possibleContinuations?.length ? "May have continued in another session" : run.lastDetail?.trim() || "Stopped before it finished";
+  if (run.handedOver) return "Handed over to Terminal";
+  return run.lastDetail?.trim() || "Stopped before it finished";
 }
 
 /** "Quiet for 40 min", "Quiet for 3 h", "Quiet for 10 days". */
@@ -112,7 +137,7 @@ export function runTitle(run: Pick<Run, "item" | "spec">, ticketTitle: string | 
   const brief = !run.item ? run.spec.brief.trim().replace(/\s+/g, " ") : "";
   if (brief) return brief.length > 90 ? `${brief.slice(0, 89).trimEnd()}…` : brief;
   const role = roleLabel(run.spec.role);
-  return run.item ? `${role} ${run.item.key}` : `${role} ${repoName(run.spec.repo)}`;
+  return run.item ? `${role} ${shownKey(run.item)}` : `${role} ${repoName(run.spec.repo)}`;
 }
 
 /** `approve Bash: git push` as `{ tool: "Bash", command: "git push" }`; anything else is shown whole. */
@@ -180,6 +205,17 @@ export function progressText(run: Pick<Run, "state" | "lastDetail"> & Partial<Pi
   return "No update from it yet";
 }
 
+/** The line a card shows of a block as it streams: its last with any text, which is the one being written. */
+export function streamedLine(text: string): string | null {
+  return text.split("\n").map((line) => line.trim()).filter(Boolean).pop() ?? null;
+}
+
+/** What a screen reader is told of a block as it streams: its last finished sentence, so it hears a sentence at a time, never a word. */
+export function spokenPart(text: string): string {
+  const sentences = text.match(/[^.!?\n]*[.!?\n]/g) ?? [];
+  return sentences.map((sentence) => sentence.trim()).filter(Boolean).pop() ?? "";
+}
+
 /** The Work screen's one filter: only what has something waiting on the person, Needs you's one list. */
 export interface AgentFilters {
   needs: boolean;
@@ -202,6 +238,9 @@ export function needsScope(needs: readonly { runId?: string | null; workstreamId
 
 export const NO_FILTERS: AgentFilters = { needs: false };
 export const isFiltered = (f: AgentFilters) => f.needs;
+
+/** The Needs you filter on with nothing waiting on you: it would hide every run, so it turns itself off. */
+export const filterOutlived = (f: AgentFilters, waiting: number) => f.needs && waiting === 0;
 
 /** The runs the filter lets through; with Needs you on, the runs that hold a need (all of them when the need scope is not known yet). */
 export const applyFilters = (runs: readonly Run[], f: AgentFilters, needed?: NeedsScope): Run[] => (f.needs && needed ? runs.filter((r) => needed.runs.has(r.id)) : [...runs]);
@@ -276,9 +315,32 @@ export function stepRun(order: readonly string[], current: string | null, delta:
   return order[Math.min(order.length - 1, Math.max(0, at + delta))];
 }
 
-/** A run that needs the person, or a failed one they haven't dismissed: the runs `yourAgents` counts as waiting on the person. */
-export const needsAttention = (run: Pick<Run, "id" | "state">, dismissed: ReadonlySet<string>) =>
-  needsPerson(run) || (run.state === "failed" && !dismissed.has(run.id));
+/** What dismisses a run that finished with loose ends: that finish only, so the next one that leaves some shows again. */
+export const unfinishedKey = (run: Pick<Run, "id" | "endedAt">) => `unfinished:${run.id}@${run.endedAt ?? ""}`;
+
+/** What a finish left undone, in words: "its report says it is blocked", "2 commits are not pushed". */
+export function looseEndsSaid(ends: NonNullable<Run["looseEnds"]>): string[] {
+  const unpushed = ends.unpushed ?? 0;
+  return [
+    ...(ends.blocked ? ["its report says it is blocked"] : []),
+    ...(unpushed > 0 ? [`${unpushed} ${unpushed === 1 ? "commit is" : "commits are"} not pushed`] : []),
+    ...(ends.unreported ? ["it gave no report"] : []),
+  ];
+}
+
+type Finished = Pick<Run, "id" | "state"> & Partial<Pick<Run, "endedAt" | "looseEnds" | "handedOver" | "worktreeRemovedAt" | "backgroundHeld">>;
+
+/**
+ * A run that finished with loose ends you haven't dismissed. Its loose ends were read as it finished, so once it is
+ * handed over to Terminal or its worktree is cleaned up they say nothing of it now, and while work it started in the
+ * background runs on, up to the cap, the turn after that work may still give its report.
+ */
+export const leftUnfinished = (run: Finished, dismissed: ReadonlySet<string>, now = Date.now()) =>
+  run.state === "done" && !heldForBackground(run, now) && !!run.looseEnds && looseEndsSaid(run.looseEnds).length > 0 && !run.handedOver && !run.worktreeRemovedAt && !dismissed.has(unfinishedKey({ id: run.id, endedAt: run.endedAt ?? null }));
+
+/** A run that needs the person, a failed one they haven't dismissed, or one that finished with loose ends: the runs `yourAgents` counts as waiting on the person. */
+export const needsAttention = (run: Finished, dismissed: ReadonlySet<string>) =>
+  needsPerson(run) || (run.state === "failed" && !dismissed.has(run.id)) || leftUnfinished(run, dismissed);
 
 const AT_WORK: readonly RunState[] = ["queued", "launching", "working"];
 

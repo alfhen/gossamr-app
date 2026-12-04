@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CodeChange, DevLink, GhAccounts } from "../types";
 import { summarize } from "../lib/devLinks";
 import { PrBadge } from "./DevBits";
-import { ChangeRow, ConnectBanner, DevelopmentView, GithubOffNote, PullDetail, type DevelopmentViewProps } from "./DevelopmentSection";
+import { ChangeRow, ConnectBanner, DevelopmentView, GithubOffNote, PullDetail, searchSaid, type DevelopmentViewProps } from "./DevelopmentSection";
 import { ConnectGithubView, type ConnectGithubViewProps } from "./ConnectGithub";
 import { PickerRow } from "./WatchPicker";
 import { FindRow, SettingsRowView } from "./WatchSettings";
@@ -244,7 +244,18 @@ describe("repositories in the pickers and settings", () => {
     );
     expect(row).toContain("3 changes synced");
     expect(row).toContain("Unwatch");
+    expect(row).toContain('aria-label="Choose who merges in acme/infra"');
     expect(row).not.toContain("Pin ");
     expect(row).not.toContain("Involved");
+  });
+});
+
+describe("what a search of GitHub for an item's links says", () => {
+  it("names a project item by the end of its key that the screen shows, and a ticket by its key", () => {
+    const item = { connectionId: "ghproject:acme/7:ada", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
+    expect(searchSaid(item, { found: 0, fresh: 0 })).toBe("Nothing on GitHub names …abc123 yet.");
+    expect(searchSaid(item, { found: 2, fresh: 1 })).toBe("Found 2 links for …abc123 (1 new).");
+    expect(searchSaid(item, { error: "offline" })).toBe("Couldn't search GitHub for …abc123: offline");
+    expect(searchSaid({ connectionId: "mock", key: "CA-401" }, { found: 1, fresh: 0 })).toBe("Found 1 link for CA-401.");
   });
 });

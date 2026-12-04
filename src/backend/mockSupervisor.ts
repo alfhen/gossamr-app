@@ -1,5 +1,5 @@
 import { stepOf } from "../lib/roles";
-import type { Run } from "../types";
+import type { LooseEnds, Run } from "../types";
 import { byQueue } from "../lib/workstreamStage";
 import type { MockWorkstreams } from "./mockWorkstreams";
 import type { MockRuns } from "./mockRuns";
@@ -26,6 +26,8 @@ export interface WakeFact {
   drafts?: number;
   /** The build's review waits for its pull request. */
   waitingForPr?: boolean;
+  /** What a finish left undone, as `LooseEnds`. */
+  looseEnds?: LooseEnds;
 }
 
 const STATE_WORDS: Record<WakeState, string> = {
@@ -63,6 +65,10 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 function factLine(f: WakeFact): string {
   const id = shownId(f.run);
   let line = `[Event] ${id ? `run ${id}` : "a run"} (${f.role}) ${STATE_WORDS[f.state]}`;
+  const ends = f.looseEnds;
+  const unpushed = ends?.unpushed ?? 0;
+  const said = [...(ends?.blocked ? ["its report says blocked"] : []), ...(ends?.unreported ? ["it gave no report"] : []), ...(unpushed > 0 ? [plural(unpushed, "commit not pushed", "commits not pushed")] : [])];
+  if (said.length) line += `, unfinished: ${said.join(", ")}`;
   if (f.planRecommended != null) line += f.planRecommended ? "; plan recommended: yes" : "; plan recommended: no";
   if (f.openQuestions === 0) line += "; not ready to plan";
   else if (f.openQuestions != null) line += `; not ready to plan, ${plural(f.openQuestions, "open question", "open questions")}`;
@@ -131,11 +137,17 @@ const KEY_STATE: Record<WakeState, string> = {
 
 const secs = (at: string) => Math.floor(Date.parse(at) / 1000);
 
-/** The state part of the `(workstream, run, state)` key, as `mark`: a finish after the person carried on, or a question, by when. */
-export function factKey(run: Pick<Run, "continuedAt" | "lastProgressAt">, state: WakeState): string {
+/**
+ * The state part of the `(workstream, run, state)` key, as `mark`: a finish after the run went back to work, or a
+ * question, by when. On the harness that is in milliseconds, and a failure is keyed so too; a run from before it keeps
+ * seconds, and a plain failure.
+ */
+export function factKey(run: Pick<Run, "continuedAt" | "lastProgressAt"> & Partial<Pick<Run, "harnessSession">>, state: WakeState): string {
   const base = KEY_STATE[state];
-  if (state === "done" || state === "stopped") return run.continuedAt ? `${base}@${secs(run.continuedAt)}` : base;
-  if (state === "failed" || state === "pullRequest") return base;
+  const again = (at: string | null | undefined) => (!at ? base : `${base}@${run.harnessSession ? Date.parse(at) : secs(at)}`);
+  if (state === "done" || state === "stopped") return again(run.continuedAt);
+  if (state === "failed") return again(run.harnessSession ? run.continuedAt : null);
+  if (state === "pullRequest") return base;
   return `${base}@${secs(run.lastProgressAt)}`;
 }
 
@@ -212,6 +224,7 @@ export class MockSupervisor {
   private factOf(run: Run, state: WakeState): KeyedFact {
     const fact: KeyedFact = { run: run.id, role: run.spec.role, state, key: factKey(run, state) };
     if (state !== "done") return fact;
+    if (run.looseEnds) fact.looseEnds = run.looseEnds;
     fact.drafts = this.parts.runs.draftsWaitingFrom(run.id);
     if (stepOf(run.spec.role) === "build" && this.parts.runs.pullHeadOf(run.id) === null) fact.waitingForPr = true;
     return fact;

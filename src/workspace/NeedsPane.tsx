@@ -11,8 +11,9 @@ import { failureAction } from "./failureActions";
 import { failureHelp } from "./failureHelp";
 import { GroupBatch, GroupChip } from "./NeedsYou";
 import { groupId, openNeed, openPipAsk, setPaneIntent, takePaneIntent } from "./needsActions";
-import { chipLabel, editedTitle } from "../lib/needs";
+import { chipLabel, editedTitle, looseEndsSaid, unfinishedKey } from "../lib/needs";
 import { PermissionAsk } from "./PermissionAsk";
+import { PermissionItem } from "./PermissionRequests";
 import { useWorkView } from "./workViewStore";
 import { RunAnswer } from "./RunAnswer";
 import { SignInBox } from "./RunSheet";
@@ -22,8 +23,10 @@ import { BatchConfirm, PlanApproval, confirmBatch, planResultFor } from "./StepR
 import { batchLabel, EDITED_ASIDE, editedPending, freezeBatch, type BatchSnapshot } from "./workViewLogic";
 import { speakQuietToasts, useToasts } from "./toasts";
 import { controlActions, PausedBanner } from "./WorkstreamControls";
+import { WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 import { isTypingTarget } from "../lib/keys";
+import { shownKey, shownKeyOf } from "../lib/shownKey";
 import { PipGlyph } from "../components/PipGlyph";
 import { Button } from "../components/Button";
 
@@ -97,7 +100,7 @@ function useAdvance(all: readonly Need[], workstreamId: string | null, onAdvance
 
 /** The line over the pane once it moved on by itself: what was dealt with, and what is open now. */
 export const advancedText = (done: Pick<Need, "title" | "ticketKey" | "workstreamTitle">, next: Pick<Need, "title" | "ticketKey">, posted: boolean | string = false, skipped = false) =>
-  `${doneText(done, posted, skipped)} Now: ${next.ticketKey ? `${next.ticketKey} · ` : ""}${next.title}`;
+  `${doneText(done, posted, skipped)} Now: ${next.ticketKey ? `${shownKeyOf(next.ticketKey)} · ` : ""}${next.title}`;
 
 /** Whether the need was a draft the person skipped, so the line says "Skipped" and not "Done". */
 export const skippedDraft = (done: Pick<Need, "target">, proposals: Readonly<Record<string, Proposal>>) => done.target.type === "draft" && proposals[done.target.id]?.state.type === "skipped";
@@ -120,13 +123,13 @@ export const doneText = (done: Pick<Need, "title" | "ticketKey" | "workstreamTit
   if (typeof posted === "string") return posted;
   // A skipped draft was not dealt with: the line says so, and it is the one thing a screen reader hears of the skip (G6).
   const said = skipped ? "Skipped" : posted ? "Posted to Jira" : "Done";
-  const where = done.ticketKey ?? done.workstreamTitle;
+  const where = done.ticketKey ? shownKeyOf(done.ticketKey) : done.workstreamTitle;
   // A title that already names the ticket is not repeated, and a question is not quoted as if it were what was done.
   const key = done.ticketKey;
   // The title names the ticket only when the key ends there: CA-40 is not the start of "CA-408: …".
   if (key && done.title.startsWith(key) && (done.title.length === key.length || /^[\s:·-]/.test(done.title.slice(key.length)))) {
     const rest = done.title.slice(key.length).replace(/^\s+/, "").replace(/^[:·-]\s*/, "");
-    if (rest.endsWith("?")) return `${said}: decided "${rest}" on ${key}.`;
+    if (rest.endsWith("?")) return `${said}: decided "${rest}" on ${shownKeyOf(key)}.`;
     return `${said}: ${done.title}.`;
   }
   return `${said}: ${done.title}${where ? ` on ${where}` : ""}.`;
@@ -146,8 +149,8 @@ export function postedWhat(done: Pick<Need, "target">, proposals: Readonly<Recor
   // Only a posted draft says what Jira got: one still applying has not created or changed anything yet.
   if (!p || !JIRA_WRITES.has(p.intent.type) || p.state.type !== "applied") return null;
   const { intent } = p;
-  if (intent.type === "rewrite") return `Updated the ${rewriteWhat(intent)} of ${intent.item.key} in Jira.`;
-  if (intent.type === "subtasks") return `Created ${intent.summaries.length} subtask${intent.summaries.length === 1 ? "" : "s"} on ${intent.parent.key} in Jira.`;
+  if (intent.type === "rewrite") return `Updated the ${rewriteWhat(intent)} of ${shownKey(intent.item)} in Jira.`;
+  if (intent.type === "subtasks") return `Created ${intent.summaries.length} subtask${intent.summaries.length === 1 ? "" : "s"} on ${shownKey(intent.parent)} in Jira.`;
   return null;
 }
 
@@ -224,6 +227,8 @@ export const paneStop = (pane: HTMLElement): HTMLElement => pane.querySelector<H
 /** The first thing the person decides with in the pane: a permission's buttons, an answer box, a draft's main button, else the first button. */
 export function firstDecision(root: HTMLElement): HTMLElement | null {
   const body = '[data-needs-pane-body]';
+  // Allow is never where the keyboard lands by itself: the heading is.
+  if (root.querySelector(`${body} [data-permission-request]`)) return paneStop(root);
   const decisions = root.querySelector<HTMLElement>(`${body} [data-permission-decisions] button:not(:disabled)`);
   if (decisions) return decisions;
   const answer = root.querySelector<HTMLElement>(`${body} textarea:not(:disabled)`);
@@ -257,7 +262,7 @@ function PermissionBody({ run }: { run: Run }) {
 function AnswerBody({ run }: { run: Run }) {
   const answering = useRuns((s) => s.answering.has(run.id));
   const store = useRuns.getState();
-  return <RunAnswer key={run.id} run={run} answering={answering} on={{ answer: (text) => store.answer(run.id, text), attach: () => void store.attach(run.id) }} />;
+  return <RunAnswer key={run.id} run={run} answering={answering} on={{ answer: (text, options) => store.answer(run.id, text, options), attach: () => void store.attach(run.id) }} />;
 }
 
 function Dismiss({ run }: { run: Run }) {
@@ -270,32 +275,54 @@ function Dismiss({ run }: { run: Run }) {
 
 function FailureBody({ run }: { run: Run }) {
   const opened = useRuns((s) => s.terminalOpened.has(run.id));
-  const trusting = useRuns((s) => s.trusting.has(run.id));
-  const refused = useRuns((s) => s.trustRefused.get(run.id) ?? null);
-  const help = failureHelp(run, refused, useRunInstance(run));
+  const help = failureHelp(run, useRunInstance(run));
   const store = useRuns.getState();
   return (
     <Box tone="failed" label="Failure">
       <BoxTitle icon="alert" tone="failed">
-        {run.shortId ? "The run stopped without finishing" : "It didn't start"}
+        {run.shortId || run.harnessSession ? "The run stopped without finishing" : "It didn't start"}
       </BoxTitle>
       {help ? (
         <>
           <p className="m-0 font-semibold text-ws-ink">{help.summary}</p>
           <p className="m-0 text-ws-ink2">{help.detail}</p>
-          <FailureNext run={run} failure={{ opened, trust: { trusting, refused }, on: { act: (act) => failureAction(run.id, act), retry: () => void store.retryLaunch(run.id), copied: () => store.noteCopied(run.id) } }} />
+          <FailureNext run={run} failure={{ opened, on: { act: (act) => failureAction(run.id, act), retry: () => void store.retryLaunch(run.id), copied: () => store.noteCopied(run.id) } }} />
         </>
       ) : (
         <pre className="selectable m-0 font-mono text-sm leading-normal break-words whitespace-pre-wrap text-ws-ink2">{run.error?.trim() || "No reason was recorded."}</pre>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        {!help && !run.shortId && (
+        {!help && !run.shortId && !run.harnessSession && (
           <Btn tone="primary" icon="retry" onClick={() => void store.retryLaunch(run.id)}>
             Retry launch
           </Btn>
         )}
         {!help && !!run.shortId && <OpenInTerminal run={run} onOpen={() => void store.attach(run.id)} />}
         <Dismiss run={run} />
+      </div>
+    </Box>
+  );
+}
+
+function UnfinishedBody({ run }: { run: Run }) {
+  const said = run.looseEnds ? looseEndsSaid(run.looseEnds) : [];
+  return (
+    <Box tone="warn" label="Finished with work left">
+      <BoxTitle icon="alert" tone="warn">
+        It finished with work left
+      </BoxTitle>
+      <ul className="m-0 grid gap-1 pl-5 text-ws-ink">
+        {said.map((line) => (
+          <li key={line}>{line[0].toUpperCase() + line.slice(1)}.</li>
+        ))}
+      </ul>
+      <div className="flex flex-wrap items-center gap-2">
+        <Btn tone="primary" onClick={() => useRuns.getState().openRun(run.id, { stay: true })}>
+          Open the run
+        </Btn>
+        <Btn tone="plain" icon="x" onClick={() => useRuns.getState().dismiss(unfinishedKey(run))} title="Takes this finish out of Needs you. The run stays in Agents.">
+          Dismiss
+        </Btn>
       </div>
     </Box>
   );
@@ -339,9 +366,28 @@ function Decision({ need }: { need: Need }) {
   const run = useRuns((s) => (need.runId ? s.runs.find((r) => r.id === need.runId) : undefined));
   const view = useWorkstreams((s) => (need.workstreamId ? s.list.find((v) => v.workstream.id === need.workstreamId) : undefined));
   const proposal = useWorkspace((s) => (need.target.type === "draft" ? s.proposals[need.target.id] : undefined));
+  const waveId = need.target.type === "wave" ? need.target.id : null;
+  const wave = useWorkstreams((s) => (waveId ? s.waves.find((w) => w.id === waveId) : undefined));
   switch (need.kind) {
-    case "permission":
-      return run ? <PermissionBody run={run} /> : null;
+    case "wave":
+    case "waveCut":
+      return wave ? (
+        <div className="grid gap-2">
+          <WaveRows waves={[wave]} onAct={(id, action) => void useWorkstreams.getState().actOnWave(id, action)} />
+          {wave.state === "blocked" && run && (
+            <div>
+              <Btn tone="plain" icon="x" onClick={() => useRuns.getState().dismiss(unfinishedKey(run))} title="Takes this wave out of Needs you. It stays in its workstream's waves.">
+                Dismiss
+              </Btn>
+            </div>
+          )}
+        </div>
+      ) : null;
+    case "permission": {
+      if (!need.requestId) return run ? <PermissionBody run={run} /> : null;
+      const request = run?.permissions?.find((p) => p.id === need.requestId);
+      return run && request ? <PermissionItem run={run} request={request} /> : null;
+    }
     case "question":
       return run ? <AnswerBody run={run} /> : null;
     case "pipAsk":
@@ -350,6 +396,8 @@ function Decision({ need }: { need: Need }) {
       return run ? <SignInBox run={run} onAttach={() => void useRuns.getState().attach(run.id)} /> : null;
     case "failure":
       return run ? <FailureBody run={run} /> : null;
+    case "unfinished":
+      return run ? <UnfinishedBody run={run} /> : null;
     case "paused":
       return view ? <PausedBanner view={view} actions={controlActions(view.workstream.id)} /> : null;
     case "plan":
@@ -498,7 +546,7 @@ function BatchDecision({ gid, needs }: { gid: string; needs: readonly Need[] }) 
   const [outcome, setOutcome] = useState<{ text: string; failed: boolean } | null>(null);
   // Comments with the text of an earlier one in the group are not in the batch; the confirm says so.
   const [leftOut] = useState(() => repeatedComments([group?.top, ...(group?.rest ?? [])].flatMap((n) => (n?.target.type === "draft" && proposals[n.target.id] ? [proposals[n.target.id]] : [])).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || (a.id < b.id ? -1 : 1))));
-  const [title] = useState(() => group?.ticketKey ?? group?.title ?? "No workstream");
+  const [title] = useState(() => (group?.ticketKey ? shownKeyOf(group.ticketKey) : (group?.title ?? "No workstream")));
   const root = useRef<HTMLElement>(null);
   const close = () => {
     useWorkView.getState().closeDecision();
