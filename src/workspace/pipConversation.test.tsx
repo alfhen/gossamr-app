@@ -7,11 +7,12 @@ import type { ConnectionInfo, Intent, Proposal, RunSpec, WorkstreamView, Run, Wo
 import { useWorkspace } from "../workspaceStore";
 import { draftDecisions } from "./DraftPreview";
 import { DRAFT_CARD, onDraftCardKey, stepDraftCards, upToNewestDraft } from "./draftKeys";
-import { Composer, ComposerFooter, sendsOnEnter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro, generalIntro, talksOfTickets } from "./PipConversation";
+import { Composer, ComposerFooter, addressOf, sendsOnEnter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro, generalIntro, talksOfTickets } from "./PipConversation";
 import { useWorkView } from "./workViewStore";
 import { useTabs } from "./tabsStore";
 import { useRuns } from "./runsStore";
 import { useWorkstreams } from "./workstreamsStore";
+import { usePip } from "./pipStore";
 import { MockBackend } from "../backend/mock";
 import { GENERAL_CONVERSATION as FROM_PANE, PIP_INPUT_ID } from "./PipPane";
 import { Markdown } from "../components/Markdown";
@@ -327,6 +328,48 @@ describe("PipConversation", () => {
       keepUnsentInput(a, "");
       keepUnsentInput(b, "");
     }
+  });
+
+  describe("where a message goes", () => {
+    const asked = { question: "Unlock the signing key and reply here.", at: "2026-06-01T10:00:00Z", seq: 4 };
+    const view = (pipAsk: WorkstreamView["pipAsk"] = null) => ({ workstream: { id: "ws-1", title: "CA-401 Retry the refund" }, pipAsk }) as unknown as WorkstreamView;
+
+    it("answers Pip's question only when the person chose to answer that very question in that workstream", () => {
+      expect(addressOf(null, null)).toEqual({ to: "General", question: null, answers: null });
+      expect(addressOf(view(asked), null)).toEqual({ to: "Workstream: CA-401 Retry the refund", question: asked, answers: null });
+      expect(addressOf(view(asked), { workstream: "ws-1", seq: 4 }).answers).toBe(4);
+      expect(addressOf(view(asked), { workstream: "ws-2", seq: 4 }).answers, "chosen in another workstream").toBeNull();
+      expect(addressOf(view({ ...asked, seq: 6 }), { workstream: "ws-1", seq: 4 }).answers, "a newer question since, in the same second").toBeNull();
+      expect(addressOf(view(null), { workstream: "ws-1", seq: 4 }).answers, "answered or dismissed since").toBeNull();
+    });
+
+    it("says over the input which conversation a message goes to, and whether it answers Pip", () => {
+      const attached = { images: [], add: async () => {}, remove: () => {}, take: () => [] } as unknown as Parameters<typeof Composer>[0]["attached"];
+      const before = useWorkstreams.getInitialState().list;
+      const render = () => renderToStaticMarkup(<Composer conversation={workstreamConversation("ws-1")} attached={attached} looking="the board" scene={{ itemKey: null, route: "agents", runOpen: false, workstream: true }} />);
+      try {
+        useWorkstreams.getInitialState().list = [view(asked)];
+        const fresh = render();
+        expect(fresh).toContain('data-composer-to="new"');
+        expect(fresh).toContain("New message to Workstream: CA-401 Retry the refund");
+        expect(fresh).toContain("Pip&#x27;s question stays open: “Unlock the signing key and reply here.”");
+        expect(fresh).toMatch(/>Answer it<\/button>/);
+        expect(fresh).toMatch(/type="submit"[^>]*>Ask<\/button>/);
+
+        usePip.getInitialState().answering = { workstream: "ws-1", seq: 4 };
+        const answering = render();
+        expect(answering).toContain('data-composer-to="answer"');
+        expect(answering).toContain("Your answer to Pip in Workstream: CA-401 Retry the refund");
+        expect(answering).toMatch(/type="submit"[^>]*>Answer<\/button>/);
+
+        const general = renderToStaticMarkup(<Composer conversation={GENERAL_CONVERSATION} attached={attached} looking="the board" scene={{ itemKey: null, route: "agents", runOpen: false }} />);
+        expect(general).toContain(">New message to General</p>");
+        expect(general).not.toContain("Answer it");
+      } finally {
+        useWorkstreams.getInitialState().list = before;
+        usePip.getInitialState().answering = null;
+      }
+    });
   });
 
   it("writes a question in a text box that starts one line high, so a long one can grow to several", () => {

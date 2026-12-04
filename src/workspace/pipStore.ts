@@ -32,6 +32,11 @@ interface PipState {
   prefill: { text: string; append?: boolean } | null;
   /** A question chosen outside the composer, for the composer of `conversation` to ask as if typed. */
   asking: { conversation: string; text: string } | null;
+  /**
+   * The question Pip asked that the next message answers: its workstream and `seq`. Set only by the person choosing to
+   * answer it, from its card or the answer box; a message sent without it is a new one and leaves the question open.
+   */
+  answering: PipAnswering | null;
   applyFilter(filter: WorkFilter, note: string, requestId?: string): void;
   undoFilter(): void;
   clearFiltered(): void;
@@ -49,6 +54,15 @@ interface PipState {
   /** Asks `text` in `conversation` through its composer. */
   askIn(conversation: string, text: string): void;
   clearAsking(): void;
+  /** The next message in workstream `workstream` answers the question Pip asked there on audit line `seq`. */
+  answer(workstream: string, seq: number): void;
+  /** The next message is a new one, not an answer. */
+  dropAnswer(): void;
+}
+
+export interface PipAnswering {
+  workstream: string;
+  seq: number;
 }
 
 const showPip = () => usePrefs.getState().setPipOpen(true);
@@ -64,6 +78,7 @@ export const usePip = create<PipState>((set, get) => ({
   quote: null,
   prefill: null,
   asking: null,
+  answering: null,
 
   applyFilter(filter, note, requestId) {
     const tabs = useTabs.getState();
@@ -113,7 +128,15 @@ export const usePip = create<PipState>((set, get) => ({
   clearPrefill: () => set({ prefill: null }),
   askIn: (conversation, text) => set({ asking: { conversation, text } }),
   clearAsking: () => set({ asking: null }),
+  answer: (workstream, seq) => set({ answering: { workstream, seq } }),
+  dropAnswer: () => set({ answering: null }),
 }));
+
+// A choice to answer is made in the open pane. Closing it takes the choice back, so after reopening it, perhaps on rows
+// selected meanwhile, a message is a new one until the person chooses to answer again.
+usePrefs.subscribe((now, before) => {
+  if (before.pipOpen && !now.pipOpen && usePip.getState().answering) usePip.getState().dropAnswer();
+});
 
 const sameFilter = (a: WorkFilter, b: WorkFilter) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -131,5 +154,5 @@ export function appliedState(a: { tabId: string; filter: WorkFilter; before: Wor
 
 /** Forgets what belonged to the previous account: filters Pip put on tabs and any pinned context. */
 export function resetPip() {
-  usePip.setState({ filtered: null, applied: {}, pinned: null, drawerConnection: null, quote: null });
+  usePip.setState({ filtered: null, applied: {}, pinned: null, drawerConnection: null, quote: null, answering: null });
 }
