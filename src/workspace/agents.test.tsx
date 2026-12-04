@@ -12,7 +12,7 @@ import { NO_FILTERS, unfinishedKey } from "./agentsLogic";
 // The cards are called as plain functions in "opening a run", outside a render, so the store hook behind their state label is stood in for by the pure `stateView`, reading the runs store as the hook does.
 vi.mock("./useStateView", async () => {
   const logic = await import("./agentsLogic");
-  return { useStateView: (run: Parameters<typeof logic.leftUnfinished>[0] & Parameters<typeof logic.stateView>[0], now: number) => logic.stateView(run, now, false, logic.leftUnfinished(run, useRuns.getState().dismissed)) };
+  return { useStateView: (run: Parameters<typeof logic.leftUnfinished>[0] & Parameters<typeof logic.stateView>[0], now: number) => logic.stateView(run, now, false, logic.leftUnfinished(run, useRuns.getState().dismissed, now)) };
 });
 // FailureNext is called as a plain function below, so the hook that names the run's login is stood in for too.
 vi.mock("./runInstance", async (importOriginal) => ({ ...(await importOriginal<typeof import("./runInstance")>()), useRunInstance: () => ({ name: "Claude", driver: "claude", signIn: null }) }));

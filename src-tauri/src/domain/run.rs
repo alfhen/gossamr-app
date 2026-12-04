@@ -1046,6 +1046,13 @@ mod tests {
     }
 
     #[test]
+    fn the_page_holds_a_finish_for_its_background_work_no_longer_than_the_cap_pip_is_woken_at() {
+        let page = include_str!("../../../src/workspace/agentsLogic.ts");
+        let minutes = BACKGROUND_WAKE_CAP.as_secs() / 60;
+        assert!(page.contains(&format!("BACKGROUND_WAKE_CAP_MS = {minutes} * 60_000;")), "the page's cap is {minutes} minutes");
+    }
+
+    #[test]
     fn a_two_entry_waves_brief_lets_it_push_a_new_branch_for_each_entry_and_no_other() {
         let brief = super::super::wave::wave_brief("acme/webshop", "docs/plan.md", &["H1. Cart".into(), "H2. Checkout".into()]);
         let wave = RunSpec { brief, ..with_role(super::super::wave::ROLE) };

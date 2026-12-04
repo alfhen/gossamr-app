@@ -76,6 +76,15 @@ export function unfinishedLabel(ends: NonNullable<Run["looseEnds"]>): string {
 /** What a done run reads while work it started in the background runs on: its finish isn't told to Pip yet. */
 export const BACKGROUND_LABEL = "Working in the background";
 
+/** How long a finish waits for its background work, as Rust's `BACKGROUND_WAKE_CAP`: past it Pip is woken all the same. */
+export const BACKGROUND_WAKE_CAP_MS = 30 * 60_000;
+
+/** Whether a done run's finish still waits for its background work: held, and not yet for longer than the cap. */
+export const heldForBackground = (run: Partial<Pick<Run, "state" | "backgroundHeld">>, now: number) => {
+  const since = run.state === "done" && run.backgroundHeld ? Date.parse(run.backgroundHeld) : NaN;
+  return !Number.isNaN(since) && now - since < BACKGROUND_WAKE_CAP_MS;
+};
+
 /**
  * What a run is called and coloured, with the quiet colour taking over from the working one. `approved` is `runApproved`:
  * a done run reads "Approved" instead of "Ready to review". `unfinished` is `leftUnfinished`: such a run reads what it
@@ -83,7 +92,7 @@ export const BACKGROUND_LABEL = "Working in the background";
  */
 export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "looseEnds" | "backgroundHeld">>, now: number, approved = false, unfinished = false): StateView {
   if (waitsForSlot(run)) return { ...VIEWS.queued, label: SLOT_WAIT };
-  if (run.state === "done" && run.backgroundHeld) return { ...VIEWS.working, label: BACKGROUND_LABEL, live: false };
+  if (heldForBackground(run, now)) return { ...VIEWS.working, label: BACKGROUND_LABEL, live: false };
   if (unfinished && run.state === "done" && run.looseEnds) return { ...VIEWS.done, label: unfinishedLabel(run.looseEnds), tone: "warn", icon: "alert" };
   if (approved && run.state === "done") return { ...VIEWS.done, label: APPROVED_LABEL };
   const view = VIEWS[run.state];
@@ -321,10 +330,10 @@ type Finished = Pick<Run, "id" | "state"> & Partial<Pick<Run, "endedAt" | "loose
 /**
  * A run that finished with loose ends you haven't dismissed. Its loose ends were read as it finished, so once it is
  * handed over to Terminal or its worktree is cleaned up they say nothing of it now, and while work it started in the
- * background runs on, the turn after that work may still give its report.
+ * background runs on, up to the cap, the turn after that work may still give its report.
  */
-export const leftUnfinished = (run: Finished, dismissed: ReadonlySet<string>) =>
-  run.state === "done" && !run.backgroundHeld && !!run.looseEnds && looseEndsSaid(run.looseEnds).length > 0 && !run.handedOver && !run.worktreeRemovedAt && !dismissed.has(unfinishedKey({ id: run.id, endedAt: run.endedAt ?? null }));
+export const leftUnfinished = (run: Finished, dismissed: ReadonlySet<string>, now = Date.now()) =>
+  run.state === "done" && !heldForBackground(run, now) && !!run.looseEnds && looseEndsSaid(run.looseEnds).length > 0 && !run.handedOver && !run.worktreeRemovedAt && !dismissed.has(unfinishedKey({ id: run.id, endedAt: run.endedAt ?? null }));
 
 /** A run that needs the person, a failed one they haven't dismissed, or one that finished with loose ends: the runs `yourAgents` counts as waiting on the person. */
 export const needsAttention = (run: Finished, dismissed: ReadonlySet<string>) =>
