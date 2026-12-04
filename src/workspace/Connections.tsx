@@ -9,7 +9,7 @@ import { useWorkspace } from "../workspaceStore";
 import { removeConnection } from "./connectionRemoval";
 import { setConnectionEnabled } from "./connectionToggle";
 import { AddMenu } from "./AddMenu";
-import { actingAs, addEntries, canSwitch, projectOf, groupedConnections, hasRealConnection, isUnreadableProviders, OFF_DETAIL, oldestCheck, PROVIDER_OFF_DETAIL, providersShown, removalWarning, rowAfter, statusLine, syncLine, type AddEntry, type AddEntryId, type LineTone } from "./connectionsLogic";
+import { actingAs, addEntries, canSwitch, projectOf, groupedConnections, hasRealConnection, isUnreadableProviders, OFF_DETAIL, oldestCheck, projectLogin, PROVIDER_OFF_DETAIL, providersShown, removalWarning, rowAfter, statusLine, syncLine, type AddEntry, type AddEntryId, type LineTone } from "./connectionsLogic";
 import { FIELD, useConnectionsUi } from "./connectionsUi";
 import { AddProjectForm, ColumnsField } from "./ProjectSettings";
 import { isJira } from "./domains";
@@ -442,7 +442,7 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
   const [confirming, setConfirming] = useState<string | null>(null);
   const [pending, setPending] = useState<string[]>([]);
   const [toggling, setToggling] = useState<string[]>([]);
-  const [addingProject, setAddingProject] = useState<string | null>(null);
+  const addingProject = useConnectionsUi((s) => s.addingProject);
   const current = connections.find((c) => c.id === selectedId) ?? groupedConnections(connections)[0]?.rows[0];
   const select = (id: string) => {
     setConfirming(null);
@@ -539,11 +539,11 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
         const backend = useWorkspace.getState().backend;
         if (!backend) return;
         const id = await backend.githubProjectAdd(login, owner, number);
-        setAddingProject(null);
+        useConnectionsUi.getState().closeAddProject();
         await Promise.all([useWorkspace.getState().refreshConnections(), useWorkspace.getState().refreshMe()]);
         select(id);
       }}
-      onCancelProject={() => setAddingProject(null)}
+      onCancelProject={() => useConnectionsUi.getState().closeAddProject()}
       onProjectField={async (field) => {
         const backend = useWorkspace.getState().backend;
         if (!backend || !current) return;
@@ -551,7 +551,7 @@ export function ConnectionsSection({ now, onDefaults }: { now: Date; onDefaults(
         await useWorkspace.getState().refreshConnections();
       }}
       onAdd={(id) => {
-        if (id === "githubProject") setAddingProject(connections.find((c) => c.kind === "github")?.workspace ?? "");
+        if (id === "githubProject") useConnectionsUi.getState().openAddProject(projectLogin(connections));
         else if (id === "github") useGithubUi.getState().openConnect();
         else if (id === "jira") useJiraUi.getState().openConnect();
         else useProviderUi.getState().openAdd(id);

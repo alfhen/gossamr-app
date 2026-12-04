@@ -284,6 +284,17 @@ describe("GitHub commands", () => {
     expect(calls).toEqual(["claude", "codex"]);
   });
 
+  it("offers Add a GitHub Project, whatever is connected, because + Add does", () => {
+    const calls: string[] = [];
+    const actions = { ...noop, addGithubProject: () => calls.push("project") } as CommandActions;
+    for (const github of [false, true]) {
+      const cmd = buildCommands([], [], actions, { project: null, view: null, unreadActivity: 0, github }).find((c) => c.id === "connection:add-github-project")!;
+      expect(cmd.label).toBe("Add a GitHub Project");
+      cmd.run();
+    }
+    expect(calls).toEqual(["project", "project"]);
+  });
+
   it("runs the sheet for the account it names", () => {
     const calls: string[] = [];
     const actions = { ...noop, addGithub: () => calls.push("github"), addJira: () => calls.push("jira") } as CommandActions;

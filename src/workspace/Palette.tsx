@@ -21,7 +21,8 @@ import { focusPeekOf } from "./PeekSheet";
 import { useSiteOf } from "./hooks";
 import { useGithubUi } from "./githubUi";
 import { useJiraUi } from "./jiraUi";
-import { addEntries } from "./connectionsLogic";
+import { addEntries, projectLogin } from "./connectionsLogic";
+import { useConnectionsUi } from "./connectionsUi";
 import { useProviderUi } from "./providerUi";
 import { openPull } from "./openPull";
 import { openOnAgents, togglePip, useWorkstreams } from "./workstreamsStore";
@@ -209,6 +210,11 @@ export function appActions(): CommandActions {
     },
     addGithub: () => useGithubUi.getState().openConnect(),
     addJira: () => useJiraUi.getState().openConnect(),
+    addGithubProject: () => {
+      useConnectionsUi.getState().openAddProject(projectLogin(useWorkspace.getState().connections));
+      // No section: its scroll would run after the form's own focus and could push the form out of view.
+      tabs.openSettings();
+    },
     addProvider: (driver) => useProviderUi.getState().openAdd(driver),
     manageRepositories: () => tabs.openSettings("watching"),
     openPull: (ref) => void openPull(ref),
