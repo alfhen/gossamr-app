@@ -8,6 +8,7 @@ import {
   QUIET_MINUTES,
   agentGroups,
   applyFilters,
+  filterOutlived,
   needsScope,
   needsAttention,
   unfinishedKey,
@@ -174,6 +175,19 @@ describe("the Needs you filter", () => {
     const scope = needsScope([{ runId: runs[1].id, workstreamId: null }]);
     expect(applyFilters(runs, NO_FILTERS, scope)).toHaveLength(runs.length);
     expect(applyFilters(runs, { needs: true }, scope).map((r) => r.id)).toEqual([runs[1].id]);
+  });
+
+  it("has outlived its use once nothing waits on you, and only while it is on", () => {
+    expect(filterOutlived({ needs: true }, 0)).toBe(true);
+    expect(filterOutlived({ needs: true }, 1)).toBe(false);
+    expect(filterOutlived(NO_FILTERS, 0)).toBe(false);
+  });
+
+  it("with nothing waiting hides every run, which is why it turns itself off then", () => {
+    const runs = sample();
+    const groups = agentGroups(runs, [], { needs: true }, needsScope([])).workstreams;
+    expect(groups.flatMap((g) => g.runs)).toHaveLength(0);
+    expect(agentGroups(runs, [], NO_FILTERS, needsScope([])).workstreams.flatMap((g) => g.runs)).toHaveLength(runs.length);
   });
 
   it("moves with j and k, stays at the ends, and starts at either end from nothing", () => {

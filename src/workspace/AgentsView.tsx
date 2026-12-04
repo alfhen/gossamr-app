@@ -10,7 +10,7 @@ import { ArchivedSection } from "./ArchivedSection";
 import { ClearFinished } from "./ClearFinished";
 import { AgentsBanners } from "./AgentsBanners";
 import { AgentsEmpty, NoMatch } from "./AgentsEmpty";
-import { agentGroups, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
+import { agentGroups, filterOutlived, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
 import { useFooterHeight } from "./CanvasFooter";
 import { failureAction } from "./failureActions";
 import type { FailureAct } from "./failureHelp";
@@ -126,16 +126,21 @@ export interface AgentsActions {
 
 /** The Work screen's one filter: Needs you, with the same count as the rail badge. */
 function NeedsFilter({ needsYou, filters, on }: { needsYou: number; filters: AgentFilters; on: AgentsActions }) {
+  // Nothing to narrow to: on, it would only hide every run. aria-disabled, not disabled, because the last need can
+  // clear while the chip has focus, and a disabled button drops focus to the page.
+  const idle = needsYou === 0 && !filters.needs;
   return (
     <Segmented
       label="Show"
       attrs={{ "data-summary-chips": true }}
       value={filters.needs ? "needs" : null}
-      onChange={() => on.filter({ needs: !filters.needs })}
+      onChange={() => {
+        if (!idle) on.filter({ needs: !filters.needs });
+      }}
       options={[
         {
           value: "needs",
-          attrs: { "data-chip": "needs" },
+          attrs: { "data-chip": "needs", "aria-disabled": idle || undefined },
           label: (
             <>
               Needs you
@@ -449,6 +454,12 @@ export function AgentsView() {
   useEffect(() => {
     if (status === "idle") useRuns.getState().recover();
   }, [status]);
+
+  // Whatever turned the filter on, the list never stays empty behind it once the last need is dealt with.
+  const outlived = status === "ready" && filterOutlived(filters, needs.length);
+  useEffect(() => {
+    if (outlived) useRuns.getState().clearFilters();
+  }, [outlived]);
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
