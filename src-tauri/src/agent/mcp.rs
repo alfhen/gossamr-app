@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::auth::Scope;
 use super::context::draft_line;
 use super::AgentDriver;
-use crate::domain::{ContainerRef, DiffSide, Doc, Filter, Intent, ItemKind, ItemRef, LinkKind, NewItem, Origin, Patch, Proposal, ProposalQuery, ReviewComment, StateKind, Transitions};
+use crate::domain::{ContainerRef, DiffSide, Doc, Filter, Intent, ItemKind, ItemRef, LinkKind, NewItem, Origin, Patch, ProjectContent, Proposal, ProposalQuery, ReviewComment, StateKind, Transitions};
 use crate::inbox::{Core, TextSeen};
 use crate::model::CachedTicket;
 use crate::proposals::{self, Draft};
@@ -174,7 +174,7 @@ fn tool_list() -> Vec<Value> {
     vec![
         tool(
             "draft",
-            "Save one write for the person to approve, edit or skip. Nothing is posted. A newer pending draft of the same kind and target replaces the older one unless the person edited it. For github_review name the reviewer run and the exact reviewed_sha, summary and optional inline comments; lines outside that commit's diff go into the summary. For rewrite, read the ticket with get_item first and give its complete new description. Use item_kind for the type of a new ticket, link_kind for a link, and patch for update fields.",
+            "Save one write for the person to approve, edit or skip. Nothing is posted. A newer pending draft of the same kind and target replaces the older one unless the person edited it. For github_review name the reviewer run and the exact reviewed_sha, summary and optional inline comments; lines outside that commit's diff go into the summary. For rewrite, read the ticket with get_item first and give its complete new description. Use item_kind for the type of a new ticket, link_kind for a link, and patch for update fields. A GitHub Project draft issue takes no comments.",
             json!({
                 "kind": { "type": "string", "enum": ["comment", "transition", "create", "update", "rewrite", "link", "subtasks", "github_review"] },
                 "key": key, "body": text("Comment text"), "status_id": text("Target status from list_next_statuses"),
@@ -219,7 +219,7 @@ fn tool_list() -> Vec<Value> {
         ),
         tool(
             "propose_comment",
-            "Suggest a comment. The user sees it as a draft they can edit, post or skip. It is not posted by this call.",
+            "Suggest a comment. The user sees it as a draft they can edit, post or skip. It is not posted by this call. A GitHub Project draft issue takes no comments, so never offer one there.",
             json!({ "key": key, "body": text("Plain text. Blank lines separate paragraphs.") }),
             &["key", "body"],
         ),
@@ -371,6 +371,7 @@ const TRACKER_TOOLS: &[&str] = &[
     "get_item", "find_containers", "list_containers", "get_workflow", "list_next_statuses", "draft_update", "draft_link",
     "propose_comment", "propose_subtasks", "propose_transition", "propose_description_edit", "propose_create",
 ];
+const INSTEAD_OF_A_COMMENT: &str = "You may draft a move to another status. To comment, the person first makes it an issue from its peek.";
 const NO_TRACKER: &str = "This workstream has no tracker, so it has no tickets to read or draft on. If the person wants a ticket's work, they can add a GitHub Project or a Jira account in Settings and open that ticket's workstream.";
 
 fn refuse_off(core: &Core, scope: &Scope) -> std::result::Result<(), String> {
@@ -572,6 +573,9 @@ async fn run_tool(st: &McpState, run: &PipRun, run_id: &str, name: &str, args: &
             let key = required(args, "key")?;
             reachable(st, run, key).await?;
             let body = required(args, "body")?;
+            if core.work_item(scope, key).await.is_ok_and(|i| i.project.is_some_and(|p| p.content == ProjectContent::DraftIssue)) {
+                return Err(format!("{key} is a GitHub Project draft issue, which takes no comments, so nothing was drafted. Don't offer one. {INSTEAD_OF_A_COMMENT}"));
+            }
             let intent = Intent::Comment { item: item_ref(scope, key), body: Doc::from_text(body, &[]) };
             propose(st, run, run_id, intent, None).await
         }
@@ -823,7 +827,7 @@ pub fn describe_with(t: &CachedTicket, description: &str) -> String {
         .take(15)
         .flat_map(|h| h.items.iter().map(move |i| json!({ "at": h.at, "by": h.author.name, "field": i.field, "from": i.from, "to": i.to })))
         .collect();
-    serde_json::to_string_pretty(&json!({
+    let mut described = json!({
         "key": t.key,
         "summary": t.summary,
         "type": t.issue_type,
@@ -837,8 +841,16 @@ pub fn describe_with(t: &CachedTicket, description: &str) -> String {
         "subtasks": t.subtasks.iter().map(|s| json!({ "key": s.key, "summary": s.summary, "done": s.done })).collect::<Vec<_>>(),
         "recentComments": comments,
         "recentHistory": history,
-    }))
-    .unwrap_or_default()
+    });
+    if is_draft_issue(t) {
+        described["note"] = json!(format!("A GitHub Project draft issue: it takes no comments, so don't offer or draft one. {INSTEAD_OF_A_COMMENT}"));
+    }
+    serde_json::to_string_pretty(&described).unwrap_or_default()
+}
+
+/// A GitHub Project item's ticket carries its content kind as its type, spelled as the tracker spells it.
+fn is_draft_issue(t: &CachedTicket) -> bool {
+    t.issue_type == format!("{:?}", ProjectContent::DraftIssue)
 }
 
 #[cfg(test)]
@@ -1064,6 +1076,40 @@ mod tests {
         assert_eq!(d["status"], "In Review");
         assert_eq!(d["recentComments"][0]["author"], "Sam");
         assert_eq!(d["recentHistory"][0]["to"], "In Review");
+    }
+
+    #[test]
+    fn a_github_project_draft_issue_is_described_as_taking_no_comments_and_a_ticket_is_not() {
+        let mut draft_issue = sample_ticket();
+        draft_issue.issue_type = "DraftIssue".into();
+        let note = serde_json::from_str::<Value>(&describe(&draft_issue)).unwrap()["note"].as_str().unwrap().to_string();
+        assert!(note.contains("takes no comments") && note.contains("makes it an issue from its peek"), "{note}");
+        assert!(serde_json::from_str::<Value>(&describe(&sample_ticket())).unwrap().get("note").is_none());
+    }
+
+    #[tokio::test]
+    async fn pip_is_told_a_draft_issue_takes_no_comments_and_a_comment_on_one_is_refused_with_what_it_can_do() {
+        let r = rig().await;
+        r.fx.edit_item("CA-1", |i| {
+            i.project = Some(crate::domain::ProjectItem { content: ProjectContent::DraftIssue, reference: None, url: None, state: None, archived: false, fields: vec![] });
+            i.extra["issue_type"] = json!("DraftIssue");
+        })
+        .await;
+        assert!(r.ok("get_item", json!({ "key": "CA-1" })).await.contains("it takes no comments, so don't offer or draft one"));
+
+        for (tool, args) in [
+            ("propose_comment", json!({ "key": "CA-1", "body": "Hi" })),
+            ("draft", json!({ "kind": "comment", "key": "CA-1", "body": "Hi" })),
+        ] {
+            let refused = r.err(tool, args).await;
+            assert!(refused.contains("CA-1 is a GitHub Project draft issue, which takes no comments, so nothing was drafted"), "{tool}: {refused}");
+            assert!(refused.contains("a move to another status") && refused.contains("makes it an issue from its peek"), "{tool}: {refused}");
+        }
+        assert!(r.drafts().await.is_empty());
+
+        r.ok("propose_transition", json!({ "key": "CA-1", "status_id": "10001" })).await;
+        r.ok("propose_comment", json!({ "key": "CA-2", "body": "Hi" })).await;
+        assert_eq!(r.drafts().await.len(), 2, "a move on it and a comment on a ticket are still drafted");
     }
 
     #[tokio::test]
