@@ -132,5 +132,7 @@ fn the_pipelines_main_wave_and_its_script_hook_cases_pass_with_every_agent_call_
 #[ignore]
 fn every_case_of_the_pipelines_simulation_passes_with_every_agent_call_a_session_on_this_host() {
     let passed = simulate("");
-    assert_eq!(passed, cases(""));
+    // Some cases name themselves as they run, in loops, so the source's names are a floor.
+    let missing: Vec<String> = cases("").into_iter().filter(|name| !passed.contains(name)).collect();
+    assert_eq!(missing, Vec::<String>::new());
 }
