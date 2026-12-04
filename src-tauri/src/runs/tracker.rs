@@ -20,6 +20,8 @@ pub const POLL_IDLE: Duration = Duration::from_secs(30);
 pub const OPEN_WINDOW: Duration = Duration::from_secs(30);
 
 pub(crate) const NEEDS_KEPT: usize = 500;
+/// How much of a question a notification says: the rest waits in Needs you.
+const NOTICE_KEPT: usize = 200;
 pub(super) const RESULT_KEPT: usize = 20_000;
 
 /// Why a run is worth interrupting for. Being quiet is not one of them.
@@ -67,7 +69,7 @@ pub fn notice_text(run: &Run, why: Attention) -> Notice {
             let body = match run.state {
                 RunState::NeedsPermission => "Claude wants to run a command".to_owned(),
                 RunState::SystemBlocked => "Claude needs you to sign in".to_owned(),
-                _ => run.needs.clone().unwrap_or_else(|| "It is waiting for you".to_owned()),
+                _ => run.needs.as_deref().map_or_else(|| "It is waiting for you".to_owned(), |n| super::consumer::cut_at_word(n, NOTICE_KEPT)),
             };
             Notice { title: format!("{topic} needs you"), body }
         }

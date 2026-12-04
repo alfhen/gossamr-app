@@ -432,6 +432,30 @@ test.describe("a typed answer to an agent's question", () => {
     await expect(needsPane(page)).toContainText("Which currency should refunds use?");
     await expect(box).toHaveValue("");
   });
+
+  test("a long question is all there to read: folded with Show all, whole once opened, and the answer still goes", async ({ page }) => {
+    await openApp(page);
+    await openAgents(page);
+    await expandNeedsYou(page);
+    await openNeedRow(page, /CA-409.*asks a question/);
+    const run = (await mockRuns(page)).find((r) => r.key === "CA-409" && r.state === "needsAnswer");
+    expect(run).toBeTruthy();
+    const question = `${"Should the merge-safe check stay read-only while the wave runs? ".repeat(31)}Note: the release branch is protected, so answer for main only.`;
+    expect(question.length).toBeGreaterThan(2_000);
+    await askRun(page, run!.id, question);
+    const shown = needsPane(page).locator("[data-agent-question]");
+    await expect(shown).toHaveText(question);
+    await expect(shown).toHaveAttribute("data-folded", "true");
+    await needsPane(page).getByRole("button", { name: "Show all of the agent's question" }).click();
+    await expect(shown).not.toHaveAttribute("data-folded");
+    expect(await shown.evaluate((el) => el.scrollHeight - el.clientHeight)).toBe(0);
+    await needsPane(page).getByRole("button", { name: "Show less of the agent's question" }).click();
+    await expect(shown).toHaveAttribute("data-folded", "true");
+    const box = needsPane(page).getByRole("textbox", { name: "Your answer" });
+    await box.fill("Main only.");
+    await box.press("ControlOrMeta+Enter");
+    await expectToast(page, "Answer sent. The agent is picking it back up.");
+  });
 });
 
 test.describe("Needs you rows", () => {

@@ -12,6 +12,7 @@ import { ownKey } from "./agentKeys";
 import { useRuns } from "./runsStore";
 import { useWorkstreams } from "./workstreamsStore";
 import { PermissionAsk } from "./PermissionAsk";
+import { AgentQuestion } from "./AgentQuestion";
 import { PermissionRequests, useClosingIn } from "./PermissionRequests";
 import { openPermissions, permissionsRow } from "./permissionLogic";
 import { useStateView } from "./useStateView";
@@ -201,7 +202,7 @@ export function RunBody({ run, now, onAttach, failure }: { run: Run; now: number
     case "needsAnswer":
       return (
         <div className="grid gap-2 rounded-lg border border-ws-sep bg-ws-win px-2.5 py-2">
-          <q className={`${clamp(3)} [quotes:none] text-ws-ink`}>{run.needs?.trim() || "It is waiting for you"}</q>
+          <AgentQuestion text={run.needs?.trim() || "It is waiting for you"} lines={3} className="text-ws-ink" />
           {run.handedOver && <p className="m-0 text-xs text-ws-ink2">Handed over to Terminal</p>}
           <div className="flex flex-wrap items-center gap-2">
             <OpenInTerminal run={run} onOpen={onAttach} />
