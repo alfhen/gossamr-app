@@ -28,3 +28,8 @@ export const endsAsShown = (key: string, query: string) => {
 
 /** `wholeKey` for a key alone: the whole key where `shownKeyOf` cut it, for a tooltip. */
 export const wholeKeyOf = (key: string) => (key.startsWith("PVTI_") ? key : undefined);
+
+/** A workstream's title as views show it: a leading project item key, which Gossamr puts before the item's title, cut as
+ * `shownKeyOf` cuts it. Any other title is left as it is. */
+export const shownTitleOf = (key: string | null, title: string) =>
+  key && key.startsWith("PVTI_") && (title === key || title.startsWith(`${key} `)) ? `${shownKeyOf(key)}${title.slice(key.length)}` : title;

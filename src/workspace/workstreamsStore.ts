@@ -17,7 +17,7 @@ import { useRuns, type RunSheetTarget } from "./runsStore";
 import { useTabs } from "./tabsStore";
 import { messageOf, useToasts } from "./toasts";
 import { offerUndo, withdrawUndo } from "./undo";
-import { shownKey, shownKeyOf } from "../lib/shownKey";
+import { shownKey, shownKeyOf, shownTitleOf } from "../lib/shownKey";
 
 interface WorkstreamsState {
   backend: Backend | null;
@@ -429,8 +429,8 @@ export function useItemWorkstream(item: ItemRef | null | undefined): WorkstreamV
   return useWorkstreams((s) => (item ? ofItem(s.list, item.key, item.connectionId) : null));
 }
 
-/** "Workstream: CA-401 Retry …", or "General", for the head of the Pip pane. */
-export const conversationTitle = (ws: WorkstreamView | null) => (ws ? `Workstream: ${ws.workstream.title}` : "General");
+/** "Workstream: CA-401 Retry …", or "General", for the head of the Pip pane. A project item's key is cut as every view cuts it. */
+export const conversationTitle = (ws: WorkstreamView | null) => (ws ? `Workstream: ${shownTitleOf(ws.workstream.itemKey, ws.workstream.title)}` : "General");
 
 /** The ticket of the workstream whose conversation `conversation` is, as the workspace knows it; null for General or a ticket it hasn't loaded. */
 export function workstreamTicket(conversation: string): ItemRef | null {
