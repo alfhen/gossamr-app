@@ -446,7 +446,10 @@ impl AgentService {
         if let (Some(id), Some(asked)) = (workstream.as_ref().filter(|_| meta.shown.is_none()), req.answers) {
             // Only a message the person sent as the answer clears the question, and only the one it answers; a line the
             // page wrote for them (`shown`) never does.
-            recorded(self.core.answer_pip_ask(&scope, id, asked).await.map(drop));
+            match self.core.answer_pip_ask(&scope, id, asked).await {
+                Ok(true) => self.tools.workstreams_changed(&scope.connection_id),
+                r => recorded(r.map(drop)),
+            }
         }
         let mut again = Vec::new();
         if workstream.is_some() {
@@ -899,7 +902,12 @@ mod tests {
         }
 
         async fn service(fx: &Fixture, fake: Fake) -> Arc<AgentService> {
-            let server = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+            service_telling(fx, fake, Arc::new(|_| {})).await
+        }
+
+        /// `service`, whose workstream changes go to `workstreams`.
+        async fn service_telling(fx: &Fixture, fake: Fake, workstreams: mcp::ChangeSink) -> Arc<AgentService> {
+            let server = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), workstreams, Arc::new(|_, _, _| {}));
             Arc::new(AgentService::with_provider(fx.core.clone(), server, ClaudeCodeProvider::standing_in(Arc::new(fake))))
         }
 
@@ -953,11 +961,13 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn only_a_message_sent_as_the_answer_to_the_open_question_clears_it_and_a_new_message_in_its_workstream_does_not() {
+        async fn only_a_message_sent_as_the_answer_to_the_open_question_clears_it_and_tells_the_page_and_a_new_message_in_its_workstream_does_neither() {
             let fx = fixture().await;
             let ws = fx.core.open_workstream(&fx.scope, Some(fx.item("CA-1")), None).await.unwrap().id;
             fx.core.pip_asks_person(&fx.scope, &ws, "Shall I build it?").await.unwrap();
-            let svc = service(&fx, Fake { events: vec![text("Fine.")], gate: None, refuse: false }).await;
+            let told = Arc::new(Mutex::new(Vec::<String>::new()));
+            let into = told.clone();
+            let svc = service_telling(&fx, Fake { events: vec![text("Fine.")], gate: None, refuse: false }, Arc::new(move |c| into.lock().unwrap().push(c.to_string()))).await;
             let open = || async { fx.core.workstream(&fx.scope, &ws).await.unwrap().unwrap().pip_ask };
             let first = open().await.unwrap().seq;
             let in_workstream = |id: &str, answers: Option<u32>| AskRequest { conversation: format!("ws:{ws}"), answers, ..ask(id) };
@@ -978,9 +988,11 @@ mod tests {
             let newer = open().await.unwrap().seq;
             svc.ask(in_workstream("q4", Some(first)), Arc::new(|_| {})).await.unwrap();
             assert_eq!(open().await.map(|a| a.question), Some("Or plan first?".into()), "an answer to the older question leaves the newer one open");
+            assert!(told.lock().unwrap().is_empty(), "nothing was answered, so the page has nothing to re-read");
 
             svc.ask(in_workstream("q5", Some(newer)), Arc::new(|_| {})).await.unwrap();
             assert_eq!(open().await, None);
+            assert_eq!(*told.lock().unwrap(), std::slice::from_ref(&fx.scope.connection_id), "the page re-reads the workstream, so Needs you drops the question");
             let cleared: Vec<_> = fx.core.workstream_events(&fx.scope, &ws).await.unwrap().into_iter().filter(|e| e.action == "pip_ask_cleared").map(|e| (e.actor, e.detail)).collect();
             assert_eq!(cleared, [(crate::domain::Actor::Person, Some("answered".to_string()))]);
         }

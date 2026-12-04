@@ -41,6 +41,8 @@ pub struct WorkstreamContext {
     pub event: Option<String>,
     /// The last time its ticket changed in Jira, from its audit.
     pub last_drift: Option<LastDrift>,
+    /// The question Pip asked the person that is still open, as the turn starts.
+    pub open_question: Option<String>,
 }
 
 /// The last time a workstream's ticket changed in Jira, as its audit has it: only field names and the time, never ticket
@@ -105,11 +107,12 @@ pub async fn load(core: &Core, scope: &Scope, id: &str) -> Result<WorkstreamCont
             }
         }
     }
+    let open_question = view.pip_ask.map(|a| a.question);
     let events = core.workstream_events(scope, id).await?;
     let last_drift = last_drift(&events);
     let mut recent: Vec<WorkstreamEvent> = events.into_iter().filter(|e| e.actor == Actor::Person).collect();
     recent.drain(..recent.len().saturating_sub(RECENT_ACTIONS));
-    Ok(WorkstreamContext { workstream, stage: view.stage, runs, drafts, recent_person_actions: recent, waiting_for_pr: view.waiting_for_pr, event: None, last_drift })
+    Ok(WorkstreamContext { workstream, stage: view.stage, runs, drafts, recent_person_actions: recent, waiting_for_pr: view.waiting_for_pr, event: None, last_drift, open_question })
 }
 
 /// The workstream a turn in its conversation works in. Refused, so the turn never runs, unless it is an open

@@ -198,12 +198,15 @@ describe("mock Pip woken by an agent that asks a question, as ask_person does", 
     const b = new MockBackend({ runs: { seed: "empty" } });
     const ws = b.workstreams.open(CA401).id;
     const asked = b.pipAskPerson(ws, "Unlock the signing key and reply here.");
-    const send = (requestId: string, prompt: string, answers?: number) =>
-      mockAsk({ requestId, prompt, sessionId: null, context: { screen: "board", item: CA401, selection: [] } as unknown as ScreenContext, conversation: `ws:${ws}`, ...(answers !== undefined ? { answers } : {}) } as AskRequest, b, 0);
+    const send = (requestId: string, prompt: string, answers?: number, shown?: string) =>
+      mockAsk({ requestId, prompt, sessionId: null, context: { screen: "board", item: CA401, selection: [] } as unknown as ScreenContext, conversation: `ws:${ws}`, ...(answers !== undefined ? { answers } : {}), ...(shown ? { meta: { imageCount: 0, shown } } : {}) } as AskRequest, b, 0);
 
     await send("status", "what's the status of this?");
     expect((await b.workstreams.get(ws))?.pipAsk?.question, "a message after selecting the row is no answer").toBe("Unlock the signing key and reply here.");
     expect((await b.workstreamsEvents(ws)).some((e) => e.action === "pip_ask_cleared")).toBe(false);
+
+    await send("written", "Let's talk about the run's last step.", asked.seq, "Discuss this run");
+    expect((await b.workstreams.get(ws))?.pipAsk?.question, "a line the page wrote is no answer, even naming the question").toBe("Unlock the signing key and reply here.");
 
     await send("answer", "done, it's unlocked", asked.seq);
     expect((await b.workstreams.get(ws))?.pipAsk).toBeUndefined();
