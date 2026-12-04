@@ -39,13 +39,15 @@ pub struct WorkstreamContext {
     pub waiting_for_pr: Option<String>,
     /// For a wake turn: the `[Event]` lines Rust wrote about what happened. Shown before the workstream's block.
     pub event: Option<String>,
-    /// The last time its ticket changed in Jira, from its audit.
+    /// The last time its ticket changed in its tracker, from its audit.
     pub last_drift: Option<LastDrift>,
     /// The question Pip asked the person that is still open, as the turn starts.
     pub open_question: Option<String>,
+    /// The name of the tracker its ticket lives in, e.g. "Jira" or "GitHub".
+    pub tracker: &'static str,
 }
 
-/// The last time a workstream's ticket changed in Jira, as its audit has it: only field names and the time, never ticket
+/// The last time a workstream's ticket changed in its tracker, as its audit has it: only field names and the time, never ticket
 /// text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LastDrift {
@@ -62,22 +64,22 @@ pub fn last_drift(events: &[WorkstreamEvent]) -> Option<LastDrift> {
     Some(LastDrift { fields, at: line.at })
 }
 
-/// What changed on a ticket, in words, e.g. "the ticket's description changed in Jira".
-fn drift_reason(fields: &[String]) -> String {
+/// What changed on a ticket in `tracker`, in words, e.g. "the ticket's description changed in Jira".
+fn drift_reason(fields: &[String], tracker: &str) -> String {
     let changed: Vec<&str> = [BASIS_SUMMARY, BASIS_DESCRIPTION].into_iter().filter(|f| fields.iter().any(|g| g == f)).collect();
     let done = fields.iter().any(|f| f == BASIS_STATUS);
     match (changed.is_empty(), done) {
-        (true, false) => "the ticket changed in Jira".into(),
-        (true, true) => "the ticket was moved to Done in Jira".into(),
-        (false, false) => format!("the ticket's {} changed in Jira", changed.join(" and ")),
-        (false, true) => format!("the ticket's {} changed and it was moved to Done in Jira", changed.join(" and ")),
+        (true, false) => format!("the ticket changed in {tracker}"),
+        (true, true) => format!("the ticket was moved to Done in {tracker}"),
+        (false, false) => format!("the ticket's {} changed in {tracker}", changed.join(" and ")),
+        (false, true) => format!("the ticket's {} changed and it was moved to Done in {tracker}", changed.join(" and ")),
     }
 }
 
 /// The line that tells Pip the ticket changed, e.g. "At 2026-10-10 09:12 the ticket's description changed in Jira. Read
 /// it with get_item before drafting."
-fn drift_line(drift: &LastDrift) -> String {
-    format!("At {} {}. Read it with get_item before drafting.", drift.at.format("%Y-%m-%d %H:%M"), drift_reason(&drift.fields))
+fn drift_line(drift: &LastDrift, tracker: &str) -> String {
+    format!("At {} {}. Read it with get_item before drafting.", drift.at.format("%Y-%m-%d %H:%M"), drift_reason(&drift.fields, tracker))
 }
 
 fn refuse(message: impl Into<String>) -> Error {
@@ -112,7 +114,7 @@ pub async fn load(core: &Core, scope: &Scope, id: &str) -> Result<WorkstreamCont
     let last_drift = last_drift(&events);
     let mut recent: Vec<WorkstreamEvent> = events.into_iter().filter(|e| e.actor == Actor::Person).collect();
     recent.drain(..recent.len().saturating_sub(RECENT_ACTIONS));
-    Ok(WorkstreamContext { workstream, stage: view.stage, runs, drafts, recent_person_actions: recent, waiting_for_pr: view.waiting_for_pr, event: None, last_drift, open_question })
+    Ok(WorkstreamContext { workstream, stage: view.stage, runs, drafts, recent_person_actions: recent, waiting_for_pr: view.waiting_for_pr, event: None, last_drift, open_question, tracker: core.tracker_name(&scope.connection_id) })
 }
 
 /// The workstream a turn in its conversation works in. Refused, so the turn never runs, unless it is an open
@@ -202,7 +204,7 @@ impl WorkstreamContext {
             out.push_str(&format!("{label} finished; its pull request hasn't been found yet.\n"));
         }
         if let Some(drift) = &self.last_drift {
-            out.push_str(&format!("{}\n", drift_line(drift)));
+            out.push_str(&format!("{}\n", drift_line(drift, self.tracker)));
         }
         if !self.recent_person_actions.is_empty() {
             let labels: HashMap<&str, &str> = self.runs.iter().map(|(l, r)| (r.id.as_str(), l.as_str())).collect();
@@ -615,11 +617,12 @@ mod tests {
         ];
         let drift = last_drift(&events).unwrap();
         assert_eq!(drift, LastDrift { fields: vec!["description".into()], at: at(9, 12) }, "only the supervisor's line, and only known fields");
-        assert_eq!(drift_line(&drift), "At 2026-10-10 09:12 the ticket's description changed in Jira. Read it with get_item before drafting.");
-        assert_eq!(drift_reason(&["summary".into(), "description".into()]), "the ticket's summary and description changed in Jira");
-        assert_eq!(drift_reason(&["status".into()]), "the ticket was moved to Done in Jira");
-        assert_eq!(drift_reason(&["summary".into(), "status".into()]), "the ticket's summary changed and it was moved to Done in Jira");
-        assert_eq!(drift_reason(&[]), "the ticket changed in Jira");
+        assert_eq!(drift_line(&drift, "Jira"), "At 2026-10-10 09:12 the ticket's description changed in Jira. Read it with get_item before drafting.");
+        assert_eq!(drift_reason(&["summary".into(), "description".into()], "Jira"), "the ticket's summary and description changed in Jira");
+        assert_eq!(drift_reason(&["status".into()], "Jira"), "the ticket was moved to Done in Jira");
+        assert_eq!(drift_reason(&["summary".into(), "status".into()], "Jira"), "the ticket's summary changed and it was moved to Done in Jira");
+        assert_eq!(drift_reason(&[], "Jira"), "the ticket changed in Jira");
+        assert_eq!(drift_reason(&["status".into()], "GitHub"), "the ticket was moved to Done in GitHub");
         assert_eq!(last_drift(&[]), None);
     }
 
@@ -639,6 +642,18 @@ mod tests {
         assert!(line.contains("the ticket's summary and description changed in Jira"), "{line}");
         assert!(line.ends_with("Read it with get_item before drafting."), "{line}");
         assert!(!block.contains("SECRET"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn the_drift_line_of_a_project_item_s_workstream_names_github_not_jira() {
+        let (core, scope, item, _server) = crate::inbox::project_testing::synced_project().await;
+        let ws = core.open_workstream(&scope, Some(item), None).await.unwrap();
+        let mut ctx = load(&core, &scope, &ws.id).await.unwrap();
+        assert_eq!(ctx.tracker, "GitHub");
+        ctx.last_drift = Some(LastDrift { fields: vec![BASIS_DESCRIPTION.into()], at: Utc::now() });
+        let block = ctx.block();
+        assert!(block.contains("the ticket's description changed in GitHub."), "{block}");
+        assert!(!block.contains("Jira"), "{block}");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { chipLabel, editedTitle, GROUP_LABEL, needGroups, type Need, type NeedGroup, type NeedGroupKind } from "../lib/needs";
+import { shownKeyOf, wholeKeyOf } from "../lib/shownKey";
 import { relativeTime } from "../lib/views";
 import { useWorkspace } from "../workspaceStore";
 import { useEditedDraft } from "./DraftCard";
@@ -35,12 +36,12 @@ const age = (need: Pick<Need, "at">, now: number) => relativeTime(need.at, new D
 /** A group's whole line, for its name and tooltip: the ticket, what is asked, why, how long it has waited, and how many more. */
 export function groupText(g: NeedGroup, now: number): string {
   const more = g.count > 1 ? ` · +${g.count - 1} more` : "";
-  return `${g.ticketKey ? `${g.ticketKey} · ` : ""}${g.title} · ${chipLabel(g.top)} · ${g.top.why} · ${age(g.top, now)}${more}`;
+  return `${g.ticketKey ? `${shownKeyOf(g.ticketKey)} · ` : ""}${g.title} · ${chipLabel(g.top)} · ${g.top.why} · ${age(g.top, now)}${more}`;
 }
 
 /** An open group's row stands for its top need, which is listed under it; says so, since j and k step past that one. */
 export function firstText(g: NeedGroup): string {
-  return `${g.title}, ${g.count} waiting here. First: ${g.top.ticketKey ? `${g.top.ticketKey} ` : ""}${g.top.title}. Enter decides it.`;
+  return `${g.title}, ${g.count} waiting here. First: ${g.top.ticketKey ? `${shownKeyOf(g.top.ticketKey)} ` : ""}${g.top.title}. Enter decides it.`;
 }
 
 const ROW = "grid w-full rounded px-2 py-1 text-left text-sm leading-snug text-ws-ink2 hover:bg-ws-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ws-pip";
@@ -177,7 +178,7 @@ function GroupRow({ group: g, now, onPick, openByDefault }: { group: NeedGroup; 
         className={`${ROW} ${deciding ? "bg-ws-sel" : ""}`}
       >
         <span className="flex min-w-0 items-start gap-1.5">
-          {g.ticketKey && <b data-needs-you-key className="shrink-0 font-mono font-semibold text-ws-ink">{g.ticketKey}</b>}
+          {g.ticketKey && <b data-needs-you-key title={wholeKeyOf(g.ticketKey)} className="shrink-0 font-mono font-semibold text-ws-ink">{shownKeyOf(g.ticketKey)}</b>}
           <span data-needs-you-head className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere] text-ws-ink">
             {g.title}
           </span>
@@ -193,7 +194,7 @@ function GroupRow({ group: g, now, onPick, openByDefault }: { group: NeedGroup; 
         {!expanded && (
         <span data-needs-you-why className="line-clamp-2 text-xs text-ws-ink2 [overflow-wrap:anywhere]">
           {/* General holds needs about any ticket, so its row names the top one's. */}
-          {g.workstreamId === null && g.top.ticketKey && <b className="font-mono font-semibold text-ws-ink">{g.top.ticketKey} </b>}
+          {g.workstreamId === null && g.top.ticketKey && <b className="font-mono font-semibold text-ws-ink">{shownKeyOf(g.top.ticketKey)} </b>}
           {g.top.why}
         </span>
         )}

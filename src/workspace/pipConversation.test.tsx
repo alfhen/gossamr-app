@@ -286,6 +286,8 @@ describe("PipConversation", () => {
     expect(workstreamIntro({ itemKey: "CA-401", title: "CA-401 Welcome flow refresh" })).toBe("Everything for CA-401 Welcome flow refresh stays here: its agents, drafts and our conversation.");
     expect(workstreamIntro({ itemKey: "CA-401", title: "Welcome flow refresh" })).toBe("Everything for CA-401 Welcome flow refresh stays here: its agents, drafts and our conversation.");
     expect(workstreamIntro({ itemKey: null, title: "Tidy the docs" })).toBe("Everything for Tidy the docs stays here: its agents, drafts and our conversation.");
+    expect(workstreamIntro({ itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123 Import fails" })).toBe("Everything for …abc123 Import fails stays here: its agents, drafts and our conversation.");
+    expect(workstreamIntro({ itemKey: "CA-1", title: "CA-10 Other" })).toBe("Everything for CA-1 CA-10 Other stays here: its agents, drafts and our conversation.");
     const before = useWorkstreams.getInitialState().list;
     const ws: WorkstreamView = {
       workstream: { id: "ws-405", connectionId: "mock", itemKey: "CA-405", repo: null, title: "CA-405 Export fix", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-10-01T10:00:00Z", closedAt: null, basis: null },

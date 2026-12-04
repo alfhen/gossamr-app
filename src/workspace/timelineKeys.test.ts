@@ -212,4 +212,11 @@ describe("entryLabel", () => {
     expect(entryLabel({ ...base, text: "You paused the workstream", ticketKey: null })).toBe("You paused the workstream");
     expect(withTicket("Agent R1 started on CA-1", "CA-1")).toBe("Agent R1 started on CA-1");
   });
+
+  it("names a project item by its key's end, and not again where the sentence names it either way", () => {
+    const id = "PVTI_lADOBx9kQs4AxYz7zgRm1abc123";
+    expect(withTicket("You paused the workstream", id)).toBe("…abc123: You paused the workstream");
+    expect(withTicket("Pip drafted a comment on …abc123", id)).toBe("Pip drafted a comment on …abc123");
+    expect(withTicket(`Agent R1 started on ${id}`, id)).toBe(`Agent R1 started on ${id}`);
+  });
 });

@@ -807,6 +807,7 @@ mod tests {
             event: None,
             last_drift: None,
             open_question: None,
+            tracker: "Jira",
         }
     }
 
