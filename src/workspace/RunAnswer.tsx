@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { HANDED_OVER_ASK, type Run } from "../types";
 import { Box, BoxTitle, Btn, Details } from "./AgentSheet";
 import { Icon } from "./AgentIcons";
 import { AgentQuestion } from "./AgentQuestion";
-import { answerKey, dropKeptAnswer, forgetKeptAnswers, keptAnswer, setKeptAnswer } from "./keptAnswers";
+import { answerFor, answerKey, dropKeptAnswer, setKeptAnswer } from "./keptAnswers";
 import { ANSWER_REMINDER, answerDraft, canSendAnswer, suggestedAnswer } from "./runSheetLogic";
 import { useRuns } from "./runsStore";
 import { useOpensInTerminal } from "./runInstance";
@@ -22,18 +22,14 @@ export { forgetKeptAnswers, keepAnswer } from "./keptAnswers";
  */
 export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean; on: AnswerActions }) {
   const key = answerKey(run);
-  const [text, setTextState] = useState(() => keptAnswer(key) ?? answerDraft(run));
+  const [text, setTextState] = useState(() => answerFor(key) ?? answerDraft(run));
   // A new question on the same card starts from its own kept text or draft, not the last question's answer.
   const [shownKey, setShownKey] = useState(key);
   if (shownKey !== key) {
     setShownKey(key);
-    setTextState(keptAnswer(key) ?? answerDraft(run));
+    setTextState(answerFor(key) ?? answerDraft(run));
   }
   const setText = (v: string) => (setKeptAnswer(key, v), setTextState(v));
-  const waiting = run.state === "needsAnswer" || run.state === "stopped";
-  useEffect(() => {
-    if (!waiting) forgetKeptAnswers(run.id);
-  }, [waiting, run.id]);
   const suggestion = suggestedAnswer(run);
   const again = run.state === "stopped";
   const handedOver = useRuns((s) => s.handedOverAsked.has(run.id)) || !!run.handedOver;
