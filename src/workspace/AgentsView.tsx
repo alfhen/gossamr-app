@@ -31,7 +31,7 @@ import { ShortcutHint } from "./ShortcutHint";
 import { undoLatest } from "./undo";
 import { NO_WORKSTREAM_ID, useWorkView } from "./workViewStore";
 import { currentNeeds, useNeedsYou } from "./useNeeds";
-import { needsIn } from "../lib/needs";
+import { needsIn, wavesWaitingSaid } from "../lib/needs";
 import { PipGlyph } from "../components/PipGlyph";
 import { Button } from "../components/Button";
 import { ScreenBar } from "./ScreenBar";
@@ -202,6 +202,20 @@ function WorkstreamSection({ group, view, current, onOpen, children }: { group: 
   );
 }
 
+/** A workstream with no agent to show: the waves waiting in it by plan, else what to do. */
+function EmptyWorkstream({ waves, needs }: { waves: readonly string[]; needs: boolean }) {
+  if (!waves.length) return <p data-workstream-empty className="m-0 text-sm text-ws-ink3">{needs ? "Open it to see what needs you." : "No agents on this workstream yet."}</p>;
+  return (
+    <div data-workstream-empty className="grid gap-0.5">
+      {waves.map((line, i) => (
+        <p key={i} className="m-0 text-sm break-words text-ws-ink2">
+          {line}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 export interface AgentsScreenProps {
   runs: readonly Run[];
   status: "idle" | "loading" | "ready" | "error";
@@ -214,6 +228,8 @@ export interface AgentsScreenProps {
   openWorkstream?: string | null;
   /** Which runs and workstreams hold a need, for the Needs you filter. */
   needed?: NeedsScope;
+  /** The waves waiting on you in a workstream (null is General's), a line each: "Wave proposed: docs/plan.md". */
+  wavesWaiting?(workstreamId: string | null): string[];
   /** A workstream's detail, docked beside the list. */
   side?: ReactNode;
   /** What the toolbar adds for workstreams: starting one, and the closed ones. */
@@ -249,7 +265,7 @@ export interface AgentsScreenProps {
 }
 
 /** The whole screen as a function of its state; `AgentsView` connects it to the stores. */
-export function AgentsScreen({ runs, status, error, filters, selectedId, workstreams = NO_WORKSTREAMS, openWorkstream = null, needed, tools, closedSection, side, stopping, clear, archivedSection, opened, needsYou, inNeeds, asking, now, ticketTitle, draftReady, breakdownReady, descriptionReady, reviewThis, reviewOf, on, onOrder }: AgentsScreenProps) {
+export function AgentsScreen({ runs, status, error, filters, selectedId, workstreams = NO_WORKSTREAMS, openWorkstream = null, needed, wavesWaiting, tools, closedSection, side, stopping, clear, archivedSection, opened, needsYou, inNeeds, asking, now, ticketTitle, draftReady, breakdownReady, descriptionReady, reviewThis, reviewOf, on, onOrder }: AgentsScreenProps) {
   const footer = useFooterHeight();
   // While the pointer is over the list or focus is in it, cards keep their places; the normal sort applies once both leave.
   const [hovered, setHovered] = useState(false);
@@ -369,7 +385,7 @@ export function AgentsScreen({ runs, status, error, filters, selectedId, workstr
             ) : (
               wsGroups.map((g) => (
                 <WorkstreamSection key={g.id ?? "none"} group={g} view={g.id ? workstreams.find((w) => w.workstream.id === g.id) : undefined} current={(g.id ?? NO_WORKSTREAM_ID) === openWorkstream} onOpen={on.openWorkstream}>
-                  {g.runs.length ? items(g.title, g.runs, g.labels) : <p data-workstream-empty className="m-0 text-sm text-ws-ink3">{filters.needs ? "Open it to see what needs you." : "No agents on this workstream yet."}</p>}
+                  {g.runs.length ? items(g.title, g.runs, g.labels) : <EmptyWorkstream waves={wavesWaiting?.(g.id) ?? []} needs={filters.needs} />}
                 </WorkstreamSection>
               ))
             )}
@@ -436,6 +452,8 @@ export function AgentsView() {
   const needed = useMemo(() => needsScope(needs), [needs]);
   const inNeeds = useMemo(() => new Map(needs.flatMap((n) => (n.runId ? [[n.runId, n] as const] : []))), [needs]);
   const workstreams = useWorkstreams((s) => s.list);
+  const waves = useWorkstreams((s) => s.waves);
+  const wavesWaiting = useCallback((id: string | null) => wavesWaitingSaid(needs, waves, id), [needs, waves]);
   const closed = useWorkstreams((s) => s.closed);
   const showClosed = useWorkView((s) => s.showClosed);
   const openWorkstream = useWorkView((s) => s.selected);
@@ -529,6 +547,7 @@ export function AgentsView() {
         workstreams={workstreams}
         openWorkstream={openWorkstream}
         needed={needed}
+        wavesWaiting={wavesWaiting}
       side={openWorkstream ? <WorkstreamSheet id={openWorkstream} /> : null}
         tools={<WorkstreamTools showClosed={showClosed} onShowClosed={onShowClosed} />}
         closedSection={showClosed ? <ClosedWorkstreams closed={closed} open={workstreams} /> : null}

@@ -557,6 +557,23 @@ export function waveBlockedSaid(run: Pick<Run, "looseEnds"> | undefined): string
   return "stopped on a blocker or without a report. Clear what stopped it, then resume it.";
 }
 
+/**
+ * What the waves waiting in workstream `workstreamId` need, a line each by their plan ("Wave proposed: docs/plan.md"),
+ * and a last line when something else waits there too. Empty when no wave waits.
+ */
+export function wavesWaitingSaid(list: readonly Pick<Need, "workstreamId" | "target">[], waves: readonly Pick<Wave, "id" | "plan" | "state">[], workstreamId: string | null): string[] {
+  const byId = new Map(waves.map((w) => [w.id, w]));
+  const here = list.filter((n) => n.workstreamId === workstreamId);
+  const lines = here.flatMap((n) => {
+    const wave = n.target.type === "wave" ? byId.get(n.target.id) : undefined;
+    const said = wave && WAVE_WAITS[wave.state];
+    return said ? [`${said}: ${wave.plan}`] : [];
+  });
+  return lines.length && here.length > lines.length ? [...lines, "Open it to see what else needs you."] : lines;
+}
+
+const WAVE_WAITS: Partial<Record<Wave["state"], string>> = { proposed: "Wave proposed", blocked: "Wave blocked", interrupted: "Wave cut short" };
+
 /** How many of `list` wait in workstream `workstreamId`; null counts General's. */
 export function needsIn(list: readonly Pick<Need, "workstreamId">[], workstreamId: string | null): number {
   return list.filter((n) => n.workstreamId === workstreamId).length;
