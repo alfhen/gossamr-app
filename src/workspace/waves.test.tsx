@@ -101,6 +101,16 @@ describe("the wave list", () => {
     for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only while the app runs and only for what it can see", "only branch protection on the default branch, with a required review and no direct pushes, makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
   });
 
+  it("links a wave waiting in Needs you to its need there, without its buttons or its text, and keeps the rest as they were", () => {
+    const waves = [wave("proposed"), wave("blocked"), wave("interrupted"), wave("running")];
+    const html = renderToStaticMarkup(<WaveRows waves={waves} needs={of(waves)} onAct={vi.fn()} />);
+    expect(html.match(/<button/g)).toHaveLength(3);
+    expect(html.match(/Decide in Needs you/g)).toHaveLength(3);
+    for (const key of ["wave:w-proposed", "wave:w-blocked", "wave:w-interrupted"]) expect(html).toContain(`data-wave-need="${key}"`);
+    for (const gone of ["Start wave", "Decline", "Resume wave", "Both entries are planned.", "only branch protection", "Nothing is sent to its agent"]) expect(html).not.toContain(gone);
+    for (const said of ["H1. Cart, H2. Pay in acme/webshop", "Pip proposes it", "Blocked", "Cut short", "Running"]) expect(html).toContain(said);
+  });
+
   it("is kept by the mock, which starts or declines a wave once and resumes only one cut short", async () => {
     const b = new MockBackend();
     b.waves = [wave("proposed"), wave("interrupted")];
