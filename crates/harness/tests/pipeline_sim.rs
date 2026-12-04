@@ -1,7 +1,8 @@
 //! agent-pr-pipeline's own simulation (`test/sim-pipeline.mjs` of the pinned submodule) run as a workflow on this host:
 //! every `agent()` call its wave makes is a session on `harness serve` with the mock provider, and `parallel()` is the
 //! runner's. The simulation decides each answer, as it does under Claude Code; the answer goes in the prompt, and the
-//! mock gives it back as the session's result (`result_from_prompt`).
+//! mock gives it back as the session's result (`result_from_prompt`). The answer the host gives back must equal it; the
+//! simulation then goes on with its own copy, since the harness gives an object's keys back in their sorted order.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -20,14 +21,18 @@ fn patches(pipeline: &Path) -> Vec<(String, String)> {
     let host_agent = format!(
         "const viaHost = async (prompt, o, answer) => {{\n  \
            const opts = {{ label: o.label, agentType: o.agentType, model: o.model, effort: o.effort }}\n  \
-           const got = await globalThis.simHost.agent(`${{prompt}}\\n\\n{MARK}${{JSON.stringify({{ answer: answer === undefined ? null : answer }})}}`, opts)\n  \
-           return got == null ? got : got.answer\n\
+           const sent = answer === undefined ? null : JSON.parse(JSON.stringify(answer))\n  \
+           const got = await globalThis.simHost.agent(`${{prompt}}\\n\\n{MARK}${{JSON.stringify({{ answer: sent }})}}`, opts)\n  \
+           // Kept aside rather than thrown, which the wave could catch as an agent that died.\n  \
+           if (!isDeepStrictEqual(got == null ? null : got.answer, sent)) globalThis.simHost.differ.push(o.label)\n  \
+           return answer\n\
          }}\n\
          const agent = async (prompt, o) => {{\n  const out = ioWrap(o.label, await viaHost(prompt, o, await agentRaw(prompt, o)))"
     );
     vec![
         ("import.meta.url".into(), format!("'{}'", url("test/sim-pipeline.mjs"))),
         ("from './cksum.mjs'".into(), format!("from '{}'", url("test/cksum.mjs"))),
+        ("import assert from 'node:assert/strict'".into(), "import assert from 'node:assert/strict'\nimport { isDeepStrictEqual } from 'node:util'".into()),
         ("const agent = async (prompt, o) => {\n  const out = ioWrap(o.label, await agentRaw(prompt, o))".into(), host_agent),
         ("const parallel = async thunks => Promise.all(thunks.map(t => t().catch(() => null)))".into(), "const parallel = thunks => globalThis.simHost.parallel(thunks)".into()),
     ]
@@ -62,7 +67,9 @@ fn simulate(filter: &str) -> Vec<String> {
     let (dir, mock, sim, workflow) = (tmp.path().join("d"), tmp.path().join("mock.jsonl"), tmp.path().join("sim.mjs"), tmp.path().join("workflow.js"));
     std::fs::write(&mock, MOCK).unwrap();
     std::fs::write(&sim, patched(&pipeline)).unwrap();
-    std::fs::write(&workflow, "globalThis.simHost = { agent, parallel }\nawait import(args.sim)\nreturn 'simulated'\n").unwrap();
+    std::fs::write(&workflow, "globalThis.simHost = { agent, parallel, differ: [] }\nawait import(args.sim)\n\
+         if (globalThis.simHost.differ.length) throw new Error(`the host answered otherwise than the simulation said: ${globalThis.simHost.differ}`)\n\
+         return 'simulated'\n").unwrap();
     let token = harness::auth::Token::random().hex();
     let mut serving = Command::new(HARNESS)
         .args(["serve".as_ref(), "--data".as_ref(), dir.as_os_str(), "--mock-script".as_ref(), mock.as_os_str()])
@@ -80,7 +87,8 @@ fn simulate(filter: &str) -> Vec<String> {
     let args = serde_json::json!({ "sim": format!("file://{}", sim.display()) }).to_string();
     let mut host = Command::new(HARNESS)
         .args(["workflow", "run", workflow.to_str().unwrap(), "--args", &args, "--provider", "mock", "--data", dir.to_str().unwrap(), "--token-stdin"])
-        .current_dir(tmp.path())
+        // Some cases run the plugin's scripts by their path from its root, as `node test/sim-pipeline.mjs` does.
+        .current_dir(&pipeline)
         .env_remove("HARNESS_DATA")
         .env(harness::workflow::SETTLE_VARIABLE, "1")
         .env("SIM_CASE_FILTER", filter)
@@ -95,6 +103,8 @@ fn simulate(filter: &str) -> Vec<String> {
     let _ = serving.wait();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
+    let status = Command::new("git").args(["-C".as_ref(), pipeline.as_os_str(), "status".as_ref(), "--porcelain".as_ref()]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "", "the simulation left the pinned checkout as it was");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\"simulated\"");
     stderr.lines().filter_map(|line| line.strip_prefix("ok  ")).map(str::to_owned).collect()
 }

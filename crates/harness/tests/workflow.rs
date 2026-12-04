@@ -852,3 +852,14 @@ fn agent_pr_pipelines_hook_step_cut_before_its_journal_entry_runs_again_only_on_
     assert_eq!(printed(&out), json!("done\n"));
     assert_eq!(serving.effects(), 2);
 }
+
+#[test]
+fn what_a_workflow_prints_just_before_it_ends_all_reaches_the_person() {
+    let serving = serve(ANSWERS, &[]);
+    // More than a pipe holds, written at once, so most of it is still queued in Node when the workflow returns.
+    let out = serving.run("console.log(Array.from({ length: 200000 }, (_, n) => `line ${n}`).join('\\n'))\nreturn 'printed'", &[]);
+    assert_eq!(printed(&out), json!("printed"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().filter(|line| line.starts_with("line ")).count(), 200000);
+    assert!(stderr.contains("line 199999\n"));
+}

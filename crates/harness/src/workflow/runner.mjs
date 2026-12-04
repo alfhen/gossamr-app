@@ -30,8 +30,12 @@ input.on('line', text => {
   if ('error' in message) call.reject(new Error(message.error))
   else call.resolve(message.value)
 })
-// The harness closes stdin when it is done with the runner, or is gone.
-input.on('close', () => process.exit(waiting.size ? 1 : 0))
+// The harness closes stdin when it is done with the runner, or is gone. A write to a pipe can still be queued, so the
+// runner exits once what it wrote before has gone out.
+input.on('close', () => {
+  const code = waiting.size ? 1 : 0
+  process.stderr.write('', () => process.exit(code))
+})
 
 // Which branch of each parallel() a call is made in. The journal keys a call by it, so two branches that ask the same
 // each get back their own answer, whichever asked first.

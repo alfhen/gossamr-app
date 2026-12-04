@@ -44,6 +44,8 @@ const IDLE_CONNECTIONS: usize = 8;
 pub const AGENT_MARKER: &str = "AGENT_PR_PIPELINE_AGENT";
 const OUTPUT_MAX: u64 = 1 << 20;
 const SCRIPT_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// How long the runner has to exit once the workflow is over and its stdin is closed.
+const RUNNER_EXIT: Duration = Duration::from_secs(10);
 pub const CARRY_ON: &str = "carry on";
 /// What the journal and the person are told of a session whose provider cannot hold it to its role's tool limits.
 pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
@@ -207,7 +209,7 @@ impl Host {
             .spawn()
             .map_err(|e| Error::Refused(format!("the workflow host runs scripts with Node.js, and `node` did not start: {e}")))?;
         let mut stderr = child.stderr.take().expect("piped");
-        tokio::spawn(async move {
+        let copier = tokio::spawn(async move {
             let mut chunk = vec![0; 1 << 16];
             while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), &chunk[..read]);
@@ -218,7 +220,8 @@ impl Host {
         let (replies, mut replied) = mpsc::unbounded_channel::<Value>();
         // Written apart from the reading, so a large reply never keeps the host from reading what the runner writes.
         tokio::spawn(async move {
-            while let Some(reply) = replied.recv().await {
+            // Null closes its stdin, and the runner exits once it has written out what it still holds.
+            while let Some(reply) = replied.recv().await.filter(|reply| !reply.is_null()) {
                 let mut line = serde_json::to_vec(&reply).unwrap_or_default();
                 line.push(b'\n');
                 if stdin.write_all(&line).await.is_err() {
@@ -230,6 +233,23 @@ impl Host {
         let (finished, mut ended) = mpsc::unbounded_channel::<()>();
         let back = Back { replies, stops, finished };
         let _ = back.replies.send(json!({ "args": self.journal.header.args, "nonce": self.nonce }));
+        let outcome = self.drive(&mut lines, &back, &mut stopped, &mut ended).await;
+        let _ = back.replies.send(Value::Null);
+        // Bounded, as a runner that hangs at its end still lets the host end; what it wrote last is not lost.
+        if tokio::time::timeout(RUNNER_EXIT, child.wait()).await.is_ok() {
+            let _ = tokio::time::timeout(RUNNER_EXIT, copier).await;
+        }
+        outcome
+    }
+
+    /// Answers the runner's calls until the workflow ends, fails or stops.
+    async fn drive(
+        self: &Arc<Self>,
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        back: &Back,
+        stopped: &mut mpsc::UnboundedReceiver<String>,
+        ended: &mut mpsc::UnboundedReceiver<()>,
+    ) -> Result<bool> {
         let mut keys = Keys::default();
         // Calls an earlier start began and did not end, until the workflow asks each again. While one is left, a call
         // the journal has never seen waits: it may be that call, asked differently. A call named in --repeat is one of
@@ -603,15 +623,20 @@ impl Host {
     /// no boundary: the workflow is the person's own code.
     fn pipeline_io(&self, request: &Value) -> Result<PathBuf> {
         let refused = || Error::Refused("agentPrPipelineScript() runs only `PIPELINE_IO_TMP=<folder> bash <scripts>/io.sh <name>.sh ...`, with the run's --scripts folder as <scripts>".into());
-        let command = request["command"].as_str().unwrap_or_default();
-        let mut words = command.split(' ');
-        let (tmp, bash, io, name) = (words.next(), words.next(), words.next(), words.next());
-        let named = |word: Option<&str>| word.is_some_and(|word| word.ends_with(".sh") && word.len() > 3 && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
-        if !tmp.is_some_and(|tmp| tmp.strip_prefix("PIPELINE_IO_TMP=").is_some_and(|folder| folder.starts_with('/'))) || bash != Some("bash") || !named(name) {
+        let mut rest = request["command"].as_str().unwrap_or_default();
+        let mut words = vec![];
+        while words.len() < 4 {
+            let (word, after) = shell_word(rest).ok_or_else(refused)?;
+            words.push(word);
+            rest = after;
+        }
+        let named = |word: &str| word.ends_with(".sh") && word.len() > 3 && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        let tmp = words[0].strip_prefix("PIPELINE_IO_TMP=");
+        if !tmp.is_some_and(|folder| folder.starts_with('/')) || words[1] != "bash" || !named(&words[3]) {
             return Err(refused());
         }
         let root = self.journal.header.scripts.as_ref().ok_or_else(refused)?.canonicalize().map_err(|_| refused())?;
-        let io = PathBuf::from(io.unwrap_or_default()).canonicalize().map_err(|_| refused())?;
+        let io = PathBuf::from(&words[2]).canonicalize().map_err(|_| refused())?;
         if io != root.join("io.sh") || !io.is_file() {
             return Err(refused());
         }
@@ -686,6 +711,27 @@ impl Host {
             }
         })
     }
+}
+
+/// The first shell word of `text` and what follows its space, as bash reads a word of plain characters, `'...'` and
+/// `\x`, as agent-pr-pipeline's `shq` quotes one. None for a word with any other shell syntax in it, or none at all.
+fn shell_word(text: &str) -> Option<(String, &str)> {
+    let (mut word, mut chars) = (String::new(), text.char_indices());
+    while let Some((at, c)) = chars.next() {
+        match c {
+            ' ' if !word.is_empty() => return Some((word, &text[at + 1..])),
+            '\'' => loop {
+                match chars.next()?.1 {
+                    '\'' => break,
+                    c => word.push(c),
+                }
+            },
+            '\\' => word.push(chars.next()?.1),
+            c if c.is_ascii_alphanumeric() || "/._-=+,:@%".contains(c) => word.push(c),
+            _ => return None,
+        }
+    }
+    (!word.is_empty()).then_some((word, ""))
 }
 
 /// Up to `OUTPUT_MAX` bytes of a stream, the rest read and dropped so the writer never waits on a full pipe.
@@ -836,6 +882,16 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_word_is_read_as_bash_reads_one_quoted_as_agent_pr_pipelines_shq_quotes_it() {
+        assert_eq!(shell_word("PIPELINE_IO_TMP='/tmp/a b'\\''c' bash x"), Some(("PIPELINE_IO_TMP=/tmp/a b'c".to_owned(), "bash x")));
+        assert_eq!(shell_word("bash"), Some(("bash".to_owned(), "")));
+        assert_eq!(shell_word("/p/io.sh quick-brief.sh 'o/r' 41"), Some(("/p/io.sh".to_owned(), "quick-brief.sh 'o/r' 41")));
+        for refused in ["", " bash", "a;b c", "$(x) c", "'open", "a\\", "\"a\" b", "a`b`"] {
+            assert_eq!(shell_word(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn run_and_resume_take_their_flags_once_and_anything_else_is_refused() {
