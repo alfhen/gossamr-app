@@ -264,6 +264,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_project_just_added_syncs_on_its_own_without_the_sync_loop() {
+        let server = served(&page(vec![draft("PVTI_k", "Sketch", todo())], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        core.add_github_project(LOGIN, OWNER, 7).await.unwrap();
+
+        let (synced_id, result) = core.sync_connection_now(&id).await.expect("a project just added syncs");
+        assert_eq!(synced_id, id);
+        assert!(result.unwrap().changed);
+        let connection = core.registry.connection(&id).unwrap();
+        assert_eq!(one_item(&core, &connection).await.item.external_id, "PVTI_k");
+        assert!(core.sync_connection_now("github-project:nobody/1").await.is_none(), "a connection that isn't registered syncs nothing");
+    }
+
+    #[tokio::test]
+    async fn a_project_already_syncing_is_not_pulled_a_second_time_at_once() {
+        let server = served(&page(vec![draft("PVTI_k", "Sketch", todo())], None), "project").await;
+        let id = Connection::github_project(OWNER, 7, LOGIN, "").id;
+        let core = core_reading(HashMap::from([(id.clone(), (server.base.clone(), "gho_test"))]));
+        let connection = listed(&core, OWNER, 7, LOGIN);
+        core.update_sync(&id, |state| state.syncing = true);
+
+        assert!(core.sync_connection_now(&id).await.is_none());
+        assert!(core.sync_if_due(Trigger::Now).await.is_empty(), "nor does the sync loop pull it");
+        assert!(core.search_cached(&scope(&connection), &Filter::And { filters: vec![] }).await.unwrap().is_empty());
+        assert!(core.sync_state(&id).syncing, "and a refused claim leaves the running sync's claim alone");
+
+        core.update_sync(&id, |state| state.syncing = false);
+        assert!(core.sync_connection_now(&id).await.is_some_and(|(_, r)| r.is_ok()), "once that sync ends, it can sync again");
+        assert!(!core.sync_state(&id).syncing, "and it lets go of the claim when it ends");
+    }
+
+    #[tokio::test]
     async fn nothing_is_sent_without_an_approved_draft_and_approving_a_move_sends_it_once() {
         let (core, _, item, server) = synced_project().await;
         let proposal = core.draft_as_user(Intent::Transition { item: item.clone(), to: "opt_done".into() }, None).await.unwrap();
