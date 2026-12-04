@@ -239,6 +239,20 @@ test.describe("Work's list", () => {
     await expect(workstreamGroup(page, "CA-402").locator("[data-status]")).toHaveText("Idle");
   });
 
+  test("shows each workstream's ticket and title above its status, even in a narrow window", async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 800 });
+    await withNeeds(page, true);
+    for (const key of ["CA-401", "CA-402"]) {
+      const group = workstreamGroup(page, key);
+      const heading = group.locator("h3");
+      await expect(heading.locator("b")).toHaveText(key);
+      await expect(heading.locator("span")).not.toBeEmpty();
+      const [title, status] = await Promise.all([boxOf(heading.locator("span")), boxOf(group.locator("[data-status]"))]);
+      expect(title.width).toBeGreaterThan(40);
+      expect(title.y + title.height).toBeLessThanOrEqual(status.y + 1);
+    }
+  });
+
   test("filters to what needs you with a count that is the rail badge's, and shows everything again when it is off", async ({ page }) => {
     await withNeeds(page, true);
     const count = Number(await needsYouCount(page).innerText());
