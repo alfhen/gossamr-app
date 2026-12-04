@@ -5,7 +5,7 @@ import { docFromText } from "../lib/docs";
 import type { Proposal, StatusDef } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { DraftCard, draftSummary, draftTitle, type DraftCardProps } from "./DraftCard";
-import { PeekView, WorkstreamControl, type PeekViewProps } from "./PeekSheet";
+import { AskPip, PeekView, WorkstreamControl, type PeekViewProps } from "./PeekSheet";
 import { CLOSE_RUNS_NOTE } from "./WorkstreamControls";
 import { PipAvatar } from "./PipAvatar";
 import { FilterNote, PipFilterNote } from "./PipExtras";
@@ -309,10 +309,10 @@ describe("WorkDocView", () => {
   });
 });
 
-describe("the workstream control", () => {
-  const view = { workstream: { id: "ws-1", connectionId: "mock", itemKey: "CA-401", repo: null, title: "CA-401 Retry", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-10-01T10:00:00Z", closedAt: null, basis: null }, stage: "intake" as const, runs: [], labels: [], budget: { autoTurns: { used: 0, limit: 6 }, wakes: { used: 0, limit: 12 }, level: "ok" as const } };
-  const noop = () => {};
+const view = { workstream: { id: "ws-1", connectionId: "mock", itemKey: "CA-401", repo: null, title: "CA-401 Retry", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-10-01T10:00:00Z", closedAt: null, basis: null }, stage: "intake" as const, runs: [], labels: [], budget: { autoTurns: { used: 0, limit: 6 }, wakes: { used: 0, limit: 12 }, level: "ok" as const } };
+const noop = () => {};
 
+describe("the workstream control", () => {
   it("offers Close behind a confirm that says the agents and drafts are kept", () => {
     const asking = renderToStaticMarkup(<WorkstreamControl workstream={view} onOpen={noop} onAskClose={noop} onClose={noop} />);
     expect(asking).toContain("Close…");
@@ -325,6 +325,24 @@ describe("the workstream control", () => {
     expect(confirming).toContain("Close workstream");
     expect(confirming).toContain("Keep");
     expect(renderToStaticMarkup(<WorkstreamControl workstream={null} onOpen={noop} onAskClose={noop} />)).toBe("");
+  });
+});
+
+describe("Ask Pip in the peek", () => {
+
+  it("says before the click that it opens a workstream when the ticket has none", () => {
+    const html = renderToStaticMarkup(<AskPip itemKey="CA-401" workstream={null} onAsk={noop} />);
+    expect(html).toContain("Opens a workstream on CA-401");
+    const id = /data-ask-pip-note="" id="([^"]+)"|id="([^"]+)" data-ask-pip-note/.exec(html);
+    expect(id).not.toBeNull();
+    expect(html).toContain(`aria-describedby="${id![1] ?? id![2]}"`);
+  });
+
+  it("drops the note once the ticket has a workstream, since Ask Pip then only goes to it", () => {
+    const html = renderToStaticMarkup(<AskPip itemKey="CA-401" workstream={view} onAsk={noop} />);
+    expect(html).toContain("Ask Pip");
+    expect(html).not.toContain("Opens a workstream");
+    expect(html).not.toContain("aria-describedby");
   });
 });
 

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useBackend } from "../backend/useBackend";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
@@ -445,6 +445,32 @@ function Composer({ item, disabled, reply, onCancelReply }: { item: WorkItem; di
   );
 }
 
+/**
+ * The peek's Ask Pip. Without a workstream it opens one at once, so a note beside it says so before the click.
+ */
+export function AskPip({ itemKey, workstream, onAsk }: { itemKey: string; workstream: WorkstreamView | null; onAsk(): void }) {
+  const noteId = useId();
+  return (
+    <>
+      <Button
+        variant="pip"
+        data-ask-pip
+        onClick={onAsk}
+        aria-describedby={workstream ? undefined : noteId}
+        title={workstream ? `Ask Pip about ${itemKey} in its workstream` : `Open a workstream on ${itemKey} and ask Pip there: it can start agents, and they stay with the ticket`}
+      >
+        <PipGlyph />
+        Ask Pip
+      </Button>
+      {!workstream && (
+        <span id={noteId} data-ask-pip-note className="text-sm text-ws-ink3">
+          Opens a workstream on {itemKey}
+        </span>
+      )}
+    </>
+  );
+}
+
 interface WorkstreamControlProps {
   workstream: WorkstreamView | null;
   onOpen(): void;
@@ -762,15 +788,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
       agentMenu={
         !readOnly ? (
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="pip"
-              data-ask-pip
-              onClick={() => (workstream ? focusPip(workstream.workstream.id) : void startFromPeek(ref))}
-              title={`Ask Pip about ${ref.key}: it can start agents, and they stay with the ticket`}
-            >
-              <PipGlyph />
-              Ask Pip
-            </Button>
+            <AskPip itemKey={ref.key} workstream={workstream} onAsk={() => (workstream ? focusPip(workstream.workstream.id) : void startFromPeek(ref))} />
             <WorkstreamControl
               workstream={workstream}
               onOpen={() => focusPip(workstream?.workstream.id)}
