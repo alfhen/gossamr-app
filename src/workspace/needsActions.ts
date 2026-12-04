@@ -153,7 +153,8 @@ export function keyPlan(need: Need, which: NeedKey): KeyPlan | null {
   const stop = all.find((a) => a.id === "dismiss");
   if (!stop) return null;
   if (need.kind === "pipAsk" && need.workstreamId) return { type: "do", run: () => void useWorkstreams.getState().dismissAsk(need.workstreamId!) };
-  if (need.target.type === "wave") return { type: "do", run: waveAct(need.target.id, "decline") };
+  // A proposed wave's is Decline; a blocked one's takes that finish out of Needs you, as a run's loose ends.
+  if (need.target.type === "wave") return need.primary.id === "approve" ? { type: "do", run: waveAct(need.target.id, "decline") } : run ? { type: "do", run: () => useRuns.getState().dismiss(unfinishedKey(run)) } : null;
   if (p) return { type: "do", run: draftDecisions(p.id, p).skip };
   return run ? { type: "do", run: () => useRuns.getState().dismiss(need.kind === "unfinished" ? unfinishedKey(run) : run.id) } : null;
 }

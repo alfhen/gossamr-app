@@ -12,6 +12,7 @@ import {
   needsScope,
   needsAttention,
   unfinishedKey,
+  leftUnfinished,
   yourAgents,
   formatTokens,
   groupRunsByWorkstream,
@@ -102,6 +103,19 @@ describe("how a state looks", () => {
     expect(runApproved(plan, [draft("comment", "applied", 9), draft("rewrite", "pending", 5)])).toBe(false);
     expect(runApproved(plan, [draft("comment", "applied", 9)])).toBe(false);
     expect(runApproved(run("working", { id: "r1" }), [draft("rewrite", "applied", 5)])).toBe(false);
+  });
+
+  it("reads a done run that left loose ends in the warning tone, the worst first, only when it is left unfinished, and one whose background work runs on as working there", () => {
+    const left = run("done", { looseEnds: { blocked: true, unpushed: 1 } });
+    expect(stateView(left, NOW, true, true)).toMatchObject({ label: "Finished, blocked", tone: "warn" });
+    expect(stateView(left, NOW, false, false)).toMatchObject({ label: "Ready to review", tone: "done" });
+    expect(stateView(run("done", { looseEnds: { unpushed: 2, unreported: true } }), NOW, false, true).label).toBe("Finished, unpushed");
+    const held = run("done", { looseEnds: { unreported: true }, backgroundHeld: new Date(NOW - 29 * 60_000).toISOString() });
+    expect(leftUnfinished(held, new Set(), NOW), "the turn after its background work may still report").toBe(false);
+    expect(stateView(held, NOW, false, false)).toMatchObject({ label: "Working in the background", tone: "accent" });
+    const pastCap = { ...held, backgroundHeld: new Date(NOW - 31 * 60_000).toISOString() };
+    expect(leftUnfinished(pastCap, new Set(), NOW), "past the cap Pip has heard of it, and so do you").toBe(true);
+    expect(stateView(pastCap, NOW, false, true)).toMatchObject({ label: "Finished, no report", tone: "warn" });
   });
 
   it("swaps the working colour for the quiet one and stops pulsing", () => {

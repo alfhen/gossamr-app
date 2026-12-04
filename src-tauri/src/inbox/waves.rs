@@ -7,12 +7,13 @@ use super::landing::GATES_FILE;
 use super::Core;
 use crate::auth::Scope;
 use crate::config::AppConfig;
-use crate::domain::wave::{checked_plan, wave_brief, Wave, WaveState, GOALS_FILE};
+use crate::domain::wave::{checked_plan, wave_brief, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
 use crate::domain::{Actor, ClonePlan, Role, Run, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::proposals;
 
 const WHY_CHARS: usize = 500;
+pub const WAVE_NOT_RESUMABLE: &str = "Only a wave that was cut short or is blocked can be resumed.";
 
 fn refuse(message: impl Into<String>) -> Error {
     Error::Proposal(message.into())
@@ -92,7 +93,7 @@ impl Core {
                     })
                 };
                 w.state = match run {
-                    Some(r) => WaveState::of_run(r.state, on_purpose(&r.harness_session)?),
+                    Some(r) => WaveState::of_run(r.state, r.loose_ends.as_ref(), on_purpose(&r.harness_session)?),
                     None => WaveState::Failed,
                 };
             }
@@ -180,12 +181,14 @@ impl Core {
         }
     }
 
-    /// The run of an interrupted wave, which the person's "Resume wave" messages.
-    pub async fn wave_to_resume(&self, scope: &Scope, id: &str) -> Result<String> {
+    /// The run of a wave that was cut short or finished blocked, which the person's "Resume wave" messages, and what it
+    /// is sent: the workflow's own resume for a cut, and the blocked entries finished for a wave whose workflow ended.
+    pub async fn wave_to_resume(&self, scope: &Scope, id: &str) -> Result<(String, &'static str)> {
         let wave = self.wave_in(scope, id).await?;
         match (wave.state, wave.run_id) {
-            (WaveState::Interrupted, Some(run)) => Ok(run),
-            _ => Err(refuse("Only a wave that was cut short can be resumed.")),
+            (WaveState::Interrupted, Some(run)) => Ok((run, RESUME_WAVE)),
+            (WaveState::Blocked, Some(run)) => Ok((run, RESUME_BLOCKED)),
+            _ => Err(refuse(WAVE_NOT_RESUMABLE)),
         }
     }
 
@@ -281,6 +284,27 @@ mod tests {
         fx.core.with_app_db(|db| db.save_run(&run)).await.unwrap();
         assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Stopped);
         assert!(fx.core.wave_to_resume(&fx.scope, &wave.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_wave_whose_agent_finished_blocked_reads_blocked_and_can_be_resumed_and_a_done_one_cannot() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], "Ready.").await.unwrap();
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let plan = ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };
+        let mut run = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap();
+        run.state = crate::domain::RunState::Done;
+        run.loose_ends = Some(crate::domain::LooseEnds { blocked: true, ..Default::default() });
+        fx.core.with_app_db(|db| db.save_run(&run)).await.unwrap();
+        assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Blocked);
+        assert_eq!(fx.core.wave_to_resume(&fx.scope, &wave.id).await.unwrap(), (run.id.clone(), RESUME_BLOCKED), "its workflow ended, so it is not resumed");
+        run.loose_ends = None;
+        fx.core.with_app_db(|db| db.save_run(&run)).await.unwrap();
+        assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Done);
+        assert!(fx.core.wave_to_resume(&fx.scope, &wave.id).await.unwrap_err().to_string().contains(WAVE_NOT_RESUMABLE));
     }
 
     #[tokio::test]

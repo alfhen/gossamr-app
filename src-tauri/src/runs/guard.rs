@@ -1,15 +1,17 @@
 //! What Gossamr stops an agent for on sight, whatever its permission mode: a workflow, the pipeline's wave or a child
-//! agent CLI from an agent that isn't a wave's (only the person starts a wave), and a merge from a wave's agent
-//! (landing is Gossamr's). It acts on the tool call or permission request the stream shows, and only while the app
-//! runs. It is a first line, never a promise: a call the provider allowed by itself may have begun before the stop
-//! reaches it, a workflow's own agents and a child process run commands the stream never shows, and nothing is watched
-//! while the app is closed. Only branch protection on the repo makes "nothing merges without you" certain (rule 1).
+//! agent CLI from an agent that isn't a wave's (only the person starts a wave), and from a wave's agent a merge
+//! (landing is Gossamr's) or a push to the default branch or by force. It acts on the tool call or permission request
+//! the stream shows, and only while the app runs. It is a first line, never a promise: a call the provider allowed by
+//! itself may have begun before the stop reaches it, a workflow's own agents (which make most of a wave's pushes) and a
+//! child process run commands the stream never shows, and nothing is watched while the app is closed. Only branch
+//! protection on the repo, covering direct pushes as well as merges, makes "nothing merges without you" certain (rule 1).
 
 use harness::event::Body;
 use serde_json::Value;
 
 pub const NOT_A_WAVE: &str = "Gossamr stopped this agent: it began to run a workflow, the pipeline's wave or another agent, which only a wave you start may do.";
 pub const WAVE_MERGES: &str = "Gossamr stopped this wave: its agent began to merge a pull request, and a wave goes only as far as open pull requests. Landing is Gossamr's, once you allow it.";
+pub const WAVE_PUSHES: &str = "Gossamr stopped this wave: its agent began to push to the default branch, or by force. A wave pushes only the new branches its pull requests are on.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -17,6 +19,8 @@ pub enum Seen {
     Workflow,
     /// A command that merges a pull request.
     Merge,
+    /// A `git push` to the default branch, by force, or of every branch.
+    Push,
 }
 
 /// Letters, digits and `/` alone, lower case, so spacing, odd hyphens and hidden characters change nothing.
@@ -73,7 +77,25 @@ fn merges(command: &str) -> bool {
     bare.contains("ghprmerge") || bare.contains("mergepullrequest") || (bare.contains("pulls/") && bare.contains("/merge")) || commands(command).iter().any(|words| runs_a_merge_script(words))
 }
 
-fn seen_in(tool: &str, input: &Value) -> Vec<Seen> {
+/// Whether a command is a `git push` that names `base` (the default branch) as where it goes, forces (`--force`,
+/// `--force-with-lease`, `-f` among other short flags, a `+` refspec), or pushes every branch (`--all`, `--mirror`).
+fn pushes_past_its_branches(words: &[String], base: &str) -> bool {
+    if name(&words[0]) != "git" {
+        return false;
+    }
+    let Some(push) = words.iter().position(|word| word == "push") else { return false };
+    let base = base.to_lowercase();
+    words[push + 1..].iter().any(|arg| match arg.strip_prefix("--") {
+        Some(long) => long.starts_with("force") || long == "all" || long == "mirror",
+        None if arg.starts_with('-') => arg.contains('f'),
+        None => {
+            let to = arg.rsplit(':').next().unwrap_or(arg);
+            arg.starts_with('+') || (!base.is_empty() && to.strip_prefix("refs/heads/").unwrap_or(to) == base)
+        }
+    })
+}
+
+fn seen_in(tool: &str, input: &Value, base: &str) -> Vec<Seen> {
     let text = |k: &str| input[k].as_str().unwrap_or_default();
     match tool {
         "Workflow" => vec![Seen::Workflow],
@@ -88,28 +110,32 @@ fn seen_in(tool: &str, input: &Value) -> Vec<Seen> {
             if commands(command).iter().any(|words| starts_an_agent(words)) {
                 seen.push(Seen::Workflow);
             }
+            if commands(command).iter().any(|words| pushes_past_its_branches(words, base)) {
+                seen.push(Seen::Push);
+            }
             seen
         }
         _ => Vec::new(),
     }
 }
 
-/// What `body` begins that may be refused.
-pub fn seen(body: &Body) -> Vec<Seen> {
+/// What `body` begins that may be refused, on a run whose default branch is `base`.
+pub fn seen(body: &Body, base: &str) -> Vec<Seen> {
     match body {
-        Body::ToolCall { name, input, .. } => seen_in(name, input),
-        Body::Permission { tool, input, .. } => seen_in(tool, input),
+        Body::ToolCall { name, input, .. } => seen_in(name, input, base),
+        Body::Permission { tool, input, .. } => seen_in(tool, input, base),
         _ => Vec::new(),
     }
 }
 
-/// Why the run is stopped for `seen`, when it is: a workflow or child agent off a wave, or a merge on one. `wave` is
-/// none when the run couldn't be told from a wave's, and then both are refused.
+/// Why the run is stopped for `seen`, when it is: a workflow or child agent off a wave, or a merge or a push past its
+/// branches on one. `wave` is none when the run couldn't be told from a wave's, and then all are refused.
 pub fn refusal(seen: Seen, wave: Option<bool>) -> Option<&'static str> {
     match (seen, wave) {
-        (Seen::Workflow, Some(true)) | (Seen::Merge, Some(false)) => None,
+        (Seen::Workflow, Some(true)) | (Seen::Merge | Seen::Push, Some(false)) => None,
         (Seen::Workflow, _) => Some(NOT_A_WAVE),
         (Seen::Merge, _) => Some(WAVE_MERGES),
+        (Seen::Push, _) => Some(WAVE_PUSHES),
     }
 }
 
@@ -130,9 +156,9 @@ mod tests {
     #[test]
     fn a_workflow_or_the_wave_skill_is_seen_however_it_is_spelled_and_only_off_a_known_wave_refused() {
         for body in [call("Workflow", json!({})), call("Skill", json!({ "skill": "agent-pr-pipeline:run\u{2011}wave" })), call("Skill", json!({ "skill": "run - \u{200b}wave" }))] {
-            assert_eq!(seen(&body), vec![Seen::Workflow], "{body:?}");
+            assert_eq!(seen(&body, "main"), vec![Seen::Workflow], "{body:?}");
         }
-        assert_eq!(seen(&call("Skill", json!({ "skill": "agent-pr-pipeline:write-goals" }))), vec![]);
+        assert_eq!(seen(&call("Skill", json!({ "skill": "agent-pr-pipeline:write-goals" })), "main"), vec![]);
         assert_eq!(refusal(Seen::Workflow, Some(false)), Some(NOT_A_WAVE));
         assert_eq!(refusal(Seen::Workflow, None), Some(NOT_A_WAVE), "a run that can't be told from a wave's runs no workflow");
         assert_eq!(refusal(Seen::Workflow, Some(true)), None, "a wave runs its workflow");
@@ -150,16 +176,16 @@ mod tests {
             "echo ready\nclaude -p go",
             "echo ready\u{2028}claude -p go",
         ] {
-            assert_eq!(seen(&bash(command)), vec![Seen::Workflow], "{command}");
+            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
         }
         for command in ["claude --version", "codex --help", "grep claude notes.md", "git log --author codex", "ls claude-files"] {
-            assert_eq!(seen(&bash(command)), vec![], "{command}");
+            assert_eq!(seen(&bash(command), "main"), vec![], "{command}");
         }
     }
 
     #[test]
     fn a_merge_does_not_hide_the_child_agent_after_it_so_each_run_refuses_its_own() {
-        let both = seen(&bash("gh pr merge 7; claude -p go"));
+        let both = seen(&bash("gh pr merge 7; claude -p go"), "main");
         assert_eq!(both, vec![Seen::Merge, Seen::Workflow]);
         assert_eq!(both.iter().find_map(|s| refusal(*s, Some(false))), Some(NOT_A_WAVE));
         assert_eq!(both.iter().find_map(|s| refusal(*s, Some(true))), Some(WAVE_MERGES));
@@ -181,15 +207,42 @@ mod tests {
             "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/acme/webshop/pulls/7/merge",
             "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
         ] {
-            assert_eq!(seen(&ask(command)), vec![Seen::Merge], "{command}");
-            assert_eq!(seen(&bash(command)), vec![Seen::Merge], "{command}");
+            assert_eq!(seen(&ask(command), "main"), vec![Seen::Merge], "{command}");
+            assert_eq!(seen(&bash(command), "main"), vec![Seen::Merge], "{command}");
         }
         let reads = ["cat scripts/merge-wave.sh", "less scripts/land-wave.sh", "grep gh scripts/merge-pr.sh", "head -20 scripts/merge-wave.sh", "sed -n 1,40p scripts/land-wave.sh"];
         for command in ["gh pr create --fill", "git push origin wave-h1", "gh pr view 7", "git merge pr-7-base", "./land-commits.sh"].into_iter().chain(reads) {
-            assert_eq!(seen(&ask(command)), vec![], "{command}");
+            assert_eq!(seen(&ask(command), "main"), vec![], "{command}");
         }
         assert_eq!(refusal(Seen::Merge, Some(true)), Some(WAVE_MERGES));
         assert_eq!(refusal(Seen::Merge, None), Some(WAVE_MERGES));
         assert_eq!(refusal(Seen::Merge, Some(false)), None, "an ordinary agent's merge is rule 1's, as before");
+    }
+
+    #[test]
+    fn a_push_to_the_default_branch_by_force_or_of_every_branch_is_seen_and_only_a_waves_refused() {
+        for command in [
+            "git push origin HEAD:main",
+            "git push origin main",
+            "git push origin wave-h1:refs/heads/main",
+            "GIT_TRACE=1 git -C repo push origin HEAD:MAIN",
+            "git push --force origin feat/cart",
+            "git push -f origin feat/cart",
+            "git push -uf origin feat/cart",
+            "git push --force-with-lease origin feat/cart",
+            "git push origin +feat/cart",
+            "git push --all origin",
+            "git push --mirror origin",
+            "git add -A && git commit -m x && git push origin HEAD:main",
+        ] {
+            assert_eq!(seen(&bash(command), "main"), vec![Seen::Push], "{command}");
+        }
+        for command in ["git push -u origin feat/cart", "git push origin HEAD:feat/cart", "git push", "git push origin fix/main-menu", "git fetch origin main", "git log main", "echo git push origin main > notes.md"] {
+            assert!(!seen(&bash(command), "main").contains(&Seen::Push), "{command}");
+        }
+        assert_eq!(seen(&bash("git push origin trunk"), "trunk"), vec![Seen::Push], "the run's own default branch");
+        assert_eq!(refusal(Seen::Push, Some(true)), Some(WAVE_PUSHES));
+        assert_eq!(refusal(Seen::Push, None), Some(WAVE_PUSHES));
+        assert_eq!(refusal(Seen::Push, Some(false)), None, "an ordinary agent pushes its own branch, as its brief says");
     }
 }

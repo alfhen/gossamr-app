@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 
 use crate::driver::{AgentEnd, Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, random_hex};
-use crate::event::{Body, Decision, FailKind, PermissionKind, TurnEnd};
+use crate::event::{BackgroundKind, Body, Decision, FailKind, PermissionKind, TurnEnd};
 use crate::redact::each_string;
 use crate::tools::{Reply, ToolSpec, ToolsEndpoint};
 
@@ -31,8 +31,10 @@ pub enum Step {
     Prompt(Option<String>),
     /// Starts a turn with no prompt, as an agent does after a background task ends.
     Turn,
-    /// A background task began (`true`) or the last one ended, as Claude's `task_started` and `task_notification` say.
+    /// A background workflow began (`true`) or the last one ended, as Claude's `task_started` and `task_notification` say.
     Background(bool),
+    /// The same for a command run in the background.
+    BackgroundCommand(bool),
     Say(String),
     /// A piece of a block as it streams; a `say` of the whole block ends it, as a driver's does.
     Delta(String),
@@ -404,7 +406,8 @@ impl Player {
                     }
                 }
                 Step::Turn => self.send(Body::TurnStarted),
-                Step::Background(running) => self.send(Body::Background { running }),
+                Step::Background(running) => self.send(Body::Background { running, kind: BackgroundKind::Workflow }),
+                Step::BackgroundCommand(running) => self.send(Body::Background { running, kind: BackgroundKind::Command }),
                 Step::Say(text) => self.send(Body::Text { text }),
                 Step::Offers(names) => self.send(Body::Tools { names }),
                 Step::Delta(text) => self.send(Body::TextDelta { text }),

@@ -426,7 +426,7 @@ export const useRuns = create<RunsState>((set, get) => ({
       const run = await backend.runsAnswer(id, text, options);
       set({ answered: { ...get().answered, [id]: run.lastProgressAt } });
       asked(false);
-      useToasts.getState().push(message ? "Message sent. Only the agent sees it; nothing goes to Jira." : `${answerSentText(run)} Only the agent sees your answer; nothing goes to Jira.`, "info");
+      useToasts.getState().push(message ? "Message sent. Only the agent sees it." : `${answerSentText(run)} Only the agent sees your answer.`, "info");
       return true;
     } catch (e) {
       // The answer box asks whether you took it back, so a toast would only repeat it.

@@ -5,7 +5,7 @@
 //! the session was followed (`Db::apply_session`), so an event is applied once, and one already applied is passed over.
 
 use chrono::{DateTime, Utc};
-use harness::event::{Body, ClosedBy, Decision, Event, FailKind, PermissionKind, QuestionEnd, TurnEnd, PRIVATE_FIELDS};
+use harness::event::{BackgroundKind, Body, ClosedBy, Decision, Event, FailKind, PermissionKind, QuestionEnd, TurnEnd, PRIVATE_FIELDS};
 use serde_json::Value;
 
 use super::redact::redact;
@@ -34,8 +34,7 @@ pub const AGENT_LOST: &str = "The harness lost this run's agent: it stopped with
 /// What a Stop that found the agent lost says: the run is over, so no message starts it again.
 pub const LOST_AT_STOP: &str = "Stopped. The harness had already lost its agent.";
 pub const CUT: &str = "The agent stopped in the middle of a turn";
-/// Only the app starts a run with this role, for a wave (`Core::start_wave`); Pip's `start_agent` refuses it.
-pub const WAVE_ROLE: &str = "wave";
+pub const WAVE_ROLE: &str = crate::domain::wave::ROLE;
 
 pub(super) fn is_wave(run: &Run) -> bool {
     run.spec.role.as_str() == WAVE_ROLE
@@ -114,6 +113,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         }
         Body::TurnStarted => {
             follow.in_turn = true;
+            follow.background_ended = None;
             follow.before_resume = None;
             follow.waits_for_terminal = false;
             follow.resumed_here = false;
@@ -239,9 +239,13 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
                 TurnEnd::Denied => rows.add("stop", STOPPED_AFTER_DENY, None),
                 TurnEnd::Other => rows.add("stop", "Its turn ended", None),
             }
-            if follow.question.is_none() && how == TurnEnd::Done && follow.background {
+            if follow.question.is_none() && how == TurnEnd::Done && follow.background && is_wave(run) {
                 rows.add("update", BACKGROUND_RUNS, None);
             } else if follow.question.is_none() {
+                if how == TurnEnd::Done && busy(run, follow) {
+                    rows.add("update", BACKGROUND_RUNS, None);
+                    run.background_held = Some(at);
+                }
                 run.state = if how == TurnEnd::Done { RunState::Done } else { RunState::Stopped };
                 run.last_detail = (how == TurnEnd::Denied).then(|| STOPPED_AFTER_DENY.into()).or(run.last_detail.take());
                 run.ended_at = Some(now);
@@ -365,8 +369,13 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.ended = follow.stop_asked;
             follow.in_turn = false;
             follow.background = false;
+            follow.commands = false;
             follow.permissions.clear();
             follow.calls.clear();
+            // Nothing it ran goes on after it closed: a finish held for its background is told after the settle.
+            if run.background_held.is_some() && follow.question.is_none() {
+                follow.background_ended = Some(at);
+            }
             if follow.ended {
                 follow.question = None;
                 follow.asked = None;
@@ -383,19 +392,34 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         Body::Withheld { .. } => {}
         // Streamed text is the page's alone (`link`), and never moves a run.
         Body::TextDelta { .. } => {}
+        // Any other agent's background work, e2e specs or a dev server: its turn's end shows as done, and Pip's wake for it
+        // waits for that work's end (`finish_settled`), or the cap.
+        Body::Background { running, kind } if !is_wave(run) => {
+            match kind {
+                BackgroundKind::Workflow => follow.background = running,
+                BackgroundKind::Command => follow.commands = running,
+            }
+            follow.background_ended = None;
+            let busy = busy(run, follow);
+            if busy && run.state == RunState::Done && run.background_held.is_none() && follow.question.is_none() {
+                run.background_held = Some(at);
+            }
+            if !busy && !follow.in_turn && run.background_held.is_some() {
+                follow.background_ended = Some(at);
+            }
+        }
+        // A wave's own commands hold nothing: its workflow's agents run what matters, and their end is the workflow's.
+        Body::Background { running, kind: BackgroundKind::Command } => follow.commands = running,
         // A wave's workflow, run in the background: while it runs, a turn's end leaves the run working, and its end with
-        // no turn under way finishes the run. Any other agent's background work, a dev server among it, never holds
-        // its run open.
-        Body::Background { .. } if !is_wave(run) => {}
-        Body::Background { running } => {
+        // no turn under way finishes the run once no turn follows (`finish_settled`).
+        Body::Background { running, kind: BackgroundKind::Workflow } => {
             follow.background = running;
+            follow.background_ended = None;
             if running && run.state == RunState::Done && follow.question.is_none() {
                 reopen(run, at);
             }
             if !running && !follow.in_turn && run.state == RunState::Working && follow.question.is_none() {
-                run.state = RunState::Done;
-                run.ended_at = Some(now);
-                note_loose_ends(run, follow);
+                follow.background_ended = Some(at);
             }
         }
         Body::Tools { .. } => {}
@@ -592,6 +616,34 @@ fn runs_git_commit(input: &Value) -> bool {
     })
 }
 
+/// How long a run waits, after its background ended between turns, for the turn Claude starts on the task's
+/// notification before it counts as finished.
+pub const BACKGROUND_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Finishes a run whose background ended between turns, unless a turn or anything else took it up since: a wave's run
+/// that stayed working, or lets Pip's wake for another run's finish go.
+pub(super) fn finish_settled(run: &mut Run, follow: &mut SessionFollow, now: DateTime<Utc>) -> Vec<RunEvent> {
+    if follow.background_ended.take().is_none() || follow.in_turn || busy(run, follow) || follow.question.is_some() {
+        return Vec::new();
+    }
+    if !is_wave(run) {
+        run.background_held = None;
+        return Vec::new();
+    }
+    if run.state != RunState::Working {
+        return Vec::new();
+    }
+    run.state = RunState::Done;
+    run.ended_at = Some(now);
+    note_loose_ends(run, follow);
+    Vec::new()
+}
+
+/// Whether background work the run waits on runs: a wave waits on its workflow alone, any other run on its commands too.
+fn busy(run: &Run, follow: &SessionFollow) -> bool {
+    follow.background || (follow.commands && !is_wave(run))
+}
+
 /// What a turn that ended as done left undone, as far as its report tells: `link` adds the commits not pushed.
 fn note_loose_ends(run: &mut Run, follow: &SessionFollow) {
     let ends = LooseEnds { blocked: follow.report_blocked == Some(true), unreported: follow.report_blocked.is_none() && run.result.is_none(), unpushed: 0 };
@@ -611,6 +663,7 @@ fn reopen(run: &mut Run, at: DateTime<Utc>) {
         run.error = None;
         run.failure = None;
         run.loose_ends = None;
+        run.background_held = None;
     }
 }
 

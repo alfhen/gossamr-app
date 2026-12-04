@@ -371,7 +371,18 @@ function Decision({ need }: { need: Need }) {
   switch (need.kind) {
     case "wave":
     case "waveCut":
-      return wave ? <WaveRows waves={[wave]} onAct={(id, action) => void useWorkstreams.getState().actOnWave(id, action)} /> : null;
+      return wave ? (
+        <div className="grid gap-2">
+          <WaveRows waves={[wave]} onAct={(id, action) => void useWorkstreams.getState().actOnWave(id, action)} />
+          {wave.state === "blocked" && run && (
+            <div>
+              <Btn tone="plain" icon="x" onClick={() => useRuns.getState().dismiss(unfinishedKey(run))} title="Takes this wave out of Needs you. It stays in its workstream's waves.">
+                Dismiss
+              </Btn>
+            </div>
+          )}
+        </div>
+      ) : null;
     case "permission": {
       if (!need.requestId) return run ? <PermissionBody run={run} /> : null;
       const request = run?.permissions?.find((p) => p.id === need.requestId);

@@ -141,7 +141,7 @@ export function ResumedHereBox({ run, answering }: { run: Run; answering: boolea
           {answering ? "Sending…" : "Send message"}
         </Btn>
       </div>
-      <p className="m-0 text-xs text-ws-ink3">Only the agent sees your message; nothing goes to Jira.</p>
+      <p className="m-0 text-xs text-ws-ink3">Only the agent sees your message.</p>
     </Box>
   );
 }

@@ -1,5 +1,5 @@
 use chrono::Utc;
-use harness::event::{Body, ClosedBy, Decision, Event, FailKind, QuestionEnd, TurnEnd};
+use harness::event::{BackgroundKind, Body, ClosedBy, Decision, Event, FailKind, QuestionEnd, TurnEnd};
 use serde_json::json;
 
 use super::*;
@@ -1047,4 +1047,38 @@ fn a_cut_kept_from_an_earlier_start_never_replaces_a_failed_protocol_check_when_
     p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }]);
     p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::Provider, reason: "overloaded".into() }, Body::Closed { by: ClosedBy::Agent }]);
     assert_eq!((p.run.failure.clone(), p.run.error.as_deref()), (Some(RunFailure::Other), Some("the agent stopped in the middle of a turn")));
+}
+
+#[test]
+fn a_turn_that_ends_while_a_background_command_runs_holds_its_finish_until_the_command_ends_and_a_waves_holds_nothing() {
+    let command = |running| Body::Background { running, kind: BackgroundKind::Command };
+    let mut p = Played::new();
+    p.play(started());
+    p.play([command(true), Body::TurnEnded { how: TurnEnd::Done }]);
+    assert_eq!(p.run.state, RunState::Done);
+    assert!(p.run.background_held.is_some(), "Pip's wake waits for the command");
+    p.play([command(false)]);
+    assert!(p.follow.background_ended.is_some(), "the settle is asked for");
+    finish_settled(&mut p.run, &mut p.follow, Utc::now());
+    assert_eq!((p.run.state, p.run.background_held), (RunState::Done, None));
+
+    let mut wave = Played::new();
+    wave.run.spec.role = crate::domain::Role::parse(WAVE_ROLE).unwrap();
+    wave.play(started());
+    wave.play([command(true), Body::TurnEnded { how: TurnEnd::Done }]);
+    assert_eq!((wave.run.state, wave.run.background_held), (RunState::Done, None), "a wave waits on its workflow alone");
+    wave.play([command(false)]);
+    assert_eq!((wave.run.state, wave.follow.background_ended), (RunState::Done, None));
+}
+
+#[test]
+fn a_close_after_a_finish_held_for_background_work_lets_its_wake_go_after_the_settle() {
+    let mut p = Played::new();
+    p.play(started());
+    p.play([Body::Background { running: true, kind: BackgroundKind::Command }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(p.run.background_held.is_some());
+    p.play([Body::Closed { by: ClosedBy::Stop }]);
+    assert!(p.follow.background_ended.is_some(), "nothing runs on after the close");
+    finish_settled(&mut p.run, &mut p.follow, Utc::now());
+    assert_eq!((p.run.state, p.run.background_held), (RunState::Done, None));
 }

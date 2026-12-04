@@ -194,6 +194,8 @@ describe("an answer the harness holds until the turn ends", () => {
     const html = answerBox(run);
     expect(html).toContain("Your answer reaches the agent when its current turn ends.");
     expect(html).not.toContain("goes straight to the agent");
+    expect(html).toContain("Only the agent sees your answer.</p>");
+    expect(html, "a run on a GitHub repo has no Jira to name").not.toContain("goes to Jira");
     expect(answerSentText({})).toBe("Answer sent. The agent is picking it back up.");
   });
 });

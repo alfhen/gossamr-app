@@ -1,5 +1,5 @@
 import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type Wave, type WorkstreamView } from "../types";
-import { leftUnfinished, looseEndsSaid, permissionRequest } from "../workspace/agentsLogic";
+import { leftUnfinished, looseEndsSaid, permissionRequest, unfinishedKey } from "../workspace/agentsLogic";
 import { openPermissions, permissionWants, requestOrdinal, subjectLine } from "../workspace/permissionLogic";
 import { failureHelp } from "../workspace/failureHelp";
 import { DEFAULT_INSTANCE, instanceOf } from "../workspace/providerLogic";
@@ -339,6 +339,8 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
   };
   const out: Need[] = [];
   const latest = latestRuns(runs);
+  // A blocked wave's run is listed as the wave, whose Resume wave uses the pipeline's resume.
+  const blockedWaves = new Set(waves.filter((w) => w.state === "blocked" && w.runId).map((w) => w.runId));
 
   const repeated = new Set(repeatedComments([...proposals].filter((p) => !heldNote(p, connections)).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || (a.id < b.id ? -1 : 1))).map((p) => p.id));
   for (const p of proposals) {
@@ -471,7 +473,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         secondary: [action("dismiss", "Dismiss")],
         batchable: false,
       });
-    } else if (run.looseEnds && leftUnfinished(run, dismissed) && latest.has(run.id)) {
+    } else if (run.looseEnds && leftUnfinished(run, dismissed) && latest.has(run.id) && !blockedWaves.has(run.id)) {
       const ends = run.looseEnds;
       const unpushed = ends.unpushed ?? 0;
       out.push({
@@ -529,18 +531,30 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
   }
 
   for (const w of waves) {
-    if (w.state !== "proposed" && w.state !== "interrupted") continue;
+    if (w.state !== "proposed" && w.state !== "interrupted" && w.state !== "blocked") continue;
+    const run = w.runId ? runs.find((r) => r.id === w.runId) : undefined;
+    // A blocked wave you dismissed leaves Needs you for that finish, as a run's loose ends do; its next one shows again.
+    if (w.state === "blocked" && run && dismissed.has(unfinishedKey(run))) continue;
     const id = byId.has(w.workstream) ? w.workstream : null;
     const what = `${w.entries.join(", ")} in ${w.repo}`;
     const base = { key: `wave:${w.id}`, ...where(id, null), target: { type: "wave", id: w.id } as const, secondary: [], batchable: false };
     out.push(
       w.state === "proposed"
-        ? { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: "Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge it sees, and only branch protection makes that certain.", at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
-        : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.`, ifYouWait: "Nothing is sent to it until you resume it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave") },
+        ? { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: "Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to the default branch it sees, and only branch protection makes that certain.", at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
+        : w.state === "blocked"
+          ? { ...base, ...(run ? { runId: run.id } : {}), group: "unblock", kind: "waveCut", title: "A wave is blocked", why: `The wave building ${what} ${waveBlockedSaid(run)}`, ifYouWait: "Nothing is sent to it until you resume it; it stays here until you resume or dismiss it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: run ? [action("dismiss", "Dismiss")] : [] }
+          : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.`, ifYouWait: "Nothing is sent to it until you resume it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave") },
     );
   }
 
   return out.sort(byRank);
+}
+
+/** Why a blocked wave stopped, by its run's loose ends: a report that says blocked, or none. */
+export function waveBlockedSaid(run: Pick<Run, "looseEnds"> | undefined): string {
+  if (run?.looseEnds?.blocked) return "stopped on a blocker its agent reported. Clear it, then resume: its agent finishes the blocked entries.";
+  if (run?.looseEnds?.unreported) return "ended without its agent's report. Resume to have it finish.";
+  return "stopped on a blocker or without a report. Clear what stopped it, then resume it.";
 }
 
 /** How many of `list` wait in workstream `workstreamId`; null counts General's. */

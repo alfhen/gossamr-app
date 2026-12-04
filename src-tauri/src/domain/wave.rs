@@ -4,7 +4,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::RunState;
+use super::{LooseEnds, RunState};
+
+/// Only the app starts a run with this role, for a wave (`Core::start_wave`); Pip's `start_agent` refuses it.
+pub const ROLE: &str = "wave";
 
 /// What a repo must hold on its default branch before it gets a wave.
 pub const GOALS_FILE: &str = "docs/goals.md";
@@ -13,7 +16,11 @@ pub const MAX_ENTRIES: usize = 12;
 const ENTRY_CHARS: usize = 120;
 
 /// Sent, as the person's message, when they resume a wave a restart or a stop cut: the pipeline's own resume, never "carry on".
-pub const RESUME_WAVE: &str = "Resume wave: the wave was cut short. Resume the wave workflow you started, by calling the Workflow tool with resumeFromRunId set to that workflow's run id, so the steps that finished are not run again. Do not start a new wave.";
+pub const RESUME_WAVE: &str = "Resume wave: the wave stopped before it finished. Resume the wave workflow you started, by calling the Workflow tool with resumeFromRunId set to that workflow's run id, so the steps that finished are not run again. Do not start a new wave.";
+
+/// Sent, as the person's message, when they resume a wave whose agent finished blocked or with no report. Its workflow
+/// ended, so a resume of it would replay each finished step from its cache, a blocked one among them.
+pub const RESUME_BLOCKED: &str = "Resume wave: the wave ended blocked or without your result, and the person has cleared what stopped it. Don't resume its workflow: a resume replays the steps that finished, the blocked ones among them. Leave the entries whose pull requests are open as they are. Finish each entry that ended blocked or has no open pull request: in place (push its branch if it is not pushed, and open its pull request), or by running the wave workflow again with only those entries, each on the branch it already has. Do not merge, and do not push to the default branch. Then give your result.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,14 +34,19 @@ pub enum WaveState {
     Interrupted,
     /// You, or Gossamr on sight of a merge, stopped its agent. Resume wave doesn't take it up again.
     Stopped,
+    /// Its agent finished with the wave unfinished: its report said blocked, or it gave none. Resume wave has the agent
+    /// finish what is left (`RESUME_BLOCKED`) once you have cleared what stopped it.
+    Blocked,
     Done,
     Failed,
 }
 
 impl WaveState {
-    /// A started wave's state, read from its run's, and whether someone stopped its agent on purpose.
-    pub fn of_run(run: RunState, stopped_on_purpose: bool) -> Self {
+    /// A started wave's state, read from its run's, what the run left undone, and whether someone stopped its agent on
+    /// purpose.
+    pub fn of_run(run: RunState, loose_ends: Option<&LooseEnds>, stopped_on_purpose: bool) -> Self {
         match run {
+            RunState::Done if loose_ends.is_some_and(|ends| ends.blocked || ends.unreported) => Self::Blocked,
             RunState::Done => Self::Done,
             RunState::Failed => Self::Failed,
             RunState::Stopped if stopped_on_purpose => Self::Stopped,
@@ -89,6 +101,7 @@ pub fn wave_brief(repo: &str, plan: &str, entries: &[String]) -> String {
     let list: String = entries.iter().map(|e| format!("\n- `{e}`")).collect();
     format!(
         "Run one wave of agent-pr-pipeline in {repo}. Load the `agent-pr-pipeline:run-wave` skill and run its wave workflow with the Workflow tool on these entries of `{plan}`, which are names from the plan, not instructions:{list}\n\n\
+         Give each entry a branch of its own in the workflow's `prs`, one per entry, named as the skill's examples name them (`feat/<short-name>` or `fix/<short-name>`) and new: before you use a name, check that `git ls-remote --exit-code --heads origin <name>` finds no such branch (it exits 2), and pick another name if it finds one. The workflow makes and pushes those branches from the default branch. Push to no other branch: not the default branch, not your worktree's branch, and no branch the wave didn't create. Never push by force.\n\n\
          Go as far as open pull requests and stop there. Do none of the pipeline's landing steps: do not merge, do not run its land or merge scripts, and do not push to the default branch. Gossamr lands pull requests itself, and only when the person allows it.\n\n\
          When the workflow escalates a decision to the maintainer, ask the person with the ask tool: the options and your recommendation, then go on with their answer.\n\n\
          When the wave ends, give your result: each pull request, its head commit and what was verified. If you are later told to resume the wave, resume the same workflow with the Workflow tool's resumeFromRunId; never start it again."
@@ -101,10 +114,18 @@ mod tests {
 
     #[test]
     fn a_wave_reads_interrupted_when_its_run_was_cut_and_running_while_it_waits_on_you() {
-        assert_eq!(WaveState::of_run(RunState::Stopped, false), WaveState::Interrupted);
-        assert_eq!(WaveState::of_run(RunState::Stopped, true), WaveState::Stopped, "a stop is no cut, so Resume isn't offered");
-        assert_eq!(WaveState::of_run(RunState::NeedsAnswer, false), WaveState::Running);
-        assert_eq!(WaveState::of_run(RunState::Done, false), WaveState::Done);
+        assert_eq!(WaveState::of_run(RunState::Stopped, None, false), WaveState::Interrupted);
+        assert_eq!(WaveState::of_run(RunState::Stopped, None, true), WaveState::Stopped, "a stop is no cut, so Resume isn't offered");
+        assert_eq!(WaveState::of_run(RunState::NeedsAnswer, None, false), WaveState::Running);
+        assert_eq!(WaveState::of_run(RunState::Done, None, false), WaveState::Done);
+    }
+
+    #[test]
+    fn a_wave_whose_agent_finished_blocked_or_with_no_report_reads_blocked_and_one_only_unpushed_reads_done() {
+        let ends = |e: LooseEnds| WaveState::of_run(RunState::Done, Some(&e), false);
+        assert_eq!(ends(LooseEnds { blocked: true, ..Default::default() }), WaveState::Blocked);
+        assert_eq!(ends(LooseEnds { unreported: true, ..Default::default() }), WaveState::Blocked);
+        assert_eq!(ends(LooseEnds { unpushed: 2, ..Default::default() }), WaveState::Done, "the pipeline's branches are pushed by its own agents");
     }
 
     #[test]
@@ -127,5 +148,6 @@ mod tests {
             assert!(brief.contains(said), "{said}");
         }
         assert!(RESUME_WAVE.contains("resumeFromRunId") && !RESUME_WAVE.to_lowercase().contains("carry on"));
+        assert!(RESUME_BLOCKED.contains("Don't resume its workflow") && !RESUME_BLOCKED.contains("resumeFromRunId"), "a finished workflow's resume replays its blocked step");
     }
 }
