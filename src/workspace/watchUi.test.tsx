@@ -93,6 +93,21 @@ describe("the forced picker", () => {
     expect(out).not.toContain("Load more");
   });
 
+  it("shows a failed search's error instead of the previous query's entries and next page", () => {
+    const out = picker({ query: "p05", catalog: { ...ready, status: "error", error: "Search failed", offline: true, hasMore: true } });
+    expect(out).toContain("Search failed");
+    expect(out).toContain("Try again");
+    expect(out).not.toContain("Matching");
+    expect(out).not.toContain("P06 project");
+    expect(out).not.toContain("Load more");
+    expect(out).not.toContain("You&#x27;re offline");
+  });
+
+  it("does not select suggestions a search hides", () => {
+    expect(picker({ query: "p0" })).toMatch(/<button[^>]*disabled=""[^>]*>Select suggested/);
+    expect(picker()).not.toMatch(/<button[^>]*disabled=""[^>]*>Select suggested/);
+  });
+
   it("pages with a sentinel while more remain", () => {
     expect(picker({ catalog: { ...ready, hasMore: true } })).toContain("Load more");
     expect(picker({ catalog: { ...ready, hasMore: true, loadingMore: true } })).toContain("Loading more…");
@@ -193,6 +208,15 @@ describe("the watching card", () => {
     expect(out).toContain("Loading projects…");
     expect(out).not.toContain("P06 project");
     expect(out).not.toContain("Load more");
+  });
+
+  it("shows a failed search's error instead of the previous query's entries and next page", () => {
+    const out = card(true, { query: "p05", find: { ...ready, status: "error", error: "Search failed", offline: true, hasMore: true } });
+    expect(out).toContain("Search failed");
+    expect(out).toContain("Try again");
+    expect(out).not.toContain("P06 project");
+    expect(out).not.toContain("Load more");
+    expect(out).not.toContain("You&#x27;re offline");
   });
 
   it("does not offer to add a container that is already listed", () => {

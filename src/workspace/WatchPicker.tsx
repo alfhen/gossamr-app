@@ -196,6 +196,8 @@ export function WatchPickerView(p: WatchPickerViewProps) {
   const suggested = searching ? [] : p.suggested.list;
   // While a search loads, the entries are the previous query's, so none are listed until its own arrive.
   const loading = catalog.status === "loading";
+  // A failed search leaves the previous query's entries and next page behind, so the error replaces the whole list.
+  const failed = catalog.status === "error";
   const listed = loading ? [] : catalog.entries;
   const rows: CatalogEntry[] = searching ? listed : listed.filter((e) => !fp.has(e.ref.externalId));
   const n = selected.size;
@@ -226,13 +228,14 @@ export function WatchPickerView(p: WatchPickerViewProps) {
         <Button size="sm" onClick={p.onSelectNone} disabled={n === 0}>
           Select none
         </Button>
-        <Button size="sm" onClick={p.onSelectSuggested} disabled={!p.suggested.list.length}>
+        {/* A search hides the suggestions, so selecting them would tick what you can't see. */}
+        <Button size="sm" onClick={p.onSelectSuggested} disabled={searching || !p.suggested.list.length} title={searching ? "Clear the search to select the suggested ones" : undefined}>
           Select suggested
         </Button>
-        {catalog.offline && <OfflineNote />}
+        {catalog.offline && !failed && <OfflineNote />}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto rounded-[10px] border border-ws-sep">
-        {catalog.status === "error" && catalog.entries.length === 0 ? (
+        {failed ? (
           <CatalogError error={catalog.error} onRetry={p.onRetry} />
         ) : (
           <ul aria-label={`Available ${noun.many}`} className="m-0 list-none p-0">
