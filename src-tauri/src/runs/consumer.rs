@@ -699,7 +699,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// `text` whole, or cut at the last word that fits in `max` characters with a mark that says so.
-fn cut_at_word(text: &str, max: usize) -> String {
+pub(super) fn cut_at_word(text: &str, max: usize) -> String {
     let Some((at, _)) = text.char_indices().nth(max) else { return text.to_owned() };
     let head = &text[..at];
     let head = head.rfind(char::is_whitespace).map_or(head, |end| &head[..end]);

@@ -217,7 +217,7 @@ fn a_new_turn_after_a_failed_one_takes_the_run_out_of_failed_and_its_requests_sh
 fn a_long_question_is_kept_whole_for_the_person_to_answer_and_one_past_any_real_length_is_cut_at_a_word_and_says_so() {
     let mut p = Played::new();
     p.play(started());
-    let long = format!("{} The note at the end matters.", "Should the merge-safe check read only? ".repeat(50));
+    let long = format!("{} The note at the end matters.", "Should the merge-safe check read only? ".repeat(60));
     assert!(long.chars().count() > 2_000);
     p.play([Body::Question { id: "q1".into(), text: long.clone() }]);
     assert_eq!(p.run.needs.as_deref(), Some(long.as_str()));
