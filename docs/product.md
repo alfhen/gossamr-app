@@ -22,7 +22,7 @@ An item belongs in Needs you when it is:
 - a failed agent that has not been dismissed or superseded by a newer run of the same role on the same work;
 - an agent that finished with loose ends: its report said blocked, it gave no report, or its branch has commits no remote branch has (not counted once its pull request is merged or closed). It goes when the run works again, is handed over or is cleaned up. Dismissing it dismisses that finish only, and Pip's wake for the finish says the same;
 - a pending draft that has not been replaced;
-- a question Pip asked with `ask_person`;
+- a question Pip asked with `ask_person`. It goes when you dismiss it, or answer it from its card (Answer in Pip) or from Answer it over the composer, which then reads "Your answer to Pip". A message sent otherwise, even in that workstream's conversation after selecting its row, is a new message and leaves the question open; the line over the composer says which conversation a message goes to;
 - a paused workstream.
 
 Any other finished agent, an unread activity event, a quiet agent and a workstream's age do not add a need. Looking at a failed run does not dismiss it. A run or draft leaves when it is dealt with, dismissed or replaced.

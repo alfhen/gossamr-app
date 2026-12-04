@@ -20,7 +20,9 @@ pub(super) const NAMES: [&str; 7] = ["list_runs", "get_run", "get_run_result", "
 
 const LIST_SHOWN: usize = 20;
 const DETAIL_CHARS: usize = 100;
-const NEEDS_CHARS: usize = 500;
+/// Enough for a whole question from an agent, which Pip may relay to you.
+const NEEDS_CHARS: usize = 4_000;
+const ERROR_CHARS: usize = 500;
 const NOTE_CHARS: usize = 3_000;
 const RESULT_FIRST_CHARS: usize = 3_000;
 const RESULT_PAGE_CHARS: usize = 5_000;
@@ -331,7 +333,7 @@ async fn get(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
             out.push(PERMISSION_NOTE.to_owned());
         }
     }
-    if let Some(error) = run.error.as_deref().and_then(|t| quoted(t, NEEDS_CHARS, false)) {
+    if let Some(error) = run.error.as_deref().and_then(|t| quoted(t, ERROR_CHARS, false)) {
         out.push(format!("Error: {error}"));
     }
     let resolved = st.core.resolved_of(&run).await.map_err(|e| format!("Couldn't read the run's result: {e}"))?;

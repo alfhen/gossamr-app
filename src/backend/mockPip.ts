@@ -795,8 +795,8 @@ export interface PipDrafter {
   pipMessageAgent(runId: string, text: string): unknown;
   /** Stops an agent the way `stop_agent` does. */
   pipStopAgent(runId: string): unknown;
-  /** The person wrote in workstream `workstream`'s conversation, which answers the question Pip had open there. */
-  pipAskAnswered(workstream: string): unknown;
+  /** The person sent their message as the answer to the question Pip asked in workstream `workstream` on audit line `asked`. */
+  pipAskAnswered(workstream: string, asked: number): unknown;
   /** Asks the person a question in workstream `workstream` the way `ask_person` does. */
   pipAskPerson(workstream: string, question: string): unknown;
   /** Whether a draft from the question `requestId` is kept already. */
@@ -860,7 +860,7 @@ export async function mockAsk(req: AskRequest, drafter: Partial<PipDrafter> | nu
   mockPipTurns.begin(req.conversation ?? GENERAL_CONVERSATION, req.requestId, req.prompt, req.meta ?? { imageCount: req.images?.length ?? 0 }, "running", new Date(), undefined, req.kind ?? "user");
   const item = wsId ? (drafter?.pipWorkstreamItem?.(wsId) ?? null) : null;
   const workstream = wsId ? { id: wsId, item, lastDrift: drafter?.pipWorkstreamDrift?.(wsId) ?? null } : null;
-  if (wsId && req.kind !== "wake" && !req.meta?.shown) await drafter?.pipAskAnswered?.(wsId);
+  if (wsId && req.kind !== "wake" && !req.meta?.shown && req.answers !== undefined) await drafter?.pipAskAnswered?.(wsId, req.answers);
   const script = scriptPip(req.prompt, req.context, req.images, drafter?.pipRuns?.() ?? [], Date.now(), drafter?.pipDrafts?.() ?? [], discussing.get(session) ?? null, workstream, req.connectionId ?? null);
   if (script.discussed) discussing.set(session, script.discussed);
   const ranOn = mockPipTurns.turns(req.conversation ?? GENERAL_CONVERSATION).find((t) => t.requestId === req.requestId)?.model;

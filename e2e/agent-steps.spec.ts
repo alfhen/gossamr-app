@@ -74,7 +74,7 @@ async function peekStage(page: Page) {
 async function homeStage(page: Page) {
   await openAgents(page);
   const row = workstreamGroup(page, "CA-401");
-  await row.click();
+  await row.locator("[data-workstream-open]").click();
   return { row, header: homeConversation(page) };
 }
 

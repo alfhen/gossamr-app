@@ -317,6 +317,9 @@ pub fn compose(
             }
             out.push('\n');
             out.push_str(&ws.block());
+            if let Some(question) = &ws.open_question {
+                out.push_str(&open_question_line(question, ws.event.is_none()));
+            }
             ("[Open drafts in this workstream]", ws.drafts.as_slice())
         }
         None => ("[Open drafts, from everyone]", drafts),
@@ -334,6 +337,17 @@ pub fn compose(
     }
     out.push_str(&format!("\n[Request]\n{}", request.trim()));
     out
+}
+
+/// Your question that is still open. A message that answered it has already closed it when its turn starts, so a person's
+/// message that meets it open was not sent as its answer, and Pip must not take it as one while Needs you still lists it.
+fn open_question_line(question: &str, from_person: bool) -> String {
+    let mut line = format!("Your question to the person is still open: “{}”.", question.trim());
+    if from_person {
+        line.push_str(" This message was not sent as its answer, so don't act on it as one. The question stays under Needs you until they answer or dismiss it.");
+    }
+    line.push('\n');
+    line
 }
 
 /// The drafts the prompt lists: all of them, in the order given, when they fit; otherwise the open item's first and
@@ -792,6 +806,7 @@ mod tests {
             waiting_for_pr: None,
             event: None,
             last_drift: None,
+            open_question: None,
             tracker: "Jira",
         }
     }
@@ -816,6 +831,25 @@ mod tests {
         assert!(event < p.find("[Workstream").unwrap(), "{p}");
         assert!(p.find("[Screen]").unwrap() < event);
         assert!(system_prompt(true).contains("at most about three lines"));
+    }
+
+    #[test]
+    fn a_message_that_meets_pip_s_question_still_open_is_told_it_was_not_sent_as_the_answer() {
+        let ctx = ScreenContext::default();
+        let mut ws = in_workstream(vec![]);
+        let none = compose(&ctx, None, &[], &[], &[], Some(&ws), "How is it going?");
+        assert!(!none.contains("still open"), "{none}");
+
+        ws.open_question = Some("Shall I build it?".into());
+        let p = compose(&ctx, None, &[], &[], &[], Some(&ws), "How is it going?");
+        let line = "Your question to the person is still open: “Shall I build it?”. This message was not sent as its answer";
+        let at = p.find(line).unwrap_or_else(|| panic!("{p}"));
+        assert!(at > p.find("[Workstream").unwrap() && at < p.find("[Request]").unwrap(), "{p}");
+
+        ws.event = Some("[Event] run r2 (triage) Done".into());
+        let woke = compose(&ctx, None, &[], &[], &[], Some(&ws), super::super::supervisor::WAKE_REQUEST);
+        assert!(woke.contains("Your question to the person is still open: “Shall I build it?”.\n"), "{woke}");
+        assert!(!woke.contains("This message was not sent"), "a wake is no message from the person: {woke}");
     }
 
     #[test]

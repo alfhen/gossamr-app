@@ -41,6 +41,8 @@ pub struct WorkstreamContext {
     pub event: Option<String>,
     /// The last time its ticket changed in its tracker, from its audit.
     pub last_drift: Option<LastDrift>,
+    /// The question Pip asked the person that is still open, as the turn starts.
+    pub open_question: Option<String>,
     /// The name of the tracker its ticket lives in, e.g. "Jira" or "GitHub".
     pub tracker: &'static str,
 }
@@ -107,11 +109,12 @@ pub async fn load(core: &Core, scope: &Scope, id: &str) -> Result<WorkstreamCont
             }
         }
     }
+    let open_question = view.pip_ask.map(|a| a.question);
     let events = core.workstream_events(scope, id).await?;
     let last_drift = last_drift(&events);
     let mut recent: Vec<WorkstreamEvent> = events.into_iter().filter(|e| e.actor == Actor::Person).collect();
     recent.drain(..recent.len().saturating_sub(RECENT_ACTIONS));
-    Ok(WorkstreamContext { workstream, stage: view.stage, runs, drafts, recent_person_actions: recent, waiting_for_pr: view.waiting_for_pr, event: None, last_drift, tracker: core.tracker_name(&scope.connection_id) })
+    Ok(WorkstreamContext { workstream, stage: view.stage, runs, drafts, recent_person_actions: recent, waiting_for_pr: view.waiting_for_pr, event: None, last_drift, open_question, tracker: core.tracker_name(&scope.connection_id) })
 }
 
 /// The workstream a turn in its conversation works in. Refused, so the turn never runs, unless it is an open
@@ -252,7 +255,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "ask_person",
-            "Ask the person a question when you are unsure what to do. They see it under Needs you with a notification, and it stays until they reply in the conversation or dismiss it.",
+            "Ask the person a question when you are unsure what to do. They see it under Needs you with a notification, and it stays until they answer it or dismiss it. Other messages they send meanwhile are new messages, not the answer.",
             json!({ "question": { "type": "string", "description": "One or two sentences" } }),
             &["question"],
         ),
@@ -390,7 +393,7 @@ async fn ask_person(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
     }
     st.core.pip_asks_person(&pip.scope, id, required(args, "question")?).await.map_err(|e| format!("The question wasn't saved: {e}"))?;
     (st.workstreams)(&ws.connection_id);
-    Ok("Asked. The person sees it under Needs you and answers in this conversation; don't act on the question until they do.".into())
+    Ok("Asked. The person sees it under Needs you and answers in this conversation; don't act on the question until they do. A message that only asks something else is not the answer.".into())
 }
 
 async fn set_notes(st: &McpState, pip: &PipRun, args: &Value) -> Reply {

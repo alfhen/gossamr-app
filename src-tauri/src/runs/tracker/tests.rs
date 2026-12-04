@@ -19,6 +19,8 @@ fn notices_say_what_the_plan_says() {
     assert_eq!((n.title.as_str(), n.body.as_str()), ("CE-806 needs you", "Claude wants to run a command"));
     let n = notice_text(&run(RunState::NeedsAnswer, Some("Which environment?"), None), Attention::Needs);
     assert_eq!(n.body, "Which environment?");
+    let n = notice_text(&run(RunState::NeedsAnswer, Some(&"Which environment? ".repeat(40)), None), Attention::Needs);
+    assert!(n.body.ends_with("environment? Which…") && n.body.chars().count() <= 201, "a long question is cut after a word, marked");
     assert_eq!(notice_text(&run(RunState::NeedsAnswer, None, None), Attention::Needs).body, "It is waiting for you");
     assert_eq!(notice_text(&run(RunState::SystemBlocked, None, None), Attention::Needs).body, "Claude needs you to sign in");
     let n = notice_text(&run(RunState::Done, None, None), Attention::Done);

@@ -864,7 +864,7 @@ export interface WorkstreamView {
   waitingForPr?: string | null;
   /** Runs and pending drafts on the ticket that are in no workstream, while the workstream is open: the view offers to bring them here (`workstreamsAdopt`), never moves them on its own. As `adoptable` in src-tauri/src/inbox/workstreams.rs. */
   adoptable?: Adoptable | null;
-  /** The question Pip asked the person (`ask_person`), while neither answered in the conversation nor dismissed. */
+  /** The question Pip asked the person (`ask_person`), while neither answered (a message sent as its answer) nor dismissed. */
   pipAsk?: PipQuestion | null;
 }
 
@@ -872,6 +872,8 @@ export interface WorkstreamView {
 export interface PipQuestion {
   question: string;
   at: string;
+  /** The `seq` of its `pip_asked` audit line: what an answer names, since `at` is kept to the second. */
+  seq: number;
 }
 
 /** Who did something recorded in a workstream's audit. */
