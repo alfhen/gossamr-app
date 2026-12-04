@@ -28,6 +28,7 @@ import { openOnAgents, togglePip, useWorkstreams } from "./workstreamsStore";
 import { contextEntries, focusedSubject } from "./contextActions";
 import { undoLog } from "./undo";
 import { showAllRuns } from "./TimelineFilterBar";
+import { VERBATIM } from "../components/verbatim";
 
 /** Where focus lands when the palette closes and the element that opened it is gone. */
 export const MAIN_ID = "workspace-main";
@@ -116,6 +117,7 @@ export function PaletteView({
           aria-label={inputName(placeholder)}
           placeholder={placeholder}
           value={query}
+          {...VERBATIM}
           onChange={(ev) => onQuery(ev.target.value)}
           className="w-full border-b border-ws-sep bg-ws-win px-4 py-3.5 text-[15px] outline-none placeholder:text-ws-ink2"
         />
