@@ -50,7 +50,7 @@ test("a project item shows the end of its node id, and the card, the List row an
   await expect(board.getByTitle(id, { exact: true })).toHaveText("…Rm1Ok8");
 
   await board.getByText("Import fails on large files").click();
-  await expect(peekSheet(page).getByTitle(`${id}. Click to copy. j and k browse, esc closes`, { exact: true })).toHaveText("…Rm1Ok8");
+  await expect(peekSheet(page).getByTitle(`${id}. Copy. j and k browse, esc closes`, { exact: true })).toHaveText("…Rm1Ok8");
   await page.keyboard.press("Escape");
   await expect(peekSheet(page)).toHaveCount(0);
 
@@ -110,7 +110,7 @@ test("the peek head's id of a project item is reached by keyboard, named whole, 
   await rail(page).getByRole("button", { name: "Roadmap" }).click();
   await page.getByRole("button", { name: "Board", exact: true }).click();
   await page.locator('section[aria-label="Roadmap board"]').getByText("Import fails on large files").click();
-  const copy = peekSheet(page).getByRole("button", { name: `Copy the id ${id}`, exact: true });
+  const copy = peekSheet(page).getByRole("button", { name: `…Rm1Ok8, copy the id ${id}`, exact: true });
   await expect(copy).toHaveText("…Rm1Ok8");
   await copy.focus();
   await page.keyboard.press("Enter");

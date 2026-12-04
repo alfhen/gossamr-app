@@ -119,6 +119,45 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("the Needs you list for a GitHub Project item", () => {
+  const PROJECT = "ghproject:acme/7:ada";
+  const ID = "PVTI_lADOBx9kQs4AxYz7zgRm1abc123";
+  const OTHER = "PVTI_lADOBx9kQs4AxYz7zgRm1def456";
+  const pref = (key: string) => ({ connectionId: PROJECT, externalId: key, key });
+  const wsp = view("ws-p", ID, `${ID} Import fails`, { runs: ["r-p"] });
+  wsp.workstream.connectionId = PROJECT;
+  const list = needs({
+    workstreams: [wsp],
+    runs: [run("r-p", "needsAnswer", { item: pref(ID), needs: "Which cache should it keep?", spec: { ...base.spec, role: "build", workstream: "ws-p" } })],
+    proposals: [draft("p1", { type: "comment", item: pref(OTHER), body: docFromText("Hi"), mentions: [] } as unknown as Intent, 10)],
+    dismissed: new Set(),
+    titleOf: (r) => (r.key === OTHER ? "Loose item" : null),
+  });
+
+  it("shows each key's end, with the whole id only in the key's tooltip", () => {
+    const html = renderToStaticMarkup(<NeedsYouList needs={list} now={NOW} />);
+    expect([...html.matchAll(/data-needs-you-key[^>]*>([^<]+)</g)].map((m) => m[1])).toEqual(["…abc123"]);
+    expect(html).toContain(`data-needs-you-key="true" title="${ID}"`);
+    // General names its top need's ticket the same way.
+    expect(html).toMatch(/<b class="font-mono[^"]*">…def456 <\/b>/);
+    expect(html).not.toMatch(/>[^<]*PVTI_/);
+    expect(html.match(/title="[^"]*PVTI_[^"]*"/g)).toEqual([`title="${ID}"`]);
+  });
+
+  it("names the group, its first need and each need's head by the key's end", () => {
+    const groups = needGroups(list);
+    const g = groups.find((x) => x.workstreamId === "ws-p")!;
+    expect(groupText(g, NOW)).toMatch(/^…abc123 · Import fails · /);
+    const general = groups.find((x) => x.workstreamId === null)!;
+    expect(firstText(general)).toContain("First: …def456 ");
+    expect(general.top.head).toBe("…def456 · Loose item");
+    expect(g.top.why).not.toContain("PVTI_");
+    seed(useWorkView, { expanded: new Set(["general"]) });
+    const html = renderToStaticMarkup(<NeedsYouList needs={list} now={NOW} />);
+    expect(html).not.toMatch(/>[^<]*PVTI_/);
+  });
+});
+
 describe("the Needs you list", () => {
   const list = needs(input());
 

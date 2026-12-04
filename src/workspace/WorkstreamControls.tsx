@@ -16,6 +16,7 @@ import { useNeedsYou } from "./useNeeds";
 import { WaveList } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 import { useModelOptions } from "./useModelOptions";
+import { shownKeyOf } from "../lib/shownKey";
 
 /** The person's controls on one workstream, each a user-only backend command; Pip has a tool for none of them. */
 export interface ControlActions {
@@ -184,7 +185,7 @@ export function AdoptNotice({ view }: { view: WorkstreamView }) {
   return (
     <div role="group" aria-label="Under General" data-adopt-notice={id} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 rounded-md border border-ws-sep bg-ws-bar px-2.5 py-1.5 text-sm text-ws-ink2">
       <p data-adopt-text className="m-0">
-        {adoptOfferText(view.workstream.itemKey ?? "this ticket", a.runs.length, a.drafts.length)}
+        {adoptOfferText(view.workstream.itemKey ? shownKeyOf(view.workstream.itemKey) : "this ticket", a.runs.length, a.drafts.length)}
       </p>
       <Btn tone="plain" data-adopt disabled={busy} onClick={() => (setBusy(true), void useWorkstreams.getState().adopt(id).finally(() => setBusy(false)))}>
         Bring them here

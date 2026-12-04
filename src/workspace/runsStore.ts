@@ -18,6 +18,7 @@ import { DEFAULT_INSTANCE, instanceOf } from "./providerLogic";
 import { offerUndo } from "./undo";
 import { useTabs } from "./tabsStore";
 import { useWorkstreams } from "./workstreamsStore";
+import { shownKey } from "../lib/shownKey";
 
 const DISMISSED_KEY = "gossamr-runs-dismissed";
 /** How long the list is waited for before the view says so and offers Retry, rather than showing a spinner for good. */
@@ -234,7 +235,7 @@ function announceFailedLaunches(get: () => RunsState, set: (patch: Partial<RunsS
     }
     if (run.state !== "failed") continue;
     const reason = failureHelp(run, instanceOf(useWorkspace.getState().connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE))?.summary ?? run.error ?? "no reason was given";
-    const where = run.item?.key ? ` on ${run.item.key}` : "";
+    const where = run.item?.key ? ` on ${shownKey(run.item)}` : "";
     useToasts.getState().push(`The agent${where} didn't start. ${reason}`, "error", { label: "Fix it", run: () => get().openRun(id) });
   }
   set({ launching: still });
