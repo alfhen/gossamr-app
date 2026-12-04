@@ -216,6 +216,9 @@ export function needsScope(needs: readonly { runId?: string | null; workstreamId
 export const NO_FILTERS: AgentFilters = { needs: false };
 export const isFiltered = (f: AgentFilters) => f.needs;
 
+/** The Needs you filter on with nothing waiting on you: it would hide every run, so it turns itself off. */
+export const filterOutlived = (f: AgentFilters, waiting: number) => f.needs && waiting === 0;
+
 /** The runs the filter lets through; with Needs you on, the runs that hold a need (all of them when the need scope is not known yet). */
 export const applyFilters = (runs: readonly Run[], f: AgentFilters, needed?: NeedsScope): Run[] => (f.needs && needed ? runs.filter((r) => needed.runs.has(r.id)) : [...runs]);
 

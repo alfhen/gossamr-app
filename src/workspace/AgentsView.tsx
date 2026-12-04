@@ -10,7 +10,7 @@ import { ArchivedSection } from "./ArchivedSection";
 import { ClearFinished } from "./ClearFinished";
 import { AgentsBanners } from "./AgentsBanners";
 import { AgentsEmpty, NoMatch } from "./AgentsEmpty";
-import { agentGroups, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
+import { agentGroups, filterOutlived, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
 import { useFooterHeight } from "./CanvasFooter";
 import { failureAction } from "./failureActions";
 import type { FailureAct } from "./failureHelp";
@@ -136,6 +136,9 @@ function NeedsFilter({ needsYou, filters, on }: { needsYou: number; filters: Age
         {
           value: "needs",
           attrs: { "data-chip": "needs" },
+          // Nothing to narrow to: on, it would only hide every run.
+          disabled: needsYou === 0 && !filters.needs,
+          title: needsYou === 0 ? "Nothing needs you" : undefined,
           label: (
             <>
               Needs you
@@ -441,6 +444,12 @@ export function AgentsView() {
   useEffect(() => {
     if (status === "idle") useRuns.getState().recover();
   }, [status]);
+
+  // Whatever turned the filter on, the list never stays empty behind it once the last need is dealt with.
+  const outlived = status === "ready" && filterOutlived(filters, needs.length);
+  useEffect(() => {
+    if (outlived) useRuns.getState().clearFilters();
+  }, [outlived]);
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {

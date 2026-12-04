@@ -259,6 +259,28 @@ test.describe("Work's list", () => {
     await expect(workstreamGroup(page, "CA-402")).toBeVisible();
   });
 
+  test("turns itself off once the last need is dealt with, so it never hides every run, and stays off while nothing needs you", async ({ page }) => {
+    await openApp(page, "runs=empty");
+    await startWorkstream(page, "CA-401");
+    await openAgents(page);
+    await closePipDrawerIfOpen(page);
+    await expect(needsYouCount(page)).toHaveText("0");
+    await expect(needsFilter(page)).toBeDisabled();
+
+    await pauseAtCeiling(page, "CA-401");
+    await expect(needsYouCount(page)).toHaveText("1");
+    await needsFilter(page).click();
+    await expect(needsFilter(page)).toHaveAttribute("aria-pressed", "true");
+    await openNeedOfKind(page, "paused");
+    await needsPane(page).locator("[data-paused-banner]").getByRole("button", { name: "Resume" }).click();
+
+    await expect(needsYouCount(page)).toHaveText("0");
+    await expect(needsFilter(page)).toHaveAttribute("aria-pressed", "false");
+    await expect(needsFilter(page)).toBeDisabled();
+    await expect(workstreamGroup(page, "CA-401")).toBeVisible();
+    await expect(agentsHome(page).getByText(/hidden by the filter/)).toHaveCount(0);
+  });
+
   test("marks a workstream that has needs with a badge and an accent, and a calm one without", async ({ page }) => {
     await withNeeds(page, true);
     const busy = workstreamGroup(page, "CA-401");
