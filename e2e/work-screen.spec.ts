@@ -265,7 +265,9 @@ test.describe("Work's list", () => {
     await openAgents(page);
     await closePipDrawerIfOpen(page);
     await expect(needsYouCount(page)).toHaveText("0");
-    await expect(needsFilter(page)).toBeDisabled();
+    await expect(needsFilter(page)).toHaveAttribute("aria-disabled", "true");
+    await needsFilter(page).click({ force: true });
+    await expect(needsFilter(page)).toHaveAttribute("aria-pressed", "false");
 
     await pauseAtCeiling(page, "CA-401");
     await expect(needsYouCount(page)).toHaveText("1");
@@ -276,7 +278,10 @@ test.describe("Work's list", () => {
 
     await expect(needsYouCount(page)).toHaveText("0");
     await expect(needsFilter(page)).toHaveAttribute("aria-pressed", "false");
-    await expect(needsFilter(page)).toBeDisabled();
+    await expect(needsFilter(page)).toHaveAttribute("aria-disabled", "true");
+    // Still focusable: a disabled chip would drop focus to the page when the last need clears under it.
+    await needsFilter(page).focus();
+    await expect(needsFilter(page)).toBeFocused();
     await expect(workstreamGroup(page, "CA-401")).toBeVisible();
     await expect(agentsHome(page).getByText(/hidden by the filter/)).toHaveCount(0);
   });
