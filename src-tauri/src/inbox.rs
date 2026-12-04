@@ -386,6 +386,9 @@ impl Core {
     }
 
     fn tracker(&self, scope: &Scope) -> Result<Arc<dyn WorkTracker>> {
+        if code::is_code_connection(&scope.connection_id) {
+            return Err(Error::NoTracker);
+        }
         Ok(self.registry.tracker(&self.connection(scope)?))
     }
 
@@ -524,7 +527,8 @@ impl Core {
             return Ok(found);
         }
         let Some(connection) = self.registry.connection(&scope.connection_id) else {
-            return Err(if self.accounts().await.is_empty() { Error::NotSignedIn } else { Error::SiteChanged });
+            let signed_out = self.accounts().await.is_empty() && self.code_login().is_none();
+            return Err(if signed_out { Error::NotSignedIn } else { Error::SiteChanged });
         };
         let signed_in = self.accounts().await.into_iter().find(|s| s.connection.id == connection.id && &s.scope == scope);
         signed_in.map(|s| (connection, s.site, s.me)).ok_or(Error::SiteChanged)
@@ -547,7 +551,7 @@ impl Core {
             return Ok(scope);
         }
         let accounts = self.accounts().await;
-        if accounts.is_empty() {
+        if accounts.is_empty() && self.code_login().is_none() {
             return Err(Error::NotSignedIn);
         }
         let found = accounts.into_iter().find(|s| s.connection.id == connection_id);

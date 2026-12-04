@@ -106,7 +106,8 @@ impl CodeService {
     }
 
     pub(super) fn session(&self, id: &str) -> Result<GithubSession> {
-        self.sessions.lock().expect("session lock poisoned").get(id).cloned().ok_or(Error::NotSignedIn)
+        let missing = || Error::GithubNotConnected(id.strip_prefix("github:").unwrap_or(id).to_string());
+        self.sessions.lock().expect("session lock poisoned").get(id).cloned().ok_or_else(missing)
     }
 
     #[cfg(test)]
@@ -1348,6 +1349,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn with_github_alone_errors_say_what_is_missing_without_naming_jira() {
+        let fx = fixture(REPOS).await;
+        fx.core.github_connect(Some("ann")).await.unwrap();
+        let scope = fx.core.scope().await.unwrap();
+
+        let tracker_read = fx.core.transitions(&scope, "ACME-1").await.unwrap_err();
+        assert!(matches!(tracker_read, Error::NoTracker), "{tracker_read}");
+        let gone = Scope { connection_id: "jira:acme:a1".into(), account_id: "a1".into() };
+        let Err(unknown) = fx.core.identity_for(&gone).await else { panic!("a scope that isn't registered was answered") };
+        assert!(matches!(unknown, Error::SiteChanged), "{unknown}");
+        assert!(matches!(fx.core.scope_of("jira:acme:a1").await, Err(Error::SiteChanged)));
+        let unloaded = fx.core.watch_set_mode("github:bob", WatchMode::Everything).await.unwrap_err();
+        assert_eq!(unloaded.to_string(), "The GitHub account bob isn't connected to Gossamr. Connect it in Settings");
+
+        for e in [tracker_read, unknown, unloaded] {
+            assert!(!e.to_string().contains("Jira account in Settings first") && !e.to_string().contains("Jira site"), "{e}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_jira_whose_token_is_gone_leaves_github_to_open_the_workspace() {
         let fx = fixture(REPOS).await;
         fx.core.adopt_instances().await;
@@ -1629,7 +1650,7 @@ pub(crate) mod tests {
         assert!(!file.exists());
         assert!(fx.core.connections().await.unwrap().is_empty());
         assert!(fx.core.registry.connection("github:ann").is_none());
-        assert!(matches!(fx.core.watch_set_mode("github:ann", WatchMode::Everything).await, Err(Error::NotSignedIn)));
+        assert!(matches!(fx.core.watch_set_mode("github:ann", WatchMode::Everything).await, Err(Error::GithubNotConnected(login)) if login == "ann"));
     }
 
     #[tokio::test]
