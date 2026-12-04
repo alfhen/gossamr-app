@@ -79,9 +79,13 @@ pub enum Body {
         #[serde(default)]
         by: ClosedBy,
     },
-    /// A command the agent started runs on with no prompted turn running (`running`), or the last such one ended. While
-    /// one runs the session is busy after its turn ended, so its work is not finished.
-    Background { running: bool },
+    /// Work of `kind` the agent started runs on with no prompted turn running (`running`), or the last such one of that
+    /// kind ended. While one runs the session is busy after its turn ended, so its work is not finished.
+    Background {
+        running: bool,
+        #[serde(default)]
+        kind: BackgroundKind,
+    },
     /// The tools a locked session's agent says it has, by their full names, from each start of its turns (Claude's
     /// `init`). A client that declared the session's tools checks these are exactly its own before it answers a call.
     Tools { names: Vec<String> },
@@ -94,6 +98,17 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         kept: Map<String, Value>,
     },
+}
+
+/// What runs in the background: a workflow, which ends, or a command, which may not (a dev server).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundKind {
+    /// Claude's background workflow. A `background` from before kinds were said is one: only workflows were said then.
+    #[default]
+    Workflow,
+    /// A command, such as e2e specs or a dev server, started in the background or still running after its turn.
+    Command,
 }
 
 /// Why a session's start ended, in its `closed`.
@@ -419,7 +434,7 @@ mod tests {
             Body::HandedOver,
             Body::Closed { by: ClosedBy::Stop },
             Body::TextDelta { text: "t".into() },
-            Body::Background { running: true },
+            Body::Background { running: true, kind: BackgroundKind::Command },
             Body::Tools { names: vec!["mcp__a__b".into()] },
         ]
     }

@@ -1379,6 +1379,56 @@ async fn redact_a_resumed_session_whose_agent_names_a_secret_id_drops_the_earlie
 }
 
 #[tokio::test]
+async fn redact_a_store_that_fails_to_clear_a_secret_id_once_leaves_no_start_that_said_it_cannot_be_resumed() {
+    let (_tmp, dir) = data_dir();
+    let secret = example("GitHub token");
+    struct Renamed(String, Arc<Mutex<Vec<Option<String>>>>);
+    impl Driver for Renamed {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn open(&self, launch: Launch) -> Result<Link, OpenError> {
+            let (commands, mut commands_rx) = mpsc::unbounded_channel::<Command>();
+            let (output, receiver) = mpsc::unbounded_channel();
+            let provider_session = if launch.resume.is_some() { format!("session-{}", self.0) } else { "plain-first".to_owned() };
+            self.1.lock().unwrap().push(launch.resume.clone());
+            output.send(Body::Started { provider_session, resumed: launch.resume.is_some() }).unwrap();
+            tokio::spawn(async move {
+                let _output = output;
+                while commands_rx.recv().await.is_some_and(|command| command != Command::Stop) {}
+            });
+            Ok(Link { commands, output: receiver, process: None, tree: None })
+        }
+    }
+    let opens: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let drivers: Vec<(String, Arc<dyn Driver>)> = vec![("renamed".into(), Arc::new(Renamed(secret.clone(), opens.clone())))];
+    let harness = Harness::new(Store::open(&dir).unwrap(), drivers, settings(4));
+    let (id, mut events) = open_on(&harness, "renamed", false).await;
+    harness.close(&id).unwrap();
+    until(&mut events, |body| matches!(*body, Body::Closed { .. })).await;
+    let stored = harness.events(&id, 0).unwrap();
+    let file = rusqlite::Connection::open(dir.join("harness.sqlite")).unwrap();
+    // The store refuses the `failed` that says the session cannot be resumed, once.
+    file.execute_batch("CREATE TRIGGER full BEFORE INSERT ON events WHEN NEW.type = 'failed' BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
+    let mut resumed = harness.resume(&id).await.unwrap();
+    let all = until(&mut resumed, |body| matches!(*body, Body::Closed { .. })).await;
+    file.execute_batch("DROP TRIGGER full;").unwrap();
+    assert!(all.iter().all(|event| event.seq == 0), "nothing of the start was recorded: {all:?}");
+    assert!(
+        matches!(&all[0].body, Body::Failed { kind: FailKind::Harness, .. }) && all.iter().all(|event| !matches!(event.body, Body::Started { .. })),
+        "its clients heard of the broken store, and of no start that cannot be resumed"
+    );
+    assert_eq!(harness.events(&id, 0).unwrap(), stored, "the store holds nothing of the start");
+    assert!(!every_row(&dir).contains(&secret[4..]), "the id's secret is in no table");
+    // The row is as the last recorded start left it, so a resume goes on from there; one the store takes is marked.
+    let mut again = harness.resume(&id).await.unwrap();
+    let all = until(&mut again, |body| matches!(*body, Body::Closed { .. })).await;
+    assert_eq!(types(&all), ["started", "failed", "closed"]);
+    assert!(matches!(harness.resume(&id).await, Err(Error::CannotResume(_))));
+    assert_eq!(*opens.lock().unwrap(), [None, Some("plain-first".to_owned()), Some("plain-first".to_owned())]);
+}
+
+#[tokio::test]
 async fn resume_a_provider_session_id_the_store_will_not_write_breaks_the_session_and_it_cannot_be_resumed() {
     let (_tmp, dir) = data_dir();
     let puppet = Puppet::default();

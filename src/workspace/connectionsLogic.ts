@@ -54,6 +54,9 @@ export function addEntries(providers = providersShown): AddEntry[] {
   return entries;
 }
 
+/** The login the Add a GitHub Project form starts with: the first GitHub connection's, or none. */
+export const projectLogin = (connections: readonly Pick<ConnectionInfo, "kind" | "workspace">[]) => connections.find((c) => c.kind === "github")?.workspace ?? "";
+
 /** The defaults with one of the two replaced. Agents never carry an effort, which only Pip's turns take. */
 export function defaultsWith(defaults: ModelDefaults, which: "pip" | "agents", choice: ModelChoice): ModelDefaults {
   if (which === "pip") return { ...defaults, pip: choice };

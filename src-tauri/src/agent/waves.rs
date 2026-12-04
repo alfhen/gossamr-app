@@ -77,6 +77,7 @@ fn state(s: WaveState) -> &'static str {
         WaveState::Running => "running",
         WaveState::Interrupted => "interrupted, waiting for the person to resume it",
         WaveState::Stopped => "stopped",
+        WaveState::Blocked => "blocked, waiting for the person to clear it and resume it",
         WaveState::Done => "done",
         WaveState::Failed => "failed",
     }

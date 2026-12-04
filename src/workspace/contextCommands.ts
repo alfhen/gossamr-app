@@ -4,6 +4,7 @@ import { draftKeyAction } from "./draftKeys";
 import { heldNow } from "./draftHold";
 import { draftEdited } from "./workViewLogic";
 import type { Command } from "./commands";
+import { shownKeyOf } from "../lib/shownKey";
 
 /**
  * What the palette's "This item" entries act on: the one thing the keyboard was on when it opened. A row of Needs you (or
@@ -90,7 +91,7 @@ export function contextCommands(subject: Subject | null, data: ContextData, deps
       ...own,
       entry(`need:${need.key}:workstream`, openInWorkstreamLabel(need), () => deps.openInWorkstream(need), { icon: "→", keywords: "open workstream show where it lives" }),
       // "Open in workstream" above is already the way there; a second "Open the workstream on KEY" would be the same thing.
-      ...(view ? workstreamEntries(view, deps, view.workstream.itemKey ?? view.workstream.title).filter((c) => !c.id.startsWith("context:open:") && !(need.kind === "paused" && c.id.startsWith("context:resume:"))) : []),
+      ...(view ? workstreamEntries(view, deps, view.workstream.itemKey ? shownKeyOf(view.workstream.itemKey) : view.workstream.title).filter((c) => !c.id.startsWith("context:open:") && !(need.kind === "paused" && c.id.startsWith("context:resume:"))) : []),
     ];
   }
   if (subject.type === "draft") {
@@ -114,7 +115,7 @@ export function contextCommands(subject: Subject | null, data: ContextData, deps
     return [entry(`run:${run.id}:open`, "Open this run", () => deps.openRun(run), { icon: "→", keywords: "open run sheet agent" })];
   }
   const view = data.workstreams.find((v) => v.workstream.id === subject.id && v.workstream.closedAt === null);
-  return view ? workstreamEntries(view, deps, view.workstream.itemKey ?? view.workstream.title) : [];
+  return view ? workstreamEntries(view, deps, view.workstream.itemKey ? shownKeyOf(view.workstream.itemKey) : view.workstream.title) : [];
 }
 
 /**

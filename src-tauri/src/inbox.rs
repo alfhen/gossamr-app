@@ -217,6 +217,32 @@ struct JiraSync {
     slow_until: Option<chrono::DateTime<Utc>>,
 }
 
+/// A tracker connection's sync in progress. Taken under one hold of the lock, so the sync loop and a sync started by
+/// hand never pull the same connection at once; let go when dropped, so a sync that panics or is cancelled doesn't
+/// keep the connection from syncing again.
+struct SyncClaim<'a> {
+    core: &'a Core,
+    connection_id: &'a str,
+}
+
+impl<'a> SyncClaim<'a> {
+    fn take(core: &'a Core, connection_id: &'a str) -> Option<Self> {
+        let mut syncs = core.jira_sync.lock().expect("sync lock poisoned");
+        let state = syncs.entry(connection_id.into()).or_default();
+        (!std::mem::replace(&mut state.syncing, true)).then(|| Self { core, connection_id })
+    }
+}
+
+impl Drop for SyncClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut syncs) = self.core.jira_sync.lock() {
+            if let Some(state) = syncs.get_mut(self.connection_id) {
+                state.syncing = false;
+            }
+        }
+    }
+}
+
 /// The person's login shell in the app. A test build gets a fixed environment instead, so a test that gives no shell
 /// of its own (`with_shell`) reads no PATH of the machine's.
 #[cfg(not(test))]
@@ -386,6 +412,9 @@ impl Core {
     }
 
     fn tracker(&self, scope: &Scope) -> Result<Arc<dyn WorkTracker>> {
+        if code::is_code_connection(&scope.connection_id) {
+            return Err(Error::NoTracker);
+        }
         Ok(self.registry.tracker(&self.connection(scope)?))
     }
 
@@ -524,7 +553,8 @@ impl Core {
             return Ok(found);
         }
         let Some(connection) = self.registry.connection(&scope.connection_id) else {
-            return Err(if self.accounts().await.is_empty() { Error::NotSignedIn } else { Error::SiteChanged });
+            let signed_out = self.accounts().await.is_empty() && self.code_login().is_none();
+            return Err(if signed_out { Error::NotSignedIn } else { Error::SiteChanged });
         };
         let signed_in = self.accounts().await.into_iter().find(|s| s.connection.id == connection.id && &s.scope == scope);
         signed_in.map(|s| (connection, s.site, s.me)).ok_or(Error::SiteChanged)
@@ -547,7 +577,7 @@ impl Core {
             return Ok(scope);
         }
         let accounts = self.accounts().await;
-        if accounts.is_empty() {
+        if accounts.is_empty() && self.code_login().is_none() {
             return Err(Error::NotSignedIn);
         }
         let found = accounts.into_iter().find(|s| s.connection.id == connection_id);
@@ -657,31 +687,45 @@ impl Core {
     pub async fn sync_if_due(&self, trigger: Trigger) -> Vec<(String, Result<Synced>)> {
         let mut out = Vec::new();
         for session in self.accounts().await {
-            let id = session.connection.id.clone();
-            if self.registry.connection(&id).is_none() || self.off_name(&id).is_some() {
-                continue;
+            if let Some(synced) = self.sync_one_if_due(&session, trigger).await {
+                out.push(synced);
             }
-            let due = self.schedules.lock().expect("schedule lock poisoned").entry(id.clone()).or_default().due(Utc::now(), trigger);
-            if !due {
-                continue;
-            }
-            self.update_sync(&id, |state| state.syncing = true);
-            let result = self.sync(&session.scope).await;
-            self.update_sync(&id, |state| state.syncing = false);
-            {
-                let mut schedules = self.schedules.lock().expect("schedule lock poisoned");
-                let schedule = schedules.entry(id.clone()).or_default();
-                schedule.finished(Utc::now(), result.is_ok());
-                if let Some(until) = self.sync_state(&id).slow_until {
-                    schedule.defer(until);
-                }
-                if let Err(Error::RateLimited { retry_after_secs, .. }) = &result {
-                    schedule.defer(Utc::now() + Duration::seconds(i64::try_from(*retry_after_secs).unwrap_or(i64::MAX / 1000)));
-                }
-            }
-            out.push((id, result));
         }
         out
+    }
+
+    /// Syncs `connection_id` straight away, on the caller's task, so a new connection doesn't wait for the sync
+    /// loop to finish what it is doing (a first code sync can take minutes). `None` when it isn't a registered tracker
+    /// connection that is on, or it is syncing already.
+    pub async fn sync_connection_now(&self, connection_id: &str) -> Option<(String, Result<Synced>)> {
+        let session = self.accounts().await.into_iter().find(|s| s.connection.id == connection_id)?;
+        self.sync_one_if_due(&session, Trigger::Now).await
+    }
+
+    async fn sync_one_if_due(&self, session: &SignedIn, trigger: Trigger) -> Option<(String, Result<Synced>)> {
+        let id = session.connection.id.clone();
+        if self.registry.connection(&id).is_none() || self.off_name(&id).is_some() {
+            return None;
+        }
+        let due = self.schedules.lock().expect("schedule lock poisoned").entry(id.clone()).or_default().due(Utc::now(), trigger);
+        if !due {
+            return None;
+        }
+        let claim = SyncClaim::take(self, &id)?;
+        let result = self.sync(&session.scope).await;
+        drop(claim);
+        {
+            let mut schedules = self.schedules.lock().expect("schedule lock poisoned");
+            let schedule = schedules.entry(id.clone()).or_default();
+            schedule.finished(Utc::now(), result.is_ok());
+            if let Some(until) = self.sync_state(&id).slow_until {
+                schedule.defer(until);
+            }
+            if let Err(Error::RateLimited { retry_after_secs, .. }) = &result {
+                schedule.defer(Utc::now() + Duration::seconds(i64::try_from(*retry_after_secs).unwrap_or(i64::MAX / 1000)));
+            }
+        }
+        Some((id, result))
     }
 
     /// Fetches what changed since the last sync (or everything, when due) and stores it in the cache.

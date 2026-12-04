@@ -13,6 +13,7 @@ import { useConnectionsUi } from "./connectionsUi";
 import { accountOf, suggestedFolder, usualSetupOffered } from "./providerLogic";
 import { useProviderUi } from "./providerUi";
 import { messageOf, useToasts } from "./toasts";
+import { VERBATIM } from "../components/verbatim";
 
 const FIELD = "rounded-lg border border-ws-sep2 bg-ws-win px-3 py-1.5 font-normal outline-none placeholder:text-ws-ink3 focus:border-ws-accent";
 
@@ -84,7 +85,7 @@ export function ProviderFormView({ driver, values, usualOffered, busy, error, on
         {!usual ? (
           <label className="grid gap-1 text-sm font-semibold">
             {folderLabel}
-            <input value={values.folder} disabled={busy} autoComplete="off" spellCheck={false} placeholder={suggestedFolder(driver, `${label} work`)} onChange={(ev) => onChange({ folder: ev.target.value })} className={`${FIELD} font-mono text-sm`} />
+            <input value={values.folder} disabled={busy} {...VERBATIM} placeholder={suggestedFolder(driver, `${label} work`)} onChange={(ev) => onChange({ folder: ev.target.value })} className={`${FIELD} font-mono text-sm`} />
             <span className="font-normal text-ws-ink3">Gossamr creates it if it doesn't exist.</span>
           </label>
         ) : usualOffered ? (

@@ -5,7 +5,7 @@ import { docFromText } from "../lib/docs";
 import type { Proposal, StatusDef } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { DraftCard, draftSummary, draftTitle, type DraftCardProps } from "./DraftCard";
-import { PeekView, WorkstreamControl, type PeekViewProps } from "./PeekSheet";
+import { AskPip, PeekView, WorkstreamControl, type PeekViewProps } from "./PeekSheet";
 import { CLOSE_RUNS_NOTE } from "./WorkstreamControls";
 import { PipAvatar } from "./PipAvatar";
 import { FilterNote, PipFilterNote } from "./PipExtras";
@@ -14,6 +14,8 @@ import { DraftPreview } from "./DraftPreview";
 import { WorkDocView } from "./WorkDocView";
 import { TicketAgentsView, WorkstreamLine } from "./TicketAgents";
 import { useWorkView } from "./workViewStore";
+import { copyId } from "./ProjectBits";
+import { useToasts } from "./toasts";
 import { useTabs } from "./tabsStore";
 import { openOnAgents } from "./workstreamsStore";
 
@@ -145,15 +147,30 @@ describe("PeekView", () => {
     expect(out).toContain("No comments yet.");
   });
 
-  it("gives a project item's id a button in the head that names the whole id and copies it", () => {
+  it("gives a project item's id a button in the head whose name starts with what it shows and then gives the whole id", () => {
     const ref = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
     const other = { ...ref, externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1def456", key: "PVTI_lADOBx9kQs4AxYz7zgRm1def456" };
     const out = view({ item: { ...item(), item: ref, project: { content: "draftIssue", reference: null, url: null, state: null, archived: false, fields: [] } }, crumb: { ref: other, title: null }, links: [{ kind: "relates", label: "Relates to", ref: other, title: null }] });
-    expect(out).toMatch(/<button type="button" aria-label="Copy the id PVTI_lADOBx9kQs4AxYz7zgRm1abc123" title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123\. Click to copy\.[^"]*"[^>]*>…abc123<\/button>/);
+    expect(out).toMatch(/<button type="button" aria-label="…abc123, copy the id PVTI_lADOBx9kQs4AxYz7zgRm1abc123" title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123\. Copy\.[^"]*"[^>]*>…abc123<\/button>/);
     expect(out).toContain(">…def456<");
     expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1def456"');
     expect(out).not.toMatch(/>PVTI_/);
-    expect(view()).not.toContain("Copy the id");
+    expect(out).toContain('aria-label="Details for …abc123"');
+    expect(view()).not.toContain("copy the id");
+  });
+
+  it("puts the whole id in the toast when copying it is denied, so it can be copied by hand", async () => {
+    const id = "PVTI_lADOBx9kQs4AxYz7zgRm1abc123";
+    vi.stubGlobal("navigator", { clipboard: { writeText: () => Promise.reject(new Error("denied")) } });
+    useToasts.setState({ toasts: [] });
+    await copyId(id);
+    expect(useToasts.getState().toasts.map((t) => [t.text, t.tone])).toEqual([[`Couldn't copy the id. It is ${id}.`, "error"]]);
+    vi.stubGlobal("navigator", { clipboard: { writeText: () => Promise.resolve() } });
+    useToasts.setState({ toasts: [] });
+    await copyId(id);
+    expect(useToasts.getState().toasts.map((t) => [t.text, t.tone])).toEqual([[`Copied ${id}.`, "info"]]);
+    useToasts.setState({ toasts: [] });
+    vi.unstubAllGlobals();
   });
 
   it("names a titled project crumb and blocker by title and then the whole id", () => {
@@ -309,10 +326,10 @@ describe("WorkDocView", () => {
   });
 });
 
-describe("the workstream control", () => {
-  const view = { workstream: { id: "ws-1", connectionId: "mock", itemKey: "CA-401", repo: null, title: "CA-401 Retry", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-10-01T10:00:00Z", closedAt: null, basis: null }, stage: "intake" as const, runs: [], labels: [], budget: { autoTurns: { used: 0, limit: 6 }, wakes: { used: 0, limit: 12 }, level: "ok" as const } };
-  const noop = () => {};
+const view = { workstream: { id: "ws-1", connectionId: "mock", itemKey: "CA-401", repo: null, title: "CA-401 Retry", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-10-01T10:00:00Z", closedAt: null, basis: null }, stage: "intake" as const, runs: [], labels: [], budget: { autoTurns: { used: 0, limit: 6 }, wakes: { used: 0, limit: 12 }, level: "ok" as const } };
+const noop = () => {};
 
+describe("the workstream control", () => {
   it("offers Close behind a confirm that says the agents and drafts are kept", () => {
     const asking = renderToStaticMarkup(<WorkstreamControl workstream={view} onOpen={noop} onAskClose={noop} onClose={noop} />);
     expect(asking).toContain("Close…");
@@ -325,6 +342,24 @@ describe("the workstream control", () => {
     expect(confirming).toContain("Close workstream");
     expect(confirming).toContain("Keep");
     expect(renderToStaticMarkup(<WorkstreamControl workstream={null} onOpen={noop} onAskClose={noop} />)).toBe("");
+  });
+});
+
+describe("Ask Pip in the peek", () => {
+
+  it("says before the click that it opens a workstream when the ticket has none", () => {
+    const html = renderToStaticMarkup(<AskPip itemKey="CA-401" workstream={null} onAsk={noop} />);
+    expect(html).toContain("Opens a workstream on CA-401");
+    const id = /data-ask-pip-note="" id="([^"]+)"|id="([^"]+)" data-ask-pip-note/.exec(html);
+    expect(id).not.toBeNull();
+    expect(html).toContain(`aria-describedby="${id![1] ?? id![2]}"`);
+  });
+
+  it("drops the note once the ticket has a workstream, since Ask Pip then only goes to it", () => {
+    const html = renderToStaticMarkup(<AskPip itemKey="CA-401" workstream={view} onAsk={noop} />);
+    expect(html).toContain("Ask Pip");
+    expect(html).not.toContain("Opens a workstream");
+    expect(html).not.toContain("aria-describedby");
   });
 });
 

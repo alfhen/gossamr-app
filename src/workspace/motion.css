@@ -35,6 +35,11 @@
   }
 }
 
+/* WebKit holds a hidden page's animations at their first frame, so these entrances would stay at opacity 0 in a capture of a window behind others. */
+:root[data-page-hidden] :is(.ws-peek-in, .ws-pop) {
+  animation: none;
+}
+
 .ws-resize-handle::after {
   content: "";
   position: absolute;

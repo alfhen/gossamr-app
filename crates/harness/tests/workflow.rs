@@ -382,6 +382,38 @@ fn a_scripts_output_is_masked_before_the_workflow_or_the_journal_gets_it() {
 }
 
 #[test]
+fn a_step_whose_agent_leaves_a_background_command_running_settles_with_its_result() {
+    let serves = "{\"prompt\": null}\n{\"background_command\": true}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n{\"sleep\": 600000}\n";
+    let serving = serve(serves, &[]);
+    let began = Instant::now();
+    let out = serving.run("return await agent('start the dev server', { label: 'serve' })", &[]);
+    assert_eq!(printed(&out), json!({"ok": true}), "a dev server that never ends holds no step");
+    assert!(began.elapsed() < Duration::from_secs(60), "{:?}", began.elapsed());
+}
+
+#[test]
+fn a_step_waits_for_its_background_workflow_though_a_command_beside_it_ends_first() {
+    let script = [
+        r#"{"prompt": null}"#,
+        r#"{"background": true}"#,
+        r#"{"background_command": true}"#,
+        r#"{"call": {"name": "result", "input": {"ok": false}}}"#,
+        r#"{"end": "done"}"#,
+        r#"{"background_command": false}"#,
+        r#"{"sleep": 3000}"#,
+        r#"{"background": false}"#,
+        r#""turn""#,
+        r#"{"call": {"name": "result", "input": {"ok": true}}}"#,
+        r#"{"end": "done"}"#,
+        r#"{"sleep": 600000}"#,
+    ]
+    .join("\n");
+    let serving = serve(&script, &[]);
+    let out = serving.run("return await agent('build and test', { label: 'build' })", &[]);
+    assert_eq!(printed(&out), json!({"ok": true}), "the step's result is the turn after its workflow, not the one the command's end left");
+}
+
+#[test]
 fn a_workflow_that_throws_fails_and_once_changed_resumes_from_what_finished() {
     let serving = serve(ANSWERS, &[]);
     serving.script("count.sh", "echo counted >> effects");

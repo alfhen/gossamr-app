@@ -8,9 +8,11 @@ import {
   QUIET_MINUTES,
   agentGroups,
   applyFilters,
+  filterOutlived,
   needsScope,
   needsAttention,
   unfinishedKey,
+  leftUnfinished,
   yourAgents,
   formatTokens,
   groupRunsByWorkstream,
@@ -103,6 +105,19 @@ describe("how a state looks", () => {
     expect(runApproved(run("working", { id: "r1" }), [draft("rewrite", "applied", 5)])).toBe(false);
   });
 
+  it("reads a done run that left loose ends in the warning tone, the worst first, only when it is left unfinished, and one whose background work runs on as working there", () => {
+    const left = run("done", { looseEnds: { blocked: true, unpushed: 1 } });
+    expect(stateView(left, NOW, true, true)).toMatchObject({ label: "Finished, blocked", tone: "warn" });
+    expect(stateView(left, NOW, false, false)).toMatchObject({ label: "Ready to review", tone: "done" });
+    expect(stateView(run("done", { looseEnds: { unpushed: 2, unreported: true } }), NOW, false, true).label).toBe("Finished, unpushed");
+    const held = run("done", { looseEnds: { unreported: true }, backgroundHeld: new Date(NOW - 29 * 60_000).toISOString() });
+    expect(leftUnfinished(held, new Set(), NOW), "the turn after its background work may still report").toBe(false);
+    expect(stateView(held, NOW, false, false)).toMatchObject({ label: "Working in the background", tone: "accent" });
+    const pastCap = { ...held, backgroundHeld: new Date(NOW - 31 * 60_000).toISOString() };
+    expect(leftUnfinished(pastCap, new Set(), NOW), "past the cap Pip has heard of it, and so do you").toBe(true);
+    expect(stateView(pastCap, NOW, false, true)).toMatchObject({ label: "Finished, no report", tone: "warn" });
+  });
+
   it("swaps the working colour for the quiet one and stops pulsing", () => {
     expect(stateView(run("working", { lastProgressAt: iso(45) }), NOW)).toMatchObject({ label: "Working", tone: "warn", live: false });
   });
@@ -174,6 +189,19 @@ describe("the Needs you filter", () => {
     const scope = needsScope([{ runId: runs[1].id, workstreamId: null }]);
     expect(applyFilters(runs, NO_FILTERS, scope)).toHaveLength(runs.length);
     expect(applyFilters(runs, { needs: true }, scope).map((r) => r.id)).toEqual([runs[1].id]);
+  });
+
+  it("has outlived its use once nothing waits on you, and only while it is on", () => {
+    expect(filterOutlived({ needs: true }, 0)).toBe(true);
+    expect(filterOutlived({ needs: true }, 1)).toBe(false);
+    expect(filterOutlived(NO_FILTERS, 0)).toBe(false);
+  });
+
+  it("with nothing waiting hides every run, which is why it turns itself off then", () => {
+    const runs = sample();
+    const groups = agentGroups(runs, [], { needs: true }, needsScope([])).workstreams;
+    expect(groups.flatMap((g) => g.runs)).toHaveLength(0);
+    expect(agentGroups(runs, [], NO_FILTERS, needsScope([])).workstreams.flatMap((g) => g.runs)).toHaveLength(runs.length);
   });
 
   it("moves with j and k, stays at the ends, and starts at either end from nothing", () => {

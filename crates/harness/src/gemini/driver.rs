@@ -13,7 +13,8 @@
 //! prompt (H0, `r7-background`). The driver notes agy's descendants while it runs. A process is a command only when it
 //! first appears while an `execute` call is open, or under such a process; anything else is a helper, such as a stdio
 //! MCP server of the person's own. While a command runs with no prompted turn, even one that has left agy's tree, the
-//! session is busy after its turn ended (`background`). A message agy starts by itself opens a turn of its own, which
+//! session is busy after its turn ended (`background`, a command): one the tree last showed running when agy ends a
+//! prompted turn is said before that turn's end. A message agy starts by itself opens a turn of its own, which
 //! has no end marker: it ends once agy has said nothing for `QUIET`, and no tool call of it that is not a command is open
 //! short of agy's own cut and a margin, and no permission request is open. Each turn's text is masked on its own, so a
 //! secret the pause splits shows its tail unmasked, as in H2's replay; the session's own token is masked where a run of
@@ -41,7 +42,7 @@ use crate::binary::CliPlaces;
 use crate::claude::driver::{LINE_MAX, Lines, write};
 use crate::driver::{AgentEnd, Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, guard};
 use crate::env::RunEnv;
-use crate::event::{Body, Decision, FailKind, PermissionKind, TurnEnd};
+use crate::event::{BackgroundKind, Body, Decision, FailKind, PermissionKind, TurnEnd};
 use crate::mock::fixture::{acp_input, acp_tool};
 use crate::process::{self, Process};
 use crate::provider::Provider;
@@ -241,6 +242,11 @@ impl Agent {
                 line = stdout.next(LINE_MAX) => match line {
                     Ok(Some((_, true))) => self.acp.emit(Body::Notice { text: format!("agy wrote a line over {} MiB, which was skipped.", LINE_MAX >> 20) }),
                     Ok(Some((line, false))) => {
+                        // What runs as agy ends a prompted turn is looked at first, so a command that outlives the turn
+                        // is said before its end.
+                        if self.acp.ends_prompted_turn(&line) {
+                            self.acp.running = self.note_tree();
+                        }
                         self.acp.read(&line);
                         if std::mem::take(&mut self.acp.look) {
                             let running = self.note_tree();
@@ -452,6 +458,8 @@ struct Acp {
     ended_calls: Vec<String>,
     /// The session said it is busy after its turn ended, and has not said it stopped being.
     busy: bool,
+    /// A command ran when the process tree was last looked at: just before a prompted turn's end, among other times.
+    running: bool,
     heard: Instant,
     /// A line changed what runs, so the process tree should be looked at now.
     look: bool,
@@ -468,7 +476,7 @@ impl Acp {
             lines: Some(lines), output, timing, next: 0, asked: HashMap::new(), session_request: Some(session_request(launch)),
             options_left: options.len(), options, session: None, resumed: launch.resume.clone(), ready: false, loading: false,
             allowed: launch.tools.allowed.clone(), guard: Some(guard(&launch.tools.tools)), turn: None, held: VecDeque::new(), text: String::new(),
-            calls: HashSet::new(), permissions: HashMap::new(), executing: HashSet::new(), ended_calls: vec![], busy: false, heard: Instant::now(), look: false,
+            calls: HashSet::new(), permissions: HashMap::new(), executing: HashSet::new(), ended_calls: vec![], busy: false, running: false, heard: Instant::now(), look: false,
             broken: false,
         };
         let capabilities = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
@@ -607,6 +615,12 @@ impl Acp {
         if let Some(turn) = self.turn.as_mut().filter(|_| decision == Decision::Deny) {
             turn.denied = true;
         }
+    }
+
+    /// Whether `line` answers the prompt of the turn under way, which ends that turn.
+    fn ends_prompted_turn(&self, line: &str) -> bool {
+        let Some(request) = self.turn.as_ref().and_then(|turn| turn.request) else { return false };
+        serde_json::from_str::<Value>(line).is_ok_and(|line| line.get("method").is_none() && line["id"].as_u64() == Some(request))
     }
 
     fn read(&mut self, line: &str) {
@@ -758,6 +772,12 @@ impl Acp {
                     (None, other) => Body::Failed { kind: FailKind::Provider, reason: format!("the turn stopped: {}", other.unwrap_or("with no reason")) },
                 };
                 self.permissions.clear();
+                // A command that still runs as agy ends its prompted turn runs on after it: said before the turn's end,
+                // so that end is no end of the work.
+                if self.running && !self.busy {
+                    self.busy = true;
+                    self.emit(Body::Background { running: true, kind: BackgroundKind::Command });
+                }
                 self.end(body);
             }
             (Some(Asked::Initialize | Asked::Session | Asked::Option), Some(error)) => self.setup_failed(failed_as(&error), error),
@@ -786,9 +806,10 @@ impl Acp {
     /// than it holds a prompted turn, since agy's next message about it opens a turn of its own.
     fn tick(&mut self, running: bool) {
         let prompted = self.turn.as_ref().is_some_and(|turn| turn.request.is_some());
+        self.running = running;
         if running != self.busy && (self.busy || !prompted) {
             self.busy = running;
-            self.emit(Body::Background { running });
+            self.emit(Body::Background { running, kind: BackgroundKind::Command });
         }
         let now = Instant::now();
         let quiet = now.duration_since(self.heard) >= self.timing.quiet;

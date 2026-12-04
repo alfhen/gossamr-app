@@ -2204,8 +2204,10 @@ impl Task {
     /// id that holds a secret is not kept, and nor is an earlier one, which no longer names the agent's session: the
     /// session says so, and false says it must stop. A row the store would not change is a broken store: the session
     /// never goes on with an id it could not keep or clear.
-    /// An id that is not kept is cleared in the same transaction that marks the row and records the `failed` that says
-    /// so: `resume` reads the mark, which a locked session's withheld events or the sweep cannot take away.
+    /// An id that is not kept is cleared in the same transaction that records the `started`, marks the row and records
+    /// the `failed` that says so: `resume` reads the mark, which a locked session's withheld events or the sweep cannot
+    /// take away. When that transaction fails, nothing of this start is recorded or said but the broken store, and the
+    /// row is as a failed keep of a safe id leaves it.
     fn started(&self, body: Body) -> bool {
         let Body::Started { provider_session, .. } = &body else { unreachable!("only a `started` is passed") };
         let safe = redact::text(provider_session, &self.secrets) == *provider_session;
@@ -2216,11 +2218,20 @@ impl Task {
             }
             return self.emit(body);
         }
-        self.emit(body);
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (body, cut) = crate::event::fit(redact::body(body, &self.secrets), crate::event::EVENT_MAX);
         let failed = Body::Failed { kind: FailKind::Driver, reason: CANNOT_RESUME.to_owned() };
         let store = self.inner.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        match store.as_ref().ok_or(Error::ShutDown).and_then(|store| store.refuse_resume(&self.id, &failed, now_ms())) {
-            Ok(event) => self.publish(event),
+        match store.as_ref().ok_or(Error::ShutDown).and_then(|store| store.refuse_resume(&self.id, &body, cut, &failed, now_ms())) {
+            Ok(events) => {
+                #[cfg(test)]
+                self.inner.hooks.before_publish();
+                for event in events {
+                    self.publish(event);
+                }
+            }
             Err(e) => {
                 drop(store);
                 self.store_failed(&e);

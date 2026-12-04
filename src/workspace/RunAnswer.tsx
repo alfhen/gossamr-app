@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { HANDED_OVER_ASK, type Run } from "../types";
 import { Box, BoxTitle, Btn, Details } from "./AgentSheet";
 import { Icon } from "./AgentIcons";
+import { AgentQuestion } from "./AgentQuestion";
 import { answerKey, dropKeptAnswer, forgetKeptAnswers, keptAnswer, setKeptAnswer } from "./keptAnswers";
 import { ANSWER_REMINDER, answerDraft, canSendAnswer, suggestedAnswer } from "./runSheetLogic";
 import { useRuns } from "./runsStore";
@@ -52,7 +53,7 @@ export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean
       {again ? (
         <p className="selectable m-0 text-ws-ink2 [overflow-wrap:anywhere]">{run.error?.trim() || "The agent was stopped before it could be woken."}</p>
       ) : (
-        <q className="selectable block border-l-[3px] border-ws-sep2 py-0.5 pl-3 whitespace-pre-wrap text-ws-ink [quotes:none]">{run.needs?.trim() || "It is waiting for you"}</q>
+        <AgentQuestion text={run.needs?.trim() || "It is waiting for you"} lines={8} className="selectable border-l-[3px] border-ws-sep2 py-0.5 pl-3 text-ws-ink" />
       )}
       <textarea
         aria-label="Your answer"
@@ -97,12 +98,12 @@ export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean
       </div>
       <p className="m-0 text-xs text-ws-ink3">
         {handedOver
-          ? "If the session is still open in Terminal, answer it there instead. Only the agent sees your answer; nothing goes to Jira."
+          ? "If the session is still open in Terminal, answer it there instead. Only the agent sees your answer."
           : run.harnessSession
-            ? "Your answer reaches the agent when its current turn ends. Its conversation is kept. Only the agent sees your answer; nothing goes to Jira."
+            ? "Your answer reaches the agent when its current turn ends. Its conversation is kept. Only the agent sees your answer."
             : run.asking
-              ? "Your answer goes straight to the agent, which is waiting for it. Only the agent sees it; nothing goes to Jira."
-              : "Gossamr stops the agent and wakes it with your answer, which takes a few seconds. Its conversation is kept. Only the agent sees your answer; nothing goes to Jira."}
+              ? "Your answer goes straight to the agent, which is waiting for it. Only the agent sees it."
+              : "Gossamr stops the agent and wakes it with your answer, which takes a few seconds. Its conversation is kept. Only the agent sees your answer."}
       </p>
     </Box>
   );

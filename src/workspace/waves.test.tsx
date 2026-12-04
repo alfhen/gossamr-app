@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import { needs } from "../lib/needs";
 import type { Run, Wave, WaveState, WorkstreamView } from "../types";
+import { unfinishedKey } from "./agentsLogic";
 import { keyPlan } from "./needsActions";
-import { WaveRows } from "./WaveList";
+import { useRuns } from "./runsStore";
+import { blockedText, WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 
 const base = new MockBackend().runs.list()[0];
@@ -36,6 +38,31 @@ describe("waves in Needs you", () => {
     expect(cut).toMatchObject({ group: "unblock", kind: "waveCut", primary: { id: "resume", label: "Resume wave" } });
     expect(cut.ifYouWait).toBe("Nothing is sent to it until you resume it.");
     expect(of(["running", "stopped", "done", "failed", "declined"].map((s) => wave(s as WaveState)))).toEqual([]);
+  });
+
+  it("ask you to resume a wave whose agent finished blocked, as the pipeline resumes it", () => {
+    const [blocked] = of([wave("blocked")]);
+    expect(blocked).toMatchObject({ key: "wave:w-blocked", group: "unblock", title: "A wave is blocked", primary: { id: "resume", label: "Resume wave" } });
+    expect(blocked.why).toContain("stopped on a blocker or without a report");
+    const finished = { ...base, id: "r-wave", state: "done", endedAt: "2026-12-01T10:00:00Z", looseEnds: { blocked: true }, item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null } as Run;
+    expect(of([wave("blocked")], [finished]).map((n) => n.key), "listed once, as the wave").toEqual(["wave:w-blocked"]);
+  });
+
+  it("say whether a blocked wave's agent reported a blocker or gave no report, and let you dismiss that finish", () => {
+    const finished = (looseEnds: Run["looseEnds"]) => ({ ...base, id: "r-wave", state: "done", endedAt: "2026-12-01T10:00:00Z", looseEnds, item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null }) as Run;
+    const [reported] = of([wave("blocked")], [finished({ blocked: true })]);
+    expect(reported.why).toContain("stopped on a blocker its agent reported");
+    expect(reported).toMatchObject({ runId: "r-wave", secondary: [{ id: "dismiss", label: "Dismiss" }] });
+    const [silent] = of([wave("blocked")], [finished({ unreported: true })]);
+    expect(silent.why).toContain("ended without its agent's report. Resume to have it finish.");
+    expect(silent.why).not.toContain("Clear");
+    const run = finished({ unreported: true });
+    expect(needs({ workstreams: [VIEW], runs: [run], proposals: [], dismissed: new Set([unfinishedKey(run)]), waves: [wave("blocked")] }), "dismissed for that finish").toEqual([]);
+    const later = { ...run, endedAt: "2026-12-01T12:00:00Z" };
+    expect(needs({ workstreams: [VIEW], runs: [later], proposals: [], dismissed: new Set([unfinishedKey(run)]), waves: [wave("blocked")] }), "its next blocked finish shows again").toHaveLength(1);
+    useRuns.setState({ runs: [run], dismissed: new Set() });
+    (keyPlan(silent, "dismiss") as { run(): void }).run();
+    expect(useRuns.getState().dismissed.has(unfinishedKey(run))).toBe(true);
   });
 
   it("show a running wave's escalation as its agent's question, answered like any other", () => {
@@ -71,7 +98,7 @@ describe("the wave list", () => {
   it("offers Start and Decline on a proposed wave, Resume on a cut one, and no button on the rest", () => {
     const html = renderToStaticMarkup(<WaveRows waves={["proposed", "interrupted", "running", "stopped", "done"].map((s) => wave(s as WaveState))} onAct={vi.fn()} />);
     expect(html.match(/<button/g)).toHaveLength(3);
-    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only while the app runs and only for what it can see", "only branch protection with a required review makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
+    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only while the app runs and only for what it can see", "only branch protection on the default branch, with a required review and no direct pushes, makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
   });
 
   it("is kept by the mock, which starts or declines a wave once and resumes only one cut short", async () => {
@@ -82,5 +109,18 @@ describe("the wave list", () => {
     await expect(b.wavesAct("w-proposed", "start")).rejects.toThrow("already started or declined");
     await b.wavesAct("w-interrupted", "resume");
     expect((await b.wavesList()).map((w) => w.state)).toEqual(["declined", "running"]);
+  });
+
+  it("offers Resume wave on a blocked wave, says why it is blocked, and the mock resumes it", async () => {
+    const html = renderToStaticMarkup(<WaveRows waves={[wave("blocked")]} onAct={vi.fn()} />);
+    expect(html).toContain("Blocked");
+    expect(html).toContain("Resume wave");
+    expect(blockedText({ unreported: true })).toBe("Its agent gave no report. Resume to have it finish.");
+    expect(blockedText({ blocked: true, unreported: false })).toContain("Its agent reported a blocker. Clear it, then resume");
+    const b = new MockBackend();
+    b.waves = [wave("blocked"), wave("done")];
+    await b.wavesAct("w-blocked", "resume");
+    await expect(b.wavesAct("w-done", "resume")).rejects.toThrow("cut short or is blocked");
+    expect((await b.wavesList()).map((w) => w.state)).toEqual(["running", "done"]);
   });
 });

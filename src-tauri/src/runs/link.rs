@@ -88,6 +88,8 @@ enum Command {
     Follow { session: String, after: u64, done: oneshot::Sender<Result<(), String>> },
     /// Posts a client tool's result on the watching connection.
     Answer { session: String, call: String, output: Value, error: bool },
+    /// Finishes a wave's run whose background ended between turns, if no turn has started since.
+    Settle { session: String },
 }
 
 #[derive(Clone)]
@@ -652,6 +654,11 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
                             link.answering.lock().unwrap_or_else(|e| e.into_inner()).remove(&call);
                         }
                     }
+                    Some(Command::Settle { session }) => {
+                        if let Some(link) = inner.upgrade() {
+                            link.settle_background(&session).await;
+                        }
+                    }
                 },
                 // Watched again on the harness agents moved to: a session of the one before is not there, and waits.
                 _ = changed(&mut moved) => {
@@ -738,6 +745,10 @@ async fn follow_all(link: &Inner, client: &mut Client) -> Result<(), String> {
             continue;
         }
         link.recover_permissions(client, &session, &follow).await;
+        // A settle the app went away during: the events after it, read now, take it up if a turn came.
+        if follow.background_ended.is_some() {
+            link.settle_later(&session);
+        }
         if let Err(e) = client.call(Op::Watch { session: session.clone(), after: follow.seq }).await {
             eprintln!("couldn't watch session {session}: {e}");
             continue;
@@ -957,7 +968,10 @@ impl Inner {
             self.core.keep_shown(&applied.run.id, copy);
         }
         self.after(&applied.before, &applied.run);
-        let seen = super::guard::seen(&event.body);
+        if fresh && applied.follow.background_ended.is_some() {
+            self.settle_later(session);
+        }
+        let seen = super::guard::seen(&event.body, &applied.run.spec.base);
         if fresh && !seen.is_empty() {
             // Only a run with the wave's role that the waves table names is a wave; one whose lookup failed is neither.
             let wave = if consumer::is_wave(&applied.run) { self.core.wave_run(&applied.run.id).await } else { Some(false) };
@@ -970,6 +984,29 @@ impl Inner {
             self.answer_tool(session, applied.run, id, name, input);
         }
         Ok(())
+    }
+
+    /// Asks for `settle_background` once the moment a new turn takes to start has passed.
+    fn settle_later(&self, session: &str) {
+        let (commands, session) = (self.commands.clone(), session.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(consumer::BACKGROUND_SETTLE).await;
+            let _ = commands.send(Command::Settle { session });
+        });
+    }
+
+    async fn settle_background(&self, session: &str) {
+        match self.core.apply_session(session, |run, follow| consumer::finish_settled(run, follow, Utc::now())).await {
+            Ok(Some(applied)) => {
+                self.after(&applied.before, &applied.run);
+                // Done already, so `after` sees no change: the finish's wake, held for its background, goes now.
+                if applied.run.state == RunState::Done && applied.before.state == RunState::Done && applied.before.background_held.is_some() && applied.run.background_held.is_none() {
+                    self.notifier.notify(&applied.run, Attention::Done);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("couldn't finish the run of session {session}: {e}"),
+        }
     }
 
     /// Stops `session` for what it began, as a Stop does, and says why on the run.

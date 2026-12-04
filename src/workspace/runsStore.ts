@@ -18,6 +18,7 @@ import { DEFAULT_INSTANCE, instanceOf } from "./providerLogic";
 import { offerUndo } from "./undo";
 import { useTabs } from "./tabsStore";
 import { useWorkstreams } from "./workstreamsStore";
+import { shownKey } from "../lib/shownKey";
 
 const DISMISSED_KEY = "gossamr-runs-dismissed";
 /** How long the list is waited for before the view says so and offers Retry, rather than showing a spinner for good. */
@@ -234,7 +235,7 @@ function announceFailedLaunches(get: () => RunsState, set: (patch: Partial<RunsS
     }
     if (run.state !== "failed") continue;
     const reason = failureHelp(run, instanceOf(useWorkspace.getState().connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE))?.summary ?? run.error ?? "no reason was given";
-    const where = run.item?.key ? ` on ${run.item.key}` : "";
+    const where = run.item?.key ? ` on ${shownKey(run.item)}` : "";
     useToasts.getState().push(`The agent${where} didn't start. ${reason}`, "error", { label: "Fix it", run: () => get().openRun(id) });
   }
   set({ launching: still });
@@ -425,7 +426,7 @@ export const useRuns = create<RunsState>((set, get) => ({
       const run = await backend.runsAnswer(id, text, options);
       set({ answered: { ...get().answered, [id]: run.lastProgressAt } });
       asked(false);
-      useToasts.getState().push(message ? "Message sent. Only the agent sees it; nothing goes to Jira." : `${answerSentText(run)} Only the agent sees your answer; nothing goes to Jira.`, "info");
+      useToasts.getState().push(message ? "Message sent. Only the agent sees it." : `${answerSentText(run)} Only the agent sees your answer.`, "info");
       return true;
     } catch (e) {
       // The answer box asks whether you took it back, so a toast would only repeat it.

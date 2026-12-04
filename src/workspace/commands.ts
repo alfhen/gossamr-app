@@ -10,6 +10,7 @@ import { isWorkConnection } from "./domains";
 import { driverLabel } from "../lib/providerKinds";
 import { ticketKeyOf } from "./watchLogic";
 import { VIEW_LABEL, VIEW_MODES, type ViewMode } from "./tabsStore";
+import { endsAsShown, shownKey, shownKeyOf, wholeKeyOf } from "../lib/shownKey";
 
 export type CommandGroup = "Create" | "Projects" | "Views" | "Layout" | "Go to" | "Filters" | "Theme" | "App" | "Tickets" | "GitHub" | "Connections" | "Agents" | "Workstreams" | "Ask Pip" | "This item";
 
@@ -45,6 +46,8 @@ export interface CommandActions {
   openDrafts(): void;
   addGithub(): void;
   addJira(): void;
+  /** Opens Settings with the Add a GitHub Project form open. */
+  addGithubProject(): void;
   addProvider(driver: Driver): void;
   manageRepositories(): void;
   /** Opens the pull request's ticket when one is known, else its page on GitHub. */
@@ -140,6 +143,7 @@ export function buildCommands(containers: readonly WorkContainer[], savedViews: 
     { id: "filter:clear", group: "Filters", icon: "⏷", label: "Clear filters", keywords: "reset remove", run: a.clearFilters },
     { id: "connection:add-github", group: "Connections", icon: "＋", label: "Add GitHub account", keywords: "connect sign in pull requests code", run: a.addGithub },
     ...(ctx.addJira === false ? [] : [{ id: "connection:add-jira", group: "Connections" as const, icon: "＋", label: "Add Jira account", keywords: "connect sign in token tickets", run: a.addJira }]),
+    { id: "connection:add-github-project", group: "Connections", icon: "＋", label: "Add a GitHub Project", keywords: "connect tracker board tickets items gh", run: a.addGithubProject },
     ...(ctx.providers ?? []).map((d): Command => ({ id: `connection:add-${d}`, group: "Connections", icon: "＋", label: `Add ${driverLabel(d)}`, keywords: "connect sign in login model provider", run: () => a.addProvider(d) })),
     ...(ctx.github ? [{ id: "github:repos", group: "GitHub" as const, icon: "⚙", label: "Manage repositories", keywords: "github watch unwatch repos code", run: a.manageRepositories }] : []),
     ...THEMES.map((t): Command => ({ id: `theme:${t}`, group: "Theme", icon: "◐", label: `Theme: ${THEME_LABEL[t]}`, keywords: "appearance colours", run: () => a.setTheme(t) })),
@@ -152,7 +156,7 @@ export function buildCommands(containers: readonly WorkContainer[], savedViews: 
             id: "workstream:start",
             group: "Agents" as const,
             icon: "◇",
-            label: ctx.ticket.workstream ? `Open the workstream on ${ctx.ticket.key}` : `Ask Pip about ${ctx.ticket.key}`,
+            label: ctx.ticket.workstream ? `Open the workstream on ${shownKeyOf(ctx.ticket.key)}` : `Ask Pip about ${shownKeyOf(ctx.ticket.key)}`,
             hint: ctx.ticket.workstream ? "in Pip" : undefined,
             keywords: "workstream pip conversation track ticket agent investigate plan build start",
             run: a.startWorkstream,
@@ -163,7 +167,7 @@ export function buildCommands(containers: readonly WorkContainer[], savedViews: 
                   id: "workstream:close",
                   group: "Agents" as const,
                   icon: "◇",
-                  label: `Close the workstream on ${ctx.ticket.key}…`,
+                  label: `Close the workstream on ${shownKeyOf(ctx.ticket.key)}…`,
                   hint: "asks first",
                   keywords: "workstream end finish stop conversation general",
                   run: a.closeWorkstream,
@@ -226,14 +230,14 @@ export function ticketCommands(items: readonly WorkItem[], query: string, jump: 
   const matches: { item: WorkItem; rank: number }[] = [];
   for (const item of items) {
     const key = item.item.key.toLowerCase();
-    const rank = key === q ? 0 : key.startsWith(q) ? 1 : item.title.toLowerCase().includes(q) ? 2 : null;
+    const rank = key === q ? 0 : key.startsWith(q) || endsAsShown(item.item.key, q) ? 1 : item.title.toLowerCase().includes(q) ? 2 : null;
     if (rank !== null) matches.push({ item, rank });
   }
   const shown = matches.sort((a, b) => a.rank - b.rank || b.item.updated.localeCompare(a.item.updated)).slice(0, limit);
   const repeated = new Set(shown.map((m) => m.item.item.key).filter((k, i, all) => all.indexOf(k) !== i));
   return shown.map(({ item }): Command => {
     const site = repeated.has(item.item.key) ? siteOf(item.item) : null;
-    return { id: `ticket:${itemKey(item.item)}`, group: "Tickets", icon: "·", label: item.title, hint: site ? `${item.item.key} · ${site}` : item.item.key, run: () => jump(item) };
+    return { id: `ticket:${itemKey(item.item)}`, group: "Tickets", icon: "·", label: item.title, hint: site ? `${shownKey(item.item)} · ${site}` : shownKey(item.item), run: () => jump(item) };
   });
 }
 
@@ -246,7 +250,9 @@ export function workstreamCommands(list: readonly WorkstreamView[], query: strin
     const ws = view.workstream;
     if (ws.closedAt !== null) continue;
     const key = ws.itemKey?.toLowerCase() ?? "";
-    const rank = key && key === q ? 0 : key && key.startsWith(q) ? 1 : ws.title.toLowerCase().includes(q) ? 2 : null;
+    // A project item's node id at the start of the title isn't shown, so it names nothing: only `endsAsShown` matches it.
+    const words = ws.itemKey && wholeKeyOf(ws.itemKey) && ws.title.startsWith(ws.itemKey) ? ws.title.slice(ws.itemKey.length) : ws.title;
+    const rank = key && key === q ? 0 : key && (key.startsWith(q) || endsAsShown(ws.itemKey!, q)) ? 1 : words.toLowerCase().includes(q) ? 2 : null;
     if (rank !== null) matches.push({ view, rank });
   }
   return matches
@@ -256,7 +262,7 @@ export function workstreamCommands(list: readonly WorkstreamView[], query: strin
       id: `workstream:open:${ws.id}`,
       group: "Agents",
       icon: "◇",
-      label: `Open the workstream on ${ws.itemKey ?? ws.title}`,
+      label: `Open the workstream on ${ws.itemKey ? shownKeyOf(ws.itemKey) : ws.title}`,
       hint: "Agents",
       keywords: "workstream agents pip conversation",
       run: () => a.openWorkstream(ws.id),
@@ -274,7 +280,7 @@ export function askToPlanCommands(items: readonly WorkItem[], query: string, a: 
   const byKey = new Map(items.map((i) => [itemKey(i.item), i]));
   return found.flatMap((id) => {
     const item = byKey.get(id);
-    return item ? [{ id: `askplan:${id}`, group: "Ask Pip" as const, icon: PIP_ICON, label: `Ask Pip to plan ${item.item.key}`, hint: "Pip starts it", keywords: "pip plan workstream", run: () => a.askPipToPlan(item) }] : [];
+    return item ? [{ id: `askplan:${id}`, group: "Ask Pip" as const, icon: PIP_ICON, label: `Ask Pip to plan ${shownKey(item.item)}`, hint: "Pip starts it", keywords: "pip plan workstream", run: () => a.askPipToPlan(item) }] : [];
   });
 }
 

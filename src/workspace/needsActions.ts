@@ -11,6 +11,7 @@ import { useRuns } from "./runsStore";
 import { currentNeeds } from "./useNeeds";
 import { useTabs } from "./tabsStore";
 import { focusPip, useWorkstreams } from "./workstreamsStore";
+import { usePip } from "./pipStore";
 import { useToasts } from "./toasts";
 
 /**
@@ -61,8 +62,10 @@ export function openInWorkstream(need: Need) {
   if (need.target.type === "run") useRuns.getState().openRun(need.target.id, { stay: true });
 }
 
-/** Shows the conversation Pip asked in, where the person's next message answers it. */
+/** Shows the conversation Pip asked in, with the composer set to answer the question: the message sent next answers it. */
 export function openPipAsk(need: Need) {
+  const ask = need.workstreamId ? useWorkstreams.getState().list.find((v) => v.workstream.id === need.workstreamId)?.pipAsk : null;
+  if (need.workstreamId && ask) usePip.getState().answer(need.workstreamId, ask.seq);
   showGroup(need.workstreamId);
   focusPip(need.workstreamId ?? undefined);
 }
@@ -150,7 +153,8 @@ export function keyPlan(need: Need, which: NeedKey): KeyPlan | null {
   const stop = all.find((a) => a.id === "dismiss");
   if (!stop) return null;
   if (need.kind === "pipAsk" && need.workstreamId) return { type: "do", run: () => void useWorkstreams.getState().dismissAsk(need.workstreamId!) };
-  if (need.target.type === "wave") return { type: "do", run: waveAct(need.target.id, "decline") };
+  // A proposed wave's is Decline; a blocked one's takes that finish out of Needs you, as a run's loose ends.
+  if (need.target.type === "wave") return need.primary.id === "approve" ? { type: "do", run: waveAct(need.target.id, "decline") } : run ? { type: "do", run: () => useRuns.getState().dismiss(unfinishedKey(run)) } : null;
   if (p) return { type: "do", run: draftDecisions(p.id, p).skip };
   return run ? { type: "do", run: () => useRuns.getState().dismiss(need.kind === "unfinished" ? unfinishedKey(run) : run.id) } : null;
 }

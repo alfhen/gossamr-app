@@ -6,9 +6,9 @@ tool_result 0 ok {} 35
 tool_call Workflow 1 {script} 1
 permission tool Workflow {script} 1
 answered allow
-background
+background workflow running
 tool_result 1 ok {} 1308
-background
+background workflow ended
 text 234
 turn_ended done
 turn_started

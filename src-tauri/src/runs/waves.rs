@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use super::service::RunService;
 use crate::agent::AgentDriver;
-use crate::domain::wave::RESUME_WAVE;
 use crate::domain::Actor;
 use crate::error::{Error, Result};
 use crate::inbox::Core;
@@ -18,7 +17,7 @@ pub enum WaveAction {
 }
 
 /// Does `action` to wave `id` for the person, and returns its account. Start checks the goals document and gates file
-/// again; Resume sends the pipeline's own resume as the person's message, never "carry on".
+/// again; Resume sends the pipeline's own resume, or the blocked entries' finish, as the person's message, never "carry on".
 pub async fn act(core: &Core, runs: &Arc<RunService>, id: &str, action: WaveAction) -> Result<String> {
     let scope = core.wave_scope(id).await?;
     match action {
@@ -30,8 +29,8 @@ pub async fn act(core: &Core, runs: &Arc<RunService>, id: &str, action: WaveActi
         }
         WaveAction::Decline => core.decline_wave(&scope, id).await?,
         WaveAction::Resume => {
-            let run = core.wave_to_resume(&scope, id).await?;
-            runs.message_agent(&run, RESUME_WAVE, Actor::Person).await?;
+            let (run, message) = core.wave_to_resume(&scope, id).await?;
+            runs.message_agent(&run, message, Actor::Person).await?;
         }
     }
     Ok(scope.connection_id)

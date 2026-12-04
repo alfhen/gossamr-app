@@ -3,6 +3,7 @@ import { eventText } from "../workspace/activityLogic";
 import type { Need } from "./needs";
 import { targetOf, workstreamOf } from "./proposals";
 import { roleLabel } from "./roles";
+import { shownKey } from "./shownKey";
 
 /**
  * One timeline per workstream: what Pip said, what the person said, each run from start to end
@@ -212,7 +213,7 @@ function appliedSentence(p: Proposal, on: string): string {
 /** The sentence a draft's entry says: who made what on which ticket, then how it stands. */
 export function draftSentence(p: Proposal): string {
   const target = targetOf(p.intent);
-  const on = target ? ` on ${target.key}` : "";
+  const on = target ? ` on ${shownKey(target)}` : "";
   const made = `${MAKER[p.createdBy]} drafted ${DRAFT_WORDS[p.intent.type]}${on}`;
   switch (p.state.type) {
     case "pending":
@@ -230,7 +231,7 @@ export function draftSentence(p: Proposal): string {
 
 /** What a draft audit line says, naming the draft when it is on the timeline. */
 function draftLine(e: WorkstreamEvent, who: string, draft: Proposal | undefined): string | null {
-  const what = draft ? `${DRAFT_WORDS[draft.intent.type]}${targetOf(draft.intent) ? ` on ${targetOf(draft.intent)!.key}` : ""}` : "a draft";
+  const what = draft ? `${DRAFT_WORDS[draft.intent.type]}${targetOf(draft.intent) ? ` on ${shownKey(targetOf(draft.intent)!)}` : ""}` : "a draft";
   switch (e.action) {
     case "draft_approved":
       return `${who} approved ${what}`;
@@ -326,6 +327,8 @@ export function timeline(input: TimelineInput): TimelineEntry[] {
   const lastPaused = [...events].reverse().find((e) => e.action === "paused" || e.action === "held" || e.action === "resumed");
   const pausedNeed = needs.find((n) => n.kind === "paused");
   let previous: (TimelineEntry & { order: number; cause?: string }) | null = null;
+  // The draft the previous line was about: two lines whose words match but whose drafts differ stay apart.
+  let previousDraft: string | null = null;
   for (const e of events) {
     if (TOLD_ELSEWHERE.has(e.action)) continue;
     const draft = e.proposalId ? byDraft.get(e.proposalId) : undefined;
@@ -343,7 +346,7 @@ export function timeline(input: TimelineInput): TimelineEntry[] {
     const need = (e.action === "paused" || e.action === "held") && e === lastPaused && pausedNeed ? pausedNeed : e.runId ? needOfRun.get(e.runId) : undefined;
     const target: TimelineTarget = need ? { type: "need", key: need.key } : e.proposalId && draft ? { type: "draft", id: e.proposalId } : e.runId && runs.some((r) => r.id === e.runId) ? { type: "run", id: e.runId } : null;
     // The same line again and again is one entry that says how many.
-    if (previous && previous.text.replace(/ \(\d+ times\)$/, "") === text && previous.actor === e.actor && previous.action === e.action && !need) {
+    if (previous && previous.text.replace(/ \(\d+ times\)$/, "") === text && previous.actor === e.actor && previous.action === e.action && previousDraft === (e.proposalId ?? null) && !need) {
       previous.count = (previous.count ?? 1) + 1;
       previous.text = `${text} (${previous.count} times)`;
       previous.updatedAt = e.at;
@@ -366,6 +369,7 @@ export function timeline(input: TimelineInput): TimelineEntry[] {
     };
     out.push(entry);
     previous = entry;
+    previousDraft = e.proposalId ?? null;
   }
 
   // When things happened, except that an effect never stands before its cause: a draft a run left, or what was done to a

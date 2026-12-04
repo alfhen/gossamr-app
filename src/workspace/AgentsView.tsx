@@ -10,7 +10,7 @@ import { ArchivedSection } from "./ArchivedSection";
 import { ClearFinished } from "./ClearFinished";
 import { AgentsBanners } from "./AgentsBanners";
 import { AgentsEmpty, NoMatch } from "./AgentsEmpty";
-import { agentGroups, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
+import { agentGroups, filterOutlived, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
 import { useFooterHeight } from "./CanvasFooter";
 import { failureAction } from "./failureActions";
 import type { FailureAct } from "./failureHelp";
@@ -36,6 +36,7 @@ import { PipGlyph } from "../components/PipGlyph";
 import { Button } from "../components/Button";
 import { ScreenBar } from "./ScreenBar";
 import { Segmented } from "../components/Segmented";
+import { shownKeyOf, wholeKeyOf } from "../lib/shownKey";
 
 
 export { useNow };
@@ -125,16 +126,21 @@ export interface AgentsActions {
 
 /** The Work screen's one filter: Needs you, with the same count as the rail badge. */
 function NeedsFilter({ needsYou, filters, on }: { needsYou: number; filters: AgentFilters; on: AgentsActions }) {
+  // Nothing to narrow to: on, it would only hide every run. aria-disabled, not disabled, because the last need can
+  // clear while the chip has focus, and a disabled button drops focus to the page.
+  const idle = needsYou === 0 && !filters.needs;
   return (
     <Segmented
       label="Show"
       attrs={{ "data-summary-chips": true }}
       value={filters.needs ? "needs" : null}
-      onChange={() => on.filter({ needs: !filters.needs })}
+      onChange={() => {
+        if (!idle) on.filter({ needs: !filters.needs });
+      }}
       options={[
         {
           value: "needs",
-          attrs: { "data-chip": "needs" },
+          attrs: { "data-chip": "needs", "aria-disabled": idle || undefined },
           label: (
             <>
               Needs you
@@ -156,32 +162,40 @@ function WorkstreamSection({ group, view, current, onOpen, children }: { group: 
   const mine = needsIn(needs, group.id);
   const openId = group.id ?? (mine ? NO_WORKSTREAM_ID : null);
   const title = group.itemKey ? rowTitle({ itemKey: group.itemKey, title: group.title }) : group.title;
-  const name = group.itemKey ? `${group.itemKey} ${title}` : title;
+  const name = group.itemKey && title !== shownKeyOf(group.itemKey) ? `${shownKeyOf(group.itemKey)} ${title}` : title;
   return (
-    <section aria-label={group.title} data-workstream-group={group.id ?? "none"} data-has-needs={mine ? "" : undefined} aria-current={current || undefined} className="relative grid">
-      <div className="flex min-w-0 items-center gap-2 border-b border-ws-sep pb-2">
-        {group.id && (
-          <span aria-hidden className={mine ? "text-ws-accent" : "text-ws-ink3"}>
-            ◆
-          </span>
-        )}
-        <h3 className={`m-0 flex min-w-0 items-baseline gap-1.5 truncate text-sm font-semibold ${group.id ? "text-ws-ink" : "text-ws-ink2"}`}>
-          {group.itemKey ? (
-            <>
-              <b className="shrink-0 font-mono font-semibold">{group.itemKey}</b>
-              <span className="min-w-0 truncate">{title}</span>
-            </>
-          ) : (
-            group.title
+    <section aria-label={name} data-workstream-group={group.id ?? "none"} data-has-needs={mine ? "" : undefined} aria-current={current || undefined} className="relative grid">
+      <div className="grid min-w-0 gap-0.5 border-b border-ws-sep pb-2">
+        {/* The title keeps a line of its own: it is what tells two workstreams that stand the same apart, so nothing beside it may squeeze it out. */}
+        <div data-workstream-title-row className="flex min-w-0 items-center gap-2">
+          {group.id && (
+            <span aria-hidden className={mine ? "text-ws-accent" : "text-ws-ink3"}>
+              ◆
+            </span>
           )}
-        </h3>
-        {view ? <WorkstreamHeadExtras view={view} /> : <NeedsBadge count={mine} total={needs.length} />}
-        <span className="text-xs text-ws-ink3">· {group.runs.length} {group.runs.length === 1 ? "agent" : "agents"}</span>
-        {openId && onOpen && (
-          <Button variant="plain" size="sm" className="ml-auto shrink-0" data-workstream-open={openId} aria-label={group.id ? `Open workstream ${name}` : `Open ${group.title}`} aria-expanded={current} onClick={() => onOpen(openId)}>
-            Open
-          </Button>
-        )}
+          <h3 title={name} className={`m-0 flex min-w-0 flex-1 items-baseline gap-1.5 truncate text-sm font-semibold ${group.id ? "text-ws-ink" : "text-ws-ink2"}`}>
+            {group.itemKey ? (
+              <>
+                <b title={wholeKeyOf(group.itemKey)} className="shrink-0 font-mono font-semibold">{shownKeyOf(group.itemKey)}</b>
+                {title !== shownKeyOf(group.itemKey) && <span className="min-w-0 truncate">{title}</span>}
+              </>
+            ) : (
+              group.title
+            )}
+          </h3>
+          {openId && onOpen && (
+            <Button variant="plain" size="sm" className="shrink-0" data-workstream-open={openId} aria-label={group.id ? `Open workstream ${name}` : `Open ${group.title}`} aria-expanded={current} onClick={() => onOpen(openId)}>
+              Open
+            </Button>
+          )}
+        </div>
+        <div data-workstream-status-row className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          {view ? <WorkstreamHeadExtras view={view} /> : <NeedsBadge count={mine} total={needs.length} />}
+          <span className="text-xs text-ws-ink3">
+            {view || mine ? "· " : ""}
+            {group.runs.length} {group.runs.length === 1 ? "agent" : "agents"}
+          </span>
+        </div>
       </div>
       {children}
     </section>
@@ -440,6 +454,12 @@ export function AgentsView() {
   useEffect(() => {
     if (status === "idle") useRuns.getState().recover();
   }, [status]);
+
+  // Whatever turned the filter on, the list never stays empty behind it once the last need is dealt with.
+  const outlived = status === "ready" && filterOutlived(filters, needs.length);
+  useEffect(() => {
+    if (outlived) useRuns.getState().clearFilters();
+  }, [outlived]);
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {

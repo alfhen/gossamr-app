@@ -39,6 +39,23 @@ test("a GitHub Project added in Settings lists under Tickets with its columns, a
   await expect(peek.getByRole("group", { name: "On GitHub" })).toContainText("Size: Small");
 });
 
+test("the palette opens the Add a GitHub Project form in Settings, and a project added there lists under Tickets", async ({ page }) => {
+  await openApp(page, "runs=empty");
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await palette.getByRole("combobox").fill("github project");
+  await palette.getByRole("option", { name: /Add a GitHub Project/ }).click();
+  await expect(palette).toHaveCount(0);
+  const form = page.getByRole("form", { name: "Add a GitHub Project" });
+  await expect(form.getByRole("combobox", { name: "GitHub login" })).toHaveValue("ada");
+  await expect(form.getByRole("textbox", { name: "Project" })).toBeFocused();
+  await expect(form).toBeInViewport();
+  await form.getByRole("textbox", { name: "Project" }).fill("acme/7");
+  await form.getByRole("button", { name: "Add project" }).click();
+  await expect(form).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Roadmap details" })).toContainText("acme/7");
+});
+
 test("a project item shows the end of its node id, and the card, the List row and the peek name the whole id on hover", async ({ page }) => {
   // The mock's ids start the same, as GitHub's do within a project.
   const id = "PVTI_lADOBx9kQs4AxYz7zgRm1Ok8";
@@ -50,7 +67,7 @@ test("a project item shows the end of its node id, and the card, the List row an
   await expect(board.getByTitle(id, { exact: true })).toHaveText("…Rm1Ok8");
 
   await board.getByText("Import fails on large files").click();
-  await expect(peekSheet(page).getByTitle(`${id}. Click to copy. j and k browse, esc closes`, { exact: true })).toHaveText("…Rm1Ok8");
+  await expect(peekSheet(page).getByTitle(`${id}. Copy. j and k browse, esc closes`, { exact: true })).toHaveText("…Rm1Ok8");
   await page.keyboard.press("Escape");
   await expect(peekSheet(page)).toHaveCount(0);
 
@@ -110,7 +127,7 @@ test("the peek head's id of a project item is reached by keyboard, named whole, 
   await rail(page).getByRole("button", { name: "Roadmap" }).click();
   await page.getByRole("button", { name: "Board", exact: true }).click();
   await page.locator('section[aria-label="Roadmap board"]').getByText("Import fails on large files").click();
-  const copy = peekSheet(page).getByRole("button", { name: `Copy the id ${id}`, exact: true });
+  const copy = peekSheet(page).getByRole("button", { name: `…Rm1Ok8, copy the id ${id}`, exact: true });
   await expect(copy).toHaveText("…Rm1Ok8");
   await copy.focus();
   await page.keyboard.press("Enter");

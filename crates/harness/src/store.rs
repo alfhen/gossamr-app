@@ -628,14 +628,16 @@ impl Store {
         Ok(key)
     }
 
-    /// Clears the session's provider id and marks it as one that cannot be resumed, with the `failed` that says so, in
-    /// one transaction: no stale id is ever left without the mark.
-    pub fn refuse_resume(&self, session: &str, failed: &Body, ms: i64) -> Result<Event> {
+    /// Stores the `started` (cut by `cut` bytes) whose id is not kept, clears the session's provider id and marks it as
+    /// one that cannot be resumed, with the `failed` that says so, in one transaction. A write that fails leaves none
+    /// of them, so no stale id is ever left after a start that was recorded or said it cannot be resumed.
+    pub fn refuse_resume(&self, session: &str, started: &Body, cut: Option<u64>, failed: &Body, ms: i64) -> Result<[Event; 2]> {
         let tx = self.conn.unchecked_transaction()?;
+        let started = self.insert_event(session, started, ms, cut)?;
         tx.execute("UPDATE sessions SET provider_session = NULL, cannot_resume = 1 WHERE id = ?1", [session])?;
-        let event = self.insert_event(session, failed, ms, None)?;
+        let failed = self.insert_event(session, failed, ms, None)?;
         tx.commit()?;
-        Ok(event)
+        Ok([started, failed])
     }
 
     pub fn set_handed_over(&self, session: &str, handed_over: bool) -> Result<()> {
