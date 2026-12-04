@@ -42,6 +42,12 @@ impl Core {
         self.registry.connection(connection_id).is_some_and(|c| c.kind == ConnectionKind::GithubProject)
     }
 
+    /// The name of the tracker `connection_id`'s tickets live in. A connection that is no longer registered reads as
+    /// Jira, the only tracker there was before GitHub Projects.
+    pub fn tracker_name(&self, connection_id: &str) -> &'static str {
+        self.registry.connection(connection_id).map_or(ConnectionKind::Jira, |c| c.kind).tracker_name()
+    }
+
     /// The repositories a project's new issue can go in: the ones its login's GitHub connection watches.
     pub(super) fn project_repos(&self, project: &Connection) -> Vec<String> {
         if project.kind != ConnectionKind::GithubProject {

@@ -792,6 +792,7 @@ mod tests {
             waiting_for_pr: None,
             event: None,
             last_drift: None,
+            tracker: "Jira",
         }
     }
 
