@@ -239,6 +239,7 @@ impl Driver for CodexDriver {
             runs_locked_profile: false,
             starts_turns_unprompted: false,
             stop_takes_up_to_ms: Some(self.stop_takes_up_to.as_millis() as u64),
+            holds_roles: false,
         }
     }
 
@@ -901,6 +902,7 @@ mod tests {
             result_schema: None,
             env: vec![],
             brief: Default::default(),
+            agent: None,
         };
         (Rpc::new(lines, output, &launch), written, said)
     }

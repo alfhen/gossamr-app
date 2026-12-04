@@ -472,9 +472,10 @@ impl Client {
         }
         let done = |result: Result<()>| result.map(|()| Value::Null);
         match op {
-            Op::Open { provider, cwd, repo, base, branch, locked, model, login, effort, permissions, ends_with_client, tools, result_schema } => {
+            Op::Open { provider, cwd, repo, base, branch, locked, model, login, effort, permissions, ends_with_client, tools, result_schema, agent } => {
                 self.captured().await;
                 harness.check_open(&provider, login.as_deref(), effort.as_deref())?;
+                harness.check_agent(&provider, locked, agent.as_deref())?;
                 crate::tools::check_tools(&tools, result_schema.as_ref())?;
                 let (cwd, work, notices) = match (cwd, repo) {
                     (Some(cwd), None) if base.is_none() && branch.is_none() => (cwd, None, vec![]),
@@ -487,7 +488,7 @@ impl Client {
                     }
                     _ => return Err(Error::Refused("give cwd or repo, and not both".into())),
                 };
-                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: work.clone(), notices, tools, result_schema, ..Open::default() };
+                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: work.clone(), notices, tools, result_schema, agent, ..Open::default() };
                 // A clone can take minutes, and the token may have been revoked meanwhile. The clone stays, as the
                 // harness's own, for the next session; the worktree goes, and no session is made.
                 let opened = match harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key)) {
@@ -563,6 +564,10 @@ impl Client {
             }
             Op::CleanUp { session } => done(harness.clean_up(&session).await),
             Op::Sessions => Ok(serde_json::to_value(harness.sessions()?)?),
+            Op::Capabilities { provider } => {
+                let found = harness.providers().into_iter().find(|(name, _)| *name == provider);
+                Ok(serde_json::to_value(found.ok_or_else(|| Error::Refused(format!("no driver for the provider {provider}")))?.1)?)
+            }
             Op::Providers { logins } => {
                 if logins.len() > MAX_LOGINS_ASKED {
                     return Err(Error::Refused(format!("one call checks at most {MAX_LOGINS_ASKED} logins besides the usual ones")));

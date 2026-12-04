@@ -223,6 +223,10 @@ pub fn args(launch: &Launch) -> Vec<String> {
     if let Some(effort) = chosen(&launch.effort) {
         args.extend(["--effort".to_owned(), effort]);
     }
+    if let Some(agent) = launch.agent.as_ref().filter(|_| !launch.locked) {
+        // On every start, a resume's included, so a resumed role is still held to its definition's tools.
+        args.push(format!("--agent={agent}"));
+    }
     if let Some(session) = &launch.resume {
         // One argument, so no id could be read as a flag of its own.
         args.push(format!("--resume={session}"));
@@ -257,6 +261,7 @@ impl Driver for ClaudeDriver {
             runs_locked_profile: true,
             starts_turns_unprompted: true,
             stop_takes_up_to_ms: Some(self.stop_takes_up_to.as_millis() as u64),
+            holds_roles: true,
         }
     }
 
@@ -1201,6 +1206,7 @@ mod tests {
             result_schema: None,
             env: vec![],
             brief: Default::default(),
+            agent: None,
         }
     }
 
@@ -1276,6 +1282,27 @@ mod tests {
         normal.stream.prompt("go".into());
         normal.agent(tools);
         assert!(!normal.said().iter().any(|body| matches!(body, Body::Tools { .. })));
+    }
+
+    #[test]
+    fn the_argv_names_the_agent_definition_as_one_argument_before_the_resume_and_never_for_a_locked_session() {
+        let tail = |launch: &Launch| args(launch)[STREAM.len()..].to_vec();
+        let mut role = launch(false, Some("haiku"), Some("s-1"));
+        role.agent = Some("agent-pr-pipeline:reviewer".into());
+        assert_eq!(tail(&role), ["--permission-mode", "default", "--model", "haiku", "--agent=agent-pr-pipeline:reviewer", "--resume=s-1", "--append-system-prompt", GUARD]);
+        let mut locked = launch(true, None, None);
+        locked.agent = Some("reviewer".into());
+        assert_eq!(tail(&locked), LOCKED);
+    }
+
+    #[test]
+    fn an_agent_definitions_name_is_plain_words_between_colons_and_never_starts_with_a_dash() {
+        for good in ["reviewer", "agent-pr-pipeline:reviewer", "my_plugin:review:security"] {
+            assert!(crate::driver::valid_agent(good), "{good}");
+        }
+        for bad in ["", "-p", "plug:-x", "plug:", ":x", "a b", "a=b", "a/b", "a.b"] {
+            assert!(!crate::driver::valid_agent(bad), "{bad}");
+        }
     }
 
     #[test]

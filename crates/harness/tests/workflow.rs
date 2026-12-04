@@ -621,6 +621,7 @@ fn a_session_written_down_whose_prompt_a_restart_kept_from_it_is_opened_again_an
     let unprompted = serving.op(harness::api::Op::Open {
         provider: "mock".into(), cwd: Some(serving.work()), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None,
         permissions: harness::driver::Permissions::Ask, ends_with_client: false, tools: vec![], result_schema: None,
+        agent: None,
     })["session"].as_str().unwrap().to_owned();
     serving.restart();
     let journal = serving.dir.join("workflows").join(&run).join("journal.jsonl");
@@ -723,4 +724,131 @@ fn a_stop_or_a_cancel_during_an_agent_call_fails_the_call_rather_than_answer_nul
         let run = run_name(&out);
         assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some() || record.get("done").is_some()), "cancel {cancel}");
     }
+}
+
+#[test]
+fn a_fan_out_of_sixteen_agent_calls_gets_every_answer_rather_than_lose_those_the_harness_turned_away_while_others_proved_a_token() {
+    let serving = serve(ANSWERS, &[]);
+    let out = serving.run("return await parallel(Array.from({ length: 16 }, (_, n) => () => agent(`task ${n}`, { label: `t${n}` })))", &[]);
+    assert_eq!(printed(&out), json!(vec![json!({ "ok": true }); 16]), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_role_on_a_provider_that_holds_roles_runs_as_the_persons_definition_in_the_runs_folder_with_no_clone_and_no_role_file() {
+    let serving = serve(&format!("{{\"capabilities\": {{\"holds_roles\": true}}}}\n{ANSWERS}"), &[]);
+    let out = serving.run("return await agent('review the branch', { agentType: 'agent-pr-pipeline:reviewer', label: 'review' })", &[]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("limits not enforced"));
+
+    let session = serving.journal(&run_name(&out)).into_iter().find_map(|record| record.get("session").cloned()).unwrap();
+    assert_eq!((&session["limits_not_enforced"], &session["clone"]), (&json!(false), &Value::Null));
+    let id = session["id"].as_str().unwrap();
+    let prompted = serving.events(id).into_iter().find(|event| event["type"] == "prompted").unwrap();
+    assert_eq!(prompted["text"], "review the branch", "the definition holds the role's words, so the prompt is the task alone");
+    let row = serving.sessions().into_iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(PathBuf::from(row["cwd"].as_str().unwrap()), serving.work().canonicalize().unwrap(), "{row}");
+    // The harness holds the store's lock, so it is read as any reader would.
+    let store = rusqlite::Connection::open_with_flags(serving.dir.join("harness.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let agent: Option<String> = store.query_row("SELECT agent_definition FROM sessions WHERE id = ?1", [id], |row| row.get(0)).unwrap();
+    assert_eq!(agent.as_deref(), Some("agent-pr-pipeline:reviewer"), "kept, so a resume runs as it too");
+}
+
+#[test]
+fn a_held_role_that_asks_for_a_worktree_in_a_run_with_no_repo_works_in_a_throwaway_clone_still_as_its_definition() {
+    let serving = serve(&format!("{{\"capabilities\": {{\"holds_roles\": true}}}}\n{ANSWERS}"), &[]);
+    serving.roles_repository();
+    let out = serving.run("return await agent('build it', { agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree', label: 'build' })", &[]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("limits not enforced"));
+    let session = serving.journal(&run_name(&out)).into_iter().find_map(|record| record.get("session").cloned()).unwrap();
+    assert_eq!(session["limits_not_enforced"], false);
+    let clone = PathBuf::from(session["clone"].as_str().unwrap());
+    assert!(clone.starts_with(std::env::temp_dir()) && !clone.exists(), "{clone:?}");
+    let prompted = serving.events(session["id"].as_str().unwrap()).into_iter().find(|event| event["type"] == "prompted").unwrap();
+    assert_eq!(prompted["text"], "build it");
+}
+
+/// An io.sh as agent-pr-pipeline's would be called: it says what it was given, prints the brief file if there is one,
+/// writes to stderr, counts its runs in `effects` and exits 3.
+const IO_SH: &str = r#"echo "marker=$AGENT_PR_PIPELINE_AGENT name=$1 arg=$2"
+if [ -f "$PIPELINE_IO_TMP/brief/b.md" ]; then cat "$PIPELINE_IO_TMP/brief/b.md"; echo; fi
+echo said >&2
+echo ran >> effects
+exit 3"#;
+
+impl Serving {
+    /// The `--args` of a workflow that calls agentPrPipelineScript(): the io.sh in its --scripts folder and a temp folder.
+    fn pipeline_args(&self) -> String {
+        self.script("io.sh", IO_SH);
+        let io = self.tmp.path().join("scripts/io.sh").canonicalize().unwrap();
+        json!({ "io": io, "tmp": self.tmp.path().canonicalize().unwrap().join("io-tmp") }).to_string()
+    }
+}
+
+#[test]
+fn agent_pr_pipelines_hook_writes_its_file_runs_io_sh_with_the_agent_marker_and_answers_what_it_printed_whatever_its_exit() {
+    let serving = serve(ANSWERS, &[]);
+    let given = serving.pipeline_args();
+    let workflow = "const command = `PIPELINE_IO_TMP=${args.tmp} bash ${args.io} quick-brief.sh 'o/r'`\n\
+        const printed = await agentPrPipelineScript({ command, label: 'io:Q1#put', phase: 'Open', write: { path: `${args.tmp}/brief/b.md`, text: 'the brief' } })\n\
+        if (!globalThis.again) throw new Error('stopped after the step')\n\
+        return printed";
+    let out = serving.run(workflow, &["--args", &given]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(serving.effects(), 1);
+    assert_eq!(std::fs::read_to_string(serving.tmp.path().join("io-tmp/brief/b.md")).unwrap(), "the brief", "its folder made first");
+
+    // The finished step is replayed from the journal, not run again.
+    let run = run_name(&out);
+    serving.write("workflow.js", &workflow.replace("if (!globalThis.again)", "if (false)"));
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!("marker=1 name=quick-brief.sh arg=o/r\nthe brief\nsaid\n"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serving.effects(), 1);
+    let kinds: Vec<Value> = serving.journal(&run).into_iter().filter_map(|record| record.get("start").map(|start| start["kind"].clone())).collect();
+    assert_eq!(kinds, [json!("pipeline")]);
+}
+
+#[test]
+fn agent_pr_pipelines_hook_answers_null_without_running_when_its_file_cannot_be_written_and_refuses_any_command_but_the_pinned_io_sh() {
+    let serving = serve(ANSWERS, &[]);
+    let given = serving.pipeline_args();
+    std::fs::write(serving.tmp.path().join("a-file"), "").unwrap();
+    let blocked = serving.tmp.path().canonicalize().unwrap().join("a-file/brief.md");
+    // An io.sh as good as the pinned one, outside the --scripts folder.
+    std::fs::create_dir(serving.tmp.path().join("elsewhere")).unwrap();
+    std::fs::copy(serving.tmp.path().join("scripts/io.sh"), serving.tmp.path().join("elsewhere/io.sh")).unwrap();
+    let elsewhere = serving.tmp.path().canonicalize().unwrap().join("elsewhere/io.sh");
+    let workflow = format!(
+        "const io = `PIPELINE_IO_TMP=${{args.tmp}} bash ${{args.io}} quick-brief.sh`\n\
+         const unwritten = await agentPrPipelineScript({{ command: io, label: 'put', write: {{ path: '{}', text: 'x' }} }})\n\
+         const refused = []\n\
+         for (const command of [`PIPELINE_IO_TMP=${{args.tmp}} bash {} quick-brief.sh`, `PIPELINE_IO_TMP=${{args.tmp}} bash ${{args.io}} ;touch x`, `bash ${{args.io}} quick-brief.sh`, `PIPELINE_IO_TMP=${{args.tmp}} sh ${{args.io}} quick-brief.sh`]) {{\n\
+           try {{ await agentPrPipelineScript({{ command, label: 'other' }}); refused.push('ran') }} catch (e) {{ refused.push(e.message.includes('agentPrPipelineScript() runs only')) }}\n\
+         }}\n\
+         return {{ unwritten, refused }}",
+        blocked.display(),
+        elsewhere.display()
+    );
+    let out = serving.run(&workflow, &["--args", &given]);
+    assert_eq!(printed(&out), json!({ "unwritten": null, "refused": [true, true, true, true] }), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serving.effects(), 0);
+}
+
+#[test]
+fn agent_pr_pipelines_hook_step_cut_before_its_journal_entry_runs_again_only_on_repeat() {
+    let serving = serve(ANSWERS, &[]);
+    let given = serving.pipeline_args();
+    serving.script("io.sh", &format!("echo ran >> effects\n{KILL_ONCE}\necho done"));
+    let workflow = "return await agentPrPipelineScript({ command: `PIPELINE_IO_TMP=${args.tmp} bash ${args.io} gate-files.sh`, label: 'io:C1#gate' })";
+    let out = serving.run(workflow, &["--args", &given]);
+    killed(&out);
+    let run = run_name(&out);
+    let out = serving.output(&["workflow", "resume", &run]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("the step io:C1#gate (script io.sh) started in an earlier start of this run and did not finish"), "{stderr}");
+    assert_eq!(serving.effects(), 1);
+    let key = stderr.split("--repeat ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap().to_owned();
+    let out = serving.output(&["workflow", "resume", &run, "--repeat", &key]);
+    assert_eq!(printed(&out), json!("done\n"));
+    assert_eq!(serving.effects(), 2);
 }

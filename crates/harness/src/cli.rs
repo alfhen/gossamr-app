@@ -21,7 +21,7 @@ pub const TOKEN_VARIABLE: &str = "HARNESS_TOKEN";
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Prints the answer: a list one JSON line per item, anything else as one line, nothing for null.
-    Call(Op),
+    Call(Box<Op>),
     /// Prints the stored events after `after`; with `follow`, then the live ones until the session closes.
     Events { session: String, after: u64, follow: bool },
     /// Opens a session on the harness, sends the prompt, prints its events, answers its permission requests as
@@ -64,7 +64,7 @@ pub fn parse(command: &str, args: &[&str], data: &mut Option<PathBuf>, token_std
     };
     let known = |names: &[&str]| flags.iter().all(|(flag, _)| names.contains(flag));
     let words: Vec<String> = words;
-    let call = |op: Op| Some(Command::Call(op));
+    let call = |op: Op| Some(Command::Call(Box::new(op)));
     match (command, words.as_slice()) {
         ("sessions", []) if known(&[]) => call(Op::Sessions),
         ("providers", []) if known(&["--login"]) => {
@@ -129,7 +129,7 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
     let mut client = Client::connect(&dir, &token).await?;
     match command {
         Command::Call(op) => {
-            match client.call(op).await? {
+            match client.call(*op).await? {
                 Value::Null => {}
                 Value::Array(items) => items.iter().for_each(|item| println!("{item}")),
                 other => println!("{other}"),
@@ -175,7 +175,7 @@ async fn next_event(client: &mut Client) -> Result<Option<crate::event::Event>> 
 
 async fn run(client: &mut Client, provider: String, answers: Vec<Decision>, prompt: String, ends_with_client: bool) -> Result<bool> {
     let cwd = std::env::current_dir()?;
-    let open = Op::Open { provider, cwd: Some(cwd), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client, tools: vec![], result_schema: None };
+    let open = Op::Open { provider, cwd: Some(cwd), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client, tools: vec![], result_schema: None, agent: None };
     let opened = client.call(open).await?;
     let session = opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned();
     eprintln!("harness: session {session}");

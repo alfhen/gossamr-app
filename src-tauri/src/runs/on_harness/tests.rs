@@ -421,7 +421,7 @@ async fn at_start_a_session_an_interrupted_open_left_on_its_runs_branch_closes_a
     served.serve_on(WORKS_LONG, 4, setup);
     let rig = on_harness(&served).await;
     let mut client = served.client().await;
-    let open = |branch: &str| Op::Open { provider: MOCK.into(), cwd: None, repo: Some("acme/webshop".into()), base: Some("main".into()), branch: Some(branch.into()), locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools: vec![], result_schema: None };
+    let open = |branch: &str| Op::Open { provider: MOCK.into(), cwd: None, repo: Some("acme/webshop".into()), base: Some("main".into()), branch: Some(branch.into()), locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools: vec![], result_schema: None, agent: None };
     let interrupted = rig.fx.core.queue_test_run(rig.spec(1), None).await.unwrap();
     let interrupted = rig.set(&interrupted, |r| {
         r.state = RunState::Launching;
@@ -1285,7 +1285,7 @@ async fn a_held_move_still_fails_a_harness_launch_a_quit_cut_and_closes_its_open
         r.state = RunState::Launching;
         r.launched_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
     }).await;
-    let open = Op::Open { provider: MOCK.into(), cwd: None, repo: Some("acme/webshop".into()), base: Some("main".into()), branch: Some(cut.spec.name.clone()), locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools: vec![], result_schema: None };
+    let open = Op::Open { provider: MOCK.into(), cwd: None, repo: Some("acme/webshop".into()), base: Some("main".into()), branch: Some(cut.spec.name.clone()), locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools: vec![], result_schema: None, agent: None };
     let opened = served.client().await.call(open).await.unwrap();
     rig.svc.move_to_harness().await;
     assert!(!rig.fx.core.harness_moved("claude").await.unwrap());

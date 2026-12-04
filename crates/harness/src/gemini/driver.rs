@@ -170,7 +170,7 @@ impl GeminiDriver {
 impl Driver for GeminiDriver {
     fn capabilities(&self) -> Capabilities {
         let stop_takes_up_to_ms = Some(self.timing.stop_takes_up_to.as_millis() as u64);
-        Capabilities { deny_ends_turn: true, tool_call_limit_ms: Some(TOOL_CALL_LIMIT_MS), stop_kills_process_tree: true, runs_locked_profile: false, starts_turns_unprompted: true, stop_takes_up_to_ms }
+        Capabilities { deny_ends_turn: true, tool_call_limit_ms: Some(TOOL_CALL_LIMIT_MS), stop_kills_process_tree: true, runs_locked_profile: false, starts_turns_unprompted: true, stop_takes_up_to_ms, holds_roles: false }
     }
 
     fn open(&self, launch: Launch) -> Result<Link, OpenError> {
@@ -841,6 +841,7 @@ mod tests {
             result_schema: None,
             env: vec![],
             brief: Default::default(),
+            agent: None,
         };
         let mut acp = Acp::new(lines, output, &launch, Timing::default());
         (acp.session, acp.ready, acp.turn) = (Some("s".into()), true, Some(Turn::default()));

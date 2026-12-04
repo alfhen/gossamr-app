@@ -405,6 +405,7 @@ pub fn open_op(run: &Run, provider: &str, model: Option<String>, login: Option<S
         ends_with_client: false,
         tools: crate::agent::agent_tools::client_tools(),
         result_schema: Some(super::report::result_schema()),
+        agent: None,
     }
 }
 

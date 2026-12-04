@@ -180,6 +180,7 @@ async fn tools_endpoint_a_client_token_is_refused_and_looks_like_any_wrong_token
         ends_with_client: false,
         tools: tools(),
         result_schema: None,
+        agent: None,
     };
     client.call(open).await.unwrap();
     let (endpoint, token, _) = recorder.last();

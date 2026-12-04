@@ -672,7 +672,7 @@ async fn mock_a_prompt_that_comes_while_the_mock_waits_is_kept_for_the_next_turn
         {"end": "done"}"#,
     );
     let tools = harness::tools::ToolsEndpoint::unattached();
-    let launch = Launch { cwd: "/".into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: harness::driver::Secret::random(), tools, result_schema: None, env: vec![], brief: Default::default() };
+    let launch = Launch { cwd: "/".into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: harness::driver::Secret::random(), tools, result_schema: None, env: vec![], brief: Default::default(), agent: None };
     let mut link = mock.open(launch).unwrap();
     link.commands.send(Command::Prompt("first".into())).unwrap();
     link.commands.send(Command::Prompt("second, early".into())).unwrap();
@@ -698,6 +698,7 @@ async fn caps_the_mock_takes_its_capabilities_from_its_script() {
         runs_locked_profile: false,
         starts_turns_unprompted: true,
         stop_takes_up_to_ms: Some(30_000),
+        holds_roles: false,
     };
     assert_eq!(mock.capabilities(), expected);
     let unknown = harness::mock::Script::parse(r#"{"capabilities": {"deny_ends_turn": true, "codex": true}}"#);

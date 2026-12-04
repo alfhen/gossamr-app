@@ -94,7 +94,9 @@ const STEPS: &[&str] = &["CREATE TABLE sessions (
     "ALTER TABLE sessions ADD COLUMN permissions TEXT;",
     // What the agent started that its driver noted, as JSON, each by pid and start time: a command Codex starts in a
     // group of its own is no member of the agent's group, and once the agent has exited nothing else leads to it.
-    "ALTER TABLE sessions ADD COLUMN agent_tree TEXT;"];
+    "ALTER TABLE sessions ADD COLUMN agent_tree TEXT;",
+    // The person's agent definition the session's agent runs as, so a resume runs it as the same one.
+    "ALTER TABLE sessions ADD COLUMN agent_definition TEXT;"];
 
 /// What the sweep deletes: the event rows of a session cleaned up before ?1, or never cleaned up and idle since ?2,
 /// unless it runs (?3, a JSON array of ids). It reads the sessions table only.
@@ -150,6 +152,7 @@ pub struct SessionRow {
     pub no_carry_on: Option<String>,
     /// Why the harness gave up on its agent, which may still run, so no resume may start a second one (#458 item 11).
     pub given_up: Option<String>,
+    pub agent: Option<String>,
 }
 
 /// What a new session's row holds besides its id.
@@ -166,6 +169,7 @@ pub struct NewSession<'a> {
     pub endpoint: Option<&'a str>,
     pub tools: &'a [ToolSpec],
     pub result_schema: Option<&'a serde_json::Value>,
+    pub agent: Option<&'a str>,
 }
 
 /// A session as `sessions` lists it.
@@ -270,14 +274,14 @@ impl Store {
     }
 
     pub fn create_session(&self, id: &str, provider: &str, locked: bool, cwd: &Path, model: Option<&str>) -> Result<()> {
-        self.insert_session(id, &NewSession { provider, locked, cwd, model, login: None, effort: None, permissions: Permissions::Ask, work: None, endpoint: None, tools: &[], result_schema: None })
+        self.insert_session(id, &NewSession { provider, locked, cwd, model, login: None, effort: None, permissions: Permissions::Ask, work: None, endpoint: None, tools: &[], result_schema: None, agent: None })
     }
 
     pub fn insert_session(&self, id: &str, new: &NewSession) -> Result<()> {
         let work = new.work;
         self.conn.execute(
-            "INSERT INTO sessions (id, provider, locked, cwd, model, created_ms, login, effort, repo, base, branch, clone, endpoint, tools, result_schema, permissions)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO sessions (id, provider, locked, cwd, model, created_ms, login, effort, repo, base, branch, clone, endpoint, tools, result_schema, permissions, agent_definition)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             // The folders' bytes, as they are: a path need not be UTF-8.
             params![
                 id,
@@ -295,7 +299,8 @@ impl Store {
                 new.endpoint,
                 serde_json::to_string(new.tools)?,
                 new.result_schema.map(serde_json::Value::to_string),
-                new.permissions.stored()
+                new.permissions.stored(),
+                new.agent
             ],
         )?;
         Ok(())
@@ -305,7 +310,7 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT provider, locked, cwd, model, provider_session, cleaned_ms IS NOT NULL, ends_with_client, cannot_resume, handed_over,
-                 login, effort, repo, base, branch, clone, endpoint, tools, result_schema, no_carry_on, given_up, given_up_why, permissions FROM sessions WHERE id = ?1",
+                 login, effort, repo, base, branch, clone, endpoint, tools, result_schema, no_carry_on, given_up, given_up_why, permissions, agent_definition FROM sessions WHERE id = ?1",
                 [id],
                 |row| {
                     Ok(SessionRow {
@@ -331,6 +336,7 @@ impl Store {
                         no_carry_on: row.get(18)?,
                         given_up: given_up(row.get(19)?, row.get(20)?),
                         permissions: Permissions::from_stored(row.get::<_, Option<String>>(21)?.as_deref()),
+                        agent: row.get(22)?,
                     })
                 },
             )

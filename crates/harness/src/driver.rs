@@ -57,6 +57,9 @@ pub struct Capabilities {
     /// How long a stopped agent may take to go before the driver is told to kill it; the harness's default when the
     /// driver does not say.
     pub stop_takes_up_to_ms: Option<u64>,
+    /// The agent can run as one of the person's own agent definitions (`Launch::agent`), which holds it to that
+    /// definition's tools.
+    pub holds_roles: bool,
 }
 
 /// A value that must never be printed or stored. `Debug` shows nothing of it.
@@ -156,6 +159,15 @@ pub struct Launch {
     pub env: Vec<(OsString, OsString)>,
     /// A locked session's system words and first images; empty otherwise.
     pub brief: Brief,
+    /// One of the person's own agent definitions the agent runs as, on every start and resume, where the driver
+    /// `holds_roles`. Checked by `valid_agent`.
+    pub agent: Option<String>,
+}
+
+/// An agent definition's name as `open` takes it: a plugin's `plugin:name`, or a plain name, of letters, digits, `-`
+/// and `_` between colons, never starting with `-`, so it is never read as a flag.
+pub fn valid_agent(name: &str) -> bool {
+    name.len() <= 128 && name.split(':').all(|part| !part.is_empty() && !part.starts_with('-') && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
 }
 
 /// What the client asks of a running agent. Calls to the session's tools do not come this way: the agent makes them

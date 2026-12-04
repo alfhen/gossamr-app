@@ -1,0 +1,126 @@
+//! agent-pr-pipeline's own simulation (`test/sim-pipeline.mjs` of the pinned submodule) run as a workflow on this host:
+//! every `agent()` call its wave makes is a session on `harness serve` with the mock provider, and `parallel()` is the
+//! runner's. The simulation decides each answer, as it does under Claude Code; the answer goes in the prompt, and the
+//! mock gives it back as the session's result (`result_from_prompt`).
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const HARNESS: &str = env!("CARGO_BIN_EXE_harness");
+/// The commit of agent-pr-pipeline the submodule pins, which this test patches.
+const PINNED: &str = "2a2c875557dee36ab3b76a61a3e56c31731a79cb";
+const MARK: &str = "<<the simulated answer>>";
+/// An agent that runs as the person's definition of its role, and answers what its prompt says.
+const MOCK: &str = "{\"capabilities\": {\"holds_roles\": true}}\n{\"prompt\": null}\n{\"result_from_prompt\": \"<<the simulated answer>>\"}\n{\"end\": \"done\"}\n";
+
+/// Each patch is a part of the simulation's source and what takes its place; each part must be there exactly once.
+fn patches(pipeline: &Path) -> Vec<(String, String)> {
+    let url = |rel: &str| format!("file://{}", pipeline.join(rel).display());
+    let host_agent = format!(
+        "const viaHost = async (prompt, o, answer) => {{\n  \
+           const opts = {{ label: o.label, agentType: o.agentType, model: o.model, effort: o.effort }}\n  \
+           const got = await globalThis.simHost.agent(`${{prompt}}\\n\\n{MARK}${{JSON.stringify({{ answer: answer === undefined ? null : answer }})}}`, opts)\n  \
+           return got == null ? got : got.answer\n\
+         }}\n\
+         const agent = async (prompt, o) => {{\n  const out = ioWrap(o.label, await viaHost(prompt, o, await agentRaw(prompt, o)))"
+    );
+    vec![
+        ("import.meta.url".into(), format!("'{}'", url("test/sim-pipeline.mjs"))),
+        ("from './cksum.mjs'".into(), format!("from '{}'", url("test/cksum.mjs"))),
+        ("const agent = async (prompt, o) => {\n  const out = ioWrap(o.label, await agentRaw(prompt, o))".into(), host_agent),
+        ("const parallel = async thunks => Promise.all(thunks.map(t => t().catch(() => null)))".into(), "const parallel = thunks => globalThis.simHost.parallel(thunks)".into()),
+    ]
+}
+
+fn patched(pipeline: &Path) -> String {
+    let mut source = std::fs::read_to_string(pipeline.join("test/sim-pipeline.mjs")).unwrap();
+    for (part, with) in patches(pipeline) {
+        let found = source.matches(&part).count();
+        // import.meta.url is in many places; the rest are one each.
+        assert!(found == 1 || (part == "import.meta.url" && found > 1), "the pinned simulation has {found} of {part:?}");
+        source = source.replace(&part, &with);
+    }
+    source
+}
+
+fn pipeline() -> PathBuf {
+    let pipeline = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agent-pr-pipeline");
+    let head = Command::new("git").args(["-C".as_ref(), pipeline.as_os_str(), "rev-parse".as_ref(), "HEAD".as_ref()]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        PINNED,
+        "agent-pr-pipeline is not checked out at the pinned commit: `git submodule update --init crates/harness/tests/agent-pr-pipeline`"
+    );
+    pipeline
+}
+
+/// Runs the simulation's cases whose names hold `filter` on this host, and answers the names of the cases that passed.
+fn simulate(filter: &str) -> Vec<String> {
+    let pipeline = pipeline();
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, mock, sim, workflow) = (tmp.path().join("d"), tmp.path().join("mock.jsonl"), tmp.path().join("sim.mjs"), tmp.path().join("workflow.js"));
+    std::fs::write(&mock, MOCK).unwrap();
+    std::fs::write(&sim, patched(&pipeline)).unwrap();
+    std::fs::write(&workflow, "globalThis.simHost = { agent, parallel }\nawait import(args.sim)\nreturn 'simulated'\n").unwrap();
+    let token = harness::auth::Token::random().hex();
+    let mut serving = Command::new(HARNESS)
+        .args(["serve".as_ref(), "--data".as_ref(), dir.as_os_str(), "--mock-script".as_ref(), mock.as_os_str()])
+        .env_remove("HARNESS_DATA")
+        .env_remove(harness::cli::TOKEN_VARIABLE)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(serving.stdin.take().unwrap(), "{token}").unwrap();
+    let mut said = String::new();
+    std::io::BufReader::new(serving.stderr.take().unwrap()).read_line(&mut said).unwrap();
+    assert!(said.starts_with("harness: serving "), "{said}");
+
+    let args = serde_json::json!({ "sim": format!("file://{}", sim.display()) }).to_string();
+    let mut host = Command::new(HARNESS)
+        .args(["workflow", "run", workflow.to_str().unwrap(), "--args", &args, "--provider", "mock", "--data", dir.to_str().unwrap(), "--token-stdin"])
+        .current_dir(tmp.path())
+        .env_remove("HARNESS_DATA")
+        .env(harness::workflow::SETTLE_VARIABLE, "1")
+        .env("SIM_CASE_FILTER", filter)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(host.stdin.take().unwrap(), "{token}").unwrap();
+    let out = host.wait_with_output().unwrap();
+    let _ = serving.kill();
+    let _ = serving.wait();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\"simulated\"");
+    stderr.lines().filter_map(|line| line.strip_prefix("ok  ")).map(str::to_owned).collect()
+}
+
+/// The names of the simulation's cases that hold `filter`.
+fn cases(filter: &str) -> Vec<String> {
+    let source = std::fs::read_to_string(pipeline().join("test/sim-pipeline.mjs")).unwrap();
+    // As agent-pr-pipeline's own sim-filter test reads them.
+    let named = regex::Regex::new(r"(?m)^await check\('((?:[^'\\]|\\.)*)'").unwrap();
+    let unescaped = regex::Regex::new(r"\\(.)").unwrap();
+    named.captures_iter(&source).map(|found| unescaped.replace_all(&found[1], "$1").into_owned()).filter(|name| name.contains(filter)).collect()
+}
+
+#[test]
+fn the_pipelines_main_wave_and_its_script_hook_cases_pass_with_every_agent_call_a_session_on_this_host() {
+    let filter = "agentPrPipelineScript";
+    let passed = simulate(filter);
+    let wanted = cases(filter);
+    assert!(wanted.len() >= 3, "{wanted:?}");
+    assert_eq!(passed, wanted);
+}
+
+/// Every case of the simulation, about 28,000 agent calls: `cargo test -p harness --test pipeline_sim -- --ignored`.
+#[test]
+#[ignore]
+fn every_case_of_the_pipelines_simulation_passes_with_every_agent_call_a_session_on_this_host() {
+    let passed = simulate("");
+    assert_eq!(passed, cases(""));
+}

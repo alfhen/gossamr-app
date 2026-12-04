@@ -1,4 +1,5 @@
-// The workflow host's runner: runs one workflow script with `args`, `agent()`, `parallel()`, `log()` and `script()`.
+// The workflow host's runner: runs one workflow script with `args`, `agent()`, `parallel()`, `log()`, `script()` and
+// agent-pr-pipeline's `agentPrPipelineScript()`.
 // Each agent() and script() call goes to the harness as one JSON line on stdout, and its answer comes back on stdin.
 // The harness keeps the journal, so the runner holds nothing a restart needs.
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -42,6 +43,14 @@ const ask = request => new Promise((resolve, reject) => {
 })
 const agent = (prompt, opts = {}) => ask({ kind: 'agent', prompt: String(prompt), opts })
 const script = (path, args = [], opts = {}) => ask({ kind: 'script', path: String(path), args: args.map(String), opts })
+// agent-pr-pipeline's hook: one io.sh command line, and the file its brief step writes first. It answers what the
+// command printed, or null when it could not run.
+const agentPrPipelineScript = ({ command, label, phase, write } = {}) => ask({
+  kind: 'pipeline',
+  command: String(command),
+  write: write ? { path: String(write.path), text: String(write.text) } : null,
+  opts: { label, phase },
+})
 const parallel = thunks => Promise.all(thunks.map((thunk, n) =>
   branch.run([...(branch.getStore() || []), n], () => Promise.resolve().then(thunk)).catch(() => null)))
 const log = message => line({ log: String(message) })
@@ -60,8 +69,8 @@ const source = readFileSync(process.argv[2], 'utf8').replace(/^export const meta
 const AsyncFunction = (async () => {}).constructor
 const given = await begun
 try {
-  const run = new AsyncFunction('args', 'agent', 'parallel', 'log', 'script', source)
-  const value = await run(given, agent, parallel, log, script)
+  const run = new AsyncFunction('args', 'agent', 'parallel', 'log', 'script', 'agentPrPipelineScript', source)
+  const value = await run(given, agent, parallel, log, script, agentPrPipelineScript)
   line({ done: value === undefined ? null : value })
 } catch (e) {
   line({ failed: String((e && e.stack) || e) })
