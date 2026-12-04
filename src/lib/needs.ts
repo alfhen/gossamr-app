@@ -6,6 +6,7 @@ import { DEFAULT_INSTANCE, instanceOf } from "../workspace/providerLogic";
 import { docText } from "./docs";
 import { heldNote, inWorkstreamPane, targetOf, workstreamOf } from "./proposals";
 import { maskSecrets } from "./riskyText";
+import { shownKey, shownKeyOf } from "./shownKey";
 import { pausedText } from "./workstreamPause";
 import { roleLabel, stepOf } from "./roles";
 import { runWorkstream } from "./workstreamStage";
@@ -332,7 +333,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     return {
       workstreamId,
       ...(ticketKey ? { ticketKey } : {}),
-      head: ticketKey ? (title ? `${ticketKey} · ${title}` : ticketKey) : null,
+      head: ticket ? (title ? `${shownKey(ticket)} · ${title}` : shownKey(ticket)) : null,
       ...(ws ? { workstreamTitle: own || title || ws.workstream.title } : {}),
     };
   };
@@ -348,7 +349,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     const ws = workstreamId ? byId.get(workstreamId) : undefined;
     const target = { type: "draft", id: p.id } as const;
     const ticket = targetOf(p.intent);
-    const key = ticket?.key;
+    const key = ticket ? shownKey(ticket) : undefined;
     const base = { key: `draft:${p.id}`, at: p.createdAt, target, ...where(workstreamId, ticket) };
     // A draft a run left says which run, so a review's comments can be told apart: "R5 review · comment".
     const from = p.origin.type === "run" ? p.origin.runId : null;
@@ -400,7 +401,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     const name = runName(run, ws);
     const at = run.endedAt ?? run.lastProgressAt;
     const base = { key: `run:${run.id}`, runId: run.id, at, target: { type: "run", id: run.id } as const, ...where(ws?.workstream.id ?? null, run.item) };
-    const stays = base.ticketKey ? `nothing else in ${base.ticketKey} moves` : "nothing else it blocks moves";
+    const stays = base.ticketKey ? `nothing else in ${shownKeyOf(base.ticketKey)} moves` : "nothing else it blocks moves";
     const asks = openPermissions(run);
     if (asks.length) {
       for (const ask of asks) {

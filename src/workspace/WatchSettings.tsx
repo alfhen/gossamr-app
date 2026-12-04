@@ -156,7 +156,9 @@ export function WatchCardView(p: WatchCardViewProps) {
   const selected = p.state.chosen;
   const shown = p.rows.filter((r) => matchesQuery(r, p.query));
   const listed = new Set(p.rows.map((r) => r.container.externalId));
-  const found = p.find.entries.filter((e) => !listed.has(e.ref.externalId));
+  // While a search loads, the entries are the previous query's, so none are listed until its own arrive.
+  const finding = p.find.status === "loading";
+  const found = finding ? [] : p.find.entries.filter((e) => !listed.has(e.ref.externalId));
   const watched = p.rows.length;
   const code = p.noun.domain === "code";
   return (
@@ -216,7 +218,7 @@ export function WatchCardView(p: WatchCardViewProps) {
                 {found.map((e) => (
                   <FindRow key={e.ref.externalId} entry={e} code={code} now={p.now} onWatch={() => p.onWatch(e)} />
                 ))}
-                {p.find.status === "loading" && found.length === 0 && (
+                {finding && (
                   <li role="status" className="px-3 py-4 text-center text-ws-ink3">
                     Loading {p.noun.many}…
                   </li>
@@ -226,7 +228,7 @@ export function WatchCardView(p: WatchCardViewProps) {
                     {p.query.trim() ? `No other ${p.noun.many} match.` : `You're watching every ${p.noun.one} there is.`}
                   </li>
                 )}
-                {p.find.hasMore && <ScrollSentinel busy={p.find.loadingMore} onVisible={p.onLoadMore} />}
+                {p.find.hasMore && !finding && <ScrollSentinel busy={p.find.loadingMore} onVisible={p.onLoadMore} />}
               </ul>
             )}
           </div>

@@ -11,6 +11,12 @@ export async function showWorkspace(page: Page) {
   await expect(page).toHaveTitle("Tickets — Gossamr");
 }
 
+/** Chooses what to watch on the first-run picker: the suggested ones, which it never ticks by itself. */
+export async function watchSuggested(page: Page) {
+  await page.getByRole("button", { name: "Select suggested" }).click();
+  await page.getByRole("button", { name: "Start watching" }).click();
+}
+
 /**
  * Opens the workspace in mock mode and waits for the sample tickets. `query` goes through as the page's search string, so mock
  * flags such as `runs=empty` reach mockOptionsFromUrl. The app lands on Work; the specs here start on the workspace
@@ -640,7 +646,7 @@ export async function expectVisibleFocus(page: Page) {
  */
 export async function reviewedDraft(page: Page, query = "") {
   await page.goto(`/?mockRepos=14${query}`);
-  await page.getByRole("button", { name: "Start watching" }).click();
+  await watchSuggested(page);
   await showWorkspace(page);
   await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
   const id = await startAgent(page, "CA-402", "reviewer", { repo: "acme/webshop", pr: 218 });

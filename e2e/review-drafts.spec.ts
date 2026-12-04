@@ -2,7 +2,7 @@ import { expect, type Locator, type Page, test } from "@playwright/test";
 import {
   advanceRuns, allProjects, askPip, githubPostsTried, githubWrites, jiraWrites, mockRuns, movePullHead, needRow,
   openAgents, openApp, openNeedRow, openPip, peekSheet, peekTicket, pendingReviewDrafts, pipIdle, pipPane,
-  reviewDrafts, reviewedDraft, showWorkspace, startAgent,
+  reviewDrafts, reviewedDraft, showWorkspace, startAgent, watchSuggested,
 } from "./support/app";
 
 const RETRY = "src/consumer/retry.ts";
@@ -368,7 +368,7 @@ test("one review of a pull request waits at a time, except one the person edited
 test("a Review Pip starts for the finished build finishes as prose and leaves a review draft and a comment", async ({ page }) => {
   // A signed-in GitHub connection, so the code host knows the build's pull request #218 (`?mockRepos`, src/backend/mockWatch.ts).
   await page.goto("/?mockRepos=14");
-  await page.getByRole("button", { name: "Start watching" }).click();
+  await watchSuggested(page);
   await showWorkspace(page);
   await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: /^Work(,|$)/ }).click();

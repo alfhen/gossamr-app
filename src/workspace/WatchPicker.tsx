@@ -194,7 +194,10 @@ export function WatchPickerView(p: WatchPickerViewProps) {
   const searching = p.query.trim() !== "";
   const fp = new Map(p.suggested.list.map((f) => [f.container.externalId, f]));
   const suggested = searching ? [] : p.suggested.list;
-  const rows: CatalogEntry[] = searching ? catalog.entries : catalog.entries.filter((e) => !fp.has(e.ref.externalId));
+  // While a search loads, the entries are the previous query's, so none are listed until its own arrive.
+  const loading = catalog.status === "loading";
+  const listed = loading ? [] : catalog.entries;
+  const rows: CatalogEntry[] = searching ? listed : listed.filter((e) => !fp.has(e.ref.externalId));
   const n = selected.size;
   const code = noun.domain === "code";
   const row = (id: string, k: string, name: string, itemHint: number | null, entry?: CatalogEntry) => (
@@ -238,7 +241,7 @@ export function WatchPickerView(p: WatchPickerViewProps) {
             {suggested.length > 0 && <GroupHeading right="your last 90 days">Suggested for you</GroupHeading>}
             {suggested.map((f) => row(f.container.externalId, f.key, f.name, null, catalog.entries.find((e) => e.ref.externalId === f.container.externalId)))}
             {(suggested.length > 0 || searching) && rows.length > 0 && <GroupHeading>{searching ? `Matching “${p.query.trim()}”` : `All ${noun.many}`}</GroupHeading>}
-            {catalog.status === "loading" && catalog.entries.length === 0 && (
+            {loading && (
               <li role="status" className="px-3 py-6 text-center text-ws-ink3">
                 Loading {noun.many}…
               </li>
@@ -249,7 +252,7 @@ export function WatchPickerView(p: WatchPickerViewProps) {
                 {searching ? `No ${noun.many} match “${p.query.trim()}”.` : `There are no ${noun.many} to watch.`}
               </li>
             )}
-            {catalog.hasMore && <ScrollSentinel busy={catalog.loadingMore} onVisible={p.onLoadMore} />}
+            {catalog.hasMore && !loading && <ScrollSentinel busy={catalog.loadingMore} onVisible={p.onLoadMore} />}
           </ul>
         )}
       </div>
@@ -291,7 +294,6 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
   const catalog = useCatalog(backend, state.connectionId, query);
   const [suggested, setSuggested] = useState<WatchStateSuggested>({ status: "loading", list: [] });
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const touched = useRef(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -301,9 +303,7 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
     setSuggested((s) => ({ ...s, status: "loading" }));
     backend.watchSuggestions(state.connectionId, attempt > 0).then(
       (list) => {
-        if (!current) return;
-        setSuggested({ status: "ready", list });
-        if (!touched.current) setSelected(suggestedIds(list));
+        if (current) setSuggested({ status: "ready", list });
       },
       () => current && setSuggested({ status: "error", list: [] }),
     );
@@ -311,11 +311,6 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
       current = false;
     };
   }, [backend, state.connectionId, attempt]);
-
-  const change = (next: ReadonlySet<string>) => {
-    touched.current = true;
-    setSelected(next);
-  };
 
   const run = async (job: () => Promise<void>, done: string) => {
     setSaving(true);
@@ -341,9 +336,9 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
       saving={saving}
       saveError={saveError}
       onQuery={setQuery}
-      onToggle={(id) => change(toggled(selected, id))}
-      onSelectNone={() => change(new Set())}
-      onSelectSuggested={() => change(suggestedIds(suggested.list))}
+      onToggle={(id) => setSelected(toggled(selected, id))}
+      onSelectNone={() => setSelected(new Set())}
+      onSelectSuggested={() => setSelected(suggestedIds(suggested.list))}
       onLoadMore={catalog.loadMore}
       onRetry={() => (catalog.retry(), setAttempt((n) => n + 1))}
       onSave={() =>

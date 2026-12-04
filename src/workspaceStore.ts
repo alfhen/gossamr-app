@@ -33,6 +33,7 @@ import type {
   WorkItem,
   Workflow,
 } from "./types";
+import { shownKey } from "./lib/shownKey";
 
 interface WorkspaceState {
   backend: Backend | null;
@@ -324,7 +325,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       put(await backend.cacheComments(ref, false));
       put(await backend.cacheComments(ref, true));
     } catch (e) {
-      get().report(`Couldn't load the comments on ${ref.key}`, e);
+      get().report(`Couldn't load the comments on ${shownKey(ref)}`, e);
     }
   },
 
@@ -347,7 +348,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
         return to;
       })
       .catch((e) => {
-        get().report(`Couldn't check where ${item.item.key} can move`, e);
+        get().report(`Couldn't check where ${shownKey(item.item)} can move`, e);
         return null;
       })
       .finally(() => moving.delete(flight));
@@ -422,7 +423,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     set((s) => ({ proposals: { ...s.proposals, [p.id]: p } }));
     // A skip changes nothing outside the draft, so it is the one decision that can be taken back.
     if (was === "pending" && p.state.type === "skipped") {
-      const on = targetOf(p.intent)?.key;
+      const target = targetOf(p.intent);
+      const on = target ? shownKey(target) : undefined;
       // Which draft it was, in a few masked words: with several skipped in a row the ticket alone does not say.
       const said = draftSaid(p.intent, keptEditsOfDraft(id));
       offerUndo({ what: "skip", text: `Skipped the draft${on ? ` on ${on}` : ""}${said ? `: “${said}”` : ""}.`, undone: `The draft${on ? ` on ${on}` : ""} is back${said ? `: “${said}”` : ""}.`, ...(useTabs.getState().route === "agents" && useWorkView.getState().deciding === `draft:${id}` ? { spoken: false as const } : {}), undo: async () => void (await get().unskip(id)), restored: () => openRestored(p) });
@@ -448,7 +450,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       // A lookup that fails leaves the choice open, since approval asks the tracker again; one that succeeds is binding.
       const offered = await get().loadMoves(current);
       if (backend !== get().backend || mine !== generation) throw new Error("The workspace changed while checking where the ticket can move");
-      if (offered && !offered.some((s) => s.id === to.id)) throw new Error(`${item.key} can't move to ${to.name} from ${current.status.name}`);
+      if (offered && !offered.some((s) => s.id === to.id)) throw new Error(`${shownKey(item)} can't move to ${to.name} from ${current.status.name}`);
     }
     try {
       const p = await backend.proposalsCreate({ type: "transition", item, to: to.id }, to.name);

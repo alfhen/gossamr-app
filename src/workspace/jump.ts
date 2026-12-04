@@ -9,6 +9,7 @@ import { useToasts } from "./toasts";
 import { jumpToItem } from "./Palette";
 import { useKeyChooser } from "./keyChooserStore";
 import { cachedWithKey, projectOfKey, refsForKey } from "./keyLookup";
+import { shownKey } from "../lib/shownKey";
 
 const PULSE_MS = 1400;
 
@@ -56,7 +57,7 @@ export async function openTicket(ref: ItemRef): Promise<boolean> {
   try {
     const item = await ws.peekItem(ref);
     if (!item) {
-      useToasts.getState().push(`Couldn't find ${ref.key}. It may not exist, or you may not have access to it.`);
+      useToasts.getState().push(`Couldn't find ${shownKey(ref)}. It may not exist, or you may not have access to it.`);
       return false;
     }
     const known = item.unwatched ? (await ws.backend?.cacheContainers({ includeUnwatched: true }))?.find((c) => c.ref.externalId === item.container.externalId && c.ref.connectionId === item.container.connectionId) : undefined;
@@ -66,7 +67,7 @@ export async function openTicket(ref: ItemRef): Promise<boolean> {
     tabs.select(itemKey(item.item));
     return true;
   } catch (e) {
-    useToasts.getState().push(`Couldn't open ${ref.key}: ${e instanceof Error ? e.message : String(e)}`);
+    useToasts.getState().push(`Couldn't open ${shownKey(ref)}: ${e instanceof Error ? e.message : String(e)}`);
     return false;
   }
 }

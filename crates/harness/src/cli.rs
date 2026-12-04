@@ -227,7 +227,7 @@ async fn run(client: &mut Client, provider: String, answers: Vec<Decision>, prom
 }
 
 /// The client token, from the first line of stdin, which `--token-stdin` says holds it.
-fn read_token(from_stdin: bool) -> Result<Token> {
+pub(crate) fn read_token(from_stdin: bool) -> Result<Token> {
     // SAFETY: isatty has no preconditions.
     let terminal = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
     if !from_stdin || terminal {
