@@ -616,6 +616,8 @@ export interface Run {
   announcedPermissions?: AgentPermissions;
   /** The harness took your answer to its open question, and it has not reached the agent yet; `lastDetail` says so in words. */
   answerWaits?: boolean;
+  /** It asks a question while a commit your signing app refused is not yet made: unlocking that app, not the answer's words, unblocks it. */
+  waitsOnSigning?: boolean;
   /** Its session was handed over to Terminal: a message to it needs you to say you took it back (`runsAnswer`'s `tookBack`). */
   handedOver?: boolean;
   /** Resume here took it back from Terminal, and it waits at rest for your message (`runsAnswer` sends it). */

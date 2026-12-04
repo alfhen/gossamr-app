@@ -491,6 +491,7 @@ fn waits(run: &mut Run, follow: &SessionFollow) {
     settle(run, follow);
     run.answer_waits = follow.answered.is_some();
     run.asking = run.state == RunState::NeedsAnswer;
+    run.waits_on_signing = run.asking && follow.signing_refused;
     // What it waits on now: the oldest permission request, else the question, whichever event closed the other.
     run.needs = match run.state {
         RunState::NeedsPermission => follow.permissions.first().map(|(.., need)| need.clone()),
@@ -526,6 +527,7 @@ pub fn agent_lost(run: &mut Run, follow: &mut SessionFollow, now: DateTime<Utc>)
     }
     settle(run, follow);
     run.asking = run.state == RunState::NeedsAnswer;
+    run.waits_on_signing = run.asking && follow.signing_refused;
     run.needs = (run.state == RunState::NeedsAnswer).then(|| follow.asked.clone()).flatten();
     run.last_progress_at = now;
     rows.rows
@@ -576,6 +578,7 @@ pub fn answered(run: &mut Run, follow: &mut SessionFollow, question: &str) {
     settle(run, follow);
     if run.state == RunState::Working && follow.permissions.is_empty() {
         run.asking = false;
+        run.waits_on_signing = false;
         run.needs = None;
         run.last_detail = Some(ANSWER_WAITS.into());
     }

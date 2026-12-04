@@ -426,8 +426,13 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         ...base,
         group: "unblock",
         kind: "question",
-        title: `${name} asks a question`,
-        why: `${name} asks: “${clip(run.needs?.trim() || "it is waiting for you", 90)}”`,
+        // A refused signed commit is fixed in the signing app, not by the words of an answer.
+        ...(run.waitsOnSigning
+          ? {
+              title: `${name} waits on your signing app`,
+              why: `Your signing app (for example 1Password) refused ${name}'s commit. Unlock it or allow the request, then answer so the agent commits again.`,
+            }
+          : { title: `${name} asks a question`, why: `${name} asks: “${clip(run.needs?.trim() || "it is waiting for you", 90)}”` }),
         ifYouWait: `The run stays paused until you answer; ${stays}.`,
         primary: action("answer", "Answer"),
         secondary: [],

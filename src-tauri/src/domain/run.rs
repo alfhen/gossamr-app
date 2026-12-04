@@ -602,6 +602,10 @@ pub struct Run {
     /// The harness took the person's answer to the open question, and it has not reached the agent yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer_waits: bool,
+    /// It asks a question while a commit your signing agent refused is not yet made: what unblocks it is unlocking that
+    /// agent (for example 1Password) or allowing the request in it, then answering.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_on_signing: bool,
     /// Its session was handed over to Terminal: nothing resumes it until the person says they took it back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handed_over: bool,
@@ -765,6 +769,7 @@ impl Run {
             agent_permissions: None,
             announced_permissions: None,
             answer_waits: false,
+            waits_on_signing: false,
             handed_over: false,
             resumed_here: false,
             permissions: Vec::new(),
