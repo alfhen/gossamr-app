@@ -27,7 +27,7 @@ use crate::auth::Token;
 use crate::client::{Client, Push};
 use crate::driver::Permissions;
 use crate::error::{Error, Result};
-use crate::event::{Body, Event, FailKind, TurnEnd};
+use crate::event::{BackgroundKind, Body, Event, FailKind, TurnEnd};
 use crate::repo::{PINNED, random_hex};
 use journal::{Call, Header, Journal, Keys, Record};
 
@@ -608,6 +608,8 @@ struct Followed {
     value: Value,
     /// Open questions and permission requests, by id: whether it is a question, and what the person is told of it.
     asks: BTreeMap<String, (bool, String)>,
+    /// A background workflow runs: the turn's end is no end of the step's work while it does. A background command
+    /// (a dev server) may never end, so it holds no step.
     background: bool,
     /// The agent ended its turn: a stop or a shutdown cancels a turn or cuts it with a failure of its own kind instead.
     ended: bool,
@@ -644,7 +646,7 @@ impl Followed {
                 self.ended = false;
             }
             Body::PermissionClosed { id } | Body::Answered { id, .. } => drop(self.asks.remove(&id)),
-            Body::Background { running } => self.background = running,
+            Body::Background { running, kind: BackgroundKind::Workflow } => self.background = running,
             Body::TurnEnded { how } => (self.ended, self.cancelled) = (how != TurnEnd::Cancelled, how == TurnEnd::Cancelled),
             Body::Failed { kind, reason } => {
                 self.ended = false;
