@@ -330,7 +330,11 @@ test.describe("workstream start", () => {
 
 test("Ask Pip in the peek opens its own conversation in Pip", async ({ page }) => {
   await openApp(page);
+  // Before the click, the peek says Ask Pip opens a workstream; once it has one, the note goes.
+  await peekTicket(page, "CA-401");
+  await expect(peekSheet(page).locator("[data-ask-pip-note]")).toHaveText("Opens a workstream on CA-401");
   await startWorkstream(page, "CA-401");
+  await expect(peekSheet(page).locator("[data-ask-pip-note]")).toHaveCount(0);
   await expect(pipConversation(page)).toHaveText("Workstream: CA-401 Welcome flow refresh");
   const peek = peekSheet(page);
   await expect(peek.locator("[data-workstream] [data-status]").first()).toHaveText("Needs you");
