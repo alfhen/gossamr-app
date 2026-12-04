@@ -118,6 +118,11 @@ impl PipTools {
         PipTools(Arc::new(McpState { core, sink, workstreams, view, runs: PipRuns::default(), driver }))
     }
 
+    /// Tells the page a workstream of `connection_id` changed, so it re-reads it.
+    pub(super) fn workstreams_changed(&self, connection_id: &str) {
+        (self.0.workstreams)(connection_id);
+    }
+
     /// The turns that may call the tools now, with what each was handed and read.
     pub fn runs(&self) -> &PipRuns {
         &self.0.runs

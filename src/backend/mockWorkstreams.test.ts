@@ -268,17 +268,19 @@ describe("runs and drafts in a mock workstream", () => {
     mockPipTurns.clear();
   });
 
-  it("holds Pip's question open until the person writes in the conversation or dismisses it", async () => {
+  it("holds Pip's question open until the person answers that very question or dismisses it", async () => {
     const backend = new MockBackend({ runs: { seed: "empty" } });
     const ws = await backend.workstreamsOpen(CA401);
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toBeUndefined();
-    backend.pipAskPerson(ws.id, "Which clone should I use?");
+    const first = backend.pipAskPerson(ws.id, "Which clone should I use?");
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toMatchObject({ question: "Which clone should I use?" });
-    backend.pipAskPerson(ws.id, "And which branch?");
+    const newer = backend.pipAskPerson(ws.id, "And which branch?");
     expect((await backend.workstreams.get(ws.id))?.pipAsk?.question).toBe("And which branch?");
-    expect(backend.pipAskAnswered(ws.id)).toBe(true);
+    expect(backend.pipAskAnswered(ws.id, first.seq)).toBe(false);
+    expect((await backend.workstreams.get(ws.id))?.pipAsk?.question, "an answer to the older question leaves the newer one open").toBe("And which branch?");
+    expect(backend.pipAskAnswered(ws.id, newer.seq)).toBe(true);
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toBeUndefined();
-    expect(backend.pipAskAnswered(ws.id)).toBe(false);
+    expect(backend.pipAskAnswered(ws.id, newer.seq)).toBe(false);
     backend.pipAskPerson(ws.id, "Again?");
     expect(await backend.workstreamsDismissAsk(ws.id)).toBe(true);
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toBeUndefined();

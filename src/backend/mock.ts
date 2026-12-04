@@ -944,9 +944,9 @@ export class MockBackend implements Backend {
     return this.runs.stop(runId, "pip");
   }
 
-  /** The person wrote in workstream `workstream`'s conversation: the question Pip had open there is answered. */
-  pipAskAnswered(workstream: string) {
-    return this.workstreams.clearAsk(workstream, "answered");
+  /** The person answered the question Pip asked in workstream `workstream` on audit line `asked`. */
+  pipAskAnswered(workstream: string, asked: number) {
+    return this.workstreams.clearAsk(workstream, "answered", asked);
   }
 
   pipAskPerson(workstream: string, question: string) {
