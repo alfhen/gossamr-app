@@ -636,7 +636,7 @@ async fn claude_the_token_is_in_no_argument_and_no_variable_of_the_agent() {
     .collect();
     let mut tools = harness::tools::ToolsEndpoint::unattached();
     tools.allowed = vec![format!("mcp__{}__result", tools.name)];
-    let launch = Launch { cwd: tmp.path().into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: token, tools, result_schema: None, env, brief: Default::default() };
+    let launch = Launch { cwd: tmp.path().into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: token, tools, result_schema: None, env, brief: Default::default(), agent: None };
     let mut link = ClaudeDriver::new(REPLAY.into()).open(launch).unwrap();
     let Some(Act::Prompt(prompt, _)) = recorded_client(&lines_of(&fixture)).0.into_iter().next() else { panic!("6-model prompts") };
     link.commands.send(Command::Prompt(prompt)).unwrap();
@@ -750,7 +750,7 @@ fn direct_as(fixture: &Path, extra: &[(&str, &str)], driver: ClaudeDriver, locke
         [("PATH", "/usr/bin:/bin".to_owned()), ("WIRE_REPLAY_FIXTURE", fixture.display().to_string()), ("WIRE_REPLAY_OUT", out.display().to_string())].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
     env.extend(extra.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     let tools = harness::tools::ToolsEndpoint::unattached();
-    let launch = Launch { cwd: tmp.path().into(), locked, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: Secret::random(), tools, result_schema: None, env, brief: Default::default() };
+    let launch = Launch { cwd: tmp.path().into(), locked, model: None, login: None, effort: None, permissions: Default::default(), resume: None, tools_token: Secret::random(), tools, result_schema: None, env, brief: Default::default(), agent: None };
     (driver.open(launch).unwrap(), out, tmp)
 }
 
@@ -1025,6 +1025,47 @@ async fn claude_auto_starts_in_auto_mode_and_a_resume_after_a_restart_starts_in_
     second.harness.close(&id).unwrap();
     until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
     assert_eq!(second.report(), "");
+}
+
+#[tokio::test]
+async fn claude_a_role_runs_as_the_persons_agent_definition_on_its_start_and_again_on_a_resume_after_a_restart() {
+    let (_tmp, data) = data_dir();
+    let fixture = native().join("2-permission.jsonl");
+    let first = rig_on(&fixture, &[], Some(&data), None);
+    let (acts, results) = recorded_client(&lines_of(&fixture));
+    let spec = Open { provider: "claude".into(), cwd: first.tmp.path().to_path_buf(), agent: Some("agent-pr-pipeline:reviewer".into()), ..Open::default() };
+    let (id, mut events) = first.harness.open(spec).await.unwrap();
+    let (seen, _) = play_turns(&first, &id, &mut events, acts, results).await;
+    let mut want: Vec<String> = harness::claude::driver::STREAM.iter().map(|flag| (*flag).to_owned()).collect();
+    want.extend(["--permission-mode".into(), "default".into(), "--allowedTools".into(), allowed_for(&endpoint(&first).0)]);
+    want.extend(["--agent=agent-pr-pipeline:reviewer".into()]);
+    want.extend(["--append-system-prompt".into(), harness::driver::guard(&OWN.iter().map(|tool| (*tool).to_owned()).collect::<Vec<_>>())]);
+    assert_eq!(first.argv(), want);
+    let session = provider_session(&seen);
+    assert_eq!(first.harness.shutdown().await, Vec::<String>::new());
+    // The next harness has only the store to go by.
+    let resume = native().join("4-resume.jsonl");
+    let second = rig_after(&resume, &[], &data).await;
+    let mut events = second.harness.resume_with(&id, Some(prompts(&resume).remove(0))).await.unwrap();
+    until(&mut events, |body| body.ends_turn()).await;
+    let argv = second.argv();
+    assert_eq!(resumes(&argv), [session]);
+    let agents: Vec<&String> = argv.iter().filter(|arg| arg.starts_with("--agent")).collect();
+    assert_eq!(agents, ["--agent=agent-pr-pipeline:reviewer"], "{argv:?}");
+    second.harness.close(&id).unwrap();
+    until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
+    assert_eq!(second.report(), "");
+}
+
+#[tokio::test]
+async fn claude_an_agent_definition_is_refused_when_it_could_be_read_as_a_flag_and_for_a_locked_session() {
+    let rig = rig(&native().join("6-model.jsonl"), &[]);
+    for (agent, locked) in [("-p", false), ("plug:--model", false), ("a b", false), ("plug:", false), ("reviewer", true)] {
+        let spec = Open { provider: "claude".into(), cwd: rig.tmp.path().to_path_buf(), locked, agent: Some(agent.into()), ..Open::default() };
+        let refused = rig.harness.check_agent(&spec.provider, spec.locked, spec.agent.as_deref());
+        assert!(matches!(refused, Err(harness::error::Error::Refused(_))), "{agent} {locked}");
+    }
+    assert!(rig.harness.check_agent("claude", false, Some("agent-pr-pipeline:reviewer")).is_ok());
 }
 
 /// The mode argv of a resume after a harness restart, for a session opened with `first` and then told `now`, resumed by

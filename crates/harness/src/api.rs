@@ -156,6 +156,11 @@ pub enum Op {
         /// masked is refused with the reason. A session whose stored schema no longer passes the check is not resumed.
         #[serde(default)]
         result_schema: Option<Value>,
+        /// One of the person's own agent definitions the agent runs as, on every start and resume (Claude's
+        /// `--agent`), which holds it to that definition's tools. Refused: a name `driver::valid_agent` refuses, a
+        /// provider whose driver does not `holds_roles`, and a locked session.
+        #[serde(default)]
+        agent: Option<String>,
     },
     /// Opens a locked session for this connection alone, as Pip's turns are: the provider's locked profile, in `cwd`,
     /// with the client's `tools` and none of the harness's own (no `result`, no `ask`), ended when this connection
@@ -291,6 +296,8 @@ pub enum Op {
         #[serde(default)]
         logins: Vec<crate::providers::Asked>,
     },
+    /// Answers the capabilities of `provider`'s driver, as `providers` lists them, without checking any login.
+    Capabilities { provider: String },
     /// Answers `{"events": [...], "more": bool}`: the stored events after `after`, about `PAGE_BYTES` of them. With
     /// `more`, ask again after the last one.
     Events { session: String, #[serde(default)] after: u64 },

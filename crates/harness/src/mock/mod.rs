@@ -46,6 +46,9 @@ pub enum Step {
     /// or its cut. It says it calls it (`tool_call`) and what it got back (`tool_result`). `result` is what the
     /// recorded client posted.
     Call { name: String, #[serde(default)] input: Value, result: Option<Value> },
+    /// Calls `result` with the JSON that follows the last time this marker is in the prompt that started the turn, so a
+    /// test can say in each prompt what that call answers. JSON `null` there, or no marker, calls nothing.
+    ResultFromPrompt(String),
     Question(String),
     Sleep(u64),
     /// Waits for the client to cancel.
@@ -316,6 +319,7 @@ impl Mock {
             ids: 0,
             last_tool: String::new(),
             prompts: VecDeque::new(),
+            prompt: String::new(),
             in_turn: false,
             end,
             stopping_at: None,
@@ -351,6 +355,8 @@ struct Player {
     last_tool: String,
     /// Prompts that came while the mock was not waiting for one, kept for the next prompt step, as a provider would.
     prompts: VecDeque<String>,
+    /// The prompt that started the turn, for `ResultFromPrompt`.
+    prompt: String,
     in_turn: bool,
     end: Option<EndReport>,
     /// When a Stop the script makes slow takes the agent away: kept here, so a step's timeout that drops the wait
@@ -386,10 +392,23 @@ impl Player {
                 }
                 return;
             };
+            let step = match step {
+                Step::ResultFromPrompt(marker) => {
+                    let given = self.prompt.rfind(&marker).map(|at| self.prompt[at + marker.len()..].trim());
+                    match given.and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(|value| !value.is_null()) {
+                        Some(input) => Step::Call { name: crate::tools::RESULT.to_owned(), input, result: None },
+                        None => continue,
+                    }
+                }
+                step => step,
+            };
             let got = match step {
                 Step::Prompt(recorded) => {
                     let got = match self.prompts.pop_front() {
-                        Some(_) => Got::Go,
+                        Some(text) => {
+                            self.prompt = text;
+                            Got::Go
+                        }
                         None => {
                             let remain = self.mock.play(&self.key, self.run, |play, steps| play.at < steps.len()).unwrap_or(false);
                             let action = match recorded {
@@ -400,11 +419,16 @@ impl Player {
                             self.wait_for(action, |c| matches!(c, Command::Prompt(_)), false).await
                         }
                     };
+                    if let Got::Matched(Command::Prompt(text)) = &got {
+                        self.prompt = text.clone();
+                    }
                     match got {
                         Got::Go | Got::Matched(_) => self.send(Body::TurnStarted),
                         other => other,
                     }
                 }
+                // Made a call, or skipped, above.
+                Step::ResultFromPrompt(_) => Got::Go,
                 Step::Turn => self.send(Body::TurnStarted),
                 Step::Background(running) => self.send(Body::Background { running, kind: BackgroundKind::Workflow }),
                 Step::BackgroundCommand(running) => self.send(Body::Background { running, kind: BackgroundKind::Command }),
@@ -686,7 +710,7 @@ mod tests {
 
     fn launch(resume: Option<String>) -> Launch {
         let tools = ToolsEndpoint::unattached();
-        Launch { cwd: "/".into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume, tools_token: Secret::random(), tools, result_schema: None, env: vec![], brief: Default::default() }
+        Launch { cwd: "/".into(), locked: false, model: None, login: None, effort: None, permissions: Default::default(), resume, tools_token: Secret::random(), tools, result_schema: None, env: vec![], brief: Default::default(), agent: None }
     }
 
     #[test]

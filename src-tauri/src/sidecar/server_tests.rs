@@ -143,7 +143,7 @@ const ON_THIS_MAC: &str = r#"{"prompt": null}
 /// Opens a mock session in `cwd` that offers the app's `read_ticket`.
 fn open_in(cwd: &Path) -> Op {
     let tools = vec![harness::tools::ToolSpec { name: "read_ticket".into(), description: String::new(), input_schema: json!({ "type": "object" }) }];
-    Op::Open { provider: "mock".into(), cwd: Some(cwd.to_path_buf()), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools, result_schema: None }
+    Op::Open { provider: "mock".into(), cwd: Some(cwd.to_path_buf()), repo: None, base: None, branch: None, locked: false, model: None, login: None, effort: None, permissions: Default::default(), ends_with_client: false, tools, result_schema: None, agent: None }
 }
 
 /// Once the app took a call of `session`'s and is still answering it.

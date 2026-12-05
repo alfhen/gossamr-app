@@ -36,8 +36,16 @@ pub const FOLDER: &str = "workflows";
 /// Agent calls that hold a connection to the harness at once; past it a call waits for one to end. The harness's own
 /// limit on turns at once holds below it.
 const AGENTS_AT_ONCE: usize = 32;
+/// Connections the host proves at once: the harness turns away more than a few still proving a token.
+const CONNECTING_AT_ONCE: usize = 4;
+/// Connections kept for later calls; the harness takes 64 clients in all.
+const IDLE_CONNECTIONS: usize = 8;
+/// Set in every shell the host runs, so agent-pr-pipeline's `merge-pr.sh` never takes a call from it for the maintainer's.
+pub const AGENT_MARKER: &str = "AGENT_PR_PIPELINE_AGENT";
 const OUTPUT_MAX: u64 = 1 << 20;
 const SCRIPT_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// How long the runner has to exit once the workflow is over and its stdin is closed.
+const RUNNER_EXIT: Duration = Duration::from_secs(10);
 pub const CARRY_ON: &str = "carry on";
 /// What the journal and the person are told of a session whose provider cannot hold it to its role's tool limits.
 pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
@@ -133,7 +141,19 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
     }
     let folder = runs.join(&run);
     let nonce = random_hex(16);
-    let host = Arc::new(Host { dir, token, run, journal, repeat, nonce, agents: Semaphore::new(AGENTS_AT_ONCE), replayed: AtomicUsize::new(0) });
+    let host = Arc::new(Host {
+        dir,
+        token,
+        run,
+        journal,
+        repeat,
+        nonce,
+        agents: Semaphore::new(AGENTS_AT_ONCE),
+        connecting: Semaphore::new(CONNECTING_AT_ONCE),
+        clients: std::sync::Mutex::new(vec![]),
+        holds_roles: std::sync::Mutex::new(BTreeMap::new()),
+        replayed: AtomicUsize::new(0),
+    });
     host.run(&folder).await
 }
 
@@ -147,6 +167,12 @@ struct Host {
     /// taken for the runner's.
     nonce: String,
     agents: Semaphore,
+    connecting: Semaphore,
+    /// Connections a finished agent call left, for the next: each new connection makes the harness read the shell's
+    /// environment again.
+    clients: std::sync::Mutex<Vec<Client>>,
+    /// Whether each provider's driver can run a role as the person's own agent definition, as the harness said.
+    holds_roles: std::sync::Mutex<BTreeMap<String, bool>>,
     replayed: AtomicUsize,
 }
 
@@ -174,6 +200,7 @@ impl Host {
             .current_dir(&self.journal.header.cwd)
             .env_remove(crate::cli::TOKEN_VARIABLE)
             .env_remove(crate::process::SESSION_VARIABLE)
+            .env(AGENT_MARKER, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Its own, copied through: Node makes a stderr it shares non-blocking, and the host's own writes would fail.
@@ -182,7 +209,7 @@ impl Host {
             .spawn()
             .map_err(|e| Error::Refused(format!("the workflow host runs scripts with Node.js, and `node` did not start: {e}")))?;
         let mut stderr = child.stderr.take().expect("piped");
-        tokio::spawn(async move {
+        let copier = tokio::spawn(async move {
             let mut chunk = vec![0; 1 << 16];
             while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), &chunk[..read]);
@@ -193,7 +220,8 @@ impl Host {
         let (replies, mut replied) = mpsc::unbounded_channel::<Value>();
         // Written apart from the reading, so a large reply never keeps the host from reading what the runner writes.
         tokio::spawn(async move {
-            while let Some(reply) = replied.recv().await {
+            // Null closes its stdin, and the runner exits once it has written out what it still holds.
+            while let Some(reply) = replied.recv().await.filter(|reply| !reply.is_null()) {
                 let mut line = serde_json::to_vec(&reply).unwrap_or_default();
                 line.push(b'\n');
                 if stdin.write_all(&line).await.is_err() {
@@ -205,18 +233,35 @@ impl Host {
         let (finished, mut ended) = mpsc::unbounded_channel::<()>();
         let back = Back { replies, stops, finished };
         let _ = back.replies.send(json!({ "args": self.journal.header.args, "nonce": self.nonce }));
+        let outcome = self.drive(&mut lines, &back, &mut stopped, &mut ended).await;
+        let _ = back.replies.send(Value::Null);
+        // Bounded, as a runner that hangs at its end still lets the host end; what it wrote last is not lost.
+        if tokio::time::timeout(RUNNER_EXIT, child.wait()).await.is_ok() {
+            let _ = tokio::time::timeout(RUNNER_EXIT, copier).await;
+        }
+        outcome
+    }
+
+    /// Answers the runner's calls until the workflow ends, fails or stops.
+    async fn drive(
+        self: &Arc<Self>,
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        back: &Back,
+        stopped: &mut mpsc::UnboundedReceiver<String>,
+        ended: &mut mpsc::UnboundedReceiver<()>,
+    ) -> Result<bool> {
         let mut keys = Keys::default();
         // Calls an earlier start began and did not end, until the workflow asks each again. While one is left, a call
         // the journal has never seen waits: it may be that call, asked differently. A call named in --repeat is one of
         // them too, so it is run again only as it was asked.
         let mut unmatched: HashSet<String> = self.journal.calls.iter().filter(|(_, call)| call.started && call.end.is_none()).map(|(key, _)| key.clone()).collect();
         let (mut held, mut answering) = (vec![], 0usize);
-        let mut quiet = tokio::time::Instant::now() + SETTLE;
+        let mut quiet = tokio::time::Instant::now() + settle();
         loop {
             let waiting = !unmatched.is_empty() && !held.is_empty() && answering == 0;
             tokio::select! {
                 line = lines.next_line() => {
-                    quiet = tokio::time::Instant::now() + SETTLE;
+                    quiet = tokio::time::Instant::now() + settle();
                     let Some(line) = line? else { return Err(Error::Said("the workflow's runner stopped before the workflow ended".into())) };
                     let mut message = match serde_json::from_str::<Value>(&line) {
                         Ok(message) if message["nonce"] == self.nonce => message,
@@ -258,7 +303,7 @@ impl Host {
                 }
                 Some(()) = ended.recv() => {
                     answering -= 1;
-                    quiet = tokio::time::Instant::now() + SETTLE;
+                    quiet = tokio::time::Instant::now() + settle();
                 }
                 Some(why) = stopped.recv() => {
                     eprintln!("harness: workflow {} stopped: {why}", self.run);
@@ -307,8 +352,9 @@ impl Host {
         let start = |kind: &str, digest: Option<String>| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest });
         match request["kind"].as_str() {
             Some("agent") => self.agent(key, request, known, |kind| start(kind, None)).await,
-            Some("script") => {
-                let (run, shown) = (&self.run, request["path"].as_str().unwrap_or_default());
+            kind @ (Some("script") | Some("pipeline")) => {
+                let pipeline = kind == Some("pipeline");
+                let (run, shown) = (&self.run, if pipeline { "io.sh" } else { request["path"].as_str().unwrap_or_default() });
                 let step = label.clone().map_or_else(|| format!("script {shown}"), |label| format!("{label} (script {shown})"));
                 if known.started && opts["safeToRepeat"] != true && !self.repeat.contains(key) {
                     return Ok(Answer::Stop(format!(
@@ -316,7 +362,7 @@ impl Host {
                          Check what it did; to run it again, `harness workflow resume {run} --repeat {key} --token-stdin`"
                     )));
                 }
-                let path = self.pinned(request)?;
+                let path = if pipeline { self.pipeline_io(request)? } else { self.pinned(request)? };
                 let digest = Sha256::digest(std::fs::read(&path)?).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
                 if known.started && known.digest.as_ref().is_some_and(|was| *was != digest) {
                     return Ok(Answer::Stop(format!(
@@ -324,8 +370,8 @@ impl Host {
                          repeat that step. Put it back, or run the changed one as a new step with `harness workflow resume {run} --forget {key} --token-stdin`"
                     )));
                 }
-                start("script", Some(digest))?;
-                let value = self.script(&path, request).await?;
+                start(if pipeline { "pipeline" } else { "script" }, Some(digest))?;
+                let value = if pipeline { self.pipeline(request).await? } else { self.script(&path, request).await? };
                 self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
                 Ok(Answer::Value(value))
             }
@@ -339,32 +385,47 @@ impl Host {
     /// a resume follows that session again.
     async fn agent(&self, key: &str, request: &Value, known: Call, start: impl FnOnce(&str) -> Result<()>) -> Result<Answer> {
         let _slot = self.agents.acquire().await.map_err(|_| Error::ShutDown)?;
-        let mut client = Client::connect(&self.dir, &self.token).await?;
-        let (mut session, mut clone, mut fresh) = match known.session {
+        let pooled = self.clients.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let mut client = match pooled {
+            Some(client) => client,
+            None => {
+                let _proving = self.connecting.acquire().await.map_err(|_| Error::ShutDown)?;
+                Client::connect(&self.dir, &self.token).await?
+            }
+        };
+        let (mut session, mut clone, mut held, mut fresh) = match known.session {
             Some(session) => {
                 if known.limits_not_enforced {
                     limits_not_enforced(&session);
                 }
-                (session, known.clone, false)
+                let held = request["opts"]["agentType"].is_string() && !known.limits_not_enforced;
+                (session, known.clone, held, false)
             }
             None => {
                 start("agent")?;
-                let (session, clone) = self.open(&mut client, key, request).await?;
-                (session, clone, true)
+                let (session, clone, held) = self.open(&mut client, key, request).await?;
+                (session, clone, held, true)
             }
         };
         let carried = loop {
-            match self.carry(&mut client, &session, request, fresh).await {
+            match self.carry(&mut client, &session, request, fresh, held).await {
                 Ok(Some(value)) => break Ok(value),
                 // It never got its prompt and no longer runs, so it never ran: a new session does the call.
-                Ok(None) => ((session, clone), fresh) = (self.open(&mut client, key, request).await?, true),
+                Ok(None) => ((session, clone, held), fresh) = (self.open(&mut client, key, request).await?, true),
                 Err(e) => break Err(e),
             }
         };
         match carried {
             Ok(value) => {
                 self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
-                let _ = client.call(Op::Close { session }).await;
+                // A session whose agent already went is refused a close, and the connection is still good; one that
+                // failed under the call is not kept.
+                if matches!(client.call(Op::Close { session }).await, Ok(_) | Err(Error::Said(_))) {
+                    let mut idle = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+                    if idle.len() < IDLE_CONNECTIONS {
+                        idle.push(client);
+                    }
+                }
                 clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
                 Ok(Answer::Value(value))
             }
@@ -374,9 +435,9 @@ impl Host {
 
     /// Opens the call's session and writes it down, before its prompt is sent, so a later start follows this session
     /// rather than open a second agent beside it.
-    async fn open(&self, client: &mut Client, key: &str, request: &Value) -> Result<(String, Option<PathBuf>)> {
-        self.prompt(request)?;
-        let (open, clone) = self.open_op(key, request).await?;
+    /// Answers too whether it runs as the role's agent definition.
+    async fn open(&self, client: &mut Client, key: &str, request: &Value) -> Result<(String, Option<PathBuf>, bool)> {
+        let (open, clone, held) = self.open_op(client, key, request).await?;
         let opened = async {
             let opened = client.call(open).await?;
             Ok::<_, Error>(opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned())
@@ -388,21 +449,22 @@ impl Host {
                 return Err(e);
             }
         };
-        let limits = clone.is_some();
+        let limits = request["opts"]["agentType"].is_string() && !held;
         self.journal.write(&Record::Session { key: key.to_owned(), id: session.clone(), clone: clone.clone(), limits_not_enforced: limits })?;
         if limits {
             limits_not_enforced(&session);
         }
-        Ok((session, clone))
+        Ok((session, clone, held))
     }
 
     /// Sends a fresh session its prompt and follows it. A session an earlier start opened is read from its first event:
     /// one that never got its prompt gets it now, and one whose last turn failed carries on, resumed if it no longer runs.
     /// None: it never got its prompt and no longer runs, as when the harness restarted before the prompt went out.
-    async fn carry(&self, client: &mut Client, session: &str, request: &Value, fresh: bool) -> Result<Option<Value>> {
+    /// `held`: the session runs as the role's agent definition, which gives it the role's words.
+    async fn carry(&self, client: &mut Client, session: &str, request: &Value, fresh: bool, held: bool) -> Result<Option<Value>> {
         let send = |text: String| Op::Send { session: session.to_owned(), text, permissions: None };
         if fresh {
-            client.call(send(self.prompt(request)?)).await?;
+            client.call(send(self.prompt(request, held)?)).await?;
             return follow(client, session, Followed::default(), false).await.map(Some);
         }
         // Asked before its events are read: one that ran then and waited for a turn slot still holds its prompt.
@@ -419,7 +481,7 @@ impl Host {
         followed.asks.values().for_each(|(_, line)| eprintln!("{line}"));
         client.call(Op::Watch { session: session.to_owned(), after: followed.seen }).await?;
         if !prompted {
-            match client.call(send(self.prompt(request)?)).await {
+            match client.call(send(self.prompt(request, held)?)).await {
                 Err(e) if e.to_string().ends_with(&Error::NotRunning(session.to_owned()).to_string()) => return Ok(None),
                 sent => drop(sent?),
             }
@@ -429,32 +491,54 @@ impl Host {
         follow(client, session, followed, prompted).await.map(Some)
     }
 
-    /// The call's first prompt: its role's text, if it names one, then its task.
-    fn prompt(&self, request: &Value) -> Result<String> {
+    /// The call's first prompt: its role's text, if it names one its session does not run as, then its task.
+    fn prompt(&self, request: &Value, held: bool) -> Result<String> {
         let task = request["prompt"].as_str().unwrap_or_default();
-        Ok(match request["opts"]["agentType"].as_str() {
+        Ok(match request["opts"]["agentType"].as_str().filter(|_| !held) {
             Some(role) => format!("{}\n\n---\n\n{task}", self.role(role)?),
             None => task.to_owned(),
         })
     }
 
-    /// The session an agent call opens, and the throwaway clone it works in, if it has one.
-    async fn open_op(&self, key: &str, request: &Value) -> Result<(Op, Option<PathBuf>)> {
+    /// Whether `provider` runs a role as the person's own agent definition, asked of the harness once per run.
+    async fn holds_roles(&self, client: &mut Client, provider: &str) -> Result<bool> {
+        if let Some(holds) = self.holds_roles.lock().unwrap_or_else(|p| p.into_inner()).get(provider) {
+            return Ok(*holds);
+        }
+        let capabilities = client.call(Op::Capabilities { provider: provider.to_owned() }).await?;
+        let holds = capabilities["holds_roles"] == true;
+        self.holds_roles.lock().unwrap_or_else(|p| p.into_inner()).insert(provider.to_owned(), holds);
+        Ok(holds)
+    }
+
+    /// The session an agent call opens, the throwaway clone it works in, if it has one, and whether it runs as its
+    /// role's agent definition.
+    async fn open_op(&self, client: &mut Client, key: &str, request: &Value) -> Result<(Op, Option<PathBuf>, bool)> {
         let (opts, header) = (&request["opts"], &self.journal.header);
         let text = |name: &str| opts[name].as_str().map(str::to_owned);
+        let provider = text("provider").unwrap_or_else(|| header.provider.clone());
+        let (role, isolated) = (text("agentType"), text("isolation").as_deref() == Some("worktree"));
+        let held = match &role {
+            // The definition holds the session to the role's tools, so it works where a call with no role would.
+            Some(_) => self.holds_roles(client, &provider).await?,
+            None => false,
+        };
+        if role.is_some() && !held {
+            self.prompt(request, false)?;
+        }
         let (mut cwd, mut repo, mut clone) = (Some(header.cwd.clone()), None, None);
-        if let Some(role) = text("agentType") {
-            self.role(&role)?;
-            // No provider holds a session to its role's tools yet (H21b), so each role works in a throwaway clone,
-            // where what it writes touches neither the run's folder nor another call's work.
+        // A role its provider cannot hold to its tools works in a throwaway clone, where what it writes touches neither
+        // the run's folder nor another call's work; so does a held one that asks for a worktree of a run with no --repo.
+        if role.is_some() && (!held || (isolated && header.repo.is_none())) {
             let made = self.throwaway(key).await?;
             (cwd, clone) = (Some(made.clone()), Some(made));
-        } else if text("isolation").as_deref() == Some("worktree") {
+        } else if isolated {
             let named = header.repo.clone().ok_or_else(|| Error::Refused("`isolation: 'worktree'` needs the run's --repo".into()))?;
             (cwd, repo) = (None, Some(named));
         }
+        let agent = role.filter(|_| held);
         let open = Op::Open {
-            provider: text("provider").unwrap_or_else(|| header.provider.clone()),
+            provider,
             cwd,
             repo,
             base: None,
@@ -467,8 +551,9 @@ impl Host {
             ends_with_client: false,
             tools: vec![],
             result_schema: Some(opts["schema"].clone()).filter(|schema| !schema.is_null()),
+            agent,
         };
-        Ok((open, clone))
+        Ok((open, clone, held))
     }
 
     /// The role file's text without its front matter: `<roles>/<name>.md`, where `name` is what follows the agent
@@ -532,20 +617,77 @@ impl Host {
         Ok(path)
     }
 
+    /// The `io.sh` an `agentPrPipelineScript()` step's command runs, which must be the one in the run's --scripts
+    /// folder: the command is `PIPELINE_IO_TMP=<folder> bash <scripts>/io.sh <name>.sh <args>`, as agent-pr-pipeline's
+    /// `run-wave.js` writes it. Its arguments are shell words, so this keeps the journal's steps to that file and is
+    /// no boundary: the workflow is the person's own code.
+    fn pipeline_io(&self, request: &Value) -> Result<PathBuf> {
+        let refused = || Error::Refused("agentPrPipelineScript() runs only `PIPELINE_IO_TMP=<folder> bash <scripts>/io.sh <name>.sh ...`, with the run's --scripts folder as <scripts>".into());
+        let mut rest = request["command"].as_str().unwrap_or_default();
+        let mut words = vec![];
+        while words.len() < 4 {
+            let (word, after) = shell_word(rest).ok_or_else(refused)?;
+            words.push(word);
+            rest = after;
+        }
+        let named = |word: &str| word.ends_with(".sh") && word.len() > 3 && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        let tmp = words[0].strip_prefix("PIPELINE_IO_TMP=");
+        if !tmp.is_some_and(|folder| folder.starts_with('/')) || words[1] != "bash" || !named(&words[3]) {
+            return Err(refused());
+        }
+        let root = self.journal.header.scripts.as_ref().ok_or_else(refused)?.canonicalize().map_err(|_| refused())?;
+        let io = PathBuf::from(&words[2]).canonicalize().map_err(|_| refused())?;
+        if io != root.join("io.sh") || !io.is_file() {
+            return Err(refused());
+        }
+        Ok(io)
+    }
+
+    /// Runs an `agentPrPipelineScript()` step's command with bash, in the run's folder, after writing its file, if it
+    /// has one, where it says. Answers what the command printed, stdout then stderr, whatever its exit code: io.sh
+    /// prints that itself. Null when the file could not be written, and then the command does not run, or when a
+    /// signal or the time limit ended it, as agent-pr-pipeline's hook contract has it.
+    async fn pipeline(&self, request: &Value) -> Result<Value> {
+        if let Some(write) = request["write"].as_object() {
+            let (path, text) = (Path::new(write.get("path").and_then(Value::as_str).unwrap_or_default()), write.get("text").and_then(Value::as_str).unwrap_or_default());
+            let written = path.is_absolute() && path.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_ok()) && std::fs::write(path, text).is_ok();
+            if !written {
+                return Ok(Value::Null);
+            }
+        }
+        let mut command = tokio::process::Command::new("bash");
+        command.arg("-c").arg(request["command"].as_str().unwrap_or_default());
+        Ok(match self.spawn(command, SCRIPT_TIME_LIMIT).await? {
+            Some((Some(_), output)) => Value::String(output),
+            _ => Value::Null,
+        })
+    }
+
     /// Runs a file of the run's --scripts folder with its arguments, in the run's folder, with no model. Answers its
     /// exit code (null when a signal ended it) and its output, stdout then stderr, each cut at 1 MiB, with token shapes
     /// masked: the journal keeps it, and every start must answer the same.
     async fn script(&self, path: &Path, request: &Value) -> Result<Value> {
-        let header = &self.journal.header;
         let args: Vec<&str> = request["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let limit = request["opts"]["timeoutMs"].as_u64().map_or(SCRIPT_TIME_LIMIT, Duration::from_millis);
+        let mut command = tokio::process::Command::new(path);
+        command.args(&args);
+        Ok(match self.spawn(command, limit).await? {
+            Some((code, output)) => json!({ "exitCode": code, "output": output }),
+            None => json!({ "exitCode": null, "output": "", "timedOut": true }),
+        })
+    }
+
+    /// Runs a step's program in the run's folder, with the agent marker and without the harness's token, until it ends
+    /// or `limit` passes. Answers its exit code (None when a signal ended it) and its output with token shapes masked,
+    /// or None when the time limit ended it.
+    async fn spawn(&self, mut command: tokio::process::Command, limit: Duration) -> Result<Option<(Option<i32>, String)>> {
         // A group of its own, so a time limit stops what it started too, and so the host's end does not stop it
         // halfway through an effect.
-        let mut child = tokio::process::Command::new(path)
-            .args(&args)
-            .current_dir(&header.cwd)
+        let mut child = command
+            .current_dir(&self.journal.header.cwd)
             .env_remove(crate::cli::TOKEN_VARIABLE)
             .env_remove(crate::process::SESSION_VARIABLE)
+            .env(AGENT_MARKER, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -558,17 +700,38 @@ impl Host {
         })
         .await;
         Ok(match ran {
-            Ok((status, output)) => json!({ "exitCode": status?.code(), "output": crate::redact::text(&output, &[]) }),
+            Ok((status, output)) => Some((status?.code(), crate::redact::text(&output, &[]))),
             Err(_) => {
                 if let Some(pid) = child.id() {
                     // SAFETY: kill has no memory preconditions; the group is the child's own.
                     unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
                 }
                 let _ = child.wait().await;
-                json!({ "exitCode": null, "output": "", "timedOut": true })
+                None
             }
         })
     }
+}
+
+/// The first shell word of `text` and what follows its space, as bash reads a word of plain characters, `'...'` and
+/// `\x`, as agent-pr-pipeline's `shq` quotes one. None for a word with any other shell syntax in it, or none at all.
+fn shell_word(text: &str) -> Option<(String, &str)> {
+    let (mut word, mut chars) = (String::new(), text.char_indices());
+    while let Some((at, c)) = chars.next() {
+        match c {
+            ' ' if !word.is_empty() => return Some((word, &text[at + 1..])),
+            '\'' => loop {
+                match chars.next()?.1 {
+                    '\'' => break,
+                    c => word.push(c),
+                }
+            },
+            '\\' => word.push(chars.next()?.1),
+            c if c.is_ascii_alphanumeric() || "/._-=+,:@%".contains(c) => word.push(c),
+            _ => return None,
+        }
+    }
+    (!word.is_empty()).then_some((word, ""))
 }
 
 /// Up to `OUTPUT_MAX` bytes of a stream, the rest read and dropped so the writer never waits on a full pipe.
@@ -589,6 +752,7 @@ fn what_it_does(request: &Value) -> Value {
     let opts = &request["opts"];
     match request["kind"].as_str() {
         Some("script") => json!(["script", request["path"], request["args"], request["branch"]]),
+        Some("pipeline") => json!(["pipeline", request["command"], request["write"], request["branch"]]),
         kind => json!([kind, request["prompt"], opts["agentType"], opts["provider"], opts["isolation"], request["branch"]]),
     }
 }
@@ -601,6 +765,19 @@ fn limits_not_enforced(session: &str) {
 /// or a turn the agent starts by itself. Also how long a call held for one an earlier start began waits once nothing
 /// else is answered and the runner says nothing.
 const SETTLE: Duration = Duration::from_secs(2);
+
+/// `SETTLE`, or in a debug build `HARNESS_WORKFLOW_SETTLE_MS`, so a test of thousands of mock calls need not wait it
+/// after each.
+fn settle() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(SETTLE_VARIABLE).ok().and_then(|ms| ms.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    SETTLE
+}
+
+#[cfg(debug_assertions)]
+pub const SETTLE_VARIABLE: &str = "HARNESS_WORKFLOW_SETTLE_MS";
 
 /// What a session's events have said, as `follow` reads them.
 #[derive(Default)]
@@ -675,7 +852,7 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
         }
         let settled = followed.ended && !followed.asks.values().any(|(question, _)| *question) && !followed.background;
         let push = if settled {
-            match tokio::time::timeout(SETTLE, client.push()).await {
+            match tokio::time::timeout(settle(), client.push()).await {
                 Ok(push) => push?,
                 Err(_) => return Ok(followed.value),
             }
@@ -707,6 +884,16 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_word_is_read_as_bash_reads_one_quoted_as_agent_pr_pipelines_shq_quotes_it() {
+        assert_eq!(shell_word("PIPELINE_IO_TMP='/tmp/a b'\\''c' bash x"), Some(("PIPELINE_IO_TMP=/tmp/a b'c".to_owned(), "bash x")));
+        assert_eq!(shell_word("bash"), Some(("bash".to_owned(), "")));
+        assert_eq!(shell_word("/p/io.sh quick-brief.sh 'o/r' 41"), Some(("/p/io.sh".to_owned(), "quick-brief.sh 'o/r' 41")));
+        for refused in ["", " bash", "a;b c", "$(x) c", "'open", "a\\", "\"a\" b", "a`b`"] {
+            assert_eq!(shell_word(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn run_and_resume_take_their_flags_once_and_anything_else_is_refused() {

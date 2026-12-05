@@ -268,6 +268,8 @@ pub struct Open {
     /// Its endpoint serves the client's tools alone, without the harness's `result` and `ask`, so the agent's tools
     /// are exactly the client's. Not kept: only a session that ends with its client, never resumed, is opened so.
     pub client_tools_only: bool,
+    /// The person's agent definition the agent runs as; kept, so each resume runs it as the same one.
+    pub agent: Option<String>,
 }
 
 impl Harness {
@@ -319,6 +321,7 @@ impl Harness {
             false => (None, None),
         };
         let driver = self.check_open(&spec.provider, spec.login.as_deref(), spec.effort.as_deref())?;
+        self.check_agent(&spec.provider, spec.locked, spec.agent.as_deref())?;
         if spec.locked && !driver.capabilities().runs_locked_profile {
             return Err(Error::Refused(format!("{} has no locked profile, so it cannot run a locked session", spec.provider)));
         }
@@ -343,15 +346,32 @@ impl Harness {
                 endpoint: Some(&endpoint),
                 tools: &spec.tools,
                 result_schema: spec.result_schema.as_ref(),
+                agent: spec.agent.as_deref(),
             };
             store.insert_session(&id, &new)?;
             if spec.ends_with_client {
                 store.set_ends_with_client(&id)?;
             }
-            let Open { provider, cwd, locked, model, login, effort, permissions, notices, tools, result_schema, brief, continues, client_tools_only, .. } = spec;
-            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume: None, notices, endpoint, tools, result_schema, brief, continues, client_tools_only })
+            let Open { provider, cwd, locked, model, login, effort, permissions, notices, tools, result_schema, brief, continues, client_tools_only, agent, .. } = spec;
+            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume: None, notices, endpoint, tools, result_schema, brief, continues, client_tools_only, agent })
         })?;
         Ok((id, events, feed.unwrap_or(Feed::Stored(second))))
+    }
+
+    /// What `open` refuses of an agent definition to run as: a name `valid_agent` refuses, a provider whose driver does
+    /// not hold roles, and a locked session, whose profile decides its tools.
+    pub fn check_agent(&self, provider: &str, locked: bool, agent: Option<&str>) -> Result<()> {
+        let Some(agent) = agent else { return Ok(()) };
+        if !crate::driver::valid_agent(agent) {
+            return Err(Error::Refused("an agent is a name of letters, digits, `-` and `_`, or `plugin:name`, not starting with `-`".into()));
+        }
+        if locked {
+            return Err(Error::Refused("a locked session runs its own profile, never an agent definition".into()));
+        }
+        if !self.driver(provider)?.capabilities().holds_roles {
+            return Err(Error::Refused(format!("{provider} cannot run as an agent definition")));
+        }
+        Ok(())
     }
 
     /// What `open` refuses of a provider, a login and an effort, before any row is made or anything is cloned.
@@ -472,8 +492,8 @@ impl Harness {
                 // A row from before the harness checked schemas may hold rules it would skip.
                 crate::schema::check(schema).map_err(|why| Error::Refused(format!("this session's result schema cannot be checked, so it is not resumed: {why}")))?;
             }
-            let (tools, result_schema, resume) = (row.tools, row.result_schema, Some(provider_session));
-            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices: Vec::new(), endpoint, tools, result_schema, brief: Brief::default(), continues: None, client_tools_only: false })
+            let (tools, result_schema, resume, agent) = (row.tools, row.result_schema, Some(provider_session), row.agent);
+            Ok(Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices: Vec::new(), endpoint, tools, result_schema, brief: Brief::default(), continues: None, client_tools_only: false, agent })
         })?;
         Ok((events, second, after))
     }
@@ -957,7 +977,7 @@ impl Harness {
         let endpoints = self.inner.endpoints()?;
         #[cfg(test)]
         self.inner.hooks.before_reserve();
-        let Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices, endpoint, tools, result_schema, brief, continues, client_tools_only } = {
+        let Plan { driver, provider, cwd, locked, model, login, effort, permissions, resume, notices, endpoint, tools, result_schema, brief, continues, client_tools_only, agent } = {
             let mut live = self.inner.live();
             if self.inner.closing.load(Ordering::Relaxed) {
                 return Err(Error::ShutDown);
@@ -993,7 +1013,7 @@ impl Harness {
         let resumed = resume.is_some();
         // Going on from a provider session is a first start of this one, not a resume of it.
         let resume = resume.or(continues);
-        let launch = Launch { cwd, locked, model, login, effort, permissions, resume, tools_token: token, tools, result_schema, env, brief };
+        let launch = Launch { cwd, locked, model, login, effort, permissions, resume, tools_token: token, tools, result_schema, env, brief, agent };
         let caps = driver.capabilities();
         // A first start that fails keeps its row's work: the caller discards the worktree, and if that fails, the
         // failed session's own clean-up removes it, as the owner while no session that ran names it.
@@ -1383,6 +1403,7 @@ struct Plan {
     brief: Brief,
     continues: Option<String>,
     client_tools_only: bool,
+    agent: Option<String>,
 }
 
 /// A session's place in `cleaning`, given up however its clean-up ends.

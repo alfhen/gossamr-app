@@ -383,6 +383,16 @@ Each Pip turn is a locked harness session of its own, opened with `open_locked` 
 
 What `pip_real` showed: Claude takes `--append-system-prompt=` in its one-argument form (Pip answered as Pip), and a `--resume=` of the last turn's session goes on from it. Each turn's `init` named exactly `mcp__<name>__<tool>` for Pip's tools and nothing else, which the session passes on as its `tools` event; the app answers no call before that event and stops a turn whose agent offers any other tool, lacks one, or asks for a permission. Asked to read `/etc/hosts`, run `uname -a` and fetch a URL, Pip called no tool and said it had none for any. None of a locked session's text, prompts or tool payloads is kept in the harness's store. The login folder's file list, sizes and times were the same after.
 
+## A workflow role as the person's agent definition (H21b, read from the docs only)
+
+The CLI reference has `--agent <name>`: the session runs as that agent definition, with its system prompt, its `tools` and `disallowedTools`, and its model. A plugin's agent is `plugin:name`, and the flag overrides an `agent` setting. The harness passes it as one argument, `--agent=<name>`, on every start and resume of a workflow role on Claude, beside the normal profile's flags. Not yet checked on a real `claude`:
+
+- whether a resume keeps the agent without the flag (the harness passes it again either way);
+- whether a definition whose `tools` lists no MCP tool still reaches the session's `result` tool; if it does not, the call answers null and the role needs `mcp__<endpoint>__result` reachable;
+- how the definition's own system prompt sits with `--append-system-prompt` (the guard).
+
+H21b's acceptance on a scratch repo answers these.
+
 ## Running the real tests
 
 ```

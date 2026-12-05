@@ -45,7 +45,7 @@ impl Run {
         tools.tools = vec![harness::tools::RESULT.into(), harness::tools::ASK.into()];
         tools.allowed = vec![tools.name.clone()];
         let (model, effort, resume) = (model.map(str::to_owned), effort.map(str::to_owned), resume.map(str::to_owned));
-        Launch { cwd: self.tmp.path().into(), locked: false, model, login: None, effort, permissions: Default::default(), resume, tools_token: self.token.clone(), tools, result_schema: None, env, brief: Default::default() }
+        Launch { cwd: self.tmp.path().into(), locked: false, model, login: None, effort, permissions: Default::default(), resume, tools_token: self.token.clone(), tools, result_schema: None, env, brief: Default::default(), agent: None }
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -794,7 +794,7 @@ async fn codex_at_a_restart_what_the_system_took_in_in_the_worktree_after_the_ag
     let ((_, yours), (_, another)) = (left_by_a_shell(&worktree, None), left_by_a_shell(&worktree, Some("s2")));
     let store = Store::open(&data).unwrap();
     let work = harness::work::Work { repo: "acme/webshop".into(), base: "main".into(), branch: "b".into(), clone: tmp.path().join("clone") };
-    let new = harness::store::NewSession { provider: "codex", locked: false, cwd: &worktree, model: None, login: None, effort: None, permissions: Default::default(), work: Some(&work), endpoint: None, tools: &[], result_schema: None };
+    let new = harness::store::NewSession { provider: "codex", locked: false, cwd: &worktree, model: None, login: None, effort: None, permissions: Default::default(), work: Some(&work), endpoint: None, tools: &[], result_schema: None, agent: None };
     store.insert_session("s", &new).unwrap();
     store.set_agent("s", Some(&agent)).unwrap();
     let harness = harness_on(&data, store, &[], &tmp.path().join("out"));
