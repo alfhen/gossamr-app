@@ -148,6 +148,13 @@ describe("needs: every kind", () => {
     expect(list.find((n) => n.kind === "question")!.why).toBe("R1 asks: “Which cache?”");
   });
 
+  it("shows a question asked after the signing app refused a commit as waiting on that app, with what to do, still answered", () => {
+    const list = needs(input({ workstreams: [view("ws-1", "CA-401", { runs: ["r1"] })], runs: [run("r1", "build", "needsAnswer", { needs: "Signing fails. Can you check 1Password?", waitsOnSigning: true })] }));
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ kind: "question", group: "unblock", title: "R1 waits on your signing app", primary: { id: "answer" } });
+    expect(list[0].why).toBe("Your signing app (for example 1Password) refused R1's commit. Unlock it or allow the request, then answer so the agent commits again.");
+  });
+
   it("names the tool when a permission is for something other than a command", () => {
     const [n] = needs(input({ workstreams: [view("ws-1", "CA-401", { runs: ["r1"] })], runs: [run("r1", "build", "needsPermission", { needs: "approve Edit: src/cart.ts" })] }));
     expect(n.why).toBe("R1 wants to use Edit on `src/cart.ts`.");

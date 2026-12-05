@@ -443,6 +443,42 @@ fn a_commit_the_signing_agent_refused_ends_the_turn_with_signing_needs_you_and_a
     assert_eq!(other.run.state, RunState::Done, "any other failed command is not this");
 }
 
+#[test]
+fn a_question_after_the_signing_agent_refused_a_commit_waits_on_signing_until_you_answer_and_a_commit_goes_through() {
+    let mut p = Played::new();
+    p.play(started());
+    let refused = "error: 1Password: agent returned an error\n\nfatal: failed to write commit object";
+    p.play([
+        Body::ToolCall { id: "t1".into(), name: "Bash".into(), input: json!({ "command": "git commit -S -m fix" }) },
+        Body::ToolResult { id: "t1".into(), output: json!(refused), error: true },
+        Body::Question { id: "q1".into(), text: "Signing fails. Can you approve the app in 1Password?".into() },
+    ]);
+    assert_eq!((p.run.state, p.run.waits_on_signing, p.run.failure.clone()), (RunState::NeedsAnswer, true, None), "a question, not a failure");
+    answered(&mut p.run, &mut p.follow, "q1");
+    assert!(!p.run.waits_on_signing, "your answer is on its way");
+    p.play([Body::QuestionClosed { id: "q1".into(), how: QuestionEnd::Answered }, Body::Prompted { text: "Approved.".into() }, Body::TurnStarted]);
+    p.play([
+        Body::ToolCall { id: "t2".into(), name: "Bash".into(), input: json!({ "command": "git commit -S -m fix" }) },
+        Body::ToolResult { id: "t2".into(), output: json!("[main 1a2b3c4] fix"), error: false },
+        Body::Question { id: "q2".into(), text: "Push it too?".into() },
+    ]);
+    assert_eq!((p.run.state, p.run.waits_on_signing), (RunState::NeedsAnswer, false), "a signed commit makes the next question an ordinary one");
+    let mut plain = Played::new();
+    plain.play(started()).play([Body::Question { id: "q1".into(), text: "Which colour?".into() }]);
+    assert!(!plain.run.waits_on_signing);
+    let mut lost = Played::new();
+    lost.play(started()).play([
+        Body::ToolCall { id: "t1".into(), name: "Bash".into(), input: json!({ "command": "git commit -S -m fix" }) },
+        Body::ToolResult { id: "t1".into(), output: json!(refused), error: true },
+        Body::Question { id: "q1".into(), text: "Can you unlock 1Password?".into() },
+    ]);
+    agent_lost(&mut lost.run, &mut lost.follow, Utc::now());
+    assert_eq!((lost.run.state, lost.run.waits_on_signing), (RunState::NeedsAnswer, true), "a lost agent's question still waits on signing");
+    answered(&mut lost.run, &mut lost.follow, "q1");
+    assert!(!lost.run.waits_on_signing, "your answer to a lost agent's question clears it too");
+}
+
+#[test]
 fn a_lost_agent_keeps_the_question_it_asked_for_you_to_answer() {
     let mut p = Played::new();
     p.play(started()).play([Body::Question { id: "q1".into(), text: "Which colour?".into() }]);
