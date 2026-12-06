@@ -433,6 +433,14 @@ describe("a run waiting for a slot", () => {
     expect(progressText(run("queued"))).toBe("Waiting to start");
   });
 
+  it("says why a queued run waits, with its place in line when it waits for a slot", () => {
+    const full = { ...waiting("a", 1), queueReason: "Waits for a slot: 5 of 5 agents are running" };
+    expect(progressText(full, [full, waiting("b", 2)])).toBe("Waits for a slot: 5 of 5 agents are running · 1st in line");
+    expect(progressText(full)).toBe("Waits for a slot: 5 of 5 agents are running");
+    expect(progressText(run("queued", { queueReason: "Waits while another agent starts" }))).toBe("Waits while another agent starts");
+    expect(progressText(run("launching", { queueReason: "Waits while another agent starts" }))).toBe("Starting up");
+  });
+
   it("counts in ordinals", () => {
     expect([1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111].map(ordinal)).toEqual(["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "101st", "111th"]);
   });

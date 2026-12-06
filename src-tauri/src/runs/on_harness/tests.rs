@@ -3287,3 +3287,27 @@ async fn a_workstream_run_that_finishes_asks_for_a_code_sync_so_its_pull_request
     until_state(&rig, &loose, RunState::Done).await;
     assert!(synced().await.is_err(), "a run in no workstream asks for none");
 }
+
+#[tokio::test]
+async fn a_start_whose_watch_the_harness_never_takes_fails_with_why_closes_its_session_and_lets_the_next_start_through() {
+    let served = Served::new(FINISHES, 4);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.hold_follows(std::time::Duration::from_millis(300));
+    let first = rig.queued(1).await;
+    let started = tokio::time::timeout(WAIT, rig.svc.start_now(&first.id)).await.expect("the start gives up rather than hang");
+    let failed = started.unwrap();
+    assert_eq!(failed.state, RunState::Failed);
+    assert!(failed.error.as_deref().is_some_and(|why| why.contains("didn't start sending its events within")), "{:?}", failed.error);
+    let session = failed.harness_session.clone().expect("the session it opened stays named on the run");
+    tokio::time::timeout(WAIT, async {
+        while sessions(&served).await.iter().any(|row| row["id"] == session.as_str() && row["running"] == true) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("its agent is stopped, so it holds no harness slot");
+    let second = rig.queued(2).await;
+    let next = tokio::time::timeout(WAIT, rig.svc.start_now(&second.id)).await.expect("the launch lock is free again");
+    assert_eq!(next.unwrap().state, RunState::Failed, "the held watch fails it too, and says so");
+}

@@ -972,3 +972,58 @@ mod waiting {
     }
 }
 
+
+#[tokio::test]
+async fn a_run_over_the_cap_says_how_many_agents_run_against_the_limit_and_one_behind_it_says_it_waits_its_turn() {
+    let rig = build(None, |s| s.with_cap(1)).await;
+    let first = rig.queued(1).await;
+    rig.svc.launch(&first.id).await.unwrap();
+    let older = rig.queued(2).await;
+    rig.svc.launch(&older.id).await.unwrap();
+    assert_eq!(rig.get(&older).await.queue_reason.as_deref(), Some("Waits for a slot: 1 of 1 agents are running"));
+    rig.set(&first, |r| r.state = RunState::Done).await;
+    let newer = rig.queued(3).await;
+    let noted = rig.svc.note_slot_wait(&newer.id).await.unwrap();
+    assert_eq!(noted.queue_reason.as_deref(), Some(crate::runs::service::BEHIND_EARLIER));
+    rig.svc.launch_waiting().await.unwrap();
+    let started = rig.get(&older).await;
+    assert!(opened(&started) && started.queue_reason.is_none(), "a start clears the reason");
+}
+
+#[tokio::test]
+async fn pips_start_returns_at_once_while_another_start_holds_the_launch_lock_and_the_run_says_why_it_waits() {
+    use crate::agent::AgentDriver;
+    let rig = ready().await;
+    let held = rig.svc.launching_lock().lock().await;
+    let queued = rig.queued(1).await;
+    let begun = tokio::time::timeout(std::time::Duration::from_secs(2), rig.svc.clone().begin(queued.id.clone())).await;
+    let begun = begun.expect("Pip's start does not wait for the other start").unwrap();
+    assert_eq!(begun.state, RunState::Queued);
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let run = rig.fx.core.shown(rig.get(&queued).await);
+            if run.queue_reason.is_some() {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the page reads why it waits");
+    assert_eq!(shown.queue_reason.as_deref(), Some(crate::runs::service::BEHIND_A_START));
+    assert_eq!(rig.get(&queued).await.queue_reason, None, "only shown: nothing wrote its row without the lock");
+    drop(held);
+    let started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let run = rig.get(&queued).await;
+            if run.state != RunState::Queued {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it starts once the lock is free");
+    assert!(opened(&started));
+    assert_eq!(rig.fx.core.shown(started).queue_reason, None);
+}

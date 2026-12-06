@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use crate::db::{stamp, Db};
 use crate::error::{Error, Result};
 use crate::events::{derive, my_actions, NewEvent};
 use crate::domain::{
-    Comment, Container, ContainerRef, Event, FeedPage, FeedQuery, Filter, FilterContext, Identity, ItemRef, PersonRef, Run, RunQuery, Visible, WorkItem, Workflow,
+    Comment, Container, ContainerRef, Event, FeedPage, FeedQuery, Filter, FilterContext, Identity, ItemRef, PersonRef, Run, RunQuery, RunState, Visible, WorkItem, Workflow,
 };
 use crate::model::{CachedTicket, Person, Status, Transition};
 use crate::proposals;
@@ -305,6 +305,21 @@ pub struct Core {
     /// judged on. `app.sqlite` keeps only the copy the app's redactor masked, so this one lives in memory, and a restart
     /// reads it again from the harness's events.
     shown: Mutex<HashMap<(String, String), crate::domain::PermissionRequest>>,
+    /// The queued runs whose start waits for the launch lock while another run's start holds it. In memory, since
+    /// nothing may write a run's row without that lock.
+    held_back: Mutex<HashSet<String>>,
+}
+
+/// A queued run's mark that its start waits for another's, dropped once it has the launch lock.
+pub struct HeldBack {
+    core: Arc<Core>,
+    run_id: String,
+}
+
+impl Drop for HeldBack {
+    fn drop(&mut self) {
+        self.core.held_back.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.run_id);
+    }
 }
 
 /// What a sync left behind.
@@ -345,7 +360,16 @@ impl Core {
                 *open = copy.clone();
             }
         }
+        if run.state == RunState::Queued && self.held_back.lock().unwrap_or_else(|e| e.into_inner()).contains(&run.id) {
+            run.queue_reason = Some(crate::runs::service::BEHIND_A_START.into());
+        }
         run
+    }
+
+    /// Marks `run_id` as waiting for another run's start to finish, until the mark is dropped.
+    pub fn hold_back(self: &Arc<Self>, run_id: &str) -> HeldBack {
+        self.held_back.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.to_owned());
+        HeldBack { core: self.clone(), run_id: run_id.to_owned() }
     }
 
     /// The runs as the page sees them (`shown`).
@@ -378,6 +402,7 @@ impl Core {
             schedules: Mutex::new(HashMap::new()),
             radar: Mutex::new(HashMap::new()),
             shown: Mutex::new(HashMap::new()),
+            held_back: Mutex::new(HashSet::new()),
             asks: Asks::default(),
             wake: Notify::new(),
             sign_in: tokio::sync::Mutex::new(()),

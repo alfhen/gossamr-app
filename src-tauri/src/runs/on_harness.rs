@@ -462,7 +462,10 @@ impl RunService {
             Ok(session) => session,
             Err(why) => return Ok(Err(self.not_opened(run, &why, &provider))),
         };
-        if let Err(why) = on.link.call(Op::Send { permissions: None, session: session.clone(), text: first_prompt(run) }).await {
+        let limit = on.link.follow_limit();
+        let briefed = tokio::time::timeout(limit, on.link.call(Op::Send { permissions: None, session: session.clone(), text: first_prompt(run) })).await;
+        let briefed = briefed.unwrap_or_else(|_| Err(format!("the harness didn't answer within {} seconds", limit.as_secs())));
+        if let Err(why) = briefed {
             let mut applied = on.link.applied();
             let _ = on.link.stop(&session).await;
             // A session that failed before it took the brief says why in its own events, up to its close: a Codex that

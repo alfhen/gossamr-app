@@ -83,6 +83,10 @@ pub enum NotResumed {
 /// How long `caught_up` waits for an event before it asks the harness again.
 const CAUGHT_UP_TICK: Duration = Duration::from_millis(500);
 
+/// How long a start waits for the watching connection to take the watch of its new session, and for the harness to
+/// take its brief. The connection takes commands one at a time, so one held up would otherwise hold the launch lock.
+pub const FOLLOW_TAKES_UP_TO: Duration = Duration::from_secs(30);
+
 enum Command {
     /// Watch the session from after `after`; answered once the harness took the watch.
     Follow { session: String, after: u64, done: oneshot::Sender<Result<(), String>> },
@@ -125,6 +129,10 @@ struct Inner {
     /// How many of the next follows fail, for a test of what a failed follow leaves.
     #[cfg(test)]
     failing_follows: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    follow_limit: std::sync::Mutex<Option<Duration>>,
+    #[cfg(test)]
+    holding_follows: std::sync::atomic::AtomicBool,
 }
 
 pub type LiveSink = Arc<dyn Fn(&LiveBlock) + Send + Sync>;
@@ -152,7 +160,7 @@ impl Link {
     /// Starts the watching task, which follows every session the app's runs still follow.
     pub fn start(core: Arc<Core>, connect: Arc<dyn Connect>, tools: Arc<dyn ClientTools>, notifier: Arc<dyn RunNotifier>, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Link {
         let (commands, received) = mpsc::unbounded_channel();
-        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default() });
+        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] follow_limit: Default::default(), #[cfg(test)] holding_follows: Default::default() });
         tokio::spawn(watching(Arc::downgrade(&inner), received));
         Link { inner }
     }
@@ -314,7 +322,7 @@ impl Link {
             "it opened a session but Gossamr couldn't keep it with its run".to_owned()
         });
         let followed = match bound {
-            Ok(()) => self.follow(&session, 0).await.map_err(|e| format!("it opened a session but Gossamr couldn't follow it: {e}")),
+            Ok(()) => self.follow_new(&session).await.map_err(|e| format!("it opened a session but Gossamr couldn't follow it: {e}")),
             Err(e) => Err(e),
         };
         if let Err(why) = followed {
@@ -586,6 +594,32 @@ impl Link {
         answered.await.map_err(|_| "the link to the harness has stopped".to_owned())?
     }
 
+    /// `follow` for a session just opened, which gives up after `follow_limit`: a start holds the launch lock, so a
+    /// watching connection that is held up must not hold up every other start, and Pip's with them.
+    async fn follow_new(&self, session: &str) -> Result<(), String> {
+        let limit = self.follow_limit();
+        match tokio::time::timeout(limit, self.follow(session, 0)).await {
+            Ok(followed) => followed,
+            Err(_) => Err(format!("the harness didn't start sending its events within {} seconds", limit.as_secs())),
+        }
+    }
+
+    pub fn follow_limit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(limit) = *self.inner.follow_limit.lock().unwrap_or_else(|e| e.into_inner()) {
+            return limit;
+        }
+        FOLLOW_TAKES_UP_TO
+    }
+
+    /// Leaves every follow from now on unanswered, as a watching connection that is held up does, and has a follow give
+    /// up after `limit`.
+    #[cfg(test)]
+    pub fn hold_follows(&self, limit: Duration) {
+        *self.inner.follow_limit.lock().unwrap() = Some(limit);
+        self.inner.holding_follows.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Changes each time events are applied.
     pub fn applied(&self) -> watch::Receiver<u64> {
         self.inner.applied.subscribe()
@@ -599,6 +633,8 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
     let mut wait = RETRY_FIRST;
     let mut said: Option<String> = None;
     let mut lost_at = LostAt::new();
+    #[cfg(test)]
+    let mut held = Vec::new();
     // No strong hold on the link while waiting, so the task ends once the last `Link` is dropped.
     let connect = |inner: &std::sync::Weak<Inner>| inner.upgrade().map(|link| link.connect.clone());
     let mut moved = connect(&inner).and_then(|connector| connector.moved());
@@ -636,6 +672,8 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
             tokio::select! {
                 command = commands.recv() => match command {
                     None => return,
+                    #[cfg(test)]
+                    Some(Command::Follow { done, .. }) if inner.upgrade().is_some_and(|link| link.holding_follows.load(std::sync::atomic::Ordering::SeqCst)) => held.push(done),
                     Some(Command::Follow { session, after, done }) => {
                         let watched = match client.call(Op::Watch { session, after }).await {
                             Ok(_) => Ok(()),
