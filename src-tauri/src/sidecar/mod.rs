@@ -48,11 +48,15 @@ pub struct Limits {
     pub stopping_within: Duration,
     /// For the bundled harness to say its build.
     pub probe_within: Duration,
+    /// How many times a connection the harness dropped or turned away before its proof is tried again, and the wait
+    /// before the first, doubled for each after it.
+    pub reconnects: u32,
+    pub reconnect_after: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { prove_within: Duration::from_secs(10), start_within: Duration::from_secs(10), stopping_within: Duration::from_secs(60), probe_within: Duration::from_secs(5) }
+        Limits { prove_within: Duration::from_secs(10), start_within: Duration::from_secs(10), stopping_within: Duration::from_secs(60), probe_within: Duration::from_secs(5), reconnects: 5, reconnect_after: Duration::from_millis(150) }
     }
 }
 
@@ -323,7 +327,7 @@ impl Sidecar {
                 }
             }
         };
-        let client = match Client::connect_any_protocol(&self.dir, &token, self.limits.prove_within).await {
+        let client = match self.retrying(|| Client::connect_any_protocol(&self.dir, &token, self.limits.prove_within)).await {
             Ok(client) => client,
             Err(e) if harness::client::not_proven(&e) => return Err(self.not_this_key()),
             Err(e) if nothing_serving(&e) => return Err("The harness isn't running. Start it in Settings > Harness.".into()),
@@ -333,6 +337,23 @@ impl Sidecar {
             PROTOCOL => Ok(client),
             other => Err(format!("The running harness speaks protocol {other}, and Gossamr {PROTOCOL}. Settings > Harness says what to do.")),
         }
+    }
+
+    /// Connects, and connects again while the harness drops or turns away the connection before its proof, as it does
+    /// past its cap of connections still proving a token, up to `reconnects` times over about 5 s. No call goes on a
+    /// connection before its proof, so this never sends one twice; a call that fails is never repeated here.
+    async fn retrying<F: std::future::Future<Output = harness::error::Result<Client>>>(&self, mut connect: impl FnMut() -> F) -> harness::error::Result<Client> {
+        let mut wait = self.limits.reconnect_after;
+        for _ in 0..self.limits.reconnects {
+            match connect().await {
+                Err(e) if harness::client::worth_retrying(&e) => {
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                }
+                done => return done,
+            }
+        }
+        connect().await
     }
 
     /// Stops the forward to the server as the app quits. Its pid file says which process it is, so this needs no lock.
@@ -463,7 +484,8 @@ impl Sidecar {
     async fn connect_away(&self, away: Away) -> Result<Client, String> {
         let token = away.token?;
         let near = self.forward(&away.server, away.epoch).await?;
-        connect_server(&near, &token, &away.server.host, self.limits.prove_within).await
+        let connected = self.retrying(|| Client::connect_tls(&near, &token, self.limits.prove_within)).await;
+        server_reached(connected, &away.server.host)
     }
 
     /// The forward to `server`, started if it isn't going: its near end. Refused once the server may have changed after
@@ -732,8 +754,8 @@ impl Sidecar {
     }
 }
 
-async fn connect_server(near: &Path, token: &Token, host: &str, within: Duration) -> Result<Client, String> {
-    match Client::connect_tls(near, token, within).await {
+fn server_reached(connected: harness::error::Result<Client>, host: &str) -> Result<Client, String> {
+    match connected {
         Ok(client) => Ok(client),
         Err(e) if harness::client::not_proven(&e) => {
             Err(format!("The harness on {host} doesn't know this token. Give the one `harness token first` printed there, or one `harness token new` made from a token it holds."))
