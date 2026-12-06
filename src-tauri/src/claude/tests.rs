@@ -250,3 +250,91 @@ async fn pips_session_names_only_its_harness_endpoint_and_no_server_of_the_apps(
         assert!(!text.contains(reach), "{reach} in {text}");
     }
 }
+
+/// A driver whose every call waits forever, so a tool call that reaches it never answers.
+struct Hangs(tokio::sync::Notify);
+
+#[async_trait]
+impl crate::agent::AgentDriver for Hangs {
+    async fn plan(&self, _repo: &str, _key: &str, _title: &str) -> std::result::Result<crate::domain::ClonePlan, String> {
+        std::future::pending().await
+    }
+
+    async fn unready(&self, _workstream_choice: Option<&crate::model_choice::ModelChoice>) -> Option<String> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+
+    async fn begin(self: Arc<Self>, _run_id: String) -> Result<crate::domain::Run> {
+        std::future::pending().await
+    }
+
+    async fn message(&self, _run_id: &str, _text: &str) -> Result<(crate::domain::Run, crate::runs::message::Delivery)> {
+        std::future::pending().await
+    }
+
+    async fn stop(self: Arc<Self>, _run_id: String) -> Result<crate::domain::Run> {
+        std::future::pending().await
+    }
+}
+
+/// A turn whose agent calls `start_agent` on a driver that never answers, on a provider that lets turns take `limit`;
+/// returned once the call is waiting on the driver.
+async fn hung_turn(limit: Duration) -> (Served, ClaudeCodeProvider, EventStream, Fixture) {
+    let fx = fixture().await;
+    let ws = fx.core.open_workstream(&fx.scope, None, Some("Why is the cart slow".into())).await.unwrap().id;
+    let script = format!(
+        r#"{{"prompt": null}}
+{{"call": {{"name": "start_agent", "input": {{"workstream": "{ws}", "role": "investigator", "repo": "acme/webshop", "brief": "Look at the cart."}}}}}}
+{{"say": "Started."}}
+{{"end": "done"}}"#
+    );
+    let served = Served::new(&script, 4);
+    let hangs = Arc::new(Hangs(tokio::sync::Notify::new()));
+    let tools = PipTools::new(fx.core.clone(), hangs.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    tools.runs().lock().unwrap().insert("r3".into(), PipRun::new(fx.scope.clone()));
+    let mut pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
+    pip.limit = Some(limit);
+    let req = AgentRequest { run_id: "r3".into(), system: String::new(), prompt: "go".into(), tools, sandbox: Sandbox::prepare(&fx.core.data_dir()).unwrap(), session: None, images: Vec::new(), launch: Launch::default() };
+    let stream = pip.run(req).await.unwrap();
+    tokio::time::timeout(WAIT, hangs.0.notified()).await.expect("the call reaches the driver");
+    (served, pip, stream, fx)
+}
+
+/// The turn's events to its end, and how long that took.
+async fn to_the_end(stream: &mut EventStream) -> (Vec<AgentEvent>, std::time::Instant) {
+    let mut events = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        while let Some(event) = stream.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("the turn ends");
+    (events, std::time::Instant::now())
+}
+
+#[tokio::test]
+async fn stop_ends_a_turn_at_once_while_its_tool_call_never_answers_and_closes_its_session() {
+    let (served, pip, mut stream, _fx) = hung_turn(RUN_TIMEOUT).await;
+    let asked = std::time::Instant::now();
+    pip.cancel("r3");
+    let (events, ended) = to_the_end(&mut stream).await;
+    assert_eq!(done(&events), (false, Some(STOPPED.to_owned())), "{events:?}");
+    assert!(ended - asked < Duration::from_secs(2), "it ended {:?} after Stop", ended - asked);
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { text } if text.contains("Started"))), "the agent never heard back: {events:?}");
+    let sessions = served.client().await.call(Op::Sessions).await.unwrap();
+    assert_eq!(sessions[0]["running"], false, "{sessions}");
+}
+
+#[tokio::test]
+async fn the_turns_limit_ends_it_on_time_while_its_tool_call_never_answers() {
+    let limit = Duration::from_secs(3);
+    let started = std::time::Instant::now();
+    let (served, _pip, mut stream, _fx) = hung_turn(limit).await;
+    let (events, ended) = to_the_end(&mut stream).await;
+    assert_eq!(done(&events), (false, Some(TIMED_OUT.to_owned())), "{events:?}");
+    assert!(ended - started < limit + Duration::from_secs(2), "it ended {:?} in, for a limit of {limit:?}", ended - started);
+    let sessions = served.client().await.call(Op::Sessions).await.unwrap();
+    assert_eq!(sessions[0]["running"], false, "{sessions}");
+}
