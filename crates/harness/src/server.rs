@@ -47,7 +47,8 @@ const PUSH_QUEUE: usize = 256;
 /// How long a connection being ended has to take its close frame before its socket is dropped.
 const CLOSE_WITHIN: Duration = Duration::from_secs(1);
 /// Messages from one client read while a write to it was under way, at most, and their bytes. Past either the harness
-/// reads no more from it until the write is done, so a client that sends without reading cannot make it hold more.
+/// reads no more from it until the write is done, so a client that sends without reading cannot make it hold more. A
+/// message's size is known only once it is read, so the last one can take the bytes held to just under twice this.
 const CALLS_WAITING: usize = 64;
 const CALL_BYTES_WAITING: usize = MAX_MESSAGE;
 /// Messages read in one turn of a write, so a peer that never pauses cannot keep the write from being polled.
