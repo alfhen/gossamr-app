@@ -1614,3 +1614,97 @@ async fn open_locked_takes_calls_only_from_the_connection_that_opened_it() {
     let open = open(&mut normal).await;
     other.call(Op::Watch { session: open, after: 0 }).await.expect("a session opened the usual way is any client's");
 }
+
+/// More than a Unix socket holds each way, on macOS (8 KB) and on Linux (a few hundred KB).
+const PAST_THE_SOCKET: usize = 1 << 20;
+
+fn big_tool_result(session: &str) -> Op {
+    Op::ToolResult { session: session.into(), call: "c1".into(), output: json!("r".repeat(PAST_THE_SOCKET)), error: false }
+}
+
+/// A raw connection that watches a session flooding it with events and has read none of them, so the harness's writes
+/// to it are blocked, as they were to an older client that wrote a call without reading.
+async fn stuck_watching_a_flood(served: &Served) -> (tokio_tungstenite::WebSocketStream<UnixStream>, String) {
+    let mut admin = connect(served).await;
+    let id = open(&mut admin).await;
+    let closing = until_closed(served, &id);
+    let (mut stuck, hello) = raw(served).await;
+    stuck.send(Message::text(json!(Proof { proof: encode(&served.token.answer(hello.as_bytes())) }).to_string())).await.unwrap();
+    stuck.next().await;
+    stuck.send(Message::text(json!({ "id": 1, "op": "watch", "session": id, "after": 0 }).to_string())).await.unwrap();
+    admin.call(Op::Send { permissions: None, session: id.clone(), text: "go".into() }).await.unwrap();
+    closing.await;
+    (stuck, id)
+}
+
+#[tokio::test]
+async fn serve_a_large_call_from_a_client_that_has_not_read_a_flood_of_events_is_read_and_answered() {
+    let served = serve(&many_lines(3_000));
+    let (mut stuck, id) = stuck_watching_a_flood(&served).await;
+    let call = serde_json::to_string(&harness::api::Call { id: 2, op: big_tool_result(&id) }).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), stuck.send(Message::text(call))).await.expect("the harness reads the call while it writes").unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stuck.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let reply: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if reply["id"] == json!(2) {
+                        return reply;
+                    }
+                }
+                Some(Ok(_)) => {}
+                other => panic!("the connection ended: {other:?}"),
+            }
+        }
+    });
+    let answer = answer.await.expect("and answers it once the client reads");
+    assert!(answer.get("ok").is_some() || answer.get("error").is_some(), "{answer}");
+}
+
+#[tokio::test]
+async fn serve_a_client_that_sends_calls_without_reading_is_read_no_further_than_the_waiting_calls_hold() {
+    let served = serve(&many_lines(3_000));
+    let (mut stuck, _) = stuck_watching_a_flood(&served).await;
+    // Far more small calls than the waiting calls and both sockets hold, and fewer bytes than a message.
+    let flood = async {
+        for id in 2..200_000u64 {
+            stuck.feed(Message::text(json!({ "id": id, "op": "sessions" }).to_string())).await.unwrap();
+        }
+        stuck.flush().await.unwrap();
+    };
+    assert!(tokio::time::timeout(Duration::from_secs(5), flood).await.is_err(), "the harness stopped reading the calls");
+}
+
+#[tokio::test]
+async fn client_a_large_call_to_a_harness_that_writes_without_reading_is_answered_and_every_push_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(tmp.path().join(SOCKET)).unwrap();
+    let pushes = 200;
+    let fake = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let hello = Hello { protocol: PROTOCOL, build: "fake".into(), challenge: encode(&[0; 32]) };
+        ws.send(Message::text(serde_json::to_string(&hello).unwrap())).await.unwrap();
+        ws.next().await;
+        ws.send(Message::text(json!({ "ok": true }).to_string())).await.unwrap();
+        // As a harness from before did: every push is written before the call that came meanwhile is read.
+        for seq in 1..=pushes {
+            ws.send(Message::text(json!({ "session": "s1", "event": { "seq": seq, "ms": 0, "type": "text", "text": "p".repeat(10_000) } }).to_string())).await.unwrap();
+        }
+        let Some(Ok(Message::Text(call))) = ws.next().await else { panic!("no call") };
+        let call: Value = serde_json::from_str(call.as_str()).unwrap();
+        ws.send(Message::text(json!({ "id": call["id"], "ok": null }).to_string())).await.unwrap();
+        ws
+    });
+    let mut client = Client::connect(tmp.path(), &Token::random()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), client.call(big_tool_result("s1"))).await.expect("the client reads while it writes").unwrap();
+    let mut seqs = vec![];
+    for _ in 0..pushes {
+        match client.push().await.unwrap() {
+            Some(Push::Event { session, event }) if session == "s1" => seqs.push(event.seq),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+    assert_eq!(seqs, (1..=pushes).collect::<Vec<u64>>(), "every push kept, in order");
+    drop(fake.await.unwrap());
+}
