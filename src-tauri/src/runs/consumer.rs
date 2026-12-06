@@ -69,6 +69,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.closed = false;
             follow.stop_asked = false;
             follow.ended = false;
+            follow.rested = false;
             let taken_back = follow.taken_back;
             (follow.taken_back, follow.resuming) = (false, false);
             run.handed_over = false;
@@ -344,8 +345,9 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.resumed_here = false;
             follow.waits_for_terminal = false;
             run.resumed_here = false;
-            // A message can no longer reach it, so the way out its failure names is the one that still works.
-            if run.failure == Some(RunFailure::SigningNeedsYou) {
+            // A message can no longer reach it, so the way out its failure names is the one that still works. One the
+            // app closed at rest still takes the message its text asks for, which resumes it.
+            if run.failure == Some(RunFailure::SigningNeedsYou) && !follow.rested {
                 run.error = Some(SIGNING_NEEDS_YOU_CLOSED.into());
             }
             // A failed protocol check is why the run stopped, whatever an earlier start cut: its reason stands.
@@ -646,6 +648,36 @@ pub(super) fn finish_settled(run: &mut Run, follow: &mut SessionFollow, now: Dat
 /// Whether background work the run waits on runs: a wave waits on its workflow alone, any other run on its commands too.
 fn busy(run: &Run, follow: &SessionFollow) -> bool {
     follow.background || (follow.commands && !is_wave(run))
+}
+
+/// How long a finished run's session stays open at rest before the app closes it: the moment a turn Claude starts
+/// on its own takes to come.
+pub const REST_AFTER: std::time::Duration = BACKGROUND_SETTLE;
+
+/// Whether a run is over and its session's agent only sits idle, holding a process and its memory: Done or Failed, at
+/// rest between turns, waiting on no one, and running nothing in the background, a wave's own commands included, which
+/// a close would end. The app closes such a session (`link`), and a message resumes it (`on_harness::wakes`), by the
+/// provider's id, so one with none stays open.
+pub fn rests(run: &Run, follow: &SessionFollow) -> bool {
+    matches!(run.state, RunState::Done | RunState::Failed)
+        && follow.briefed
+        && follow.provider_session.is_some()
+        && !follow.closed
+        && !follow.in_turn
+        && !follow.stop_asked
+        && follow.question.is_none()
+        && follow.answered.is_none()
+        && follow.permissions.is_empty()
+        && follow.calls.is_empty()
+        && !follow.background
+        && !follow.commands
+        && follow.background_ended.is_none()
+        && run.background_held.is_none()
+        && !run.handed_over
+        && !follow.taken_back
+        && !follow.resuming
+        && !follow.resumed_here
+        && !follow.waits_for_terminal
 }
 
 /// What a turn that ended as done left undone, as far as its report tells: `link` adds the commits not pushed.

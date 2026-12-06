@@ -90,6 +90,8 @@ enum Command {
     Answer { session: String, call: String, output: Value, error: bool },
     /// Finishes a wave's run whose background ended between turns, if no turn has started since.
     Settle { session: String },
+    /// Closes a finished run's session at rest, if nothing reached it since rest `due` was asked for.
+    Rest { session: String, due: u64 },
 }
 
 #[derive(Clone)]
@@ -120,6 +122,15 @@ struct Inner {
     runtime: tokio::runtime::Handle,
     /// Where a working run's streamed text goes.
     live: std::sync::OnceLock<LiveSink>,
+    /// Each session whose close at rest is due, by the number of the latest ask for it. A message, answer or resume
+    /// takes it off, under `resting`, which the close holds too: what the harness takes first wins, so a close never
+    /// cuts the turn a message started, and a message after the close finds the session closing and resumes it.
+    rest_due: std::sync::Mutex<HashMap<String, u64>>,
+    resting: tokio::sync::Mutex<()>,
+    rest_asks: std::sync::atomic::AtomicU64,
+    /// No close at rest, for a test of something else that a finished run's open session must wait for.
+    #[cfg(test)]
+    never_rest: std::sync::atomic::AtomicBool,
     /// The block each session streams: its run, the run's connection and the text so far.
     streaming: std::sync::Mutex<std::collections::HashMap<String, Stream>>,
     /// How many of the next follows fail, for a test of what a failed follow leaves.
@@ -152,9 +163,14 @@ impl Link {
     /// Starts the watching task, which follows every session the app's runs still follow.
     pub fn start(core: Arc<Core>, connect: Arc<dyn Connect>, tools: Arc<dyn ClientTools>, notifier: Arc<dyn RunNotifier>, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Link {
         let (commands, received) = mpsc::unbounded_channel();
-        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default() });
+        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), rest_due: Default::default(), resting: Default::default(), rest_asks: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] never_rest: Default::default() });
         tokio::spawn(watching(Arc::downgrade(&inner), received));
         Link { inner }
+    }
+
+    #[cfg(test)]
+    pub fn never_rest(&self) {
+        self.inner.never_rest.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Sends each run's streamed text to `sink` from now on.
@@ -190,7 +206,26 @@ impl Link {
             Op::SetPermissions { session, permissions } => Some((session.clone(), *permissions)),
             _ => None,
         };
+        let reaches = match &op {
+            Op::Send { session, .. }
+            | Op::AnswerQuestion { session, .. }
+            | Op::Resume { session, .. }
+            | Op::TakeBack { session, .. }
+            | Op::Answer { session, .. }
+            | Op::HandOver { session }
+            | Op::Close { session } => Some(session.clone()),
+            _ => None,
+        };
+        let resting = match &reaches {
+            Some(session) => {
+                let guard = self.inner.resting.lock().await;
+                self.inner.rest_due.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
+                Some(guard)
+            }
+            None => None,
+        };
         let answered = self.ask_once(op).await;
+        drop(resting);
         let Some((session, mut sent)) = asked else { return answered };
         let mut kept = answered.is_ok();
         // Settings may have changed while the call was on its way, and the harness applies its value after the
@@ -659,6 +694,11 @@ async fn watching(inner: std::sync::Weak<Inner>, mut commands: mpsc::UnboundedRe
                             link.settle_background(&session).await;
                         }
                     }
+                    Some(Command::Rest { session, due }) => {
+                        if let Some(link) = inner.upgrade() {
+                            link.rest(&session, due).await;
+                        }
+                    }
                 },
                 // Watched again on the harness agents moved to: a session of the one before is not there, and waits.
                 _ = changed(&mut moved) => {
@@ -748,6 +788,12 @@ async fn follow_all(link: &Inner, client: &mut Client) -> Result<(), String> {
         // A settle the app went away during: the events after it, read now, take it up if a turn came.
         if follow.background_ended.is_some() {
             link.settle_later(&session);
+        }
+        // A finished run left open, by a quit or by a release before closes at rest: the close re-reads it first.
+        if let Ok(Some((run, _))) = link.core.session_run(&session).await {
+            if matches!(link.core.run(&run).await, Ok(Some(run)) if consumer::rests(&run, &follow)) {
+                link.rest_later(&session);
+            }
         }
         if let Err(e) = client.call(Op::Watch { session: session.clone(), after: follow.seq }).await {
             eprintln!("couldn't watch session {session}: {e}");
@@ -971,6 +1017,9 @@ impl Inner {
         if fresh && applied.follow.background_ended.is_some() {
             self.settle_later(session);
         }
+        if fresh && consumer::rests(&applied.run, &applied.follow) {
+            self.rest_later(session);
+        }
         let seen = super::guard::seen(&event.body, &applied.run.spec.base);
         if fresh && !seen.is_empty() {
             // Only a run with the wave's role that the waves table names is a wave; one whose lookup failed is neither.
@@ -999,6 +1048,9 @@ impl Inner {
         match self.core.apply_session(session, |run, follow| consumer::finish_settled(run, follow, Utc::now())).await {
             Ok(Some(applied)) => {
                 self.after(&applied.before, &applied.run);
+                if consumer::rests(&applied.run, &applied.follow) {
+                    self.rest_later(session);
+                }
                 // Done already, so `after` sees no change: the finish's wake, held for its background, goes now.
                 if applied.run.state == RunState::Done && applied.before.state == RunState::Done && applied.before.background_held.is_some() && applied.run.background_held.is_none() {
                     self.notifier.notify(&applied.run, Attention::Done);
@@ -1006,6 +1058,58 @@ impl Inner {
             }
             Ok(None) => {}
             Err(e) => eprintln!("couldn't finish the run of session {session}: {e}"),
+        }
+    }
+
+    /// Asks for `rest` once a finished run's session has sat idle for `REST_AFTER`. A later ask replaces this one.
+    fn rest_later(&self, session: &str) {
+        #[cfg(test)]
+        if self.never_rest.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let due = self.rest_asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.rest_due.lock().unwrap_or_else(|p| p.into_inner()).insert(session.to_owned(), due);
+        let (commands, session) = (self.commands.clone(), session.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(consumer::REST_AFTER).await;
+            let _ = commands.send(Command::Rest { session, due });
+        });
+    }
+
+    /// Closes the session of a run that finished and sits idle, so its agent's process ends, unless anything reached
+    /// it since rest `due` was asked for. The close is no Stop: the run reads as it did, and a message resumes it.
+    async fn rest(&self, session: &str, due: u64) {
+        let _resting = self.resting.lock().await;
+        {
+            let mut rest_due = self.rest_due.lock().unwrap_or_else(|p| p.into_inner());
+            if rest_due.get(session) != Some(&due) {
+                return;
+            }
+            rest_due.remove(session);
+        }
+        let mut rests = false;
+        let marked = self.core.apply_session(session, |run, follow| {
+            rests = consumer::rests(run, follow);
+            follow.rested |= rests;
+            Vec::new()
+        });
+        if let Err(e) = marked.await {
+            return eprintln!("couldn't mark session {session} to close at rest: {e}");
+        }
+        if !rests {
+            return;
+        }
+        let closed = match self.connect.connect().await {
+            Ok(mut client) => client.call(Op::Close { session: session.to_owned() }).await.map(drop).map_err(|e| e.to_string()),
+            Err(why) => Err(why),
+        };
+        if let Err(e) = closed {
+            // Still open, or gone already: either way no close of this one is on its way.
+            let _ = self.core.apply_session(session, |_, follow| {
+                follow.rested &= follow.closed;
+                Vec::new()
+            }).await;
+            eprintln!("couldn't close the idle session {session} of a finished run: {e}");
         }
     }
 

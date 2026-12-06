@@ -1597,6 +1597,8 @@ async fn the_move_marks_a_run_whose_login_cannot_be_read_interrupted_without_a_s
 #[tokio::test]
 async fn clean_up_waits_for_a_message_that_holds_the_launch_lock_before_it_stops_the_agent() {
     let (_repo, _served, _git, rig) = shared(FINISHES).await;
+    // Its session must stay open past the wait below, which is longer than a finished run's rest before its close.
+    rig.svc.harness.as_ref().unwrap().link.never_rest();
     let rig = Arc::new(rig);
     let run = rig.launched(1).await;
     let done = until_state(&rig, &run, RunState::Done).await;
@@ -2673,6 +2675,105 @@ async fn a_message_wakes_a_finished_run_whose_session_a_restart_closed_and_the_a
     until_detail(&rig, &run, "Back again.").await;
     assert!(prompted(&served, &session, "Make it darker.").await, "the agent got the message");
     assert!(!prompted(&served, &session, CARRY_ON).await, "as itself, not a carry on");
+}
+
+/// The run once the app read the close of its session at rest.
+async fn until_rested(rig: &Rig, session: &str) -> crate::domain::SessionFollow {
+    let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let (_, follow) = rig.fx.core.session_run(session).await.unwrap().unwrap();
+            if follow.closed {
+                return follow;
+            }
+            applied.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the finished run's session closed at rest")
+}
+
+/// The ways session `session` closed, as the harness recorded them.
+async fn closes(served: &Served, session: &str) -> Vec<harness::event::ClosedBy> {
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.to_owned(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    events.into_iter().filter_map(|e| match e.body {
+        Body::Closed { by } => Some(by),
+        _ => None,
+    }).collect()
+}
+
+#[tokio::test]
+async fn a_finished_runs_idle_session_closes_so_its_agent_ends_and_a_message_then_resumes_it() {
+    let served = Served::new(TWO_TURNS, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested && !follow.ended && !follow.stop_asked, "closed at rest, not stopped: {follow:?}");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!((row["running"].as_bool(), row["cleaned"].as_bool()), (Some(false), Some(false)), "its agent is gone and the session is kept to resume");
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Stop]);
+    let after = rig.get(&run).await;
+    assert_eq!((after.state, after.error), (RunState::Done, None), "it still reads done");
+    let rows: Vec<String> = rig.fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| e.text).collect();
+    assert!(!rows.iter().any(|text| text == "Stopped"), "{rows:?}");
+    let told: Vec<crate::runs::tracker::Attention> = rig.notices.0.lock().unwrap().iter().filter(|(id, ..)| *id == run.id).map(|(_, why, _)| *why).collect();
+    assert_eq!(told, [crate::runs::tracker::Attention::Done], "Pip hears nothing of the close");
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Pip).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_detail(&rig, &run, "Back again.").await;
+    assert!(prompted(&served, &session, "Make it darker.").await, "the same session got the message");
+    assert_eq!(rig.get(&run).await.harness_session.as_deref(), Some(session.as_str()));
+}
+
+/// A turn that fails, as on a usage limit, with no `turn_ended`, and one more once resumed.
+const FAILS_THEN_WORKS: &str = r#"{"prompt": null}
+{"say": "Looking at the cart."}
+{"fail": "You've hit your usage limit"}
+{"prompt": null}
+{"say": "Back again."}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_failed_runs_idle_session_closes_too_and_a_message_resumes_it_the_same_way() {
+    let served = Served::new(FAILS_THEN_WORKS, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Failed).await.harness_session.unwrap();
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested && !follow.ended, "{follow:?}");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!(row["running"].as_bool(), Some(false), "its agent is gone, and its turn's slot with it");
+    assert_eq!(rig.get(&run).await.state, RunState::Failed, "it still reads failed");
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Try again.", crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    let done = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!((done.last_detail.as_deref(), done.error), (Some("Back again."), None));
+    assert!(prompted(&served, &session, "Try again.").await);
+}
+
+/// A turn that ends while a dev server it started runs on, which never ends.
+const DEV_SERVER_RUNS_ON: &str = r#"{"prompt": null}
+{"background_command": true}
+{"say": "The dev server runs."}
+{"end": "done"}
+{"sleep": 600000}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_finished_run_whose_background_work_still_runs_keeps_its_session_open() {
+    let served = Served::new(DEV_SERVER_RUNS_ON, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    tokio::time::sleep(crate::runs::consumer::REST_AFTER * 3).await;
+    let (_, follow) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
+    assert!(!follow.closed && !follow.rested, "{follow:?}");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!(row["running"].as_bool(), Some(true), "the close would end the dev server");
+    assert!(closes(&served, &session).await.is_empty());
 }
 
 #[tokio::test]
