@@ -40,6 +40,8 @@ pub enum Error {
     TooLarge { len: usize, max: usize },
     /// The other side broke the protocol, or the connection failed.
     Protocol(String),
+    /// The connection failed before the proof was accepted, so no call went on it.
+    Dropped(String),
     Driver(String),
     /// A script or recording that cannot be read or replayed: the file and line, and why.
     Script(String),
@@ -76,7 +78,7 @@ impl fmt::Display for Error {
             Error::Refused(why) => write!(f, "refused: {why}"),
             Error::Said(what) => write!(f, "{what}"),
             Error::TooLarge { len, max } => write!(f, "the message is {len} bytes, over the {max}-byte limit of the client API"),
-            Error::Protocol(why) => write!(f, "the connection failed: {why}"),
+            Error::Protocol(why) | Error::Dropped(why) => write!(f, "the connection failed: {why}"),
             Error::Driver(message) => write!(f, "the driver failed: {message}"),
             Error::Script(message) => write!(f, "{message}"),
             Error::Open { kind, message } => write!(f, "the agent could not start ({kind:?}): {message}"),
