@@ -570,7 +570,8 @@ export type RunState = "queued" | "launching" | "working" | "needsAnswer" | "nee
  * Why a run failed, for the failures the person can fix. `Run.error` has the full text. `signingNeedsYou`: a commit the
  * person's signing agent refused ended the run. `interrupted`: an agent an earlier release started was stopped when
  * Gossamr moved its runs to the harness; its worktree stays, and Clean up removes it. `untrustedFolder` and `modeRefused`
- * are only on runs an earlier release stored: they get no help, and a retry starts them on the harness.
+ * are only on runs an earlier release stored: they get no help, and a retry starts them on the harness. `usageLimit`: the
+ * login's usage limit refused a turn; `resetsAt` is when the provider said it resets (ISO 8601), null when it didn't say.
  */
 export type RunFailure =
   | { type: "untrustedFolder"; path: string }
@@ -582,6 +583,7 @@ export type RunFailure =
   | { type: "cloneOccupied"; path: string }
   | { type: "capReached" }
   | { type: "signingNeedsYou" }
+  | { type: "usageLimit"; resetsAt: string | null }
   | { type: "versionNotSupported"; version: string | null }
   | { type: "interrupted" }
   | { type: "other" };

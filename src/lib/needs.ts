@@ -468,13 +468,16 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
       });
     } else if (run.state === "failed" && !dismissed.has(run.id) && latest.has(run.id)) {
       const help = failureHelp(run, instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE));
+      const limited = help?.kind === "usageLimit";
       out.push({
         ...base,
         group: "unblock",
         kind: "failure",
-        title: `${name} failed`,
-        why: `${name} failed: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
-        ifYouWait: "Nothing retries by itself; it stays here until you retry or dismiss it.",
+        title: limited ? `${name} hit the usage limit` : `${name} failed`,
+        why: limited ? `${name} stopped: ${sentence(help.summary)}` : `${name} failed: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
+        ifYouWait: limited
+          ? `Nothing carries on by itself; it stays here until you ${help.primary?.act === "carryOn" ? "carry on" : "start it again"} or dismiss it.`
+          : "Nothing retries by itself; it stays here until you retry or dismiss it.",
         primary: help?.primary ? action("open", help.primary.label) : help?.retry === false || run.harnessSession ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
         secondary: [action("dismiss", "Dismiss")],
         batchable: false,

@@ -796,7 +796,7 @@ async fn claude_a_setup_never_answered_fails_the_session_with_a_reason() {
     let (mut link, _out, _tmp) = direct(&silent, &[], driver);
     link.commands.send(harness::driver::Command::Prompt("go".into())).unwrap();
     let said = said_until(&mut link, |body| matches!(body, Body::Failed { .. })).await;
-    assert!(matches!(said.last(), Some(Body::Failed { kind: FailKind::Provider, reason }) if reason.contains("setup")), "{said:?}");
+    assert!(matches!(said.last(), Some(Body::Failed { kind: FailKind::Provider, reason, .. }) if reason.contains("setup")), "{said:?}");
     while tokio::time::timeout(Duration::from_secs(10), link.output.recv()).await.expect("the agent goes").is_some() {}
 }
 
@@ -811,7 +811,7 @@ async fn claude_an_agent_that_exits_mid_turn_fails_with_its_last_stderr_line() {
     link.commands.send(harness::driver::Command::Answer { id: id.clone(), decision: Decision::Deny, message: None }).unwrap();
     let said = said_until(&mut link, |body| matches!(body, Body::Failed { .. })).await;
     let reason = match said.last() {
-        Some(Body::Failed { kind: FailKind::Provider, reason }) => reason.clone(),
+        Some(Body::Failed { kind: FailKind::Provider, reason, .. }) => reason.clone(),
         other => panic!("no failure: {other:?}"),
     };
     assert!(reason.starts_with("claude exited in the middle of a turn: ") && reason.contains("the decision differs"), "{reason}");
@@ -900,7 +900,7 @@ async fn claude_an_agent_that_exits_before_any_prompt_fails_with_its_last_stderr
     let said = said_until(&mut link, |body| matches!(body, Body::Failed { .. })).await;
     assert_eq!(
         said.last(),
-        Some(&Body::Failed { kind: FailKind::Provider, reason: "claude exited: error: unknown option '--disable-slash-commands' (proxy http://<redacted>@proxy.test:8080)".into() }),
+        Some(&Body::Failed { kind: FailKind::Provider, reason: "claude exited: error: unknown option '--disable-slash-commands' (proxy http://<redacted>@proxy.test:8080)".into(), resets_at: None }),
         "{said:?}"
     );
     while tokio::time::timeout(Duration::from_secs(10), link.output.recv()).await.expect("the agent goes").is_some() {}

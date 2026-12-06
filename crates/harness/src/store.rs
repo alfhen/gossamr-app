@@ -433,7 +433,7 @@ impl Store {
             .optional()?;
         if closed.as_deref() != Some("closed") {
             if last_turn.as_deref() == Some("turn_started") {
-                self.insert_event(id, &Body::Failed { kind: crate::event::FailKind::AgentStopped, reason: how.to_owned() }, ms, None)?;
+                self.insert_event(id, &Body::Failed { kind: crate::event::FailKind::AgentStopped, reason: how.to_owned(), resets_at: None }, ms, None)?;
                 // As a shutdown marks it: a carry on would go past a request no one answered.
                 let open: bool = self.conn.query_row(
                     "SELECT EXISTS (SELECT 1 FROM events p WHERE p.session = ?1 AND p.type = 'permission'

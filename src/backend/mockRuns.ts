@@ -485,7 +485,7 @@ const PERMISSION_SEEDS: Seed[] = [
 ];
 
 /**
- * Runs in each state the page shows for runs on the harness: signing needs you, interrupted, handed over (asking, and
+ * Runs in each state the page shows for runs on the harness: signing needs you, a usage limit, interrupted, handed over (asking, and
  * stopped as H10b ends it), an answer it holds (in a turn, and for a session to resume), a clean-up refused, and a session
  * the harness couldn't open. Each is on a ticket the sample cache has, so Ask Pip opens its workstream.
  */
@@ -497,6 +497,7 @@ const HARNESS_SEEDS: Seed[] = [
   { key: "DEVOPS-490", name: "devops-490-backfill-9e0a", state: "done", minutesAgo: 21 * 24 * 60, quietMinutes: 20 * 24 * 60, unpushed: true, over: { ...harnessOf(4), result: "The backfill replayed the last 30 days of events.", branch: "worktree-devops-490-backfill-9e0a" } },
   { key: "SUP-15", name: "sup-15-wholesale-1b2d", state: "stopped", minutesAgo: 40, over: { ...harnessOf(5), handedOver: true, lastDetail: "Handed over to Terminal" } },
   { key: "SUP-10", name: "sup-10-discount-code-2c3e", state: "stopped", minutesAgo: 33, over: { ...harnessOf(6), answerWaits: true, lastDetail: ANSWER_WAITS_RESUME } },
+  { key: "CA-418", name: "ca-418-sms-opt-in-6a7b", state: "failed", minutesAgo: 25, over: { ...harnessOf(7), error: "You've hit your limit · resets 3pm", failure: { type: "usageLimit", resetsAt: "2026-09-30T15:00:00Z" }, branch: "worktree-ca-418-sms-opt-in-6a7b" } },
   { key: "CA-406", name: "ca-406-translate-footer-4e5f", state: "failed", minutesAgo: 12, over: { error: "The harness couldn't start the agent: the session limit is reached", failure: { type: "other" } } },
 ];
 
@@ -1210,11 +1211,12 @@ export class MockRuns {
     const run = this.get(id);
     if (!run) throw new Error("that run no longer exists");
     if (run.handedOver && !tookBack) throw new Error(HANDED_OVER_ASK);
-    // As on the harness: a run Resume here took back takes your message as its next prompt.
-    if (run.resumedHere) {
+    // As on the harness: a run Resume here took back, or one whose turn failed in a session that still runs, takes your
+    // message as its next prompt.
+    if (run.resumedHere || (run.state === "failed" && run.failure?.type === "usageLimit" && run.harnessSession)) {
       const problem = answerProblem(text);
       if (problem) throw new Error(problem);
-      const next = this.update(id, { state: "working", resumedHere: false, error: null, endedAt: null, lastProgressAt: this.now(), lastDetail: null });
+      const next = this.update(id, { state: "working", resumedHere: false, error: null, failure: null, endedAt: null, lastProgressAt: this.now(), lastDetail: null });
       this.markStale(id);
       this.changed();
       return next;

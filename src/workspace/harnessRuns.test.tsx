@@ -2,7 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import { HANDED_OVER_ASK, HANDED_OVER_CLEANUP, type Run } from "../types";
-import { failureHelp } from "./failureHelp";
+import { CARRY_ON, failureHelp } from "./failureHelp";
+import { failureAction } from "./failureActions";
 import { cleanable, cleanupReason, removerOf } from "./cleanupLogic";
 import { RunCleanupView } from "./RunCleanup";
 import { RunAnswer, forgetKeptAnswers } from "./RunAnswer";
@@ -48,6 +49,51 @@ describe("a run whose commit the signing app refused", () => {
     expect(html).toContain("Unlock it or check its settings");
     expect(buttons(html)).toContain("Ask Pip to start it again");
     expect(buttons(html)).not.toContain("Retry");
+  });
+});
+
+describe("a run a usage limit stopped", () => {
+  const before = new Date(NOW);
+  const after = new Date(Date.parse("2026-09-30T16:00:00Z"));
+
+  it("says it is the usage limit and when it resets, and offers Carry on in its own session with no Retry", () => {
+    const run = byKey(harness(), "CA-418");
+    expect(run.failure).toEqual({ type: "usageLimit", resetsAt: "2026-09-30T15:00:00Z" });
+    const help = failureHelp(run, null, before)!;
+    expect(help).toMatchObject({ kind: "usageLimit", retry: false, primary: { act: "carryOn", label: "Carry on" } });
+    expect(help.summary).toMatch(/^The usage limit was reached, so the agent stopped\. It resets at /);
+    expect(failureHelp(run, null, after)!.summary).toContain("It reset at ");
+    expect(failureHelp({ ...run, failure: { type: "usageLimit", resetsAt: null } }, null, before)!.summary).toContain("Gossamr doesn't know when it resets.");
+  });
+
+  it("asks Pip to start it again when it never had a session to carry on", () => {
+    const run = byKey(harness(), "CA-418");
+    expect(failureHelp({ ...run, harnessSession: undefined }, null, before)).toMatchObject({ kind: "usageLimit", primary: { act: "pip" } });
+  });
+
+  it("reads as a usage limit in Needs you, not a plain failure, and says what carries it on", () => {
+    const run = byKey(harness(), "CA-418");
+    const need = needs({ runs: [run], proposals: [], workstreams: [], dismissed: new Set(), connections: [] } as unknown as Parameters<typeof needs>[0]).find((n) => n.kind === "failure")!;
+    expect(need.title).toMatch(/hit the usage limit$/);
+    expect(need.title).not.toMatch(/failed$/);
+    expect(need.why).toContain("The usage limit was reached");
+    expect(need.ifYouWait).toBe("Nothing carries on by itself; it stays here until you carry on or dismiss it.");
+    expect(need.primary.label).toBe("Carry on");
+  });
+
+  it("shows Carry on in the sheet, and Carry on sends the agent its message and takes the run up again", async () => {
+    const backend = harness();
+    const run = byKey(backend, "CA-418");
+    expect(buttons(sheet(run))).toContain("Carry on");
+    expect(buttons(sheet(run))).not.toContain("Retry");
+    useRuns.setState({ backend, runs: backend.runs.list() } as never);
+    failureAction(run.id, "carryOn");
+    await settle();
+    const next = byKey(backend, "CA-418");
+    expect([next.state, next.failure]).toEqual(["working", null]);
+    expect(useToasts.getState().toasts.map((t) => t.text)).toContain("Message sent. Only the agent sees it.");
+    expect(backend.runs.answerTries).toContain(run.id);
+    expect(CARRY_ON).toBe("Your usage limit has reset. Carry on from where you stopped.");
   });
 });
 

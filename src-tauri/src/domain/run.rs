@@ -427,6 +427,8 @@ pub enum RunFailure {
     CapReached,
     /// A commit the person's signing agent refused ended the run.
     SigningNeedsYou,
+    /// The login's usage limit refused a turn. `resets_at`: when the provider said it resets, if it said.
+    UsageLimit { resets_at: Option<DateTime<Utc>> },
     /// An agent an earlier release started, stopped when its runs moved to the harness. Its worktree stays.
     Interrupted,
     /// The installed Codex failed the harness's protocol check, at the start or later. `version` is what `codex

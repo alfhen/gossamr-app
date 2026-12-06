@@ -31,6 +31,17 @@ test("a run whose commit the signing app refused says so, offers no Retry, and a
   await expect(page.locator("[data-toast]").filter({ hasText: "Couldn't" })).toHaveCount(0);
 });
 
+test("a run a usage limit stopped says so with its reset, offers Carry on and no Retry, and Carry on takes it up again", async ({ page }) => {
+  await expect(card(page, "CA-418")).toContainText("The usage limit was reached, so the agent stopped.");
+  const sheet = await sheetOf(page, "CA-418");
+  await expect(sheet).toContainText(/It resets? at /);
+  await expect(sheet.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
+  await sheet.getByRole("button", { name: "Carry on", exact: true }).click();
+  await expectToast(page, "Message sent. Only the agent sees it.");
+  expect(await mockAnswerTries(page)).toContain((await runOf(page, "CA-418")).id);
+  await expect.poll(async () => (await runOf(page, "CA-418")).state).toBe("working");
+});
+
 test("an interrupted agent's Clean up asks first, Keep it and Esc leave it, and Yes removes the worktree", async ({ page }) => {
   await expect(card(page, "WEB-106")).toContainText("Gossamr stopped this agent when it updated how agents run.");
   const sheet = await sheetOf(page, "WEB-106");

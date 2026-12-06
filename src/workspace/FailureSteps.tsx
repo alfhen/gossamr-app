@@ -8,7 +8,7 @@ import { refuserOf } from "./cleanupLogic";
 import { useRuns } from "./runsStore";
 import { ownKey } from "./agentKeys";
 
-const ACT_ICONS = { terminal: "term", install: "ext", cleanup: "folder" } as const;
+const ACT_ICONS = { terminal: "term", install: "ext", cleanup: "folder", carryOn: "retry" } as const;
 
 export interface FailureStepProps {
   run: Run;

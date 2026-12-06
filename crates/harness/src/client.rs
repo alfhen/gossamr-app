@@ -237,7 +237,7 @@ mod tests {
         let asked = decode_reply(r#"{"session":"s1","event":{"seq":9,"ms":1,"type":"permission","id":"p1","kind":"network","tool":"Fetch","input":{}}}"#).unwrap();
         assert!(matches!(asked.event.map(|e| e.body), Some(Body::Permission { kind: crate::event::PermissionKind::Other, .. })));
         let failed = decode_reply(r#"{"session":"s1","event":{"seq":10,"ms":1,"type":"failed","kind":"quota","reason":"over"}}"#).unwrap();
-        assert_eq!(failed.event.map(|e| e.body), Some(Body::Failed { kind: crate::event::FailKind::Other, reason: "over".into() }));
+        assert_eq!(failed.event.map(|e| e.body), Some(Body::Failed { kind: crate::event::FailKind::Other, reason: "over".into(), resets_at: None }));
         let odd = decode_reply(r#"{"session":"s1","event":{"seq":11,"ms":1,"type":"brand_new","id":"x1","how":"soon","text":"private"}}"#).unwrap();
         let Some(Body::Withheld { kept, .. }) = odd.event.map(|e| e.body) else { panic!("withheld") };
         assert_eq!((kept.get("id"), kept.get("how"), kept.get("text")), (Some(&serde_json::json!("x1")), Some(&serde_json::json!("soon")), None), "the kept fields, never a private one");

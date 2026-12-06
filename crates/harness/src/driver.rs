@@ -242,3 +242,11 @@ pub trait Driver: Send + Sync {
         self.open(launch)
     }
 }
+
+/// Whether a failed turn's text is a provider's word for a usage limit: Claude's ("You've hit your limit", "usage limit
+/// reached", "5-hour limit reached") and Codex's ("You've hit your usage limit"), for a turn nothing else said it of. A
+/// bare "limit reached" is not one: a context limit says that too.
+pub(crate) fn says_usage_limit(reason: &str) -> bool {
+    let reason = reason.to_lowercase();
+    ["usage limit", "hit your limit", "hour limit reached", "weekly limit reached"].iter().any(|words| reason.contains(words))
+}
