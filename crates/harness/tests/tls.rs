@@ -113,6 +113,32 @@ async fn tls_a_program_posing_as_the_harness_without_its_stored_key_is_refused_b
     }
 }
 
+#[tokio::test]
+async fn tls_a_connection_the_harness_drops_before_the_handshake_is_worth_retrying_and_a_failed_handshake_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let near = tmp.path().join("dropped.sock");
+    let listener = UnixListener::bind(&near).unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(stream);
+    });
+    let dropped = Client::connect_tls(&near, &Token::random(), WAIT).await.err().unwrap();
+    assert!(harness::client::worth_retrying(&dropped), "dropped before TLS: {dropped:?}");
+
+    let garbled = tmp.path().join("garbled.sock");
+    let listener = UnixListener::bind(&garbled).unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut hello = [0u8; 512];
+        let _ = stream.read(&mut hello).await;
+        let _ = stream.write_all(b"HTTP/1.1 400 not TLS\r\n\r\n").await;
+        let _ = stream.read(&mut hello).await;
+    });
+    let failed = Client::connect_tls(&garbled, &Token::random(), WAIT).await.err().unwrap();
+    assert!(!harness::client::worth_retrying(&failed), "a handshake answered with something not TLS: {failed:?}");
+}
+
 #[test]
 fn tls_token_first_makes_a_first_token_once_and_never_while_a_harness_serves() {
     let (_tmp, dir) = data_dir();
