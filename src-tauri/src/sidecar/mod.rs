@@ -28,6 +28,8 @@ mod server_tests;
 #[cfg(test)]
 mod tests;
 
+const MOVED: &str = "Agents moved to another harness meanwhile.";
+
 /// The vault account that holds the client token, as 64 hex digits.
 pub const TOKEN_ACCOUNT: &str = "harness";
 /// The app's own files in the data folder: the lock two apps take to start or adopt one at a time, and the
@@ -484,7 +486,20 @@ impl Sidecar {
     async fn connect_away(&self, away: Away) -> Result<Client, String> {
         let token = away.token?;
         let near = self.forward(&away.server, away.epoch).await?;
-        let connected = self.retrying(|| Client::connect_tls(&near, &token, self.limits.prove_within)).await;
+        // A move frees the near end for the next server's forward, which may take the same token: a retry after it, or a
+        // client it gave, would be that server's.
+        let moved = || *self.tries.borrow() != away.epoch;
+        let connected = self
+            .retrying(|| async {
+                if moved() {
+                    return Err(harness::error::Error::Protocol(MOVED.into()));
+                }
+                Client::connect_tls(&near, &token, self.limits.prove_within).await
+            })
+            .await;
+        if moved() {
+            return Err(MOVED.into());
+        }
         server_reached(connected, &away.server.host)
     }
 
@@ -500,7 +515,7 @@ impl Sidecar {
         }
         let mut held = self.forward.lock().await;
         if *self.tries.borrow() != epoch {
-            return Err("Agents moved to another harness meanwhile.".into());
+            return Err(MOVED.into());
         }
         let going = held.as_mut().is_some_and(|(to, forward)| to == server && forward.alive());
         if !going && server::kept_by_another(&self.dir).is_none() {
@@ -513,7 +528,7 @@ impl Sidecar {
             let mut tries = self.tries.subscribe();
             tokio::select! {
                 ready = server::ready(forward.as_mut(), &near, server::SIGN_IN_WITHIN) => ready?,
-                _ = tries.wait_for(|now| *now != epoch) => return Err("Agents moved to another harness meanwhile.".into()),
+                _ = tries.wait_for(|now| *now != epoch) => return Err(MOVED.into()),
             }
             *held = Some((server.clone(), forward));
         }
