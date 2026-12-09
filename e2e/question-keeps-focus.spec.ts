@@ -15,6 +15,8 @@ async function twoWorkingRuns(page: Page) {
     await askPip(page, what);
     await paneSettled(page);
   }
+  // Past the moment after a turn of yours ends in which the timeline still follows it down (OWN_END_MS).
+  await page.waitForTimeout(1_600);
   return { first, second };
 }
 
@@ -57,10 +59,13 @@ async function settled(page: Page) {
     .toBe(true);
 }
 
+/** How far Pip's timeline is from its end, in pixels. */
+const gapToEnd = (page: Page) => timelineBody(page).evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+
 /** Pip's timeline at its end, as it is after a turn, where it followed every new entry before. */
 async function toTheEnd(page: Page) {
   await timelineBody(page).evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
-  await expect.poll(() => timelineBody(page).evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
+  await expect.poll(() => gapToEnd(page)).toBeLessThan(2);
 }
 
 /** Has run `id` ask, and waits for the question in Needs you and for Pip's wake about it to finish. */
@@ -112,7 +117,7 @@ test.describe("a run's question arriving while you type", () => {
   });
 
   test("leaves a text input in the app focused, and the app and Pip's pane where they were", async ({ page }) => {
-    const { second } = await twoWorkingRuns(page);
+    const { first, second } = await twoWorkingRuns(page);
     await toTheEnd(page);
     await page.locator(PIP_INPUT).blur();
     await page.keyboard.press("ControlOrMeta+k");
@@ -120,6 +125,27 @@ test.describe("a run's question arriving while you type", () => {
     await typeIn(field, "open the");
     await asksInPlace(page, second, "Which cache should R2 use?");
     await expect(field).toHaveValue("open the");
+    // Held, what Pip said about R2's question waits below the fold.
+    expect(await gapToEnd(page)).toBeGreaterThan(20);
+    // Put away, the palette holds nothing: the next question is followed to the end again.
+    await page.keyboard.press("Escape");
+    await expect(field).toHaveCount(0);
+    await asks(page, first, "Which database?");
+    await expect.poll(() => gapToEnd(page)).toBeLessThan(2);
+  });
+
+  test("an empty message box left focused after a send does not hold Pip's timeline", async ({ page }) => {
+    const { second } = await twoWorkingRuns(page);
+    const box = page.locator(PIP_INPUT);
+    await expect(box).toBeFocused();
+    await expect(box).toHaveValue("");
+    // Longer than a key pressed in the box still counts as typing there (TYPED_MS).
+    await page.waitForTimeout(3_500);
+    await toTheEnd(page);
+    await settled(page);
+    await asks(page, second, "Which cache should R2 use?");
+    await expect.poll(() => gapToEnd(page)).toBeLessThan(2);
+    await expect(box).toBeFocused();
   });
 
   test("with nothing focused, Pip's timeline still follows its end to show the question", async ({ page }) => {
@@ -129,7 +155,7 @@ test.describe("a run's question arriving while you type", () => {
     await toTheEnd(page);
     const before = await timelineBody(page).evaluate((el) => el.scrollTop);
     await asks(page, second, "Which cache should R2 use?");
-    await expect.poll(() => timelineBody(page).evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
+    await expect.poll(() => gapToEnd(page)).toBeLessThan(2);
     expect(await timelineBody(page).evaluate((el) => el.scrollTop)).toBeGreaterThan(before);
   });
 });

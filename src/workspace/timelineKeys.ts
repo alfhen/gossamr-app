@@ -127,19 +127,55 @@ export function readingAnchor(top: number, entries: readonly { key: string; top:
 /** The scroll position that puts the anchor's entry, now at `entryTop`, back where it was under the scroller's `top`. */
 export const anchoredScrollTop = (scrollTop: number, anchor: ReadingAnchor, entryTop: number, top: number) => Math.max(0, scrollTop + (entryTop - top - anchor.offset));
 
-type TurnLike = { kind?: "user" | "wake"; status?: "queued" | "running" | "done" | "failed" };
+type TurnLike = { requestId?: string; kind?: "user" | "wake"; status?: "queued" | "running" | "done" | "failed" };
+
+/** How long after a key pressed in a field it still counts as typing there, when the field is empty. */
+export const TYPED_MS = 3_000;
+/** How long the end is still followed after one of the person's own turns ends, so what it adds as it ends (a failure's alert) shows. */
+export const OWN_END_MS = 1_500;
+
+const TEXT_INPUTS = new Set(["", "text", "search", "email", "url", "tel", "password", "number"]);
+
+/** Whether `el` takes text: a text area, an input of a text kind, or anything editable. Unlike `isTypingTarget`, not a checkbox, radio or select. */
+export function takesText(el: unknown): boolean {
+  if (!el || typeof el !== "object") return false;
+  const f = el as { tagName?: unknown; type?: unknown; isContentEditable?: unknown };
+  if (f.isContentEditable === true) return true;
+  const tag = typeof f.tagName === "string" ? f.tagName.toUpperCase() : "";
+  return tag === "TEXTAREA" || (tag === "INPUT" && TEXT_INPUTS.has(typeof f.type === "string" ? f.type.toLowerCase() : ""));
+}
 
 /**
- * Whether the timeline keeps its place even at the end: while the person types in a field, what arrives on its own (a
- * run's question, the wake it starts) must not scroll the pane under them. Pip's answer to their own turn still follows.
+ * Whether the person is typing in `el`, the focused element: a text field that holds text, or one they pressed a key in
+ * (`lastKey`) less than `TYPED_MS` ago. An empty box that only kept the keyboard after a send is not typing.
  */
-export const holdsPlace = (typing: boolean, turns: readonly TurnLike[]): boolean => typing && !turns.some((t) => t.kind !== "wake" && (t.status === "queued" || t.status === "running"));
+export function typingIn(el: unknown, lastKey: { el: unknown; at: number } | null, now: number): boolean {
+  if (!takesText(el)) return false;
+  const f = el as { isContentEditable?: boolean; value?: unknown; textContent?: string | null };
+  const text = f.isContentEditable ? f.textContent : f.value;
+  return (typeof text === "string" && text !== "") || (!!lastKey && lastKey.el === el && now - lastKey.at < TYPED_MS);
+}
+
+const live = (t: TurnLike) => t.status === "queued" || t.status === "running";
+
+/** Whether one of the person's own turns (not a wake) was queued or running in `before` and has ended, however, in `after`. */
+export const ownTurnEnded = (before: readonly TurnLike[], after: readonly TurnLike[]): boolean => {
+  const was = new Set(before.filter((t) => t.kind !== "wake" && live(t)).map((t) => t.requestId));
+  return after.some((t) => t.kind !== "wake" && !live(t) && was.has(t.requestId));
+};
 
 /**
- * Whether the timeline should follow its end after a change: while the person is at the end and not typing (`holdsPlace`),
- * and when they just sent something (a new turn of theirs, not one the supervisor woke), wherever they were reading.
+ * Whether the timeline keeps its place even at the end: while the person types (`typingIn`), what arrives on its own (a
+ * run's question, the wake it starts) must not scroll the pane under them. Their own turn still follows, while Pip
+ * answers it and as it ends (`ownEnded`, true for `OWN_END_MS` after).
  */
-export function followsEnd(stuck: boolean, before: number, turns: readonly TurnLike[], typing = false): boolean {
+export const holdsPlace = (typing: boolean, turns: readonly TurnLike[], ownEnded = false): boolean => typing && !ownEnded && !turns.some((t) => t.kind !== "wake" && live(t));
+
+/**
+ * Whether the timeline should follow its end after a change: while the person is at the end and it is not `held`
+ * (`holdsPlace`), and when they just sent something (a new turn of theirs, not one the supervisor woke), wherever they were reading.
+ */
+export function followsEnd(stuck: boolean, before: number, turns: readonly TurnLike[], held = false): boolean {
   const sent = turns.length > before && turns[turns.length - 1]?.kind !== "wake";
-  return sent || (stuck && !holdsPlace(typing, turns));
+  return sent || (stuck && !held);
 }
