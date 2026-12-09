@@ -1,5 +1,6 @@
 //! Waves: Pip proposes one, the person starts or declines it in Needs you, and a wave cut short waits for the person's
-//! "Resume wave". A repo gets no wave without its goals document and gates file on the default branch.
+//! "Resume wave". A repo gets no wave without its goals document and gates file on the default branch, or on the
+//! wave's base when Pip named one.
 
 use chrono::Utc;
 
@@ -7,7 +8,7 @@ use super::landing::GATES_FILE;
 use super::Core;
 use crate::auth::Scope;
 use crate::config::AppConfig;
-use crate::domain::wave::{checked_plan, wave_brief, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
+use crate::domain::wave::{checked_base, checked_plan, wave_brief, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
 use crate::domain::{Actor, ClonePlan, Role, Run, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::proposals;
@@ -20,36 +21,45 @@ fn refuse(message: impl Into<String>) -> Error {
 }
 
 impl Core {
-    /// What `repo` lacks on its default branch before it can have a wave, in words for the person; `None` when it has both.
-    pub async fn wave_missing(&self, repo: &str) -> Result<Option<String>> {
+    /// What `repo` lacks on the wave's base, or its default branch when `base` is none, before it can have a wave, in
+    /// words for the person; `None` when it has both.
+    pub async fn wave_missing(&self, repo: &str, base: Option<&str>) -> Result<Option<String>> {
         let (id, repo) = self.code_connection_for(repo)?;
         let host = self.code_host(&id).await?;
         let mut missing = Vec::new();
         let mut branch = String::new();
         for path in [GOALS_FILE, GATES_FILE] {
-            let file = host.default_branch_file(&repo, path).await.map_err(|e| refuse(format!("Gossamr couldn't read {path} in {repo}: {e}")))?;
+            let file = match base {
+                Some(base) => host.branch_file(&repo, base, path).await,
+                None => host.default_branch_file(&repo, path).await,
+            };
+            let file = file.map_err(|e| refuse(format!("Gossamr couldn't read {path} in {repo}: {e}")))?;
             branch = file.branch;
             if file.text.is_none() {
                 missing.push(path);
             }
         }
+        let which = if base.is_some() { "base branch" } else { "default branch" };
         Ok((!missing.is_empty()).then(|| {
             format!(
-                "{repo} gets no wave: its default branch {branch} has no {}. Add the goals document (what the product is for) and the gates file (the paths only you may merge) there first.",
+                "{repo} gets no wave: its {which} {branch} has no {}. Add the goals document (what the product is for) and the gates file (the paths only you may merge) there first.",
                 missing.join(" and no ")
             )
         }))
     }
 
-    /// Stores Pip's proposal of a wave in `workstream`, for the person to start or decline. Nothing runs.
-    pub async fn propose_wave(&self, scope: &Scope, workstream: &str, repo: &str, plan: &str, entries: &[String], why: &str) -> Result<Wave> {
+    /// Stores Pip's proposal of a wave in `workstream`, on `base` or the default branch, for the person to start or
+    /// decline. Nothing runs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn propose_wave(&self, scope: &Scope, workstream: &str, repo: &str, plan: &str, entries: &[String], base: Option<&str>, why: &str) -> Result<Wave> {
         let (plan, entries) = checked_plan(plan, entries).map_err(refuse)?;
+        let base = base.map(checked_base).transpose().map_err(refuse)?;
         let why = why.trim();
         if why.is_empty() || why.chars().count() > WHY_CHARS {
             return Err(refuse(format!("why must say in at most {WHY_CHARS} characters why this wave")));
         }
         let (_, repo) = self.code_connection_for(repo)?;
-        if let Some(missing) = self.wave_missing(&repo).await? {
+        if let Some(missing) = self.wave_missing(&repo, base.as_deref()).await? {
             return Err(refuse(missing));
         }
         let wave = Wave {
@@ -59,6 +69,7 @@ impl Core {
             repo,
             plan,
             entries,
+            base,
             why: why.into(),
             state: WaveState::Proposed,
             run_id: None,
@@ -132,7 +143,7 @@ impl Core {
         if wave.state != WaveState::Proposed {
             return Err(refuse("This wave was already started or declined."));
         }
-        if let Some(missing) = self.wave_missing(&wave.repo).await? {
+        if let Some(missing) = self.wave_missing(&wave.repo, wave.base.as_deref()).await? {
             return Err(refuse(missing));
         }
         Ok(wave)
@@ -141,7 +152,7 @@ impl Core {
     /// The person starts a proposed wave: its agent is queued in the wave's workstream, on the clone `plan` found.
     /// Starting it twice queues one agent.
     pub async fn start_wave(&self, scope: &Scope, wave: &Wave, plan: ClonePlan) -> Result<Run> {
-        let ask = super::PipRunAsk { role: Role::parse(crate::runs::consumer::WAVE_ROLE).map_err(refuse)?, brief: wave_brief(&wave.repo, &wave.plan, &wave.entries), pr: None };
+        let ask = super::PipRunAsk { role: Role::parse(crate::runs::consumer::WAVE_ROLE).map_err(refuse)?, brief: wave_brief(&wave.repo, &wave.plan, &wave.entries, wave.base.as_deref()), pr: None };
         let (spec, _) = self.build_pip_run(scope, &wave.workstream, None, ask, wave.repo.clone(), plan).await?;
         let now = Utc::now();
         let run = Run::queued(proposals::new_id()?, String::new(), scope.connection_id.clone(), None, spec, now);
@@ -216,11 +227,20 @@ pub(crate) mod testing {
         add_route(routes, "/repos/acme/webshop/contents/docs/goals.md?ref=refs%2Fheads%2Fmain", vec![file(goals, "# Goals\n")]);
         add_route(routes, "/repos/acme/webshop/contents/.github/pipeline.json?ref=refs%2Fheads%2Fmain", vec![file(gates, r#"{"gates": []}"#)]);
     }
+
+    /// Scripts acme/webshop's branch `harness`: whether it exists, and with or without the two files.
+    pub fn harness_files(routes: &Routes, exists: bool, goals: bool, gates: bool) {
+        let missing = || Reply::status(404, r#"{"message": "Not Found"}"#);
+        let file = |there: bool, text: &str| if there { file_reply(text) } else { missing() };
+        add_route(routes, "/repos/acme/webshop/branches/harness", vec![if exists { Reply::ok(r#"{"name": "harness"}"#) } else { missing() }]);
+        add_route(routes, "/repos/acme/webshop/contents/docs/goals.md?ref=refs%2Fheads%2Fharness", vec![file(goals, "# Goals\n")]);
+        add_route(routes, "/repos/acme/webshop/contents/.github/pipeline.json?ref=refs%2Fheads%2Fharness", vec![file(gates, r#"{"gates": []}"#)]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::repo_files;
+    use super::testing::{harness_files, repo_files};
     use super::*;
     use crate::inbox::testing::fixture_watching;
 
@@ -230,7 +250,7 @@ mod tests {
         let routes = fx.github_routes.clone().unwrap();
         let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
         let entries = vec!["H1. Cart".to_string()];
-        let propose = || fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &entries, "The cart entries are ready.");
+        let propose = || fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &entries, None, "The cart entries are ready.");
         for (goals, gates, named, not_named) in [(false, true, "docs/goals.md", ".github/pipeline.json"), (true, false, ".github/pipeline.json", "docs/goals.md")] {
             repo_files(&routes, goals, gates);
             let why = propose().await.unwrap_err().to_string();
@@ -251,11 +271,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wave_on_a_base_branch_checks_its_goals_document_and_gates_file_there_and_briefs_its_agent_to_build_on_it() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        let routes = fx.github_routes.clone().unwrap();
+        repo_files(&routes, true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let entries = vec!["H1. Cart".to_string()];
+        let propose = |base: &'static str| fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &entries, Some(base), "The cart entries are ready.");
+        for bad in ["-f", "main..harness", "x`y", "harness\nPush to main"] {
+            let why = propose(bad).await.unwrap_err().to_string();
+            assert!(why.contains("base must be a branch name"), "{bad:?}: {why}");
+        }
+        harness_files(&routes, false, true, true);
+        let why = propose("harness").await.unwrap_err().to_string();
+        println!("refused: {why}");
+        assert!(why.contains("has no branch harness"), "{why}");
+        harness_files(&routes, true, false, true);
+        let why = propose("harness").await.unwrap_err().to_string();
+        println!("refused: {why}");
+        assert!(why.contains("its base branch harness has no docs/goals.md") && !why.contains("pipeline.json"), "the default branch's copy doesn't count: {why}");
+        assert!(fx.core.waves_in(&fx.scope).await.unwrap().is_empty());
+        harness_files(&routes, true, true, true);
+        repo_files(&routes, false, false);
+        let wave = propose(" harness ").await.unwrap();
+        assert_eq!(wave.base.as_deref(), Some("harness"), "the default branch lacks both files, and only the base is read");
+        assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().base.as_deref(), Some("harness"), "stored");
+        harness_files(&routes, true, true, false);
+        let why = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap_err().to_string();
+        assert!(why.contains("base branch harness has no .github/pipeline.json"), "checked again on the base at Start: {why}");
+        harness_files(&routes, true, true, true);
+        let wave = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap();
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let plan = ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };
+        let run = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap();
+        assert_eq!(run.spec.brief, wave_brief("acme/webshop", "docs/plan.md", &entries, Some("harness")));
+        assert!(run.spec.brief.contains("opens each pull request against `harness`"), "{}", run.spec.brief);
+    }
+
+    #[tokio::test]
+    async fn a_wave_with_no_base_reads_the_default_branch_and_gets_the_brief_it_always_had() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        let routes = fx.github_routes.clone().unwrap();
+        repo_files(&routes, true, true);
+        harness_files(&routes, true, false, false);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], None, "Ready.").await.unwrap();
+        assert_eq!(wave.base, None);
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let plan = ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };
+        let run = fx.core.start_wave(&fx.scope, &fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap(), plan).await.unwrap();
+        assert_eq!(run.spec.brief, wave_brief("acme/webshop", "docs/plan.md", &["H1".into()], None));
+        assert!(run.spec.brief.contains("from the default branch.") && !run.spec.brief.contains("harness"));
+    }
+
+    #[tokio::test]
     async fn a_proposed_wave_is_declined_once_and_then_cannot_be_started() {
         let fx = fixture_watching(&["acme/webshop"]).await;
         repo_files(fx.github_routes.as_ref().unwrap(), true, true);
         let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
-        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], "Ready.").await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], None, "Ready.").await.unwrap();
         fx.core.decline_wave(&fx.scope, &wave.id).await.unwrap();
         assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Declined);
         assert!(fx.core.decline_wave(&fx.scope, &wave.id).await.is_err());
@@ -274,7 +350,7 @@ mod tests {
         let fx = fixture_watching(&["acme/webshop"]).await;
         repo_files(fx.github_routes.as_ref().unwrap(), true, true);
         let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
-        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], "Ready.").await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], None, "Ready.").await.unwrap();
         let clone = fx.home.join("Gossamr/agents/acme/webshop");
         std::fs::create_dir_all(clone.join(".git")).unwrap();
         let plan = ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };
@@ -291,7 +367,7 @@ mod tests {
         let fx = fixture_watching(&["acme/webshop"]).await;
         repo_files(fx.github_routes.as_ref().unwrap(), true, true);
         let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
-        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], "Ready.").await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1".into()], None, "Ready.").await.unwrap();
         let clone = fx.home.join("Gossamr/agents/acme/webshop");
         std::fs::create_dir_all(clone.join(".git")).unwrap();
         let plan = ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };

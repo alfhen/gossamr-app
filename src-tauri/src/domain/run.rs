@@ -1059,7 +1059,7 @@ mod tests {
 
     #[test]
     fn a_two_entry_waves_brief_lets_it_push_a_new_branch_for_each_entry_and_no_other() {
-        let brief = super::super::wave::wave_brief("acme/webshop", "docs/plan.md", &["H1. Cart".into(), "H2. Checkout".into()]);
+        let brief = super::super::wave::wave_brief("acme/webshop", "docs/plan.md", &["H1. Cart".into(), "H2. Checkout".into()], None);
         let wave = RunSpec { brief, ..with_role(super::super::wave::ROLE) };
         let said = render_prompt_from(&wave, Start::HarnessWorktree);
         for gone in ["push only on", "don't create another branch", "create no other branch", "Push no branch but your own"] {

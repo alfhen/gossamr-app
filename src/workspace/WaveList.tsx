@@ -50,7 +50,13 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
           return (
             <li key={w.id} data-wave={w.state} className="grid gap-1 rounded-[10px] border border-ws-sep px-2.5 py-2 text-sm">
               <span className="text-ws-ink2">
-                {w.entries.join(", ")} in {w.repo} · <span className="text-ws-ink3">{STATE[w.state]}</span>
+                {w.entries.join(", ")} in {w.repo}
+                {w.base && (
+                  <>
+                    {" "}on <code data-wave-base={w.base} className="selectable font-mono [overflow-wrap:anywhere]">{w.base}</code>
+                  </>
+                )}{" "}
+                · <span className="text-ws-ink3">{STATE[w.state]}</span>
               </span>
               {need ? (
                 <span>

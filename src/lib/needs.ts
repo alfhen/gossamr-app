@@ -545,7 +545,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     // A blocked wave you dismissed leaves Needs you for that finish, as a run's loose ends do; its next one shows again.
     if (w.state === "blocked" && run && dismissed.has(unfinishedKey(run))) continue;
     const id = byId.has(w.workstream) ? w.workstream : null;
-    const what = `${w.entries.join(", ")} in ${w.repo}`;
+    const what = `${w.entries.join(", ")} in ${w.repo}${w.base ? ` on ${w.base}` : ""}`;
     const base = { key: `wave:${w.id}`, ...where(id, null), target: { type: "wave", id: w.id } as const, secondary: [], batchable: false };
     out.push(
       w.state === "proposed"

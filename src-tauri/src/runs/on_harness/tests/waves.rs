@@ -14,7 +14,7 @@ async fn started_wave(rig: &Rig) -> (Run, Wave) {
     let fx = &rig.fx;
     repo_files(fx.github_routes.as_ref().unwrap(), true, true);
     let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
-    let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".into()], "Ready to build.").await.unwrap();
+    let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".into()], None, "Ready to build.").await.unwrap();
     let wave = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap();
     let plan = ClonePlan { path: rig.clone.clone(), base: "main".into(), name: "wave-h1-0001".into() };
     let queued = fx.core.start_wave(&fx.scope, &wave, plan.clone()).await.unwrap();

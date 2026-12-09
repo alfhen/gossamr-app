@@ -19,6 +19,7 @@ const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
   repo: "acme/webshop",
   plan: "docs/plan.md",
   entries: ["H1. Cart", "H2. Pay"],
+  base: null,
   why: "Both entries are planned.",
   state,
   runId: state === "proposed" || state === "declined" ? null : "r-wave",
@@ -100,6 +101,14 @@ describe("the wave list", () => {
     const html = renderToStaticMarkup(<WaveRows waves={["proposed", "interrupted", "running", "stopped", "done"].map((s) => wave(s as WaveState))} onAct={vi.fn()} />);
     expect(html.match(/<button/g)).toHaveLength(3);
     for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only while the app runs and only for what it can see", "only branch protection on the default branch, with a required review and no direct pushes, makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
+  });
+
+  it("names a wave's base branch on its card and in Needs you before Start, and nothing when it has none", () => {
+    const html = renderToStaticMarkup(<WaveRows waves={[wave("proposed", { base: "harness" })]} onAct={vi.fn()} />);
+    expect(html).toContain('in acme/webshop on <code data-wave-base="harness"');
+    expect(of([wave("proposed", { base: "harness" })])[0].why).toContain("Build H1. Cart, H2. Pay in acme/webshop on harness, up to open pull requests");
+    expect(renderToStaticMarkup(<WaveRows waves={[wave("proposed")]} onAct={vi.fn()} />)).not.toContain("data-wave-base");
+    expect(of([wave("proposed")])[0].why).toContain("Build H1. Cart, H2. Pay in acme/webshop, up to open pull requests");
   });
 
   it("links a wave waiting in Needs you to its need there, without its buttons or its text, and keeps the rest as they were", () => {
