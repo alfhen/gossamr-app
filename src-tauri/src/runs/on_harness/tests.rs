@@ -2826,6 +2826,28 @@ async fn a_failed_runs_idle_session_closes_too_and_a_message_resumes_it_the_same
 }
 
 #[tokio::test]
+async fn a_run_a_usage_limit_failed_that_was_closed_at_rest_is_resumed_once_by_a_message() {
+    let served = Served::new(FAILS_THEN_WORKS, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Failed).await.harness_session.unwrap();
+    until_rested(&rig, &session).await;
+    // Both ways a closed failed run resumes hold for it: closed at rest, and failed on a usage limit.
+    rig.fx.core.apply_session(&session, |run, _| {
+        run.failure = Some(crate::domain::RunFailure::UsageLimit { resets_at: None });
+        Vec::new()
+    }).await.unwrap();
+    let (_, delivery) = rig.svc.message_agent(&run.id, LIMIT_CARRY_ON, crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_state(&rig, &run, RunState::Done).await;
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.clone(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    let resumes = events.iter().filter(|e| matches!(e.body, Body::Started { resumed: true, .. })).count();
+    let sent = events.iter().filter(|e| e.body == Body::Prompted { text: from_you(LIMIT_CARRY_ON) }).count();
+    assert_eq!((resumes, sent), (1, 1), "one resume, with the message once");
+}
+
+#[tokio::test]
 async fn a_close_at_rest_whose_answer_was_lost_after_the_harness_took_it_still_lets_a_message_resume_a_failed_run() {
     let served = Served::new(FAILS_THEN_WORKS, 4);
     let rig = on_harness(&served).await;

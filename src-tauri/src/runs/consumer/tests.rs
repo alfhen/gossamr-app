@@ -1149,7 +1149,7 @@ fn a_done_or_failed_run_at_rest_rests_and_one_waiting_on_anyone_or_running_work_
     };
     let done = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
     assert!(rests(&done.run, &done.follow), "done and idle");
-    let failed = finished(vec![Body::Failed { kind: FailKind::Provider, reason: "You've hit your usage limit".into() }]);
+    let failed = finished(vec![Body::Failed { kind: FailKind::Provider, reason: "You've hit your usage limit".into(), resets_at: None }]);
     assert_eq!(failed.run.state, RunState::Failed);
     assert!(rests(&failed.run, &failed.follow), "a turn that failed holds its agent for nothing too");
     let stopped = finished(vec![Body::TurnEnded { how: TurnEnd::Cancelled }]);
