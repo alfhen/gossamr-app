@@ -1823,6 +1823,16 @@ async fn until_resumed(rig: &Rig, run: &Run) -> Run {
     }
 }
 
+/// `text` as it reaches the agent when you send it.
+pub(super) fn from_you(text: &str) -> String {
+    crate::runs::answer::labelled(crate::runs::answer::Source::Person, text)
+}
+
+/// Gossamr's own `text` as it reaches the agent, such as what a wave's Resume sends.
+pub(super) fn from_gossamr(text: &str) -> String {
+    crate::runs::answer::labelled(crate::runs::answer::Source::Gossamr, text)
+}
+
 /// Whether `text` reached the session's agent as a prompt.
 async fn prompted(served: &Served, session: &str, text: &str) -> bool {
     let mut client = served.client().await;
@@ -1841,8 +1851,10 @@ async fn a_message_to_a_cut_run_resumes_its_session_with_the_message_and_starts_
     let (_, delivery) = rig.svc.message_agent(&run.id, "Go on with the build.", crate::domain::Actor::Person).await.unwrap();
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     until_resumed(&rig, &run).await;
-    assert!(prompted(&served, &session, "Go on with the build.").await, "the message is the resumed session's prompt");
+    assert!(prompted(&served, &session, &from_you("Go on with the build.")).await, "the message is the resumed session's prompt");
     assert_eq!(rig.fx.core.session_run(&session).await.unwrap().unwrap().1.carry_ons, 0);
+    let shown: Vec<Option<String>> = rig.fx.core.run_events(&run.id).await.unwrap().into_iter().filter(|e| e.text == "Message sent").map(|e| e.detail).collect();
+    assert_eq!(shown, [Some("Go on with the build.".to_owned())], "the timeline shows your words as you wrote them, without the agent's label");
 }
 
 #[tokio::test]
@@ -1861,7 +1873,7 @@ async fn a_run_failed_after_three_carry_ons_takes_the_message_its_text_asks_for(
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     let working = until_resumed(&rig, &run).await;
     assert_eq!((working.error, working.failure), (None, None));
-    assert!(prompted(&served, &session, "Start again.").await);
+    assert!(prompted(&served, &session, &from_you("Start again.")).await);
 }
 
 #[tokio::test]
@@ -1880,7 +1892,7 @@ async fn a_message_that_finds_the_agent_lost_starts_it_again_as_the_run_then_say
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == crate::runs::consumer::AGENT_LOST), "the timeline says it was lost");
     until_resumed(&rig, &run).await;
-    assert!(prompted(&served, &session, "Pick it up.").await);
+    assert!(prompted(&served, &session, &from_you("Pick it up.")).await);
 }
 
 #[tokio::test]
@@ -2015,7 +2027,7 @@ async fn a_carry_on_before_a_message_resumes_a_cut_run_once_and_the_message_wait
 async fn a_message_before_a_carry_on_resumes_a_cut_run_once_with_the_message_and_the_carry_on_finds_nothing_cut() {
     let (delivery, carried, events) = carry_on_and_message(false).await;
     assert_eq!((delivery, carried), (crate::runs::message::Delivery::Resumed, false));
-    assert!(events.iter().any(|e| e.body == Body::Prompted { text: "Use the brand blue.".into() }));
+    assert!(events.iter().any(|e| e.body == Body::Prompted { text: from_you("Use the brand blue.") }));
     assert!(!events.iter().any(|e| e.body == Body::Prompted { text: CARRY_ON.into() }), "no carry on was sent");
 }
 
@@ -2181,7 +2193,7 @@ async fn after_you_stop_every_agent_quit_and_open_the_app_no_run_is_carried_on_a
     let (_, delivery) = rig.svc.message_agent(&run.id, "Go on with the build.", crate::domain::Actor::Person).await.unwrap();
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     until_resumed(&rig, &run).await;
-    assert!(prompted(&served, &session, "Go on with the build.").await, "your message resumed it");
+    assert!(prompted(&served, &session, &from_you("Go on with the build.")).await, "your message resumed it");
 }
 
 #[tokio::test]
@@ -2229,7 +2241,7 @@ async fn a_run_cut_with_a_permission_request_open_is_not_carried_on_but_takes_yo
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     let done = until_state(&rig, &run, RunState::Done).await;
     assert_eq!(done.last_detail.as_deref(), Some("Back to it."));
-    assert!(prompted(&served, &session, "Go ahead and read it.").await, "your message is the next prompt");
+    assert!(prompted(&served, &session, &from_you("Go ahead and read it.")).await, "your message is the next prompt");
     assert!(!prompted(&served, &session, CARRY_ON).await, "and no carry on was sent");
 }
 
@@ -2525,7 +2537,7 @@ async fn message_with_failing_follows(failing: usize) {
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed, "the harness took the resume");
     assert!(rig.fx.core.session_run(&session).await.unwrap().unwrap().1.cut.is_none(), "the old cut is not put back");
     let sent = tokio::time::timeout(WAIT, async {
-        while !prompted(&served, &session, "Go on with the build.").await {
+        while !prompted(&served, &session, &from_you("Go on with the build.")).await {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     });
@@ -2671,7 +2683,7 @@ async fn a_message_wakes_a_finished_run_whose_session_a_restart_closed_and_the_a
     let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Person).await.unwrap();
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     until_detail(&rig, &run, "Back again.").await;
-    assert!(prompted(&served, &session, "Make it darker.").await, "the agent got the message");
+    assert!(prompted(&served, &session, &from_you("Make it darker.")).await, "the agent got the message");
     assert!(!prompted(&served, &session, CARRY_ON).await, "as itself, not a carry on");
 }
 
@@ -2703,7 +2715,7 @@ async fn hand_over_refuses_a_message_until_resume_here_which_reopens_the_session
     rig.svc.message_agent(&run.id, "Carry on.", crate::domain::Actor::Person).await.unwrap();
     let going = until_detail(&rig, &run, "Back again.").await;
     assert!(!going.resumed_here, "its turn started");
-    assert!(prompted(&served, &session, "Carry on.").await);
+    assert!(prompted(&served, &session, &from_you("Carry on.")).await);
 }
 
 #[tokio::test]
@@ -2927,7 +2939,7 @@ async fn hand_over_a_message_the_harness_drops_for_terminal_says_why_and_keeps_i
     let said = format!("Its agent {} (pid {pid}). Quit it there, then Resume here.", harness::session::STILL_IN_TERMINAL);
     let dropped = until_detail(&rig, &run, &said).await;
     let rows: Vec<String> = rig.fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| e.text).collect();
-    assert!(rows.contains(&format!("{} Go on.", harness::session::NOT_SENT)), "{rows:?}");
+    assert!(rows.contains(&format!("{} Go on.", harness::session::NOT_SENT)), "your words as you wrote them, without the agent's label: {rows:?}");
     assert!(!rows.iter().any(|text| text == crate::runs::consumer::NOT_DELIVERED), "not said as a session that ended: {rows:?}");
     assert_eq!(dropped.last_detail.as_deref(), Some(said.as_str()));
     late.kill().await.unwrap();
@@ -3129,7 +3141,7 @@ async fn hand_over_aside_a_stopped_run_whose_first_prompt_was_dropped_for_termin
     }).await.unwrap();
     rig.svc.message_agent(&run.id, "Try again.", crate::domain::Actor::Person).await.unwrap();
     until_detail(&rig, &run, "Back again.").await;
-    assert!(prompted(&served, &session, "Try again.").await);
+    assert!(prompted(&served, &session, &from_you("Try again.")).await);
 }
 
 /// Takes `session` back over a connection of its own, as a take back whose answer the app lost: the harness runs its
@@ -3196,7 +3208,7 @@ async fn hand_over_resume_here_after_a_take_back_the_app_missed_takes_your_next_
     until_detail(&rig, &run, crate::runs::consumer::RESUMED_HERE).await;
     rig.svc.message_agent(&run.id, "Carry on.", crate::domain::Actor::Person).await.unwrap();
     until_detail(&rig, &run, "Back again.").await;
-    assert!(prompted(&served, &session, "Carry on.").await);
+    assert!(prompted(&served, &session, &from_you("Carry on.")).await);
 }
 
 #[tokio::test]
@@ -3324,7 +3336,7 @@ async fn a_run_held_back_by_another_start_says_so_and_a_message_under_a_slow_wat
     // A message holds the launch lock through its call and follow: the follow gives up, and the message still counts.
     let sent = tokio::time::timeout(WAIT, rig.svc.message_agent(&done.id, "One more thing.", crate::domain::Actor::Person)).await;
     sent.expect("a slow watch does not hold the message").expect("the harness took it, so it is delivered");
-    assert!(prompted(&served, &session, "One more thing.").await);
+    assert!(prompted(&served, &session, &from_you("One more thing.")).await);
 
     // A start whose watch is slow holds the lock; a run queued behind it says it waits for that start.
     let (first, second) = (rig.queued(2).await, rig.queued(3).await);
