@@ -53,47 +53,85 @@ describe("a run whose commit the signing app refused", () => {
 });
 
 describe("a run a usage limit stopped", () => {
-  const before = new Date(NOW);
-  const after = new Date(Date.parse("2026-09-30T16:00:00Z"));
+  const limited = (backend = harness()) => byKey(backend, "CA-418");
+  const resetOf = (run: Run) => Date.parse((run.failure as { resetsAt: string }).resetsAt);
+  const passed = (run: Run): Run => ({ ...run, failure: { type: "usageLimit", resetsAt: new Date(Date.now() - 60_000).toISOString() } });
+
+  it("keeps a reset a few hours after the page's now, so the page sees the limit hold", () => {
+    const run = limited();
+    expect(run.failure?.type).toBe("usageLimit");
+    expect(resetOf(run) - Date.now()).toBeGreaterThan(2 * 3_600_000);
+    expect(resetOf(run) - Date.now()).toBeLessThan(4 * 3_600_000);
+  });
 
   it("says it is the usage limit and when it resets, and offers Carry on in its own session with no Retry", () => {
-    const run = byKey(harness(), "CA-418");
-    expect(run.failure).toEqual({ type: "usageLimit", resetsAt: "2026-09-30T15:00:00Z" });
-    const help = failureHelp(run, null, before)!;
+    const run = limited();
+    const help = failureHelp(run)!;
     expect(help).toMatchObject({ kind: "usageLimit", retry: false, primary: { act: "carryOn", label: "Carry on" } });
     expect(help.summary).toMatch(/^The usage limit was reached, so the agent stopped\. It resets at /);
-    expect(failureHelp(run, null, after)!.summary).toContain("It reset at ");
-    expect(failureHelp({ ...run, failure: { type: "usageLimit", resetsAt: null } }, null, before)!.summary).toContain("Gossamr doesn't know when it resets.");
+    expect(failureHelp(run, null, new Date(resetOf(run) + 60_000))!.summary).toContain("It reset at ");
+    expect(failureHelp({ ...run, failure: { type: "usageLimit", resetsAt: null } })!.summary).toContain("Gossamr doesn't know when it resets.");
+  });
+
+  it("waits to carry on until the reset, saying when, and is ready once it passes or when the reset is unknown", () => {
+    const run = limited();
+    const waits = failureHelp(run)!.primary!.waits!;
+    expect(waits.until).toBe(run.failure?.type === "usageLimit" && run.failure.resetsAt);
+    expect(waits.said).toMatch(/^Carry on is ready at .+\.$/);
+    expect(failureHelp(passed(run))!.primary!.waits).toBeUndefined();
+    expect(failureHelp({ ...run, failure: { type: "usageLimit", resetsAt: null } })!.primary!.waits).toBeUndefined();
+    const html = sheet(run);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Carry on<\/button>/);
+    expect(html).toContain(waits.said);
+  });
+
+  it("says only what is true when it tells the agent to carry on, since the limit may hold still", () => {
+    expect(CARRY_ON).toBe("Your last turn stopped at the usage limit. Carry on from where you stopped.");
+    expect(CARRY_ON).not.toMatch(/has reset/);
   });
 
   it("asks Pip to start it again when it never had a session to carry on", () => {
-    const run = byKey(harness(), "CA-418");
-    expect(failureHelp({ ...run, harnessSession: undefined }, null, before)).toMatchObject({ kind: "usageLimit", primary: { act: "pip" } });
+    expect(failureHelp({ ...limited(), harnessSession: undefined })).toMatchObject({ kind: "usageLimit", primary: { act: "pip" } });
   });
 
   it("reads as a usage limit in Needs you, not a plain failure, and says what carries it on", () => {
-    const run = byKey(harness(), "CA-418");
-    const need = needs({ runs: [run], proposals: [], workstreams: [], dismissed: new Set(), connections: [] } as unknown as Parameters<typeof needs>[0]).find((n) => n.kind === "failure")!;
-    expect(need.title).toMatch(/hit the usage limit$/);
-    expect(need.title).not.toMatch(/failed$/);
-    expect(need.why).toContain("The usage limit was reached");
-    expect(need.ifYouWait).toBe("Nothing carries on by itself; it stays here until you carry on or dismiss it.");
-    expect(need.primary.label).toBe("Carry on");
+    const need = (run: Run) => needs({ runs: [run], proposals: [], workstreams: [], dismissed: new Set(), connections: [] } as unknown as Parameters<typeof needs>[0]).find((n) => n.kind === "failure")!;
+    const held = need(limited());
+    expect(held.title).toMatch(/hit the usage limit$/);
+    expect(held.why).toMatch(/hit the usage limit, so it stopped\. It resets at .+\.$/);
+    expect(held.why.match(/stopped/g)).toHaveLength(1);
+    expect(held.ifYouWait).toBe("Nothing carries on by itself; it stays here until you carry on or dismiss it.");
+    expect(held.primary.label).toBe("Open the run");
+    expect(need(passed(limited())).primary.label).toBe("Carry on");
   });
 
-  it("shows Carry on in the sheet, and Carry on sends the agent its message and takes the run up again", async () => {
+  it("sends nothing while the limit holds, and once it reset Carry on sends the agent its message and takes the run up again", async () => {
     const backend = harness();
-    const run = byKey(backend, "CA-418");
+    const run = limited(backend);
     expect(buttons(sheet(run))).toContain("Carry on");
     expect(buttons(sheet(run))).not.toContain("Retry");
     useRuns.setState({ backend, runs: backend.runs.list() } as never);
     failureAction(run.id, "carryOn");
     await settle();
-    const next = byKey(backend, "CA-418");
-    expect([next.state, next.failure]).toEqual(["working", null]);
+    expect(backend.runs.answerTries).not.toContain(run.id);
+    vi.useFakeTimers({ toFake: ["Date"], now: resetOf(run) + 60_000 });
+    try {
+      failureAction(run.id, "carryOn");
+      await vi.waitFor(() => expect(limited(backend).state).toBe("working"));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(limited(backend).failure).toBeNull();
     expect(useToasts.getState().toasts.map((t) => t.text)).toContain("Message sent. Only the agent sees it.");
     expect(backend.runs.answerTries).toContain(run.id);
-    expect(CARRY_ON).toBe("Your usage limit has reset. Carry on from where you stopped.");
+  });
+
+  it("says Couldn't send the message when a message to a failed run is refused", async () => {
+    const backend = harness();
+    const run = limited(backend);
+    useRuns.setState({ backend: Object.assign(Object.create(backend), { runsAnswer: () => Promise.reject(new Error("no")) }), runs: backend.runs.list() } as never);
+    await useRuns.getState().answer(run.id, "go on");
+    expect(useToasts.getState().toasts.map((t) => t.text)).toContain("Couldn't send the message: no");
   });
 });
 

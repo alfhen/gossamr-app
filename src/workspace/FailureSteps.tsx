@@ -3,29 +3,49 @@ import type { Run } from "../types";
 import { Button, type ButtonProps } from "../components/Button";
 import { PipGlyph } from "../components/PipGlyph";
 import { Icon } from "./AgentIcons";
-import type { FailureAct } from "./failureHelp";
+import type { FailureAct, FailureStepHelp } from "./failureHelp";
 import { refuserOf } from "./cleanupLogic";
 import { useRuns } from "./runsStore";
 import { ownKey } from "./agentKeys";
+import { useNow } from "./useNow";
 
 const ACT_ICONS = { terminal: "term", install: "ext", cleanup: "folder", carryOn: "retry" } as const;
 
 export interface FailureStepProps {
   run: Run;
-  step: { label: string; act: FailureAct };
+  step: FailureStepHelp;
   primary: boolean;
   size: ButtonProps["size"];
   onAct(act: FailureAct): void;
 }
 
 /** One step a failure offers. Clean up asks before it removes anything, and shows the refusal in its own words. */
-export function FailureStep({ run, step, primary, size, onAct }: FailureStepProps) {
-  if (step.act === "cleanup") return <CleanupStep run={run} label={step.label} primary={primary} size={size} />;
+export function FailureStep(props: FailureStepProps) {
+  if (props.step.act === "cleanup") return <CleanupStep run={props.run} label={props.step.label} primary={props.primary} size={props.size} />;
+  return props.step.waits ? <WaitingStep {...props} /> : stepButton(props, null);
+}
+
+/** A step that waits for a time, which turns ready once it passes without anything else changing the run. */
+function WaitingStep(props: FailureStepProps) {
+  const now = useNow();
+  const until = props.step.waits ? Date.parse(props.step.waits.until) : 0;
+  return stepButton(props, until > now ? props.step.waits!.said : null);
+}
+
+function stepButton({ run, step, primary, size, onAct }: FailureStepProps, waits: string | null) {
+  const why = waits ? `step-waits-${run.id}-${step.act}` : undefined;
   return (
-    <Button variant={primary ? "primary" : "secondary"} size={size} onClick={(ev) => (ev.stopPropagation(), onAct(step.act))}>
-      {step.act === "pip" ? <PipGlyph /> : <Icon name={ACT_ICONS[step.act]} />}
-      {step.label}
-    </Button>
+    <>
+      <Button variant={primary ? "primary" : "secondary"} size={size} disabled={!!waits} aria-describedby={why} onClick={(ev) => (ev.stopPropagation(), onAct(step.act))}>
+        {step.act === "pip" ? <PipGlyph /> : <Icon name={ACT_ICONS[step.act]} />}
+        {step.label}
+      </Button>
+      {waits && (
+        <span id={why} className="text-xs text-ws-ink2">
+          {waits}
+        </span>
+      )}
+    </>
   );
 }
 

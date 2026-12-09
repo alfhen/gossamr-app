@@ -305,7 +305,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             run.failure = Some(match kind {
                 FailKind::SignedOut => RunFailure::NotSignedIn,
                 FailKind::VersionNotSupported => RunFailure::VersionNotSupported { version: None },
-                FailKind::UsageLimit => RunFailure::UsageLimit { resets_at: resets_at.and_then(|at| DateTime::from_timestamp(at, 0)) },
+                FailKind::UsageLimit => RunFailure::UsageLimit { resets_at: resets_at.filter(|at| *at > 0 && *at <= now.timestamp() + harness::driver::RESET_HORIZON_SECS).and_then(|at| DateTime::from_timestamp(at, 0)) },
                 _ => RunFailure::Other,
             });
             run.ended_at = Some(now);

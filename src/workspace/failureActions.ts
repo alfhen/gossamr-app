@@ -1,4 +1,4 @@
-import { CARRY_ON, type FailureAct } from "./failureHelp";
+import { CARRY_ON, limitHolds, type FailureAct } from "./failureHelp";
 import { askPipInWorkstream } from "./askPip";
 import { pipAsks } from "./runSheetLogic";
 import { useRuns } from "./runsStore";
@@ -7,6 +7,8 @@ import { useRuns } from "./runsStore";
 export function failureAction(id: string, act: FailureAct): void {
   if (act === "cleanup") return;
   if (act === "carryOn") {
+    const run = useRuns.getState().runs.find((r) => r.id === id);
+    if (run && limitHolds(run)) return;
     void useRuns.getState().answer(id, CARRY_ON);
     return;
   }

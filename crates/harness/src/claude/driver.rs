@@ -420,7 +420,10 @@ pub struct Stream {
     aside: std::cell::RefCell<Vec<Body>>,
     /// The work running in the background: while any runs the session's work is not finished, though its turn ended.
     tasks: BackgroundTasks,
-    /// Claude said the login's usage limit refused this turn, and when it resets if it said: the turn's failure is one.
+    /// Claude said the login's usage limit refused this turn, and when it resets if it said: the turn's failure, if it
+    /// fails, is one. A rejected limit Claude falls back from (one model's) refuses nothing, so a turn that succeeds
+    /// clears it. Cleared when a prompt starts a turn, at each end and at a failure; one said between turns is the next
+    /// turn's, since a turn Claude starts by itself begins at its first line after it.
     limited: Option<Option<i64>>,
 }
 
@@ -743,6 +746,7 @@ impl Stream {
         (self.turn, self.cancelled) = (false, false);
         self.asked.clear();
         self.held.clear();
+        self.limited = None;
         self.emit(Body::Failed { kind, reason, resets_at: None });
     }
 
@@ -759,6 +763,7 @@ impl Stream {
             self.held.push_back(text);
             return;
         }
+        self.limited = None;
         self.begin();
         let images = std::mem::take(&mut self.images).into_iter().map(|image| json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}));
         let content: Vec<Value> = std::iter::once(json!({"type": "text", "text": text})).chain(images).collect();
@@ -896,7 +901,7 @@ impl Stream {
             // Said before a turn's request and as it goes: a `rejected` one is the login's limit refusing the turn.
             Some("rate_limit_event") => {
                 let info = &line["rate_limit_info"];
-                self.limited = (info["status"] == "rejected").then(|| info["resetsAt"].as_i64().filter(|at| *at > 0));
+                self.limited = (info["status"] == "rejected").then(|| info["resetsAt"].as_i64().and_then(crate::driver::plausible_reset));
             }
             _ => {}
         }
@@ -931,7 +936,7 @@ impl Stream {
                 let reason = result["result"].as_str().or(result["subtype"].as_str()).unwrap_or("the turn failed");
                 match self.limited.take() {
                     Some(resets_at) => Body::Failed { kind: FailKind::UsageLimit, reason: reason.to_owned(), resets_at },
-                    None if crate::driver::says_usage_limit(reason) => Body::Failed { kind: FailKind::UsageLimit, reason: reason.to_owned(), resets_at: None },
+                    None if crate::driver::says_usage_limit(reason) => Body::Failed { kind: FailKind::UsageLimit, reason: reason.to_owned(), resets_at: crate::driver::reset_in_text(reason) },
                     None => Body::Failed { kind: FailKind::Provider, reason: reason.to_owned(), resets_at: None },
                 }
             }
@@ -1223,14 +1228,42 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_turn_whose_text_names_a_usage_limit_is_one_with_no_reset() {
-        for text in ["Claude AI usage limit reached", "You've hit your limit · resets 5pm (Europe/Copenhagen)", "5-hour limit reached"] {
+    fn a_rejected_limit_is_forgotten_by_the_next_prompt_and_a_failure_and_a_reset_past_a_year_is_unknown() {
+        let rejected = |at: i64| json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": at, "rateLimitType": "seven_day_opus"}});
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(rejected(1_765_040_400));
+        w.stream.fail("claude went away".into());
+        w.said();
+        w.stream.prompt("again".into());
+        w.agent(json!({"type": "result", "subtype": "error_during_execution", "is_error": true}));
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a failure forgot it");
+        w.agent(rejected(1_765_040_400));
+        w.stream.prompt("once more".into());
+        w.agent(json!({"type": "result", "subtype": "error_during_execution", "is_error": true}));
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "the next prompt forgot it");
+        let far = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + crate::driver::RESET_HORIZON_SECS + 60;
+        w.stream.prompt("and again".into());
+        w.agent(rejected(far));
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit"}));
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "You've hit your limit".into(), resets_at: None }), "a reset past a year is unknown");
+    }
+
+    #[test]
+    fn a_failed_turn_whose_text_names_a_usage_limit_is_one_with_a_reset_only_from_the_older_wordings_epoch() {
+        for text in ["Claude AI usage limit reached", "You've hit your limit · resets 5pm (Europe/Copenhagen)", "5-hour limit reached", "You're out of extra usage · resets 5pm", "Claude AI usage limit reached|99999999999"] {
             let mut w = wire();
             w.stream.prompt("go".into());
             w.agent(init());
             w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": text}));
             assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: text.into(), resets_at: None }), "{text}");
         }
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "Claude AI usage limit reached|1765040400"}));
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "Claude AI usage limit reached|1765040400".into(), resets_at: Some(1_765_040_400) }), "the older wording's reset");
         let mut w = wire();
         w.stream.prompt("go".into());
         w.agent(init());

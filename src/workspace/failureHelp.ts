@@ -14,15 +14,25 @@ export const installUrl = (instance: Pick<RunInstance, "driver"> | null) => prov
  */
 export type FailureAct = "terminal" | "install" | "pip" | "cleanup" | "carryOn";
 
+/**
+ * One step a failure offers. `waits`: the step can't be taken until `until` (ISO 8601), and `said` says so beside its
+ * disabled button.
+ */
+export interface FailureStepHelp {
+  label: string;
+  act: FailureAct;
+  waits?: { said: string; until: string };
+}
+
 export interface FailureHelp {
   kind: "notSignedIn" | "claudeMissing" | "noClone" | "outsideWorkFolder" | "cloneOccupied" | "capReached" | "signingNeedsYou" | "interrupted" | "versionNotSupported" | "usageLimit";
   /** One line for a card or row. */
   summary: string;
   /** The sheet's explanation. */
   detail: string;
-  primary: { label: string; act: FailureAct } | null;
+  primary: FailureStepHelp | null;
   /** The button after the primary one. */
-  secondary?: { label: string; act: FailureAct } | null;
+  secondary?: FailureStepHelp | null;
   /** The exact text for someone who would rather use their own terminal. */
   command: { text: string; note: string | null } | null;
   /** Retry waits for the person to have used Terminal (or copied the command) when there is something to do there first. */
@@ -50,8 +60,8 @@ function occupiedDetail(error: string | null | undefined): string {
 
 const START_AGAIN = { label: "Ask Pip to start it again", act: "pip" } as const;
 
-/** What Carry on sends the agent of a run a usage limit stopped. */
-export const CARRY_ON = "Your usage limit has reset. Carry on from where you stopped.";
+/** What Carry on sends the agent of a run a usage limit stopped. True whether or not Gossamr knew when the limit resets. */
+export const CARRY_ON = "Your last turn stopped at the usage limit. Carry on from where you stopped.";
 
 /** When a usage limit resets, as the run's card says it: today's by the clock, a later day's with its date. Null when unknown. */
 export function resetsAtSaid(resetsAt: string | null, now = new Date()): string | null {
@@ -65,16 +75,24 @@ export function resetsAtSaid(resetsAt: string | null, now = new Date()): string 
 export const limitHolds = (run: Run, now = new Date()) =>
   run.failure?.type === "usageLimit" && !!run.failure.resetsAt && new Date(run.failure.resetsAt).getTime() > now.getTime();
 
+/** When a usage limit resets, or reset, in a sentence. Null for a run no usage limit stopped. */
+export function resetSaid(run: Run, now = new Date()): string | null {
+  if (run.failure?.type !== "usageLimit") return null;
+  const when = resetsAtSaid(run.failure.resetsAt, now);
+  return !when ? "Gossamr doesn't know when it resets." : limitHolds(run, now) ? `It resets at ${when}.` : `It reset at ${when}.`;
+}
+
 function usageLimitHelp(run: Run, resetsAt: string | null, now: Date): FailureHelp {
   const when = resetsAtSaid(resetsAt, now);
   const holds = limitHolds(run, now);
-  const reset = !when ? "Gossamr doesn't know when it resets." : holds ? `It resets at ${when}.` : `It reset at ${when}.`;
+  const reset = resetSaid(run, now);
   const base = { kind: "usageLimit", summary: `The usage limit was reached, so the agent stopped. ${reset}`, command: null, retryNeedsTerminal: false, retry: false } as const;
   if (!run.harnessSession) return { ...base, detail: `${reset} Ask Pip to start it again once it has.`, primary: START_AGAIN };
   return {
     ...base,
     detail: `${reset} The worktree keeps what the agent did so far. Once the limit resets, Carry on tells the agent to go on from where it stopped, in the same session.`,
-    primary: { label: "Carry on", act: "carryOn" },
+    // Before the reset a message would only meet the limit again.
+    primary: holds && when && resetsAt ? { label: "Carry on", act: "carryOn", waits: { said: `Carry on is ready at ${when}.`, until: resetsAt } } : { label: "Carry on", act: "carryOn" },
   };
 }
 

@@ -432,7 +432,7 @@ export const useRuns = create<RunsState>((set, get) => ({
     } catch (e) {
       // The answer box asks whether you took it back, so a toast would only repeat it.
       if (messageOf(e).includes(HANDED_OVER_ASK)) asked(true);
-      else useToasts.getState().push(`Couldn't send the answer: ${messageOf(e)}`);
+      else useToasts.getState().push(`Couldn't send the ${message ? "message" : "answer"}: ${messageOf(e)}`);
       return false;
     } finally {
       set({ answering: new Set([...get().answering].filter((x) => x !== id)) });

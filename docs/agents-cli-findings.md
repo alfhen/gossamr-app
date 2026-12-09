@@ -393,6 +393,21 @@ The CLI reference has `--agent <name>`: the session runs as that agent definitio
 
 H21b's acceptance on a scratch repo answers these.
 
+## A usage limit (Claude Code 2.1.332, read from the CLI's own schema, not a recorded run)
+
+This comes from the installed CLI's message schema, read statically. No real run hit a limit for it, and no stream of one is recorded.
+
+Claude says a `rate_limit_event` line with `rate_limit_info`: `{status: "allowed" | "allowed_warning" | "rejected", resetsAt?: int, rateLimitType?: "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet" | "seven_day_overage_included" | "overage", utilization?, overageStatus?, overageResetsAt?, …}`. `resetsAt` is `Math.round(Number(anthropic-ratelimit-unified-reset))`, the API's reset header, in seconds since the Unix epoch.
+
+What the harness does with it (`crates/harness/src/claude/driver.rs`):
+
+- A `rejected` event marks the turn as limited; any other status clears the mark. The mark is cleared when a prompt starts a turn, at each turn's end and at a failure.
+- A turn is a usage limit (`usage_limit`, with `resets_at`) only if its `result` is an error while marked. A rejected limit Claude falls back from, such as `seven_day_opus`, refuses nothing, and a turn that succeeds says nothing of it.
+- With no event, a failed turn's text names one: "usage limit", "hit your limit", "hour limit reached", "weekly limit reached" or "out of extra usage". The older wording `Claude AI usage limit reached|<epoch>` carries its reset after the bar.
+- A `resetsAt` not after the epoch, or more than about a year ahead, is taken as unknown, in the harness and again in Gossamr (`src-tauri/src/runs/consumer.rs`).
+
+Not checked: the exact text of a real limited turn's `result`, and whether a `rejected` event always comes before it.
+
 ## Running the real tests
 
 ```

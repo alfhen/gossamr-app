@@ -31,12 +31,20 @@ test("a run whose commit the signing app refused says so, offers no Retry, and a
   await expect(page.locator("[data-toast]").filter({ hasText: "Couldn't" })).toHaveCount(0);
 });
 
-test("a run a usage limit stopped says so with its reset, offers Carry on and no Retry, and Carry on takes it up again", async ({ page }) => {
+test("a run a usage limit stopped says so with its reset, waits to Carry on until then, offers no Retry, and Carry on takes it up again", async ({ page }) => {
+  await page.clock.install();
+  await openApp(page, "runs=harness");
+  await openAgents(page);
   await expect(card(page, "CA-418")).toContainText("The usage limit was reached, so the agent stopped.");
   const sheet = await sheetOf(page, "CA-418");
-  await expect(sheet).toContainText(/It resets? at /);
+  await expect(sheet).toContainText(/It resets at /);
   await expect(sheet.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
-  await sheet.getByRole("button", { name: "Carry on", exact: true }).click();
+  const carryOn = sheet.getByRole("button", { name: "Carry on", exact: true });
+  await expect(carryOn).toBeDisabled();
+  await expect(sheet).toContainText(/Carry on is ready at /);
+  await page.clock.fastForward(181 * 60_000);
+  await expect(carryOn).toBeEnabled();
+  await carryOn.click();
   await expectToast(page, "Message sent. Only the agent sees it.");
   expect(await mockAnswerTries(page)).toContain((await runOf(page, "CA-418")).id);
   await expect.poll(async () => (await runOf(page, "CA-418")).state).toBe("working");

@@ -1,7 +1,7 @@
 import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type Wave, type WorkstreamView } from "../types";
 import { leftUnfinished, looseEndsSaid, permissionRequest, unfinishedKey } from "../workspace/agentsLogic";
 import { openPermissions, permissionWants, requestOrdinal, subjectLine } from "../workspace/permissionLogic";
-import { failureHelp } from "../workspace/failureHelp";
+import { failureHelp, resetSaid } from "../workspace/failureHelp";
 import { DEFAULT_INSTANCE, instanceOf } from "../workspace/providerLogic";
 import { docText } from "./docs";
 import { heldNote, inWorkstreamPane, targetOf, workstreamOf } from "./proposals";
@@ -474,11 +474,12 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         group: "unblock",
         kind: "failure",
         title: limited ? `${name} hit the usage limit` : `${name} failed`,
-        why: limited ? `${name} stopped: ${sentence(help.summary)}` : `${name} failed: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
+        why: limited ? `${name} hit the usage limit, so it stopped. ${resetSaid(run)}` : `${name} failed: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
         ifYouWait: limited
           ? `Nothing carries on by itself; it stays here until you ${help.primary?.act === "carryOn" ? "carry on" : "start it again"} or dismiss it.`
           : "Nothing retries by itself; it stays here until you retry or dismiss it.",
-        primary: help?.primary ? action("open", help.primary.label) : help?.retry === false || run.harnessSession ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
+        // A step that waits (Carry on before the limit resets) is only in the run, which says when it is ready.
+        primary: help?.primary && !help.primary.waits ? action("open", help.primary.label) : help?.primary ? action("open", "Open the run") : help?.retry === false || run.harnessSession ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
         secondary: [action("dismiss", "Dismiss")],
         batchable: false,
       });

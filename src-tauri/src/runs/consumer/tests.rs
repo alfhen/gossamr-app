@@ -1043,6 +1043,10 @@ fn a_turn_a_usage_limit_refused_fails_the_run_as_one_and_keeps_when_it_resets() 
     let mut q = Played::new();
     q.play(started()).play([Body::Failed { kind: FailKind::UsageLimit, reason: "usage limit".into(), resets_at: None }]);
     assert_eq!(q.run.failure, Some(RunFailure::UsageLimit { resets_at: None }), "a limit that named no reset");
+    let far = Utc::now().timestamp() + harness::driver::RESET_HORIZON_SECS + 60;
+    let mut r = Played::new();
+    r.play(started()).play([Body::Failed { kind: FailKind::UsageLimit, reason: "usage limit".into(), resets_at: Some(far) }]);
+    assert_eq!(r.run.failure, Some(RunFailure::UsageLimit { resets_at: None }), "a reset past about a year ahead is unknown");
     p.play([Body::Prompted { text: "Carry on.".into() }, Body::TurnStarted]);
     assert_eq!(p.run.state, RunState::Working, "a message after the reset takes it up again");
 }
