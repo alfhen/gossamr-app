@@ -338,3 +338,49 @@ async fn the_turns_limit_ends_it_on_time_while_its_tool_call_never_answers() {
     let sessions = served.client().await.call(Op::Sessions).await.unwrap();
     assert_eq!(sessions[0]["running"], false, "{sessions}");
 }
+
+#[tokio::test]
+async fn a_turn_whose_session_closes_while_its_tool_call_hangs_ends_at_once_and_records_the_call_it_waited_on() {
+    let (mut served, _pip, mut stream, fx) = hung_turn(RUN_TIMEOUT).await;
+    let closed = std::time::Instant::now();
+    // A locked session takes Close only from its own connection: a shutdown closes it from outside, as a restart does.
+    served.shut_down().await;
+    let (events, ended) = to_the_end(&mut stream).await;
+    assert!(ended - closed < Duration::from_secs(2), "it ended {:?} after its session closed", ended - closed);
+    let (ok, message) = done(&events);
+    let message = message.expect("a reason");
+    assert!(!ok, "{events:?}");
+    assert_eq!(message, format!("{SESSION_CLOSED} while it waited on start_agent: the agent stopped in the middle of a turn"));
+    fx.core.pip_turn_begin(&fx.scope, "general", "r3", "go", &crate::agent::TurnMeta::default(), "running").await.unwrap();
+    fx.core.pip_turn_finish(&fx.scope, "r3", "", ok, Some(&message), None, None).await.unwrap();
+    let turns = fx.core.pip_turns("general").await.unwrap();
+    assert_eq!(turns[0].error.as_deref(), Some(message.as_str()), "what the turn waited on is kept with it");
+}
+
+#[tokio::test]
+async fn a_turn_whose_session_closes_with_nothing_pending_ends_at_once_with_one_answer_saying_why() {
+    let waits = r#"{"prompt": null}
+{"say": "Thinking."}
+{"sleep": 30000}
+{"end": "done"}"#;
+    let mut served = Served::new(waits, 4);
+    let fx = fixture().await;
+    let tools = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
+    let req = AgentRequest { run_id: "r4".into(), system: String::new(), prompt: "go".into(), tools, sandbox: Sandbox::prepare(&fx.core.data_dir()).unwrap(), session: None, images: Vec::new(), launch: Launch::default() };
+    let mut stream = pip.run(req).await.unwrap();
+    let said = tokio::time::timeout(WAIT, async {
+        while let Some(event) = stream.recv().await {
+            if matches!(&event, AgentEvent::Text { text } if text.contains("Thinking")) {
+                return;
+            }
+        }
+    });
+    said.await.expect("the agent speaks, then waits");
+    let closed = std::time::Instant::now();
+    served.shut_down().await;
+    let (events, ended) = to_the_end(&mut stream).await;
+    assert!(ended - closed < Duration::from_secs(2), "it ended {:?} after its session closed", ended - closed);
+    assert_eq!(done(&events), (false, Some("the agent stopped in the middle of a turn".to_owned())), "the harness's own reason: {events:?}");
+    assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::Done { .. })).count(), 1, "{events:?}");
+}

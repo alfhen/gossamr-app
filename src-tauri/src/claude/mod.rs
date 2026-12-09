@@ -27,6 +27,7 @@ use crate::runs::link::Connect;
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 const STOPPED: &str = "Stopped";
 const TIMED_OUT: &str = "Claude took longer than 10 minutes and was stopped";
+const SESSION_CLOSED: &str = "Pip's session closed";
 
 /// Why a turn was stopped when its agent's tools were not exactly Pip's.
 pub const NOT_PIPS_TOOLS: &str = "Pip's Claude offered tools other than Gossamr's own, so the turn was stopped and nothing it asked for was done.";
@@ -120,6 +121,23 @@ fn tool_label(name: &str, input: &Value) -> String {
 /// How a turn ended: whether it did, and why not.
 fn ended(ok: bool, message: impl Into<String>) -> (bool, Option<String>) {
     (ok, (!ok).then(|| message.into()))
+}
+
+/// Why a push that came while Pip waited on `tool` ends the turn: its session closed, failed or was lost, or the
+/// harness went. None for anything else, which the turn takes up once the call has answered.
+fn closed_while(push: &harness::error::Result<Option<Push>>, session: &str, tool: &str) -> Option<String> {
+    let why = match push {
+        Ok(Some(Push::Event { session: of, event })) if of == session => match &event.body {
+            Body::Failed { reason, .. } => reason.clone(),
+            Body::Closed { by } => format!("closed by {by:?}"),
+            _ => return None,
+        },
+        Ok(Some(Push::Lost { session: of, reason })) if of == session => reason.clone(),
+        Ok(Some(Push::End { session: of })) if of == session => "the harness ended it".to_owned(),
+        Ok(Some(_)) => return None,
+        Ok(None) | Err(_) => "Gossamr lost the harness".to_owned(),
+    };
+    Some(format!("{SESSION_CLOSED} while it waited on {tool}: {why}"))
 }
 
 /// What a turn asks the harness for: a locked session on `provider` whose only tools are `declared`, Pip's own,
@@ -234,11 +252,16 @@ impl Turn {
         let deadline = tokio::time::sleep(self.limit);
         tokio::pin!(deadline);
         let (mut provider_session, mut usage, mut streamed) = (None, None, String::new());
+        // What came while a tool call was waiting and did not end the turn, taken up before the next push.
+        let mut held = std::collections::VecDeque::new();
         let (ok, message) = loop {
-            let push = tokio::select! {
-                push = self.client.push() => push,
-                _ = &mut cancel => break ended(false, STOPPED),
-                _ = &mut deadline => break ended(false, TIMED_OUT),
+            let push = match held.pop_front() {
+                Some(push) => Ok(Some(push)),
+                None => tokio::select! {
+                    push = self.client.push() => push,
+                    _ = &mut cancel => break ended(false, STOPPED),
+                    _ = &mut deadline => break ended(false, TIMED_OUT),
+                },
             };
             let body = match push {
                 Ok(Some(Push::Event { session, event })) if session == self.session => event.body,
@@ -280,12 +303,23 @@ impl Turn {
                     // A task of its own, so Stop and the limit end the turn while a call hangs. It is left to finish
                     // rather than dropped: a tool cut off between its writes (a run stored but never handed to the
                     // launcher) would leave them half done. What it says then goes nowhere.
-                    let (tools, run_id) = (self.tools.clone(), self.run_id.clone());
-                    let call = tokio::spawn(async move { tools.call(&run_id, &name, &input).await });
-                    let (text, error) = tokio::select! {
-                        answered = call => answered.unwrap_or_else(|_| ("The tool failed.".to_owned(), true)),
-                        _ = &mut cancel => break ended(false, STOPPED),
-                        _ = &mut deadline => break ended(false, TIMED_OUT),
+                    let (tools, run_id, tool) = (self.tools.clone(), self.run_id.clone(), name.clone());
+                    let mut call = tokio::spawn(async move { tools.call(&run_id, &name, &input).await });
+                    // The session is read meanwhile, so one that closes under the call ends the turn at once.
+                    let answered = loop {
+                        tokio::select! {
+                            answered = &mut call => break Ok(answered.unwrap_or_else(|_| ("The tool failed.".to_owned(), true))),
+                            push = self.client.push() => match closed_while(&push, &self.session, &tool) {
+                                Some(why) => break Err(why),
+                                None => held.extend(push.ok().flatten()),
+                            },
+                            _ = &mut cancel => break Err(STOPPED.to_owned()),
+                            _ = &mut deadline => break Err(TIMED_OUT.to_owned()),
+                        }
+                    };
+                    let (text, error) = match answered {
+                        Ok(answered) => answered,
+                        Err(why) => break ended(false, why),
                     };
                     let answer = Op::ToolResult { session: self.session.clone(), call: id, output: Value::String(text), error };
                     if let Err(e) = self.client.call(answer).await {
