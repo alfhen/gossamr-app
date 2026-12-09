@@ -193,8 +193,9 @@ impl Db {
         Ok(out)
     }
 
-    /// The worktree and branch names of every stored run, of any connection and archived or not, whatever this handle
-    /// reaches: `runs_worktree` is unique over them all, and a stored name may not be in git yet or any more.
+    /// The worktree and branch names of every row in `runs`, of any connection and archived or not. It reads past this
+    /// handle's reach on purpose: `runs_worktree` is unique over the whole table, and a stored name may not be in git
+    /// yet or any more.
     pub fn run_names(&self) -> Result<std::collections::HashSet<String>> {
         // The column keeps the worktree the run was queued with; `data` has the one its session opened in.
         let mut stmt = self.conn.prepare(
@@ -208,7 +209,7 @@ impl Db {
             for worktree in [queued_in, opened_in].into_iter().flatten() {
                 names.extend(std::path::Path::new(&worktree).file_name().map(|n| n.to_string_lossy().into_owned()));
             }
-            names.extend(branch.as_deref().and_then(|b| b.strip_prefix("worktree-")).map(str::to_owned));
+            names.extend(branch.map(|b| b.strip_prefix("worktree-").map_or(b.clone(), str::to_owned)));
         }
         Ok(names)
     }

@@ -141,12 +141,13 @@ mod tests {
         let clone = rig.clone.display();
         let worktrees = format!("worktree {clone}\nHEAD abc\n\nworktree {clone}/.claude/worktrees/ca-1-fix-the-cart-0001\nHEAD def\n");
         std::fs::write(rig.clone.join(".fake-worktrees"), worktrees).unwrap();
-        std::fs::write(rig.clone.join(".fake-branches"), "worktree-ca-1-fix-the-cart-0001\nworktree-ca-1-fix-the-cart-0002\n").unwrap();
+        // A harness run's branch is its bare name, as a deleted run's unmerged branch is left.
+        std::fs::write(rig.clone.join(".fake-branches"), "worktree-ca-1-fix-the-cart-0001\nworktree-ca-1-fix-the-cart-0002\nca-1-fix-the-cart-0005\n").unwrap();
         stored(&rig, "ca-1-fix-the-cart-0001").await;
         let moved = stored(&rig, "ca-1-fix-the-cart-0002").await;
-        rig.set(&moved, |r| (r.branch, r.expected_worktree) = (Some("worktree-ca-1-fix-the-cart-0003".into()), rig.clone.join("ca-1-fix-the-cart-0004"))).await;
+        rig.set(&moved, |r| (r.branch, r.expected_worktree) = (Some("ca-1-fix-the-cart-0003".into()), rig.clone.join("ca-1-fix-the-cart-0004"))).await;
         let taken = taken(&rig).await;
-        for n in 1..=4 {
+        for n in 1..=5 {
             assert!(taken.contains(&format!("ca-1-fix-the-cart-{n:04}")), "{n}: {taken:?}");
         }
         let plan = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
@@ -154,15 +155,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stored_run_keeps_its_branch_and_worktree_when_another_run_on_its_ticket_is_planned() {
+    async fn two_runs_planned_before_either_is_stored_onto_one_name_are_both_stored_and_only_the_second_is_renamed() {
         let rig = ready().await;
-        let old = stored(&rig, "ca-1-fix-the-cart-0001").await;
-        let old = rig.set(&old, |r| r.branch = Some("worktree-ca-1-fix-the-cart-0001".into())).await;
-        let plan = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
-        stored(&rig, &plan.name).await;
-        let kept = rig.get(&old).await;
-        assert_eq!((kept.spec.name.as_str(), kept.branch.as_deref(), &kept.expected_worktree), ("ca-1-fix-the-cart-0001", Some("worktree-ca-1-fix-the-cart-0001"), &old.expected_worktree));
-        assert_ne!(plan.name, old.spec.name);
+        let first = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
+        let second = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
+        // Both planned on an empty taken set; force the draw that clashes.
+        let second = crate::domain::ClonePlan { name: first.name.clone(), ..second };
+        let one = stored(&rig, &first.name).await;
+        let one = rig.set(&one, |r| r.branch = Some(first.name.clone())).await;
+        let two = stored(&rig, &second.name).await;
+        assert!(two.spec.name.starts_with("ca-1-fix-the-cart-") && two.spec.name != first.name, "{}", two.spec.name);
+        assert_eq!((two.expected_worktree.clone(), two.digest.clone()), (two.spec.worktree(), two.spec.digest()), "the worktree and digest follow the new name");
+        let kept = rig.get(&one).await;
+        assert_eq!((kept.spec.name.as_str(), kept.branch.as_deref(), &kept.expected_worktree), (first.name.as_str(), Some(first.name.as_str()), &one.expected_worktree));
+        assert_eq!(rig.get(&two).await.spec.name, two.spec.name);
     }
 
     #[tokio::test]
