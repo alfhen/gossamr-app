@@ -501,7 +501,7 @@ async fn start(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> R
     }
     let brief = valid_brief(required(args, "brief")?)?;
     if super::waves::runs_a_wave(&brief) {
-        return Err(super::waves::NOT_BY_START.into());
+        return Err(refused_as_a_wave(st, request_id, &brief));
     }
     let (repo, pr) = (opt(args, "repo"), pull_number(args)?);
     let start_id = match &args["start_id"] {
@@ -519,11 +519,30 @@ async fn start(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> R
         return Ok(format!("Already started: {} (run {}).", name_of(st, pip, &run).await, run.id));
     }
     take_start(st, request_id)?;
-    let made = start_checked(st, pip, request_id, &key, ws_id, PipRunAsk { role, brief, pr }, repo).await;
-    if made.is_err() {
-        give_back_start(st, request_id);
+    let made = start_checked(st, pip, request_id, &key, ws_id, PipRunAsk { role, brief: brief.clone(), pr }, repo).await;
+    match made {
+        Ok(_) => started_after_a_refusal(st, request_id, &brief),
+        Err(_) => give_back_start(st, request_id),
     }
     made
+}
+
+/// Refuses a brief the wave check caught and keeps it as a step of the turn, so a rewording that gets past the check is
+/// the person's to see and not only Pip's to mention.
+fn refused_as_a_wave(st: &McpState, request_id: &str, brief: &str) -> String {
+    if let Some(run) = st.runs.lock().expect("runs lock poisoned").get_mut(request_id) {
+        run.wave_refused = true;
+        run.notes.push(format!("The wave check refused this brief: “{}”", plain_line(brief, PIP_BRIEF_LIMIT)));
+    }
+    super::waves::NOT_BY_START.into()
+}
+
+/// After a refusal by the wave check in the turn, the next brief that starts an agent is a step too.
+fn started_after_a_refusal(st: &McpState, request_id: &str, brief: &str) {
+    if let Some(run) = st.runs.lock().expect("runs lock poisoned").get_mut(request_id).filter(|run| run.wave_refused) {
+        run.wave_refused = false;
+        run.notes.push(format!("Reworded the brief and started an agent: “{}”", plain_line(brief, PIP_BRIEF_LIMIT)));
+    }
 }
 
 /// Counts an agent started or woken in the turn against its three.
@@ -621,10 +640,8 @@ async fn message(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) ->
     in_reach_of_conversation(pip, run.spec.workstream.as_deref())?;
     not_a_wave(st, &run).await?;
     let text = crate::runs::result::scrub(required(args, "text")?).trim().to_string();
-    // A first line only: what stops a wave no person started is `runs::guard`, on the agent's own calls.
-    if super::waves::runs_a_wave(&text) {
-        return Err(super::waves::NOT_BY_START.into());
-    }
+    // No wave check here: a message can't make this run a wave's (only the person starts one, from Needs you), and
+    // `runs::guard` stops any run that isn't a wave's the moment it begins a workflow, the wave or a child agent.
     let name = name_of(st, pip, &run).await;
     // A message wakes a finished, stopped or failed run, whichever way it reaches it: it resumes its session, or it is
     // the next prompt of one still open, which starts a turn. Only a message that does not get through gives its start

@@ -43,15 +43,234 @@ fn words_of(command: &str) -> String {
 }
 
 /// Each command of `command` on its own, as its words from the program on, past `env`, `sudo`, `VAR=x` and the like.
+/// Quoted text, a heredoc's lines and a comment are data, as a shell reads them: `echo "Claude went away"` starts no
+/// agent. What a shell would still run is read as commands: `$(…)` and backquotes, also inside double quotes and an
+/// unquoted heredoc, and the script of `sh -c` or `eval`.
 fn commands(command: &str) -> Vec<Vec<String>> {
-    words_of(command)
-        .split([';', '|', '&', '(', ')', '`', '$', '\n'])
-        .map(|part| {
-            let words = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_owned());
-            words.skip_while(|w| w.contains('=') || ["env", "exec", "nohup", "command", "time", "sudo"].contains(&w.as_str())).collect::<Vec<_>>()
-        })
-        .filter(|words| !words.is_empty())
-        .collect()
+    let mut found = Vec::new();
+    Shell::read(&words_of(command), &mut found);
+    found
+}
+
+/// Reads one shell text into its commands.
+struct Shell<'a> {
+    found: &'a mut Vec<Vec<String>>,
+    words: Vec<String>,
+    word: Option<String>,
+    /// Heredocs opened on the current line, whose bodies start on the next: the end word, `<<-`, and a quoted end word.
+    heredocs: Vec<(String, bool, bool)>,
+}
+
+impl<'a> Shell<'a> {
+    fn read(text: &str, found: &'a mut Vec<Vec<String>>) {
+        let mut shell = Shell { found, words: Vec::new(), word: None, heredocs: Vec::new() };
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            i += 1;
+            match c {
+                '\\' if chars.get(i) == Some(&'\n') => i += 1,
+                '\\' => {
+                    if let Some(&next) = chars.get(i) {
+                        shell.push(next);
+                        i += 1;
+                    }
+                }
+                '\'' => {
+                    let end = chars[i..].iter().position(|&c| c == '\'').map_or(chars.len(), |at| i + at);
+                    shell.word.get_or_insert_with(String::new).extend(&chars[i..end]);
+                    i = end + 1;
+                }
+                '"' => i = shell.double_quoted(&chars, i),
+                '$' if chars.get(i) == Some(&'(') => {
+                    let end = closing_paren(&chars, i + 1);
+                    shell.substitution(&chars[i + 1..end]);
+                    i = end + 1;
+                }
+                '`' => {
+                    let end = chars[i..].iter().position(|&c| c == '`').map_or(chars.len(), |at| i + at);
+                    shell.substitution(&chars[i..end]);
+                    i = end + 1;
+                }
+                '#' if shell.word.is_none() => i = chars[i..].iter().position(|&c| c == '\n').map_or(chars.len(), |at| i + at),
+                // A here-string's word is an argument, read as any other.
+                '<' if chars[i..].starts_with(&['<', '<']) => {
+                    shell.push_str("<<<");
+                    i += 2;
+                }
+                '<' if chars.get(i) == Some(&'<') => i = shell.heredoc(&chars, i + 1),
+                ';' | '|' | '&' | '(' | ')' => shell.end_command(),
+                '\n' => {
+                    shell.end_command();
+                    i = shell.heredoc_bodies(&chars, i);
+                }
+                c if c.is_whitespace() => shell.end_word(),
+                c => shell.push(c),
+            }
+        }
+        shell.end_command();
+    }
+
+    fn push(&mut self, c: char) {
+        self.word.get_or_insert_with(String::new).push(c);
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.word.get_or_insert_with(String::new).push_str(s);
+    }
+
+    fn end_word(&mut self) {
+        if let Some(word) = self.word.take() {
+            self.words.push(word);
+        }
+    }
+
+    fn end_command(&mut self) {
+        self.end_word();
+        let words: Vec<String> = std::mem::take(&mut self.words)
+            .into_iter()
+            .skip_while(|w| w.contains('=') || ["env", "exec", "nohup", "command", "time", "sudo"].contains(&w.as_str()))
+            .collect();
+        if words.is_empty() {
+            return;
+        }
+        // A shell's `-c` script and `eval`'s words are run, not read.
+        let script = match name(&words[0]) {
+            "eval" => Some(words[1..].join(" ")),
+            program if ["bash", "sh", "zsh", "dash", "ksh", "fish"].contains(&program) => {
+                let flag = words[1..].iter().position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'));
+                flag.and_then(|at| words.get(at + 2)).cloned()
+            }
+            _ => None,
+        };
+        self.found.push(words);
+        if let Some(script) = script {
+            Shell::read(&script, self.found);
+        }
+    }
+
+    fn substitution(&mut self, inner: &[char]) {
+        Shell::read(&inner.iter().collect::<String>(), self.found);
+    }
+
+    /// Reads a double-quoted string from `i`, just past its opening quote, as data but for its substitutions, and gives
+    /// where reading goes on.
+    fn double_quoted(&mut self, chars: &[char], mut i: usize) -> usize {
+        let word = self.word.get_or_insert_with(String::new);
+        let mut inner = Vec::new();
+        while i < chars.len() && chars[i] != '"' {
+            match chars[i] {
+                '\\' if i + 1 < chars.len() => {
+                    word.push(chars[i + 1]);
+                    i += 2;
+                }
+                '$' if chars.get(i + 1) == Some(&'(') => {
+                    let end = closing_paren(chars, i + 2);
+                    inner.push(chars[i + 2..end].iter().collect::<String>());
+                    i = end + 1;
+                }
+                '`' => {
+                    let end = chars[i + 1..].iter().position(|&c| c == '`').map_or(chars.len(), |at| i + 1 + at);
+                    inner.push(chars[i + 1..end].iter().collect::<String>());
+                    i = end + 1;
+                }
+                c => {
+                    word.push(c);
+                    i += 1;
+                }
+            }
+        }
+        for script in inner {
+            Shell::read(&script, self.found);
+        }
+        i + 1
+    }
+
+    /// Notes a heredoc whose `<<` ends just before `i`, and gives where its end word ends.
+    fn heredoc(&mut self, chars: &[char], mut i: usize) -> usize {
+        let dash = chars.get(i) == Some(&'-');
+        if dash {
+            i += 1;
+        }
+        while chars.get(i).is_some_and(|c| *c == ' ' || *c == '\t') {
+            i += 1;
+        }
+        let (mut end, mut quoted) = (String::new(), false);
+        while let Some(&c) = chars.get(i) {
+            match c {
+                '\'' | '"' | '\\' => quoted = true,
+                c if c.is_whitespace() || [';', '|', '&', '(', ')', '<', '>'].contains(&c) => break,
+                c => end.push(c),
+            }
+            i += 1;
+        }
+        if !end.is_empty() {
+            self.heredocs.push((end, dash, quoted));
+        }
+        i
+    }
+
+    /// Skips the bodies of the heredocs the line just ended opened, from `i`, the start of the next line, and gives
+    /// where commands go on. An unquoted heredoc's substitutions still run.
+    fn heredoc_bodies(&mut self, chars: &[char], mut i: usize) -> usize {
+        for (end, dash, quoted) in std::mem::take(&mut self.heredocs) {
+            while i < chars.len() {
+                let stop = chars[i..].iter().position(|&c| c == '\n').map_or(chars.len(), |at| i + at);
+                let line: String = chars[i..stop].iter().collect();
+                i = stop + 1;
+                let line = if dash { line.trim_start_matches('\t') } else { line.as_str() };
+                if line == end {
+                    break;
+                }
+                if !quoted {
+                    self.unquoted_body_line(line);
+                }
+            }
+        }
+        i.min(chars.len())
+    }
+
+    fn unquoted_body_line(&mut self, line: &str) {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => i += 2,
+                '$' if chars.get(i + 1) == Some(&'(') => {
+                    let end = closing_paren(&chars, i + 2);
+                    self.substitution(&chars[i + 2..end]);
+                    i = end + 1;
+                }
+                '`' => {
+                    let end = chars[i + 1..].iter().position(|&c| c == '`').map_or(chars.len(), |at| i + 1 + at);
+                    self.substitution(&chars[i + 1..end]);
+                    i = end + 1;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+}
+
+/// Where the `)` that closes a `$(` whose inside starts at `from` is, or the end: nested parentheses counted, quoted
+/// ones skipped.
+fn closing_paren(chars: &[char], from: usize) -> usize {
+    let (mut depth, mut quote, mut i) = (0usize, None, from);
+    while i < chars.len() {
+        match (chars[i], quote) {
+            ('\\', _) => i += 1,
+            (c @ ('\'' | '"'), None) => quote = Some(c),
+            (c, Some(q)) if c == q => quote = None,
+            (_, Some(_)) => {}
+            ('(', None) => depth += 1,
+            (')', None) if depth == 0 => return i,
+            (')', None) => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
 }
 
 fn name(path: &str) -> &str {
@@ -181,6 +400,39 @@ mod tests {
         for command in ["claude --version", "codex --help", "grep claude notes.md", "git log --author codex", "ls claude-files"] {
             assert_eq!(seen(&bash(command), "main"), vec![], "{command}");
         }
+    }
+
+    #[test]
+    fn a_heredocs_lines_and_quoted_text_are_data_so_a_rust_string_naming_claude_stops_nothing() {
+        let rust = "cat > src/session.rs <<'EOF'\nfn gone() -> Error {\n    Error::Claude(\"Claude went away\".into())\n}\nEOF\ncargo test";
+        assert_eq!(seen(&bash(rust), "main"), vec![], "W28: the heredoc's Rust string is data");
+        for command in [
+            "cat > notes.rs <<EOF\nlet why = format!(\"Claude went away\");\nEOF",
+            "cat <<-\"END\" > f.rs\n\tbail!(\"Claude went away\")\n\tEND",
+            "cat <<EOF > a.txt && cat <<EOF2 > b.txt\nclaude -p go\nEOF\ncodex exec go\nEOF2",
+            "echo \"Claude went away\"",
+            "git commit -m 'fix: Claude went away (codex exec merge)'",
+            "printf '%s\\n' \"(claude -p go)\"",
+            "grep -n \"claude -p\" src/*.rs # claude -p go",
+            "cat <<< 'claude -p go'",
+            "echo a \\\nclaude -p go",
+        ] {
+            assert_eq!(seen(&bash(command), "main"), vec![], "{command}");
+        }
+        for command in [
+            "cat > f.rs <<'EOF'\nclaude -p go\nEOF\nclaude -p go",
+            "cat <<EOF\n$(claude -p go)\nEOF",
+            "cat <<EOF\n`codex exec go`\nEOF",
+            "echo \"$(claude -p go)\"",
+            "echo `codex exec go`",
+            "bash -c 'echo hi; claude -p go'",
+            "sh -lc \"claude -p go\"",
+            "eval claude -p go",
+            "\"claude\" -p go",
+        ] {
+            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+        }
+        assert_eq!(seen(&bash("cat <<'EOF'\nx\nEOF\ngit push origin main"), "main"), vec![Seen::Push], "a command after the heredoc is read");
     }
 
     #[test]

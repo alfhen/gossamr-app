@@ -124,6 +124,19 @@ async fn a_pip_turn_is_a_locked_session_of_its_own_whose_calls_the_app_answers_a
 }
 
 #[tokio::test]
+async fn a_brief_the_wave_check_refuses_is_a_step_of_pips_turn_for_the_person_to_see() {
+    let refused = r#"{"prompt": null}
+{"call": {"name": "start_agent", "input": {"workstream": "w1", "role": "builder", "brief": "Build H3. Never run a workflow or wave."}}}
+{"say": "I reworded it."}
+{"end": "done"}"#;
+    let served = Served::new(refused, 4);
+    let Turned { events, .. } = turn(&served).await;
+    assert_eq!(done(&events), (true, None), "{events:?}");
+    let steps: Vec<&str> = events.iter().filter_map(|e| if let AgentEvent::Tool { label } = e { Some(label.as_str()) } else { None }).collect();
+    assert!(steps.contains(&"The wave check refused this brief: “Build H3. Never run a workflow or wave.”"), "{steps:?}");
+}
+
+#[tokio::test]
 async fn on_your_server_a_pip_turn_works_in_the_harnesss_own_folder_and_needs_no_claude_on_this_mac() {
     let served = Served::new(LOOKS_UP, 4);
     let direct = || Direct { dir: served.dir.clone(), token: served.token.clone() };

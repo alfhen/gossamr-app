@@ -51,11 +51,13 @@ pub(super) fn label(name: &str) -> Option<String> {
 
 /// Whether a brief asks an agent to run the pipeline's wave, which only the person starts: a verb that runs something
 /// shortly before a wave or the pipeline, or the workflow's resume. A brief that only names the pipeline, to read or fix
-/// its code, is not one.
+/// its code, is not one. Every mark but a letter or digit splits words, so `wave:` and `(wave` are the word wave. It
+/// reads no negation on purpose: one would be easy to word past, and a refusal shows in the turn instead.
 pub(super) fn runs_a_wave(brief: &str) -> bool {
-    let brief: String = brief.chars().map(|c| if ('\u{2010}'..='\u{2015}').contains(&c) { '-' } else { c.to_ascii_lowercase() }).collect();
-    let words: Vec<&str> = brief.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':'))).filter(|w| !w.is_empty()).collect();
-    let target = |w: &str| ["wave", "waves"].contains(&w) || ["run-wave", "run_wave", "pr-pipeline", "pr_pipeline"].iter().any(|named| w.contains(named));
+    let brief: String = brief.chars().map(|c| if ('\u{2010}'..='\u{2015}').contains(&c) || c == '_' { '-' } else { c.to_ascii_lowercase() }).collect();
+    let brief = brief.replace("run-wave", " runwave ").replace("pr-pipeline", " prpipeline ");
+    let words: Vec<&str> = brief.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let target = |w: &str| ["wave", "waves", "runwave", "prpipeline"].contains(&w);
     let runs = ["run", "runs", "start", "launch", "resume", "execute", "use", "load", "invoke", "call"];
     brief.contains("resumefromrunid") || words.iter().enumerate().any(|(i, w)| runs.contains(w) && words[i + 1..].iter().take(4).any(|w| target(w)))
 }
@@ -139,6 +141,16 @@ mod tests {
         (r["content"][0]["text"].as_str().unwrap().to_string(), r["isError"].as_bool().unwrap())
     }
 
+    /// Pip's turn `turn-1` on `fx`, whose starts are planned into a clone of acme/webshop.
+    fn turn_planning_into_a_clone(fx: &crate::inbox::testing::Fixture) -> McpState {
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let runs: PipRuns = Arc::default();
+        runs.lock().unwrap().insert("turn-1".into(), PipRun::new(fx.scope.clone()));
+        let driver = FakePlanner::new(clone.canonicalize().unwrap());
+        McpState { core: fx.core.clone(), sink: Arc::new(|_| {}), workstreams: Arc::new(|_| {}), view: Arc::new(|_, _, _| {}), runs, driver }
+    }
+
     #[tokio::test]
     async fn pip_can_propose_a_wave_but_has_no_way_to_start_one() {
         let fx = fixture_watching(&["acme/webshop"]).await;
@@ -181,5 +193,65 @@ mod tests {
         for (name, starts) in names.iter().map(|n| (n, n.contains("wave") && n != "propose_wave" && n != "get_waves")) {
             assert!(!starts, "no Pip tool starts, resumes or answers for a wave: {name}");
         }
+    }
+
+    #[test]
+    fn punctuation_around_the_word_wave_splits_it_off_as_a_plain_space_would() {
+        for brief in [
+            "Never run a workflow or wave: an earlier builder did.",
+            "Start a wave: H3, H4.",
+            "Start a wave, then report.",
+            "Start a wave.",
+            "Start the next (wave) now.",
+            "Start a \"wave\" on H3.",
+            "Start a ‘wave’ on H3.",
+            "Start a wave-H3 run.",
+            "Start a wave—H3 first.",
+            "Start a --wave on H3.",
+            "Start:wave H3.",
+            "Use agent-pr-pipeline:run_wave on H1.",
+        ] {
+            assert!(runs_a_wave(brief), "{brief}");
+        }
+        for brief in ["Never run a workflow or wave.", "Never run a wave.", "Don't start the waves."] {
+            assert!(runs_a_wave(brief), "negation is not read, so it can't be worded past: a refusal shows instead. {brief}");
+        }
+        for brief in ["Fix the bug in the run-wave skill's checklist.", "Read the wave: H3 docs and report.", "Investigate agent-pr-pipeline. Do not run any workflows."] {
+            assert!(!runs_a_wave(brief), "{brief}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_brief_the_wave_check_refused_and_the_one_pip_reworded_it_to_are_steps_of_the_turn() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let st = turn_planning_into_a_clone(&fx);
+        let notes = |st: &McpState| std::mem::take(&mut st.runs.lock().unwrap().get_mut("turn-1").unwrap().notes);
+        let start = |brief: &str| json!({ "workstream": ws.id, "role": "builder", "brief": brief, "repo": "acme/webshop" });
+        let (refused, failed) = call(&st, "start_agent", start("Build H3. Never run a workflow or wave.")).await;
+        assert!(failed && refused == NOT_BY_START, "{refused}");
+        assert_eq!(notes(&st), vec!["The wave check refused this brief: “Build H3. Never run a workflow or wave.”".to_string()]);
+        let (started, failed) = call(&st, "start_agent", start("Build H3. Use the recorded fixtures only.")).await;
+        assert!(!failed, "{started}");
+        assert_eq!(notes(&st), vec!["Reworded the brief and started an agent: “Build H3. Use the recorded fixtures only.”".to_string()]);
+        let (started, failed) = call(&st, "start_agent", start("Build H4.")).await;
+        assert!(!failed, "{started}");
+        assert!(notes(&st).is_empty(), "only the start right after a refusal is a rewording");
+    }
+
+    #[tokio::test]
+    async fn a_message_to_a_builder_is_not_held_to_the_wave_check_since_the_run_guard_stops_any_wave_it_begins() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let st = turn_planning_into_a_clone(&fx);
+        let (started, failed) = call(&st, "start_agent", json!({ "workstream": ws.id, "role": "builder", "brief": "Build H3.", "repo": "acme/webshop" })).await;
+        assert!(!failed, "{started}");
+        let builder = &fx.core.runs_in(&fx.scope, &RunQuery::default()).await.unwrap()[0];
+        let text = "Use the Resume card of grouped runs to start the waves view again, then report.";
+        assert!(runs_a_wave(text), "the start check would have refused it");
+        let (said, failed) = call(&st, "message_agent", json!({ "id": builder.id, "text": text })).await;
+        assert!(failed && said.contains("messages nothing"), "it reached the driver: {said}");
+        assert!(st.runs.lock().unwrap()["turn-1"].notes.is_empty(), "nothing was refused");
+        assert_eq!(crate::runs::guard::refusal(crate::runs::guard::Seen::Workflow, Some(false)), Some(crate::runs::guard::NOT_A_WAVE), "a builder that begins one is stopped");
     }
 }

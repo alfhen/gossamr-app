@@ -268,6 +268,9 @@ impl Turn {
                     }
                     let _ = self.tx.send(AgentEvent::Tool { label: tool_label(&name, &input) });
                     let (text, error) = self.tools.call(&self.run_id, &name, &input).await;
+                    for label in self.tools.take_notes(&self.run_id) {
+                        let _ = self.tx.send(AgentEvent::Tool { label });
+                    }
                     let answer = Op::ToolResult { session: self.session.clone(), call: id, output: Value::String(text), error };
                     if let Err(e) = self.client.call(answer).await {
                         break ended(false, format!("Pip's tool answer didn't reach Claude: {e}"));
