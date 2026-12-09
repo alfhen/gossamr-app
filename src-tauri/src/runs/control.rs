@@ -332,6 +332,7 @@ impl RunService {
     async fn withdraw(&self, run: &mut Run, by: Actor) -> Result<()> {
         Self::stopped(run);
         run.slot_wait_since = None;
+        run.queue_reason = None;
         run.error = Some(NOT_STARTED.into());
         self.note_by(run, by, "run_stopped", None).await;
         self.store(run).await?;

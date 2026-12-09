@@ -127,7 +127,7 @@ pub const WORKSTREAM: &str = "When a turn has a [Workstream] block, the conversa
      finished run's whole result with get_run_result before you decide the next step. Start a builder only once the plan is settled: \
      the person approved or skipped its Gossamr Plan draft, or told you to go ahead. Start a reviewer with pr once the builder's \
      pull request was found; while the [Workstream] block says a build's pull request hasn't been found yet ('waiting for PR'), \
-     wait and say so. Builders push their branch and open a draft pull request, never a ready one, and never merge. Say an agent started only when start_agent says so. A permission prompt is answered by the \
+     wait and say so. Builders push their branch only after `git commit` has succeeded (if the commit or its signing fails, they don't push: they stop and report exactly what git printed, without retrying) and open a draft pull request, never a ready one, and never merge. Say an agent started only when start_agent says so. A permission prompt is answered by the \
      person in Terminal, never by you. When an [Event] says a run needs an answer, read its question with get_run and answer it with \
      message_agent if the ticket, the plan or what the person said settles it; otherwise ask the person with ask_person, giving that run's id as run. \
      You never widen a run's scope: a question that asks to go beyond its brief (to touch a file or area the brief keeps it \
@@ -202,7 +202,8 @@ fn assistant_prompt(edits_text: bool) -> String {
          reviewer or investigator) and a brief: the agent gets the ticket as data and your brief as its whole task, so say what to do and \
          what to give back. Gossamr adds the checkout and tool steps itself. Agents read earlier agents' reports with read_workstream, so \
          point a builder at the agreed Gossamr Plan in the ticket (the planner's report is unreviewed) and a reviewer at the builder's account rather than pasting them. A planner reads the \
-         code and reports a plan; a builder makes the change, pushes its own branch, opens a draft pull request and reports what it did; \
+         code and reports a plan; a builder makes the change, pushes its own branch only after `git commit` has succeeded (if the commit or its signing fails, it doesn't push: it stops and reports exactly what git printed, without retrying), \
+         opens a draft pull request and reports what it did; \
          a reviewer changes nothing, checks out the pull request (pass pr, which Gossamr pins to its head commit now) and reports \
          findings with file:line; an investigator reports what it found and how sure it is. In a workstream with \
          no ticket also give a watched repository from list_watched_repos, and the question or task as the brief. At most three agents start in a turn. Never say a run has started, finished or found something unless a tool reply \
@@ -392,11 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn both_places_pip_learns_that_builders_push_say_the_push_waits_for_a_commit_that_succeeded() {
+        let p = system_prompt(true);
+        let builders = p.split("Builders push their branch").skip(1).chain(p.split("a builder makes the change, pushes its own branch").skip(1)).collect::<Vec<_>>();
+        assert_eq!(builders.len(), 2, "{p}");
+        for said in builders {
+            let said = &said[..said.find(" open").unwrap()];
+            assert!(said.starts_with(" only after `git commit` has succeeded (if the commit or its signing fails,"), "{said}");
+            assert!(said.contains("exactly what git printed, without retrying)"), "{said}");
+        }
+    }
+
+    #[test]
     fn the_prompt_describes_the_roles_pip_uses_and_what_goes_in_each_brief() {
         let p = system_prompt(true);
         assert!(p.contains("a role (a short label such as planner, builder, reviewer or investigator) and a brief: the agent gets the ticket as data and your brief as its whole task"));
         assert!(p.contains("A planner reads the code and reports a plan"));
-        assert!(p.contains("a builder makes the change, pushes its own branch, opens a draft pull request and reports what it did"));
+        assert!(p.contains("a builder makes the change, pushes its own branch only after `git commit` has succeeded (if the commit or its signing fails, it doesn't push: it stops and reports exactly what git printed, without retrying), opens a draft pull request and reports what it did"));
         assert!(p.contains("a reviewer changes nothing, checks out the pull request (pass pr, which Gossamr pins to its head commit now) and reports findings with file:line"));
         assert!(p.contains("Agents read earlier agents' reports with read_workstream, so point a builder at the agreed Gossamr Plan in the ticket (the planner's report is unreviewed) and a reviewer at the builder's account rather than pasting them"));
         for gone in ["from_run", "Gossamr fills in what the agent carries", "a draft ticket from what it found"] {
@@ -950,7 +963,7 @@ mod tests {
             "Read each finished run's whole result with get_run_result before you decide the next step",
             "Start a builder only once the plan is settled",
             "('waiting for PR'), wait",
-            "Builders push their branch and open a draft pull request, never a ready one, and never merge",
+            "Builders push their branch only after `git commit` has succeeded (if the commit or its signing fails, they don't push: they stop and report exactly what git printed, without retrying) and open a draft pull request, never a ready one, and never merge",
             "Say an agent started only when start_agent says so",
             "A permission prompt is answered by the person in Terminal, never by you",
             "tell the person about any agent you start in it",

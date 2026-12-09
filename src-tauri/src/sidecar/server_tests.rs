@@ -438,3 +438,59 @@ async fn back_from_your_server_a_harness_you_stopped_here_stays_stopped_and_sett
     assert_eq!((back.state, back.server), (State::Stopped, None), "{:?}", back.message);
     assert_eq!(manager.ensure().await.server, None);
 }
+
+/// As a forward to a harness past its caps: every connection is dropped before TLS starts.
+struct Dropping;
+
+struct DropsAll {
+    task: tokio::task::JoinHandle<()>,
+    near: PathBuf,
+}
+
+impl Forwarder for Dropping {
+    fn start(&self, _server: &Server, near: &Path) -> std::io::Result<Box<dyn Forwarding>> {
+        let listener = std::os::unix::net::UnixListener::bind(near)?;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let task = tokio::spawn(async move {
+            while let Ok((dropped, _)) = listener.accept().await {
+                drop(dropped);
+            }
+        });
+        Ok(Box::new(DropsAll { task, near: near.to_owned() }))
+    }
+}
+
+impl Forwarding for DropsAll {
+    fn alive(&mut self) -> bool {
+        !self.task.is_finished()
+    }
+    fn last_words(&self) -> String {
+        String::new()
+    }
+}
+
+impl Drop for DropsAll {
+    fn drop(&mut self) {
+        self.task.abort();
+        remove_socket(&self.near);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_while_the_app_connects_again_to_a_server_stops_the_retries_and_says_agents_moved() {
+    let here = Served::new(r#"{"prompt": null}"#, 4);
+    let vault = Vault::new(Box::new(FileVault::new(here._tmp.path().join("vault.json"))));
+    vault.save(TOKEN_ACCOUNT, &here.token.hex()).unwrap();
+    vault.save(super::server::SERVER_TOKEN_ACCOUNT, &harness::auth::Token::random().hex()).unwrap();
+    super::server::keep(&here.dir, Some(&Server { host: "build-box".into(), socket: "/srv/h/harness.sock".into() })).unwrap();
+    let manager = Arc::new(Sidecar::new(here.dir.clone(), here._tmp.path().join("no-harness"), Box::new(vault), Limits::default()).with_forwarder(Box::new(Dropping)));
+    let connecting = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.client().await.map(|_| ()) }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    manager.choose(None).await.unwrap();
+    let gave_up = tokio::time::timeout(std::time::Duration::from_secs(2), connecting).await.expect("the retries went on after the move").unwrap().unwrap_err();
+    assert!(gave_up.contains("moved"), "{gave_up}");
+}

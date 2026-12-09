@@ -262,12 +262,15 @@ fn same_user(stream: &UnixStream) -> bool {
     stream.peer_cred().is_ok_and(|cred| cred.uid() == unsafe { libc::geteuid() })
 }
 
+/// Why a connection past the cap of those proving is turned away, after their count.
+pub(crate) const STILL_PROVING: &str = "connections still proving a token: try again";
+
 /// Tells a connection past the cap of those proving why it is closed, within a second.
 async fn turn_away(stream: UnixStream, tls: TlsAcceptor, proving: usize, _slot: Counted) {
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
         let (stream, _) = open(stream, &tls).await.ok()?;
         let mut ws = accept_async_with_config(stream, Some(config())).await.ok()?;
-        let error = format!("the harness has {proving} connections still proving a token: try again");
+        let error = format!("the harness has {proving} {STILL_PROVING}");
         let _ = send(&mut ws, &Reply { error: Some(error), ..Reply::default() }, &mut VecDeque::new()).await;
         ws.close(None).await.ok()
     })
