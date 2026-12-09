@@ -393,6 +393,17 @@ The CLI reference has `--agent <name>`: the session runs as that agent definitio
 
 H21b's acceptance on a scratch repo answers these.
 
+## A finished run's session closes at rest (read from the recordings, not checked on a real `claude`)
+
+The app closes the session of a run that is Done or Failed once it has sat idle for 2 s, or 30 s after background work ended, so its agent's process ends; a message resumes it by id. Nothing in the session's process outlives the close, so whatever the agent left to fire later in it is lost:
+
+- Every normal-profile `init` recorded in `print` mode with 2.1.330 (`spikes/acp/fixtures/claude/native/`) lists `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `Monitor` and, on most logins, `RemoteTrigger` among its tools. An agent can call them in `-p`, and a job or wake-up they set belongs to the process, so the close drops it. A `Monitor` runs as a task (`monitor_mcp`), which keeps the session from resting while it runs; a cron job or wake-up is no task in the stream, so nothing holds the session open for it.
+- Whether `/loop` is offered could not be read: the redactor trims the recorded `slash_commands` to the plugin's own and one count, and no recording sends it.
+- A locked session (Pip) lists none of these.
+- How 2.1.332 says a foreground command moved to the background (at its timeout, or to let a queued message through) comes from review, not a recording: only `task_updated` with `patch.is_backgrounded: true`. The driver counts such a task as background work from then on. Claude's own housekeeping tasks (`post_turn_memory`, `dream`, `auto_mode_scan`) and any task started with `is_backgrounded: false` are not counted.
+
+Not checked: whether a job set with `CronCreate` or `ScheduleWakeup` in `-p` fires at all while the session sits idle with stdin open, and so whether the close loses anything an agent of a run would set.
+
 ## Running the real tests
 
 ```

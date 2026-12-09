@@ -229,6 +229,10 @@ impl Link {
         };
         let answered = self.ask_once(op).await;
         drop(resting);
+        // Refused, so nothing reached the agent: the close it took off is due again.
+        if let (Some(session), Err(_)) = (&reaches, &answered) {
+            self.inner.rest_again(session, consumer::REST_AFTER).await;
+        }
         let Some((session, mut sent)) = asked else { return answered };
         let mut kept = answered.is_ok();
         // Settings may have changed while the call was on its way, and the harness applies its value after the
@@ -793,15 +797,19 @@ async fn follow_all(link: &Inner, client: &mut Client) -> Result<(), String> {
         if follow.background_ended.is_some() {
             link.settle_later(&session);
         }
-        // A finished run left open, by a quit or by a release before closes at rest: the close re-reads it first.
-        if let Ok(Some((run, _))) = link.core.session_run(&session).await {
-            if matches!(link.core.run(&run).await, Ok(Some(run)) if consumer::rests(&run, &follow)) {
-                link.rest_later(&session, consumer::REST_AFTER);
-            }
-        }
         if let Err(e) = client.call(Op::Watch { session: session.clone(), after: follow.seq }).await {
             eprintln!("couldn't watch session {session}: {e}");
             continue;
+        }
+        // A finished run left open, by a quit or by a release before closes at rest. One with events still to replay
+        // is judged when they are applied; one the listing could not say of waits long enough for any to be.
+        let after = match rows.get(&session) {
+            Some(row) if row["last_seq"].as_u64().unwrap_or(0) > follow.seq => None,
+            Some(_) => Some(consumer::REST_AFTER),
+            None => Some(consumer::REST_AFTER_BACKGROUND),
+        };
+        if let Some(after) = after {
+            link.rest_again(&session, after).await;
         }
         if follow.calls.is_empty() {
             continue;
@@ -1025,6 +1033,11 @@ impl Inner {
             let after = if matches!(event.body, Body::Background { .. }) { consumer::REST_AFTER_BACKGROUND } else { consumer::REST_AFTER };
             self.rest_later(session, after);
         }
+        // Nothing is due for a closed session, and a resume makes its lock again.
+        if fresh && applied.follow.closed {
+            self.rest_due.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
+            self.resting.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
+        }
         let seen = super::guard::seen(&event.body, &applied.run.spec.base);
         if fresh && !seen.is_empty() {
             // Only a run with the wave's role that the waves table names is a wave; one whose lookup failed is neither.
@@ -1099,6 +1112,11 @@ impl Inner {
     /// Closes the session of a run that finished and sits idle, so its agent's process ends, unless anything reached
     /// it since rest `due` was asked for. The close is no Stop: the run reads as it did, and a message resumes it.
     async fn rest(&self, session: &str, due: u64) {
+        let is_due = || self.rest_due.lock().unwrap_or_else(|p| p.into_inner()).get(session).map(|(asked, _)| *asked) == Some(due);
+        // Asked first too, so a session that closed meanwhile gets no lock again.
+        if !is_due() {
+            return;
+        }
         let _resting = self.rest_lock(session).lock_owned().await;
         {
             let mut rest_due = self.rest_due.lock().unwrap_or_else(|p| p.into_inner());
@@ -1114,7 +1132,8 @@ impl Inner {
             Vec::new()
         });
         if let Err(e) = marked.await {
-            return eprintln!("couldn't mark session {session} to close at rest: {e}");
+            eprintln!("couldn't mark session {session} to close at rest, so it is tried again later: {e}");
+            return self.rest_later(session, consumer::REST_AFTER_BACKGROUND);
         }
         if !rests {
             return;
@@ -1129,7 +1148,19 @@ impl Inner {
                 follow.rested &= follow.closed;
                 Vec::new()
             }).await;
-            eprintln!("couldn't close the idle session {session} of a finished run: {e}");
+            // One the harness no longer runs has nothing to close: its `closed`, if it has one, is on its way.
+            if !not_running(&e) {
+                eprintln!("couldn't close the idle session {session} of a finished run, so it is tried again later: {e}");
+                self.rest_again(session, consumer::REST_AFTER_BACKGROUND).await;
+            }
+        }
+    }
+
+    /// Asks for `rest` after `after` if the run of `session` still rests, as the app last read it.
+    async fn rest_again(&self, session: &str, after: Duration) {
+        let Ok(Some((run, follow))) = self.core.session_run(session).await else { return };
+        if matches!(self.core.run(&run).await, Ok(Some(run)) if consumer::rests(&run, &follow)) {
+            self.rest_later(session, after);
         }
     }
 

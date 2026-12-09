@@ -423,34 +423,54 @@ pub struct Stream {
 }
 
 /// Claude's background tasks by task id, each a workflow or a command. The first of a kind to begin and the last of it to
-/// end are said (`background`), so a turn's end with one running is no end of the work. A command run in the foreground
-/// is a task too (`is_backgrounded` false), but it ends inside its turn, so it is no part of this. Any other task (a
-/// background subagent, a teammate, a remote agent, a monitor, or a type no recording has shown) counts as a command:
-/// each can wake the session when it ends, and a close of the session would end it.
+/// end are said (`background`), so a turn's end with one running is no end of the work. A task run in the foreground
+/// (`is_backgrounded` false, or a command that does not say) ends inside its turn, so it is no part of this until Claude
+/// moves it to the background, which only `task_updated` says: at its timeout, or to let a queued message through. Any
+/// other task (a background subagent, a teammate, a remote agent, a monitor, or a type no recording has shown) counts as
+/// a command: each can wake the session when it ends, and a close of the session would end it. Claude's own
+/// housekeeping after a turn is none of the agent's work.
 #[derive(Default)]
-pub(crate) struct BackgroundTasks(HashMap<String, BackgroundKind>);
+pub(crate) struct BackgroundTasks {
+    running: HashMap<String, BackgroundKind>,
+    foreground: std::collections::HashSet<String>,
+}
+
+/// Claude's own tasks between turns, which the agent never started.
+const HOUSEKEEPING: [&str; 3] = ["post_turn_memory", "dream", "auto_mode_scan"];
 
 impl BackgroundTasks {
-    /// What a `system` line says of the background, if anything: a task other than a foreground command began
-    /// (`task_started`), or a task ended (`task_notification`, whatever its status).
+    /// What a `system` line says of the background, if anything: a task other than a foreground one began
+    /// (`task_started`), a foreground one moved to the background (`task_updated`), or a task ended
+    /// (`task_notification`, whatever its status).
     pub(crate) fn read(&mut self, line: &Value) -> Option<Body> {
         let task = line["task_id"].as_str()?;
         match line["subtype"].as_str()? {
             "task_started" => {
-                let kind = match line["task_type"].as_str() {
-                    Some("local_workflow") => BackgroundKind::Workflow,
-                    Some("local_bash") if line["is_backgrounded"] != true => return None,
-                    _ => BackgroundKind::Command,
+                let foreground = match line["task_type"].as_str() {
+                    Some(own) if HOUSEKEEPING.contains(&own) => return None,
+                    Some("local_workflow") => return self.begin(task, BackgroundKind::Workflow),
+                    Some("local_bash") => line["is_backgrounded"] != true,
+                    _ => line["is_backgrounded"] == false,
                 };
-                let first = !self.0.values().any(|running| *running == kind);
-                (self.0.insert(task.to_owned(), kind).is_none() && first).then_some(Body::Background { running: true, kind })
+                if foreground {
+                    self.foreground.insert(task.to_owned());
+                    return None;
+                }
+                self.begin(task, BackgroundKind::Command)
             }
+            "task_updated" if line["patch"]["is_backgrounded"] == true && self.foreground.remove(task) => self.begin(task, BackgroundKind::Command),
             "task_notification" => {
-                let kind = self.0.remove(task)?;
-                (!self.0.values().any(|running| *running == kind)).then_some(Body::Background { running: false, kind })
+                self.foreground.remove(task);
+                let kind = self.running.remove(task)?;
+                (!self.running.values().any(|running| *running == kind)).then_some(Body::Background { running: false, kind })
             }
             _ => None,
         }
+    }
+
+    fn begin(&mut self, task: &str, kind: BackgroundKind) -> Option<Body> {
+        let first = !self.running.values().any(|running| *running == kind);
+        (self.running.insert(task.to_owned(), kind).is_none() && first).then_some(Body::Background { running: true, kind })
     }
 }
 
@@ -831,7 +851,7 @@ impl Stream {
                 }
                 self.begin();
             }
-            Some("system") if matches!(line["subtype"].as_str(), Some("task_started" | "task_notification")) => {
+            Some("system") if matches!(line["subtype"].as_str(), Some("task_started" | "task_updated" | "task_notification")) => {
                 if let Some(said) = self.tasks.read(&line) {
                     self.emit(said);
                 }
@@ -1083,6 +1103,49 @@ mod tests {
         assert!(w.said().is_empty(), "one still runs");
         w.agent(ended("a_type_not_seen_yet"));
         assert_eq!(w.said(), vec![Body::Background { running: false, kind: BackgroundKind::Command }]);
+    }
+
+    #[test]
+    fn a_foreground_command_claude_moves_to_the_background_counts_from_then_until_it_ends() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let ended = |id: &str| json!({"type": "system", "subtype": "task_notification", "task_id": id, "status": "completed"});
+        let moved = |id: &str| json!({"type": "system", "subtype": "task_updated", "task_id": id, "patch": {"is_backgrounded": true}});
+        w.agent(json!({"type": "system", "subtype": "task_started", "task_id": "build", "task_type": "local_bash", "is_backgrounded": false}));
+        w.agent(json!({"type": "system", "subtype": "task_started", "task_id": "quick", "task_type": "local_bash", "is_backgrounded": false}));
+        assert!(w.said().is_empty(), "both run in the foreground");
+        w.agent(ended("quick"));
+        w.agent(moved("quick"));
+        // At its timeout, or to let a queued message through.
+        w.agent(moved("build"));
+        w.agent(moved("build"));
+        w.agent(result());
+        assert_eq!(w.said(), vec![Body::Background { running: true, kind: BackgroundKind::Command }, Body::TurnEnded { how: TurnEnd::Done }], "once, and only for the one still running");
+        w.agent(ended("build"));
+        assert_eq!(w.said(), vec![Body::Background { running: false, kind: BackgroundKind::Command }]);
+    }
+
+    #[test]
+    fn claudes_own_housekeeping_and_a_foreground_subagent_are_no_background_work() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let started = |id: &str, line: Value| {
+            let mut line = line;
+            line["type"] = json!("system");
+            line["subtype"] = json!("task_started");
+            line["task_id"] = json!(id);
+            line
+        };
+        w.agent(started("explore", json!({"task_type": "local_agent", "is_backgrounded": false})));
+        w.agent(result());
+        for (id, kind) in [("memory", "post_turn_memory"), ("dream", "dream"), ("scan", "auto_mode_scan")] {
+            w.agent(started(id, json!({"task_type": kind})));
+        }
+        assert_eq!(w.said(), vec![Body::TurnEnded { how: TurnEnd::Done }]);
     }
 
     #[test]

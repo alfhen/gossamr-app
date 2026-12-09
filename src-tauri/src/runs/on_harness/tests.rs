@@ -2834,6 +2834,22 @@ async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_b
 }
 
 #[tokio::test]
+async fn a_call_the_harness_refuses_while_a_close_at_rest_is_due_leaves_it_due() {
+    let served = Served::new(FINISHES, 4);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.rest_after(Some(std::time::Duration::from_millis(500)));
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    // A resume of a session that still runs is refused, so nothing reached its agent.
+    let refused = link.call(Op::Resume { session: session.clone(), carry_on: None, permissions: None }).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested, "{follow:?}");
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Stop]);
+}
+
+#[tokio::test]
 async fn a_message_that_finds_the_session_closing_at_rest_resumes_it_once_the_close_comes() {
     let served = Served::new(TWO_TURNS, 4);
     let rig = Arc::new(on_harness(&served).await);

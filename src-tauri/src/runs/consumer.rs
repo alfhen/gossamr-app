@@ -671,6 +671,7 @@ pub fn rests(run: &Run, follow: &SessionFollow) -> bool {
         && follow.briefed
         && follow.provider_session.is_some()
         && !follow.closed
+        && !follow.rested
         && !follow.in_turn
         && !follow.stop_asked
         && !follow.prompt_waits
