@@ -424,22 +424,23 @@ pub struct Stream {
 
 /// Claude's background tasks by task id, each a workflow or a command. The first of a kind to begin and the last of it to
 /// end are said (`background`), so a turn's end with one running is no end of the work. A command run in the foreground
-/// is a task too (`is_backgrounded` false), but it ends inside its turn, so it is no part of this; a task of a type no
-/// recording has shown is none either.
+/// is a task too (`is_backgrounded` false), but it ends inside its turn, so it is no part of this. Any other task (a
+/// background subagent, a teammate, a remote agent, a monitor, or a type no recording has shown) counts as a command:
+/// each can wake the session when it ends, and a close of the session would end it.
 #[derive(Default)]
 pub(crate) struct BackgroundTasks(HashMap<String, BackgroundKind>);
 
 impl BackgroundTasks {
-    /// What a `system` line says of the background, if anything: a workflow or a backgrounded command began
+    /// What a `system` line says of the background, if anything: a task other than a foreground command began
     /// (`task_started`), or a task ended (`task_notification`, whatever its status).
     pub(crate) fn read(&mut self, line: &Value) -> Option<Body> {
         let task = line["task_id"].as_str()?;
         match line["subtype"].as_str()? {
             "task_started" => {
-                let kind = match line["task_type"].as_str()? {
-                    "local_workflow" => BackgroundKind::Workflow,
-                    "local_bash" if line["is_backgrounded"] == true => BackgroundKind::Command,
-                    _ => return None,
+                let kind = match line["task_type"].as_str() {
+                    Some("local_workflow") => BackgroundKind::Workflow,
+                    Some("local_bash") if line["is_backgrounded"] != true => return None,
+                    _ => BackgroundKind::Command,
                 };
                 let first = !self.0.values().any(|running| *running == kind);
                 (self.0.insert(task.to_owned(), kind).is_none() && first).then_some(Body::Background { running: true, kind })
@@ -1061,6 +1062,27 @@ mod tests {
         );
         w.agent(ended("server"));
         assert_eq!(w.said(), vec![Body::Background { running: false, kind: command }]);
+    }
+
+    #[test]
+    fn a_background_subagent_teammate_remote_agent_or_monitor_counts_as_background_work_until_it_ends() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let started = |id: &str, kind: &str| json!({"type": "system", "subtype": "task_started", "task_id": id, "task_type": kind});
+        let ended = |id: &str| json!({"type": "system", "subtype": "task_notification", "task_id": id, "status": "completed"});
+        for kind in ["local_agent", "in_process_teammate", "remote_agent", "monitor_mcp", "a_type_not_seen_yet"] {
+            w.agent(started(kind, kind));
+        }
+        w.agent(result());
+        assert_eq!(w.said(), vec![Body::Background { running: true, kind: BackgroundKind::Command }, Body::TurnEnded { how: TurnEnd::Done }]);
+        for kind in ["local_agent", "in_process_teammate", "remote_agent", "monitor_mcp"] {
+            w.agent(ended(kind));
+        }
+        assert!(w.said().is_empty(), "one still runs");
+        w.agent(ended("a_type_not_seen_yet"));
+        assert_eq!(w.said(), vec![Body::Background { running: false, kind: BackgroundKind::Command }]);
     }
 
     #[test]

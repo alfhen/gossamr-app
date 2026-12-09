@@ -909,7 +909,8 @@ impl RunService {
                     Ok(Some(_)) => {}
                     _ => return false,
                 }
-                if applied.changed().await.is_err() {
+                // Read again on each event applied, or after a moment: the close is written in its own transaction.
+                if let Ok(Err(_)) = tokio::time::timeout(std::time::Duration::from_millis(100), applied.changed()).await {
                     return false;
                 }
             }

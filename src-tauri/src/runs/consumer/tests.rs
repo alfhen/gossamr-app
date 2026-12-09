@@ -1146,6 +1146,15 @@ fn a_done_or_failed_run_at_rest_rests_and_one_waiting_on_anyone_or_running_work_
     let mut no_id = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
     no_id.follow.provider_session = None;
     assert!(!rests(&no_id.run, &no_id.follow), "nothing could resume it");
+    let mut queued = finished(vec![Body::TurnEnded { how: TurnEnd::Done }, Body::Waiting]);
+    assert!(!rests(&queued.run, &queued.follow), "a message waits for a turn slot");
+    queued.play([Body::Prompted { text: "Make it darker.".into() }]);
+    assert!(!rests(&queued.run, &queued.follow), "sent, and its turn not started yet");
+    queued.play([Body::TurnStarted, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(rests(&queued.run, &queued.follow), "its turn came and ended");
+    let mut dropped = finished(vec![Body::TurnEnded { how: TurnEnd::Done }, Body::Waiting]);
+    dropped.play([Body::PromptsDropped]);
+    assert!(rests(&dropped.run, &dropped.follow), "nothing waits once the prompt is dropped");
     let mut asked_to_stop = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
     asked_to_stop.follow.stop_asked = true;
     assert!(!rests(&asked_to_stop.run, &asked_to_stop.follow), "a stop already closes it");

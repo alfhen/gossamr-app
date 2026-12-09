@@ -1155,6 +1155,8 @@ async fn a_run_whose_open_kept_no_branch_has_the_harnesss_at_the_next_connect_wh
     let mut served = Served::idle();
     served.serve_as(FINISHES, 4, setup, "claude");
     let rig = on_harness_as(&served, "claude", 6).await;
+    // The first must still be idle once the third has finished, and the test closes the others itself.
+    rig.svc.harness.as_ref().unwrap().link.rest_after(None);
     let mut runs = Vec::new();
     for n in 1..=3 {
         let run = rig.launched(n).await;
@@ -1598,7 +1600,7 @@ async fn the_move_marks_a_run_whose_login_cannot_be_read_interrupted_without_a_s
 async fn clean_up_waits_for_a_message_that_holds_the_launch_lock_before_it_stops_the_agent() {
     let (_repo, _served, _git, rig) = shared(FINISHES).await;
     // Its session must stay open past the wait below, which is longer than a finished run's rest before its close.
-    rig.svc.harness.as_ref().unwrap().link.never_rest();
+    rig.svc.harness.as_ref().unwrap().link.rest_after(None);
     let rig = Arc::new(rig);
     let run = rig.launched(1).await;
     let done = until_state(&rig, &run, RunState::Done).await;
@@ -2774,6 +2776,96 @@ async fn a_finished_run_whose_background_work_still_runs_keeps_its_session_open(
     let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
     assert_eq!(row["running"].as_bool(), Some(true), "the close would end the dev server");
     assert!(closes(&served, &session).await.is_empty());
+}
+
+#[tokio::test]
+async fn once_background_work_ends_with_no_turn_after_it_the_session_rests_longer_before_its_close() {
+    let served = Served::new(BACKGROUND_ENDS_WITH_NO_TURN, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while rig.fx.core.run(&run.id).await.unwrap().unwrap().background_held.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the hold ends once the settle passes with no turn");
+    tokio::time::sleep(crate::runs::consumer::REST_AFTER * 3).await;
+    assert!(crate::runs::consumer::REST_AFTER * 3 < crate::runs::consumer::REST_AFTER_BACKGROUND);
+    assert!(!rig.fx.core.session_run(&session).await.unwrap().unwrap().1.closed, "Claude may still start its turn on the task's notification");
+    assert!(closes(&served, &session).await.is_empty());
+}
+
+/// A first turn that finishes at once, and a second that holds its slot for a while.
+const SECOND_TURN_TAKES_A_WHILE: &str = r#"{"prompt": null}
+{"say": "First."}
+{"end": "done"}
+{"prompt": null}
+{"say": "On it."}
+{"sleep": 3000}
+{"say": "Back again."}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_by_a_close_at_rest() {
+    let served = Served::new(SECOND_TURN_TAKES_A_WHILE, 1);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    // Both finished runs stay open while the slot is taken; from the message on, a close at rest would come at once.
+    link.rest_after(Some(std::time::Duration::from_secs(60)));
+    let waits = rig.launched(1).await;
+    let session = until_state(&rig, &waits, RunState::Done).await.harness_session.unwrap();
+    let holds = rig.launched(2).await;
+    until_state(&rig, &holds, RunState::Done).await;
+    rig.svc.message_agent(&holds.id, "Take a while.", crate::domain::Actor::Person).await.unwrap();
+    until_state(&rig, &holds, RunState::Working).await;
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    let (_, delivery) = rig.svc.message_agent(&waits.id, "Make it darker.", crate::domain::Actor::Pip).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Queued);
+    until_detail(&rig, &waits, crate::runs::consumer::SLOT_WAIT).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (_, follow) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
+    assert!(!follow.closed && !follow.rested && follow.prompt_waits, "its message waits for the slot: {follow:?}");
+    assert_eq!(rig.get(&holds).await.state, RunState::Working, "the slot is still taken");
+    until_detail(&rig, &waits, "Back again.").await;
+    assert!(prompted(&served, &session, "Make it darker.").await, "the message ran once the slot freed");
+}
+
+#[tokio::test]
+async fn a_message_that_finds_the_session_closing_at_rest_resumes_it_once_the_close_comes() {
+    let served = Served::new(TWO_TURNS, 4);
+    let rig = Arc::new(on_harness(&served).await);
+    rig.svc.harness.as_ref().unwrap().link.rest_after(None);
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    // As a close at rest leaves it: marked, the harness's close taken, and its `closed` not read yet.
+    rig.fx.core.apply_session(&session, |_, follow| {
+        follow.rested = true;
+        Vec::new()
+    }).await.unwrap();
+    served.client().await.call(Op::Close { session: session.clone() }).await.unwrap();
+    until_rested(&rig, &session).await;
+    rig.fx.core.apply_session(&session, |_, follow| {
+        follow.closed = false;
+        Vec::new()
+    }).await.unwrap();
+    let reads_the_close = tokio::spawn({
+        let (rig, session) = (rig.clone(), session.clone());
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            rig.fx.core.apply_session(&session, |_, follow| {
+                follow.closed = true;
+                Vec::new()
+            }).await.unwrap();
+        }
+    });
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Person).await.unwrap();
+    reads_the_close.await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_detail(&rig, &run, "Back again.").await;
+    assert!(prompted(&served, &session, "Make it darker.").await);
 }
 
 #[tokio::test]

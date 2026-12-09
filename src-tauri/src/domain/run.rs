@@ -898,6 +898,9 @@ pub struct SessionFollow {
     /// anyone stopped it: a message resumes it, until a resume's `started` clears this.
     #[serde(default)]
     pub rested: bool,
+    /// The harness took a prompt whose turn has not started yet: sent to the agent, or waiting for a turn slot.
+    #[serde(default)]
+    pub prompt_waits: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

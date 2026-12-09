@@ -64,6 +64,11 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         (follow.taken_back, follow.resuming) = (false, false);
     }
     match body {
+        Body::Prompted { .. } | Body::Waiting => follow.prompt_waits = true,
+        Body::TurnStarted | Body::PromptsDropped | Body::Failed { .. } | Body::Closed { .. } => follow.prompt_waits = false,
+        _ => {}
+    }
+    match body {
         Body::Started { resumed: true, provider_session } => {
             follow.provider_session = Some(provider_session);
             follow.closed = false;
@@ -654,6 +659,9 @@ fn busy(run: &Run, follow: &SessionFollow) -> bool {
 /// on its own takes to come.
 pub const REST_AFTER: std::time::Duration = BACKGROUND_SETTLE;
 
+/// The same, once background work has ended: Claude starts its turn on the task's notification, which can take longer.
+pub const REST_AFTER_BACKGROUND: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Whether a run is over and its session's agent only sits idle, holding a process and its memory: Done or Failed, at
 /// rest between turns, waiting on no one, and running nothing in the background, a wave's own commands included, which
 /// a close would end. The app closes such a session (`link`), and a message resumes it (`on_harness::wakes`), by the
@@ -665,6 +673,7 @@ pub fn rests(run: &Run, follow: &SessionFollow) -> bool {
         && !follow.closed
         && !follow.in_turn
         && !follow.stop_asked
+        && !follow.prompt_waits
         && follow.question.is_none()
         && follow.answered.is_none()
         && follow.permissions.is_empty()
