@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use super::service::RunService;
 use crate::agent::AgentDriver;
-use crate::domain::Actor;
 use crate::error::{Error, Result};
 use crate::inbox::Core;
 
@@ -30,7 +29,7 @@ pub async fn act(core: &Core, runs: &Arc<RunService>, id: &str, action: WaveActi
         WaveAction::Decline => core.decline_wave(&scope, id).await?,
         WaveAction::Resume => {
             let (run, message) = core.wave_to_resume(&scope, id).await?;
-            runs.message_agent(&run, message, Actor::Person).await?;
+            runs.message_for_the_person(&run, message).await?;
         }
     }
     Ok(scope.connection_id)

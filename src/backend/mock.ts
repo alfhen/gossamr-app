@@ -50,6 +50,7 @@ import { fold } from "../lib/mentions";
 import { nameProblem } from "../lib/connectionName";
 import { GH_LOGIN_COMMAND } from "../lib/githubUrl";
 import { landingFormProblem } from "../lib/landing";
+import { WAVE_BASE_NOT_YET } from "../lib/waveBase";
 import { docFromText, docText } from "../lib/docs";
 import { ticketBlockText } from "./mockTicket";
 import { bodyChange, docFromMarkdown, markdownOf } from "./mockMarkdown";
@@ -1521,6 +1522,7 @@ export class MockBackend implements Backend {
     const wave = this.waves.find((w) => w.id === id);
     const from: readonly WaveState[] = action === "resume" ? ["interrupted", "blocked"] : ["proposed"];
     if (!wave || !from.includes(wave.state)) throw new Error(action === "resume" ? "Only a wave that was cut short or is blocked can be resumed." : "This wave was already started or declined.");
+    if (action === "start" && wave.base) throw new Error(WAVE_BASE_NOT_YET);
     wave.state = action === "decline" ? "declined" : "running";
     wave.decidedAt ??= new Date().toISOString();
     this.workstreams.changed();

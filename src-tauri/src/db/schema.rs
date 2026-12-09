@@ -592,7 +592,13 @@ CREATE TABLE waves (
 );
 CREATE INDEX waves_by_run ON waves(run_id);";
 
-const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS, WAVES];
+/// A wave's base branch, when it is not the repo's default branch, and the default branch a started one with a base
+/// found, which its agent may not push to either.
+const WAVE_BASE: &str = "
+ALTER TABLE waves ADD COLUMN base TEXT;
+ALTER TABLE waves ADD COLUMN default_branch TEXT;";
+
+const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS, WAVES, WAVE_BASE];
 
 const APP_TABLES: &[&str] = &["proposals", "runs", "run_events", "run_messages", "run_reports", "run_report_tokens", "pip_turns", "workstreams", "workstream_events"];
 

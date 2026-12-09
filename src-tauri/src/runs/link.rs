@@ -1026,7 +1026,17 @@ impl Inner {
         if fresh && applied.follow.background_ended.is_some() {
             self.settle_later(session);
         }
-        let seen = super::guard::seen(&event.body, &applied.run.spec.base);
+        let mut guarded = vec![applied.run.spec.base.as_str()];
+        // A wave with a base runs in a worktree cut from that base; the default branch stays off limits too.
+        let default_branch = match fresh && consumer::is_wave(&applied.run) {
+            true => self.core.wave_default_branch(&applied.run.id).await.unwrap_or_else(|e| {
+                eprintln!("couldn't read the default branch of wave run {}: {e}", applied.run.id);
+                None
+            }),
+            false => None,
+        };
+        guarded.extend(default_branch.as_deref());
+        let seen = super::guard::seen(&event.body, &guarded);
         if fresh && !seen.is_empty() {
             // Only a run with the wave's role that the waves table names is a wave; one whose lookup failed is neither.
             let wave = if consumer::is_wave(&applied.run) { self.core.wave_run(&applied.run.id).await } else { Some(false) };

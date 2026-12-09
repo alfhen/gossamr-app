@@ -64,7 +64,7 @@ async fn a_gemini_run_streams_its_text_asks_takes_your_answer_as_its_next_prompt
     assert_eq!(rig.get(&run).await.state, RunState::NeedsAnswer, "the question outlives the turn");
     rig.svc.answer(&run.id, "Blue").await.unwrap();
     until_detail(&rig, &run, "Blue it is.").await;
-    assert!(prompted(&served, &session, "Blue").await, "the answer reached agy as a prompt");
+    assert!(prompted(&served, &session, &super::from_you("Blue")).await, "the answer reached agy as a prompt");
     rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Person).await.unwrap();
     until_detail(&rig, &run, "On it.").await;
     rig.svc.stop(&run.id).await.unwrap();

@@ -14,7 +14,7 @@ async fn started_wave(rig: &Rig) -> (Run, Wave) {
     let fx = &rig.fx;
     repo_files(fx.github_routes.as_ref().unwrap(), true, true);
     let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
-    let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".into()], "Ready to build.").await.unwrap();
+    let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".into()], None, "Ready to build.").await.unwrap();
     let wave = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap();
     let plan = ClonePlan { path: rig.clone.clone(), base: "main".into(), name: "wave-h1-0001".into() };
     let queued = fx.core.start_wave(&fx.scope, &wave, plan.clone()).await.unwrap();
@@ -82,7 +82,7 @@ async fn a_harness_restart_leaves_a_wave_interrupted_sends_it_nothing_and_resume
     crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
     let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
     tokio::time::timeout(WAIT, async {
-        while !prompts(&served, &session).await.iter().any(|p| p == RESUME_WAVE) {
+        while !prompts(&served, &session).await.iter().any(|p| *p == super::from_gossamr(RESUME_WAVE)) {
             applied.changed().await.unwrap();
         }
     })
@@ -173,7 +173,9 @@ async fn a_blocked_wave_whose_workflow_ended_is_resumed_by_finishing_its_blocked
     })
     .await
     .expect("Resume wave reached the agent");
-    assert_eq!(prompts(&served, &session).await[1], RESUME_BLOCKED, "the workflow's resume would replay the blocked step from its cache");
+    let sent = &prompts(&served, &session).await[1];
+    assert_eq!(*sent, super::from_gossamr(RESUME_BLOCKED), "the workflow's resume would replay the blocked step from its cache");
+    assert!(!sent.contains(crate::runs::answer::FROM_THE_PERSON), "Gossamr's own text never reads as the person's words: {sent}");
 }
 
 const WORKFLOW_RUNS_ON: &str = r#"{"prompt": null}
@@ -215,6 +217,44 @@ async fn a_wave_whose_own_agent_begins_to_force_push_to_the_default_branch_is_st
     until_state(&rig, &run, RunState::Stopped).await;
     assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == WAVE_PUSHES));
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Stopped);
+}
+
+/// A wave on base `harness`, started past the Start button's refusal (the pipeline can't build on a base yet) so the
+/// worktree and the guard can be seen.
+async fn started_base_wave(rig: &Rig) -> (Run, Wave) {
+    let fx = &rig.fx;
+    let routes = fx.github_routes.as_ref().unwrap();
+    repo_files(routes, true, true);
+    crate::inbox::waves_testing::harness_files(routes, true, true, true);
+    let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".into()], Some("harness"), "Ready to build.").await.unwrap();
+    let plan = ClonePlan { path: rig.clone.clone(), base: "main".into(), name: "wave-h1-0001".into() };
+    let queued = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap();
+    (rig.svc.start_now(&queued.id).await.unwrap(), wave)
+}
+
+fn pushes_to(target: &str) -> String {
+    format!(
+        r#"{{"prompt": null}}
+{{"tool": {{"id": "p1", "name": "Bash", "input": {{"command": "git push origin {target}"}}}}}}
+"cancel"
+{{"end": "cancelled"}}
+{{"sleep": 600000}}
+{{"prompt": null}}"#
+    )
+}
+
+#[tokio::test]
+async fn a_base_waves_agent_works_from_the_base_and_is_stopped_on_sight_when_it_pushes_to_the_base_or_the_default_branch() {
+    for target in ["harness", "HEAD:harness", "HEAD:main"] {
+        let served = Served::new(&pushes_to(target), 4);
+        let rig = on_harness(&served).await;
+        let (run, wave) = started_base_wave(&rig).await;
+        assert_eq!(run.spec.base, "harness", "its worktree is cut from the base");
+        until_state(&rig, &run, RunState::Stopped).await;
+        assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == WAVE_PUSHES), "{target}");
+        assert_eq!(wave_state(&rig, &wave).await, WaveState::Stopped, "{target}");
+    }
 }
 
 const MERGES: &str = r#"{"prompt": null}

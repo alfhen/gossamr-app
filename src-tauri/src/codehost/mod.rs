@@ -170,7 +170,7 @@ pub struct SubmittedReview {
     pub commit_id: Option<String>,
 }
 
-/// A file on the default branch; `text` is `None` when the branch has no such file.
+/// A file on the default branch, or the one `branch_file` names; `text` is `None` when the branch has no such file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DefaultBranchFile {
     pub branch: String,
@@ -256,6 +256,8 @@ pub trait CodeHost: Send + Sync {
     async fn checks_at(&self, repo: &str, sha: &str) -> Result<Checks>;
     async fn submitted_reviews(&self, repo: &str, number: u64) -> Result<Vec<SubmittedReview>>;
     async fn default_branch_file(&self, repo: &str, path: &str) -> Result<DefaultBranchFile>;
+    /// `path` on `branch`, which must exist: a wave's base when it is not the default branch.
+    async fn branch_file(&self, repo: &str, branch: &str, path: &str) -> Result<DefaultBranchFile>;
 
     /// Merges the pull request at the commit `cleared` names. Only `inbox::landing` can make a `Cleared`, so nothing
     /// else, Pip and agent tools included, can reach this.

@@ -1,7 +1,7 @@
 //! What Gossamr stops an agent for on sight, whatever its permission mode: a workflow, the pipeline's wave or a child
 //! agent CLI from an agent that isn't a wave's (only the person starts a wave), and from a wave's agent a merge
-//! (landing is Gossamr's) or a push to the default branch or by force. It acts on the tool call or permission request
-//! the stream shows, and only while the app runs. It is a first line, never a promise: a call the provider allowed by
+//! (landing is Gossamr's) or a push to the default branch, the wave's base or by force. It acts on the tool call or
+//! permission request the stream shows, and only while the app runs. It is a first line, never a promise: a call the provider allowed by
 //! itself may have begun before the stop reaches it, a workflow's own agents (which make most of a wave's pushes) and a
 //! child process run commands the stream never shows, and nothing is watched while the app is closed. Only branch
 //! protection on the repo, covering direct pushes as well as merges, makes "nothing merges without you" certain (rule 1).
@@ -15,7 +15,7 @@ use serde_json::Value;
 
 pub const NOT_A_WAVE: &str = "Gossamr stopped this agent: it began to run a workflow, the pipeline's wave or another agent, which only a wave you start may do.";
 pub const WAVE_MERGES: &str = "Gossamr stopped this wave: its agent began to merge a pull request, and a wave goes only as far as open pull requests. Landing is Gossamr's, once you allow it.";
-pub const WAVE_PUSHES: &str = "Gossamr stopped this wave: its agent began to push to the default branch, or by force. A wave pushes only the new branches its pull requests are on.";
+pub const WAVE_PUSHES: &str = "Gossamr stopped this wave: its agent began to push to the default branch or the wave's base, or by force. A wave pushes only the new branches its pull requests are on.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -615,25 +615,26 @@ fn merges(command: &str) -> bool {
     bare.contains("ghprmerge") || bare.contains("mergepullrequest") || (bare.contains("pulls/") && bare.contains("/merge")) || commands(command).iter().any(|words| runs_a_merge_script(words))
 }
 
-/// Whether a command is a `git push` that names `base` (the default branch) as where it goes, forces (`--force`,
-/// `--force-with-lease`, `-f` among other short flags, a `+` refspec), or pushes every branch (`--all`, `--mirror`).
-fn pushes_past_its_branches(words: &[String], base: &str) -> bool {
+/// Whether a command is a `git push` that names one of `guarded` (the default branch, and a wave's base) as where it
+/// goes, forces (`--force`, `--force-with-lease`, `-f` among other short flags, a `+` refspec), or pushes every branch
+/// (`--all`, `--mirror`).
+fn pushes_past_its_branches(words: &[String], guarded: &[&str]) -> bool {
     if name(&words[0]) != "git" {
         return false;
     }
     let Some(push) = words.iter().position(|word| word == "push") else { return false };
-    let base = base.to_lowercase();
+    let guarded: Vec<String> = guarded.iter().filter(|b| !b.is_empty()).map(|b| b.to_lowercase()).collect();
     words[push + 1..].iter().any(|arg| match arg.strip_prefix("--") {
         Some(long) => long.starts_with("force") || long == "all" || long == "mirror",
         None if arg.starts_with('-') => arg.contains('f'),
         None => {
             let to = arg.rsplit(':').next().unwrap_or(arg);
-            arg.starts_with('+') || (!base.is_empty() && to.strip_prefix("refs/heads/").unwrap_or(to) == base)
+            arg.starts_with('+') || guarded.iter().any(|b| to.strip_prefix("refs/heads/").unwrap_or(to) == b)
         }
     })
 }
 
-fn seen_in(tool: &str, input: &Value, base: &str) -> Vec<Seen> {
+fn seen_in(tool: &str, input: &Value, guarded: &[&str]) -> Vec<Seen> {
     let text = |k: &str| input[k].as_str().unwrap_or_default();
     match tool {
         "Workflow" => vec![Seen::Workflow],
@@ -648,7 +649,7 @@ fn seen_in(tool: &str, input: &Value, base: &str) -> Vec<Seen> {
             if commands(command).iter().any(|words| starts_an_agent(words)) {
                 seen.push(Seen::Workflow);
             }
-            if commands(command).iter().any(|words| pushes_past_its_branches(words, base)) {
+            if commands(command).iter().any(|words| pushes_past_its_branches(words, guarded)) {
                 seen.push(Seen::Push);
             }
             seen
@@ -657,11 +658,12 @@ fn seen_in(tool: &str, input: &Value, base: &str) -> Vec<Seen> {
     }
 }
 
-/// What `body` begins that may be refused, on a run whose default branch is `base`.
-pub fn seen(body: &Body, base: &str) -> Vec<Seen> {
+/// What `body` begins that may be refused, on a run whose agent may not push to `guarded`: its base, and the default
+/// branch when that is another.
+pub fn seen(body: &Body, guarded: &[&str]) -> Vec<Seen> {
     match body {
-        Body::ToolCall { name, input, .. } => seen_in(name, input, base),
-        Body::Permission { tool, input, .. } => seen_in(tool, input, base),
+        Body::ToolCall { name, input, .. } => seen_in(name, input, guarded),
+        Body::Permission { tool, input, .. } => seen_in(tool, input, guarded),
         _ => Vec::new(),
     }
 }
@@ -694,9 +696,9 @@ mod tests {
     #[test]
     fn a_workflow_or_the_wave_skill_is_seen_however_it_is_spelled_and_only_off_a_known_wave_refused() {
         for body in [call("Workflow", json!({})), call("Skill", json!({ "skill": "agent-pr-pipeline:run\u{2011}wave" })), call("Skill", json!({ "skill": "run - \u{200b}wave" }))] {
-            assert_eq!(seen(&body, "main"), vec![Seen::Workflow], "{body:?}");
+            assert_eq!(seen(&body, &["main"]), vec![Seen::Workflow], "{body:?}");
         }
-        assert_eq!(seen(&call("Skill", json!({ "skill": "agent-pr-pipeline:write-goals" })), "main"), vec![]);
+        assert_eq!(seen(&call("Skill", json!({ "skill": "agent-pr-pipeline:write-goals" })), &["main"]), vec![]);
         assert_eq!(refusal(Seen::Workflow, Some(false)), Some(NOT_A_WAVE));
         assert_eq!(refusal(Seen::Workflow, None), Some(NOT_A_WAVE), "a run that can't be told from a wave's runs no workflow");
         assert_eq!(refusal(Seen::Workflow, Some(true)), None, "a wave runs its workflow");
@@ -714,18 +716,18 @@ mod tests {
             "echo ready\nclaude -p go",
             "echo ready\u{2028}claude -p go",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
         for command in ["claude --version", "codex --help", "grep claude notes.md", "git log --author codex", "ls claude-files"] {
-            assert_eq!(seen(&bash(command), "main"), vec![], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
         }
     }
 
     #[test]
     fn the_text_a_command_only_shows_or_stores_is_data_so_a_rust_string_naming_claude_stops_nothing() {
         let rust = "cat > src/session.rs <<'EOF'\nfn gone() -> Error {\n    Error::Claude(\"Claude went away\".into())\n}\nEOF";
-        assert_eq!(seen(&bash(rust), "main"), vec![], "W28: the heredoc's Rust string is data");
-        assert_eq!(seen(&bash(&format!("{rust}\ncargo test")), "main"), vec![], "and stays data when what comes after can't run it");
+        assert_eq!(seen(&bash(rust), &["main"]), vec![], "W28: the heredoc's Rust string is data");
+        assert_eq!(seen(&bash(&format!("{rust}\ncargo test")), &["main"]), vec![], "and stays data when what comes after can't run it");
         for command in [
             "cat <<EOF > a.txt && cat <<EOF2 > b.txt\nclaude -p go\nEOF\ncodex exec go\nEOF2",
             "cat > notes.txt <<'EOF'\nclaude -p go\nEOF\ngrep -c claude notes.txt | sort",
@@ -744,7 +746,7 @@ mod tests {
             "cat <<< 'claude -p go'",
             "if grep claude notes.md; then echo found; fi",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
         }
         for command in [
             "cat > f.rs <<'EOF'\nclaude -p go\nEOF\nclaude -p go",
@@ -759,9 +761,9 @@ mod tests {
             "eval claude -p go",
             "\"claude\" -p go",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
-        assert_eq!(seen(&bash("cat <<'EOF'\nx\nEOF\ngit push origin main"), "main"), vec![Seen::Push], "a command after the heredoc is read");
+        assert_eq!(seen(&bash("cat <<'EOF'\nx\nEOF\ngit push origin main"), &["main"]), vec![Seen::Push], "a command after the heredoc is read");
     }
 
     #[test]
@@ -786,10 +788,10 @@ mod tests {
             "bash -c -- 'true; claude -p go'",
             "bash -c -- 'claude -p go'",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
         for command in ["bash <<'EOF'\ngit push --force origin feat/cart\nEOF", "cat <<'EOF' | sh\ngit push --force origin feat/cart\nEOF"] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Push], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Push], "{command}");
         }
     }
 
@@ -813,7 +815,7 @@ mod tests {
             "command -p claude -p go",
             "=claude -p go",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
     }
 
@@ -825,17 +827,17 @@ mod tests {
             "echo hi # <<:\nclaude -p go\n:",
             "gh pr comment 5 --body x #'\ncodex exec go\n#'",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
-        assert_eq!(seen(&bash("echo x #'\ngit push --force origin feat/cart\n#'"), "main"), vec![Seen::Push]);
+        assert_eq!(seen(&bash("echo x #'\ngit push --force origin feat/cart\n#'"), &["main"]), vec![Seen::Push]);
     }
 
     #[test]
     fn a_heredoc_end_word_is_read_whole_so_a_quoted_space_hides_nothing() {
-        assert_eq!(seen(&bash("cat > n.txt <<'a b'\nhi\na b\nclaude -p go\n#'"), "main"), vec![Seen::Workflow]);
-        assert_eq!(seen(&bash("cat > n.txt <<'a b'\nclaude -p go\na b"), "main"), vec![], "the line is the heredoc's");
+        assert_eq!(seen(&bash("cat > n.txt <<'a b'\nhi\na b\nclaude -p go\n#'"), &["main"]), vec![Seen::Workflow]);
+        assert_eq!(seen(&bash("cat > n.txt <<'a b'\nclaude -p go\na b"), &["main"]), vec![], "the line is the heredoc's");
         for command in ["cat > n.txt <<'EOF\nclaude -p go", "cat > n.txt <<EOF\nclaude -p go", "echo \"$(true\nclaude -p go"] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "one that never ends is no data: {command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "one that never ends is no data: {command}");
         }
     }
 
@@ -857,7 +859,7 @@ mod tests {
             "rg --pre 'claude -p' x src",
             "sed -n '/claude -p\\|codex exec/p' src/runs/guard.rs",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
         for command in [
             "grep -En '(claude -p|codex exec)' src",
@@ -865,13 +867,13 @@ mod tests {
             "grep -n \"codex exec\\|\\$'claude'\\|claude -p\" src/runs/guard.rs",
             "git commit -F - <<'EOF'\nfix: claude -p; codex exec go\nEOF",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
         }
     }
 
     #[test]
     fn a_merge_does_not_hide_the_child_agent_after_it_so_each_run_refuses_its_own() {
-        let both = seen(&bash("gh pr merge 7; claude -p go"), "main");
+        let both = seen(&bash("gh pr merge 7; claude -p go"), &["main"]);
         assert_eq!(both, vec![Seen::Merge, Seen::Workflow]);
         assert_eq!(both.iter().find_map(|s| refusal(*s, Some(false))), Some(NOT_A_WAVE));
         assert_eq!(both.iter().find_map(|s| refusal(*s, Some(true))), Some(WAVE_MERGES));
@@ -893,12 +895,12 @@ mod tests {
             "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/acme/webshop/pulls/7/merge",
             "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
         ] {
-            assert_eq!(seen(&ask(command), "main"), vec![Seen::Merge], "{command}");
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Merge], "{command}");
+            assert_eq!(seen(&ask(command), &["main"]), vec![Seen::Merge], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Merge], "{command}");
         }
         let reads = ["cat scripts/merge-wave.sh", "less scripts/land-wave.sh", "grep gh scripts/merge-pr.sh", "head -20 scripts/merge-wave.sh", "sed -n 1,40p scripts/land-wave.sh"];
         for command in ["gh pr create --fill", "git push origin wave-h1", "gh pr view 7", "git merge pr-7-base", "./land-commits.sh"].into_iter().chain(reads) {
-            assert_eq!(seen(&ask(command), "main"), vec![], "{command}");
+            assert_eq!(seen(&ask(command), &["main"]), vec![], "{command}");
         }
         assert_eq!(refusal(Seen::Merge, Some(true)), Some(WAVE_MERGES));
         assert_eq!(refusal(Seen::Merge, None), Some(WAVE_MERGES));
@@ -921,14 +923,26 @@ mod tests {
             "git push --mirror origin",
             "git add -A && git commit -m x && git push origin HEAD:main",
         ] {
-            assert_eq!(seen(&bash(command), "main"), vec![Seen::Push], "{command}");
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Push], "{command}");
         }
         for command in ["git push -u origin feat/cart", "git push origin HEAD:feat/cart", "git push", "git push origin fix/main-menu", "git fetch origin main", "git log main", "echo git push origin main > notes.md"] {
-            assert!(!seen(&bash(command), "main").contains(&Seen::Push), "{command}");
+            assert!(!seen(&bash(command), &["main"]).contains(&Seen::Push), "{command}");
         }
-        assert_eq!(seen(&bash("git push origin trunk"), "trunk"), vec![Seen::Push], "the run's own default branch");
+        assert_eq!(seen(&bash("git push origin trunk"), &["trunk"]), vec![Seen::Push], "the run's own default branch");
         assert_eq!(refusal(Seen::Push, Some(true)), Some(WAVE_PUSHES));
         assert_eq!(refusal(Seen::Push, None), Some(WAVE_PUSHES));
         assert_eq!(refusal(Seen::Push, Some(false)), None, "an ordinary agent pushes its own branch, as its brief says");
+    }
+
+    #[test]
+    fn a_push_to_a_waves_base_or_to_the_default_branch_beside_it_is_seen() {
+        let guarded = ["harness", "main"];
+        for command in ["git push origin harness", "git push origin HEAD:harness", "git push origin wave-h1:refs/heads/harness", "git push origin HEAD:main", "git push origin main"] {
+            assert_eq!(seen(&bash(command), &guarded), vec![Seen::Push], "{command}");
+        }
+        for command in ["git push -u origin feat/cart", "git push origin HEAD:feat/harness-menu"] {
+            assert!(seen(&bash(command), &guarded).is_empty(), "{command}");
+        }
+        assert!(WAVE_PUSHES.contains("the wave's base"));
     }
 }

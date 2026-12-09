@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use harness::event::{BackgroundKind, Body, ClosedBy, Decision, Event, FailKind, PermissionKind, QuestionEnd, TurnEnd, PRIVATE_FIELDS};
 use serde_json::Value;
 
+use super::answer::unlabelled;
 use super::redact::redact;
 use super::tracker::cleaned_answer;
 use crate::domain::{LooseEnds, PermissionRequest, Run, RunEvent, RunFailure, RunState, SessionFollow};
@@ -95,7 +96,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             // The first prompt is the brief the person approved; each later one is a message to the agent, but for
             // Gossamr's own carry on, whose row the carry on writes.
             if follow.prompts > 1 && text != super::on_harness::CARRY_ON {
-                rows.add("follow_up", "Message sent", Some(&text));
+                rows.add("follow_up", "Message sent", Some(&unlabelled(&text)));
             }
         }
         Body::Waiting => {
@@ -329,7 +330,11 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             run.last_detail = Some(cut(&redact(&text), DETAIL_KEPT));
             rows.add("error", &text, None);
         }
-        Body::Notice { text } => rows.add("update", &text, None),
+        // A dropped message shows as its sender wrote it; the label was only for the agent.
+        Body::Notice { text } => match text.strip_prefix(harness::session::NOT_SENT).and_then(|t| t.strip_prefix(' ')) {
+            Some(dropped) => rows.add("update", &format!("{} {}", harness::session::NOT_SENT, unlabelled(dropped)), None),
+            None => rows.add("update", &text, None),
+        },
         // What a turn used is no row of the timeline.
         Body::Usage { .. } => {}
         Body::HandedOver => {
