@@ -74,6 +74,7 @@ impl RunService {
         run.failure = None;
         run.ended_at = None;
         run.slot_wait_since = None;
+        run.queue_reason = None;
         run.wait_reason = Some(words);
         if changed {
             self.store(run).await?;

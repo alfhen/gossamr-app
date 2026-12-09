@@ -448,3 +448,93 @@ async fn a_harness_that_never_answers_close_does_not_hold_back_the_turns_end() {
     .await;
     assert!(closed.is_ok(), "the harness closed the session once the turn let its connection go");
 }
+
+#[tokio::test]
+async fn a_start_whose_turns_session_closed_during_its_preflight_starts_no_agent_once_the_preflight_finishes() {
+    let mut hung = hung_turn(RUN_TIMEOUT, |_| None).await;
+    let closed = std::time::Instant::now();
+    // A locked session takes Close only from its own connection: a shutdown closes it from outside, as a restart does.
+    hung.served.shut_down().await;
+    let (events, ended) = to_the_end(&mut hung.stream).await;
+    assert!(ended - closed < Duration::from_secs(2), "it ended {:?} after its session closed", ended - closed);
+    assert!(done(&events).1.is_some_and(|why| why.starts_with(SESSION_CLOSED)), "{events:?}");
+    hung.driver.release.notify_one();
+    let begun = tokio::time::timeout(Duration::from_secs(2), hung.driver.begun.notified()).await;
+    assert!(begun.is_err(), "no run was handed to the launcher");
+    let runs = hung.fx.core.runs_in(&hung.fx.scope, &crate::domain::RunQuery::default()).await.unwrap();
+    assert!(runs.is_empty(), "no run was stored: {runs:?}");
+}
+
+#[tokio::test]
+async fn a_turn_whose_session_closes_while_its_tool_call_hangs_ends_at_once_and_the_service_keeps_the_call_it_waited_on() {
+    let fx = crate::inbox::testing::fixture_watching(&["acme/webshop"]).await;
+    let clone = fx.home.join("Gossamr/agents/acme/webshop");
+    std::fs::create_dir_all(clone.join(".git")).unwrap();
+    let ws = fx.core.open_workstream(&fx.scope, None, Some("Why is the cart slow".into())).await.unwrap().id;
+    let script = format!(
+        r#"{{"prompt": null}}
+{{"call": {{"name": "start_agent", "input": {{"workstream": "{ws}", "role": "investigator", "repo": "acme/webshop", "brief": "Look at the cart."}}}}}}
+{{"end": "done"}}"#
+    );
+    let mut served = Served::new(&script, 4);
+    let driver = Arc::new(Holds { clone: clone.canonicalize().unwrap(), reached: Default::default(), release: Default::default(), begun: Default::default() });
+    let tools = PipTools::new(fx.core.clone(), driver.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
+    let svc = Arc::new(crate::agent::AgentService::new(fx.core.clone(), tools, pip));
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    let ask = crate::agent::AskRequest {
+        request_id: "r3".into(),
+        prompt: "go".into(),
+        session_id: None,
+        context: Default::default(),
+        images: Vec::new(),
+        conversation: "general".into(),
+        meta: None,
+        model: None,
+        connection_id: None,
+        answers: None,
+        event: None,
+    };
+    svc.ask(ask, Arc::new(move |u| drop(tx.send(u.event)))).await.expect("the turn starts");
+    tokio::time::timeout(WAIT, driver.reached.notified()).await.expect("the call reaches the driver");
+    let closed = std::time::Instant::now();
+    served.shut_down().await;
+    let done = tokio::time::timeout(WAIT, async {
+        while let Some(event) = updates.recv().await {
+            if let AgentEvent::Done { ok, message, .. } = event {
+                return (ok, message);
+            }
+        }
+        panic!("the service sent no end");
+    });
+    let (ok, message) = done.await.expect("the turn ends");
+    assert!(closed.elapsed() < Duration::from_secs(2), "it ended {:?} after its session closed", closed.elapsed());
+    let said = format!("{SESSION_CLOSED} while it waited on start_agent: the agent stopped in the middle of a turn");
+    assert_eq!((ok, message.as_deref()), (false, Some(said.as_str())));
+    // The service keeps the turn's end before it sends it.
+    let turns = fx.core.pip_turns("general").await.unwrap();
+    assert_eq!(turns.last().and_then(|t| t.error.as_deref()), Some(said.as_str()), "what the turn waited on is kept with it");
+}
+
+fn pushed(session: &str, body: Body) -> harness::error::Result<Option<Push>> {
+    Ok(Some(Push::Event { session: session.into(), event: harness::event::Event { seq: 1, ms: 0, body, cut: None } }))
+}
+
+#[test]
+fn a_session_that_closes_while_a_call_waits_says_in_words_why_it_closed() {
+    let closed = pushed("s", Body::Closed { by: ClosedBy::Shutdown });
+    assert_eq!(closed_while(&closed, "s", "start_agent").as_deref(), Some("Pip's session closed while it waited on start_agent: the harness shut down"));
+    let unsaid = pushed("s", Body::Closed { by: ClosedBy::Unknown });
+    assert_eq!(closed_while(&unsaid, "s", "start_agent").as_deref(), Some("Pip's session closed while it waited on start_agent: the harness did not say why"));
+    assert_eq!(closed_while(&pushed("other", Body::Closed { by: ClosedBy::Shutdown }), "s", "start_agent"), None, "another session's");
+    assert_eq!(closed_while(&pushed("s", Body::TextDelta { text: "Hm".into() }), "s", "start_agent"), None, "kept for after the call");
+}
+
+#[test]
+fn a_watch_of_pips_session_that_ends_with_no_closed_event_ends_the_turn() {
+    let end = Ok(Some(Push::End { session: "s".into() }));
+    assert_eq!(link_end(&end, "s").as_deref(), Some("Pip's session closed in the middle of the turn: the harness stopped sending its events"));
+    assert_eq!(link_end(&Ok(Some(Push::End { session: "other".into() })), "s"), None, "another session's watch");
+    assert_eq!(link_end(&pushed("s", Body::TextDelta { text: "Hm".into() }), "s"), None);
+    assert_eq!(link_end(&Ok(None), "s").as_deref(), Some("Gossamr lost the harness in the middle of Pip's turn"));
+}
