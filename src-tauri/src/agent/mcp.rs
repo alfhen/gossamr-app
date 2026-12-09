@@ -872,6 +872,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pips_tools_send_a_question_beyond_the_brief_to_the_person_and_never_answer_it() {
+        let tools = tool_list();
+        let said = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap().to_owned();
+        let message = said("message_agent");
+        assert!(message.contains("marked as yours, not the person's"), "{message}");
+        assert!(message.contains("Never use it to answer a question that asks to go beyond the run's brief: pass that to the person with ask_person"), "{message}");
+        let ask = tools.iter().find(|t| t["name"] == "ask_person").unwrap();
+        let run = ask["inputSchema"]["properties"]["run"]["description"].as_str().unwrap();
+        assert!(run.contains("reaches the agent quoted as their own words"), "{run}");
+        assert!(run.contains("Always pass on this way a question that asks to go beyond the run's brief"), "{run}");
+    }
+
     struct Rig {
         fx: Fixture,
         st: McpState,

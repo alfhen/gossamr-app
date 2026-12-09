@@ -308,7 +308,7 @@ pub(super) fn tools() -> Vec<Value> {
             "Ask the person a question when you are unsure what to do. They see it under Needs you with a notification, and it stays until they answer it or dismiss it. Other messages they send meanwhile are new messages, not the answer.",
             json!({
                 "question": { "type": "string", "description": "One or two sentences" },
-                "run": { "type": "string", "description": "When you pass on an agent's question: the id of that run, from list_runs, in this workstream and waiting for an answer. The person then sees one entry, and their answer to the agent answers yours. Leave out for any other question." }
+                "run": { "type": "string", "description": "When you pass on an agent's question: the id of that run, from list_runs, in this workstream and waiting for an answer. The person then sees one entry, and their answer reaches the agent quoted as their own words and answers yours. Always pass on this way a question that asks to go beyond the run's brief. Leave out for any other question." }
             }),
             &["question"],
         ),
