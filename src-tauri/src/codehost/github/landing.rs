@@ -118,14 +118,28 @@ impl GithubHost {
     /// `path` on the default branch, named as `refs/heads/<branch>` so a tag of the same name can't stand in for it.
     pub(super) async fn landing_default_file(&self, repo: &str, path: &str) -> Result<DefaultBranchFile> {
         let (found, _): (DefaultBranch, _) = self.api.json(&format!("/repos/{repo}")).await?;
-        let reference = format!("refs/heads/{}", found.default_branch);
+        self.file_on(repo, found.default_branch, path).await
+    }
+
+    /// `path` on `branch`. The branch is looked up first, because GitHub answers a file on a missing branch with the
+    /// same 404 as a missing file.
+    pub(super) async fn landing_branch_file(&self, repo: &str, branch: &str, path: &str) -> Result<DefaultBranchFile> {
+        match self.api.json::<serde_json::Value>(&format!("/repos/{repo}/branches/{branch}")).await {
+            Ok(_) => self.file_on(repo, branch.to_owned(), path).await,
+            Err(Error::CodeHost { status: 404, .. }) => Err(Error::CodeHost { status: 404, message: format!("{repo} has no branch {branch}.") }),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn file_on(&self, repo: &str, branch: String, path: &str) -> Result<DefaultBranchFile> {
+        let reference = format!("refs/heads/{branch}");
         let text = match self.read_file(repo, path, Some(&reference)).await {
             Ok(file) if file.truncated => return Err(Error::CodeHost { status: 413, message: format!("{path} is too long to read whole.") }),
             Ok(file) => Some(file.text),
             Err(Error::CodeHost { status: 404, .. }) => None,
             Err(e) => return Err(e),
         };
-        Ok(DefaultBranchFile { branch: found.default_branch, text })
+        Ok(DefaultBranchFile { branch, text })
     }
 
     /// Squash-merges the pull request `cleared` names, only while its head is still the commit that was cleared:
