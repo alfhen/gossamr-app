@@ -670,13 +670,13 @@ pub const REST_AFTER_BACKGROUND: std::time::Duration = std::time::Duration::from
 /// Whether a run is over and its session's agent only sits idle, holding a process and its memory: Done or Failed, at
 /// rest between turns, waiting on no one, and running nothing in the background, a wave's own commands included, which
 /// a close would end. The app closes such a session (`link`), and a message resumes it (`on_harness::wakes`), by the
-/// provider's id, so one with none stays open.
+/// provider's id, so one with none stays open. One already marked `rested` and not closed still rests: its close may
+/// never have reached the harness, so it is sent again, and one the harness already took is refused as not running.
 pub fn rests(run: &Run, follow: &SessionFollow) -> bool {
     matches!(run.state, RunState::Done | RunState::Failed)
         && follow.briefed
         && follow.provider_session.is_some()
         && !follow.closed
-        && !follow.rested
         && !follow.in_turn
         && !follow.stop_asked
         && !follow.prompt_waits

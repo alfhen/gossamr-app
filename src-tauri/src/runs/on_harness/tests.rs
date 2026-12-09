@@ -2773,6 +2773,24 @@ async fn a_failed_runs_idle_session_closes_too_and_a_message_resumes_it_the_same
     assert!(prompted(&served, &session, &from_you("Try again.")).await);
 }
 
+#[tokio::test]
+async fn a_close_at_rest_whose_answer_was_lost_after_the_harness_took_it_still_lets_a_message_resume_a_failed_run() {
+    let served = Served::new(FAILS_THEN_WORKS, 4);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.lose_next_close_reply();
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Failed).await.harness_session.unwrap();
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested && !follow.ended, "the close may have been taken, so it stays marked as one at rest: {follow:?}");
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Stop], "the harness took the close once");
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Try again.", crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    let done = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!((done.last_detail.as_deref(), done.error), (Some("Back again."), None));
+    assert!(prompted(&served, &session, &from_you("Try again.")).await);
+}
+
 /// A turn that ends while a dev server it started runs on, which never ends.
 const DEV_SERVER_RUNS_ON: &str = r#"{"prompt": null}
 {"background_command": true}
@@ -2814,20 +2832,27 @@ async fn once_background_work_ends_with_no_turn_after_it_the_session_rests_longe
     assert!(closes(&served, &session).await.is_empty());
 }
 
-/// A first turn that finishes at once, and a second that holds its slot for a while.
-const SECOND_TURN_TAKES_A_WHILE: &str = r#"{"prompt": null}
+/// A first turn that finishes at once, and a second that holds its slot until the test answers its request.
+const SECOND_TURN_ASKS: &str = r#"{"prompt": null}
 {"say": "First."}
 {"end": "done"}
 {"prompt": null}
 {"say": "On it."}
-{"sleep": 3000}
+{"permission": {"kind": "command", "tool": "Bash", "input": {"command": "npm run build"}}}
 {"say": "Back again."}
 {"end": "done"}
 {"prompt": null}"#;
 
+/// Allows the one request `run` waits on, once it asks.
+async fn allow_its_request(rig: &Rig, run: &Run) {
+    let asking = until_state(rig, run, RunState::NeedsPermission).await;
+    let [open] = asking.permissions.as_slice() else { panic!("one open request: {:?}", asking.permissions) };
+    rig.svc.answer_permission(&run.id, &open.id, Decision::Allow).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_by_a_close_at_rest() {
-    let served = Served::new(SECOND_TURN_TAKES_A_WHILE, 1);
+    let served = Served::new(SECOND_TURN_ASKS, 1);
     let rig = on_harness(&served).await;
     let link = &rig.svc.harness.as_ref().unwrap().link;
     // Both finished runs stay open while the slot is taken; from the message on, a close at rest would come at once.
@@ -2837,7 +2862,8 @@ async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_b
     let holds = rig.launched(2).await;
     until_state(&rig, &holds, RunState::Done).await;
     rig.svc.message_agent(&holds.id, "Take a while.", crate::domain::Actor::Person).await.unwrap();
-    until_state(&rig, &holds, RunState::Working).await;
+    // Its turn holds the one slot until its request is answered below.
+    until_state(&rig, &holds, RunState::NeedsPermission).await;
     link.rest_after(Some(std::time::Duration::from_millis(200)));
     let (_, delivery) = rig.svc.message_agent(&waits.id, "Make it darker.", crate::domain::Actor::Pip).await.unwrap();
     assert_eq!(delivery, crate::runs::message::Delivery::Queued);
@@ -2845,14 +2871,17 @@ async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_b
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let (_, follow) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
     assert!(!follow.closed && !follow.rested && follow.prompt_waits, "its message waits for the slot: {follow:?}");
-    assert_eq!(rig.get(&holds).await.state, RunState::Working, "the slot is still taken");
+    assert!(closes(&served, &session).await.is_empty());
+    assert_eq!(rig.get(&holds).await.state, RunState::NeedsPermission, "the slot is still taken");
+    allow_its_request(&rig, &holds).await;
+    allow_its_request(&rig, &waits).await;
     until_detail(&rig, &waits, "Back again.").await;
     assert!(prompted(&served, &session, &from_pip("Make it darker.")).await, "the message ran once the slot freed");
 }
 
 #[tokio::test]
 async fn a_close_asked_for_from_the_apps_copy_before_it_read_a_messages_turn_leaves_the_turn_running() {
-    let served = Served::new(SECOND_TURN_TAKES_A_WHILE, 4);
+    let served = Served::new(SECOND_TURN_ASKS, 4);
     let rig = on_harness(&served).await;
     let link = &rig.svc.harness.as_ref().unwrap().link;
     link.rest_after(None);
@@ -2861,23 +2890,81 @@ async fn a_close_asked_for_from_the_apps_copy_before_it_read_a_messages_turn_lea
     let (_, idle) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
     let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Person).await.unwrap();
     assert_eq!(delivery, crate::runs::message::Delivery::Queued);
-    until_detail(&rig, &run, "On it.").await;
+    // Its turn waits on this request until the close below has judged the session.
+    let asking = until_state(&rig, &run, RunState::NeedsPermission).await;
+    let request = asking.permissions[0].id.clone();
     // As the app reads it while its watch is held up: done and idle, none of the message's events applied yet.
     rig.fx.core.apply_session(&session, move |run, follow| {
         *follow = idle;
         run.state = RunState::Done;
+        run.permissions.clear();
         Vec::new()
     }).await.unwrap();
+    let mut checks = link.rest_checks();
+    let before = *checks.borrow_and_update();
     link.rest_after(Some(std::time::Duration::from_millis(200)));
     link.rest_again(&session).await;
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    tokio::time::timeout(WAIT, checks.wait_for(|checks| *checks > before)).await.expect("the close compared the app's copy with the harness").unwrap();
     assert!(closes(&served, &session).await.is_empty(), "the harness holds events the app has not read, so nothing is closed");
     let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
     assert_eq!(row["running"].as_bool(), Some(true));
+    served.client().await.call(Op::Answer { session: session.clone(), request, decision: Decision::Allow, message: None }).await.unwrap();
     until_detail(&rig, &run, "Back again.").await;
     let mut client = served.client().await;
     let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.clone(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
     assert!(events.iter().filter(|e| matches!(e.body, Body::TurnEnded { how: harness::event::TurnEnd::Done })).count() == 2, "the message's turn ran to its end");
+}
+
+/// A first turn that finishes, an agent that exits by itself a moment later, and a second turn, once resumed, that
+/// takes a while.
+const FINISHES_THEN_EXITS: &str = r#"{"prompt": null}
+{"say": "First."}
+{"end": "done"}
+{"sleep": 1500}
+{"exit": 0}
+{"prompt": null}
+{"say": "On it."}
+{"sleep": 1500}
+{"say": "Back again."}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_message_that_resumes_a_session_whose_agent_exited_while_its_close_at_rest_was_under_way_waits_for_that_close() {
+    let served = Served::new(FINISHES_THEN_EXITS, 4);
+    let rig = Arc::new(on_harness(&served).await);
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    // The close finds the agent idle and marks it, then waits before it sends Close.
+    link.hold_close_sends(true);
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while !rig.fx.core.session_run(&session).await.unwrap().unwrap().1.rested {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the close marked the session");
+    // Meanwhile its agent exits by itself.
+    until_rested(&rig, &session).await;
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Agent]);
+    let messaging = tokio::spawn({
+        let (rig, id) = (rig.clone(), run.id.clone());
+        async move { rig.svc.message_agent(&id, "Make it darker.", crate::domain::Actor::Person).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!messaging.is_finished(), "the resume waits for the close under way");
+    link.hold_close_sends(false);
+    let (_, delivery) = messaging.await.unwrap().unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_detail(&rig, &run, "Back again.").await;
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.clone(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    let resumed = events.iter().position(|e| matches!(e.body, Body::Started { resumed: true, .. })).expect("resumed");
+    let finished = events.iter().rposition(|e| matches!(e.body, Body::TurnEnded { how: harness::event::TurnEnd::Done })).expect("its turn ended");
+    assert!(resumed < finished, "the resumed turn ran to its end");
+    assert!(!events[resumed..finished].iter().any(|e| matches!(e.body, Body::Closed { .. })), "the old close stopped nothing of the new start: {:?}", &events[resumed..]);
 }
 
 #[tokio::test]
@@ -2885,12 +2972,16 @@ async fn a_call_the_harness_refuses_while_a_close_at_rest_is_due_leaves_it_due()
     let served = Served::new(FINISHES, 4);
     let rig = on_harness(&served).await;
     let link = &rig.svc.harness.as_ref().unwrap().link;
-    link.rest_after(Some(std::time::Duration::from_millis(500)));
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    // No close goes before the resume below has been refused.
+    link.hold_closes(true);
     let run = rig.launched(1).await;
     let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
     // A resume of a session that still runs is refused, so nothing reached its agent.
     let refused = link.call(Op::Resume { session: session.clone(), carry_on: None, permissions: None }).await;
     assert!(refused.is_err(), "{refused:?}");
+    assert!(closes(&served, &session).await.is_empty());
+    link.hold_closes(false);
     let follow = until_rested(&rig, &session).await;
     assert!(follow.rested, "{follow:?}");
     assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Stop]);

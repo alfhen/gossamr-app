@@ -500,6 +500,8 @@ impl RunService {
             *run = self.load(&run.id).await?;
             return Ok(Err(Failure::Harness(format!("it took the brief, but Gossamr couldn't keep that it did: {e}"))));
         }
+        // A first turn that ended before the brief was kept found its run not briefed, so nothing asked for its close.
+        on.link.rest_again(&session).await;
         // The branch and worktree are the harness's: the run's pull request and its clean-up are found by them.
         match on.link.listed(&session).await {
             Some(row) => {

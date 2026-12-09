@@ -1155,6 +1155,11 @@ fn a_done_or_failed_run_at_rest_rests_and_one_waiting_on_anyone_or_running_work_
     let mut dropped = finished(vec![Body::TurnEnded { how: TurnEnd::Done }, Body::Waiting]);
     dropped.play([Body::PromptsDropped]);
     assert!(rests(&dropped.run, &dropped.follow), "nothing waits once the prompt is dropped");
+    let mut marked = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
+    marked.follow.rested = true;
+    assert!(rests(&marked.run, &marked.follow), "marked, and its close may never have reached the harness: it is sent again");
+    marked.play([Body::Closed { by: ClosedBy::Stop }]);
+    assert!(!rests(&marked.run, &marked.follow) && marked.follow.rested, "closed, and still marked as closed at rest");
     let mut asked_to_stop = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
     asked_to_stop.follow.stop_asked = true;
     assert!(!rests(&asked_to_stop.run, &asked_to_stop.follow), "a stop already closes it");

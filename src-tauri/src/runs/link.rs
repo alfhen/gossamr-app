@@ -133,6 +133,18 @@ struct Inner {
     /// `REST_AFTER_BACKGROUND`.
     #[cfg(test)]
     rest_after: std::sync::Mutex<Option<Option<Duration>>>,
+    /// While true, a close at rest that is due waits before it takes its session's lock.
+    #[cfg(test)]
+    closes_held: watch::Sender<bool>,
+    /// The next close at rest the harness takes reads as if its answer never came.
+    #[cfg(test)]
+    lose_close_reply: std::sync::Mutex<bool>,
+    /// Counts the closes at rest that have compared the app's copy of their session with the harness's listing.
+    #[cfg(test)]
+    rest_checks: watch::Sender<u64>,
+    /// While true, a close at rest that found its session idle waits, under the session's lock, before it sends Close.
+    #[cfg(test)]
+    close_sends_held: watch::Sender<bool>,
     /// The block each session streams: its run, the run's connection and the text so far.
     streaming: std::sync::Mutex<std::collections::HashMap<String, Stream>>,
     /// How many of the next follows fail, for a test of what a failed follow leaves.
@@ -167,6 +179,15 @@ struct RestDue {
 /// How many times a close at rest that failed is tried again; the next connect judges the session afresh.
 const REST_RETRIES: u32 = 3;
 
+/// What became of a close at rest sent to the harness.
+enum Closing {
+    Sent,
+    /// It never took it.
+    Refused(String),
+    /// It was sent, and its answer never came: the harness may have taken it.
+    Unknown(String),
+}
+
 pub type LiveSink = Arc<dyn Fn(&LiveBlock) + Send + Sync>;
 
 /// How long a finish's count of unpushed commits may hold up the events of every session.
@@ -192,7 +213,7 @@ impl Link {
     /// Starts the watching task, which follows every session the app's runs still follow.
     pub fn start(core: Arc<Core>, connect: Arc<dyn Connect>, tools: Arc<dyn ClientTools>, notifier: Arc<dyn RunNotifier>, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Link {
         let (commands, received) = mpsc::unbounded_channel();
-        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), resting: Default::default(), rest_asks: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] rest_after: Default::default(), #[cfg(test)] follow_limit: Default::default(), #[cfg(test)] holding_follows: Default::default() });
+        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), resting: Default::default(), rest_asks: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] rest_after: Default::default(), #[cfg(test)] closes_held: watch::channel(false).0, #[cfg(test)] lose_close_reply: Default::default(), #[cfg(test)] rest_checks: watch::channel(0).0, #[cfg(test)] close_sends_held: watch::channel(false).0, #[cfg(test)] follow_limit: Default::default(), #[cfg(test)] holding_follows: Default::default() });
         tokio::spawn(watching(Arc::downgrade(&inner), received));
         Link { inner }
     }
@@ -203,8 +224,32 @@ impl Link {
         *self.inner.rest_after.lock().unwrap() = Some(after);
     }
 
-    /// Asks for a close at rest of `session` now, as a refused call or a connect does, from the app's copy of it.
+    /// Holds every close at rest that comes due, before it takes its session's lock, until called with false.
     #[cfg(test)]
+    pub fn hold_closes(&self, held: bool) {
+        self.inner.closes_held.send_replace(held);
+    }
+
+    /// The next close at rest the harness takes reads as one whose answer was lost.
+    #[cfg(test)]
+    pub fn lose_next_close_reply(&self) {
+        *self.inner.lose_close_reply.lock().unwrap() = true;
+    }
+
+    /// Holds every close at rest that found its session idle, under the session's lock, before it sends Close.
+    #[cfg(test)]
+    pub fn hold_close_sends(&self, held: bool) {
+        self.inner.close_sends_held.send_replace(held);
+    }
+
+    /// Counts the closes at rest that have compared the app's copy of their session with the harness's listing.
+    #[cfg(test)]
+    pub fn rest_checks(&self) -> watch::Receiver<u64> {
+        self.inner.rest_checks.subscribe()
+    }
+
+    /// Asks for a close at rest of `session` if its run rests as the app reads it now: for a change the app made
+    /// itself, which no event of the session follows to ask for it.
     pub async fn rest_again(&self, session: &str) {
         self.inner.rest_again(session, consumer::REST_AFTER).await;
     }
@@ -263,30 +308,43 @@ impl Link {
             | Op::Close { session } => Some(session.clone()),
             _ => None,
         };
-        // A session the app read closed has no close at rest to race, and gets no entry for one.
-        let reaches = match reaches {
-            Some(session) if matches!(self.inner.core.session_run(&session).await, Ok(Some((_, follow))) if follow.closed) => None,
-            reaches => reaches,
+        // A session the app read closed gets no entry, but still waits for a close at rest under way, whose entry stays
+        // until it is done: its Close must reach the harness before a resume does, or it would stop the new start.
+        let closed = match &reaches {
+            Some(session) => matches!(self.inner.core.session_run(session).await, Ok(Some((_, follow))) if follow.closed),
+            None => false,
         };
         let resting = match &reaches {
             Some(session) => {
-                let lock = self.inner.resting(session, |rest| rest.lock.clone());
-                let guard = lock.lock_owned().await;
-                self.inner.resting(session, |rest| rest.due = None);
-                Some(guard)
+                let lock = match closed {
+                    true => self.inner.resting_if(session, |rest| rest.lock.clone()),
+                    false => Some(self.inner.resting(session, |rest| rest.lock.clone())),
+                };
+                match lock {
+                    Some(lock) => {
+                        let guard = lock.lock_owned().await;
+                        self.inner.resting_if(session, |rest| rest.due = None);
+                        Some(guard)
+                    }
+                    None => None,
+                }
             }
             None => None,
         };
         let answered = self.ask_once(op).await;
         if let Some(session) = &reaches {
-            match &answered {
-                Ok(_) => self.inner.resting(session, |rest| rest.reached += 1),
-                // Refused, so nothing reached the agent: the close it took off is due again, asked for under the lock,
-                // so a call that follows takes it off again.
-                Err(_) => self.inner.rest_again(session, consumer::REST_AFTER).await,
+            // A close the call took off, or one a turn's end asked for before the call's answer came (which this count
+            // makes stale), is due again if the run rests as the app reads it: under the lock, so a call that follows
+            // takes it off again, and the close finds any turn the call started by the harness's events.
+            if answered.is_ok() {
+                self.inner.resting_if(session, |rest| rest.reached += 1);
             }
+            self.inner.rest_again(session, consumer::REST_AFTER).await;
         }
         drop(resting);
+        if let (Some(session), true) = (&reaches, closed) {
+            self.inner.forget_resting(session).await;
+        }
         let Some((session, mut sent)) = asked else { return answered };
         let mut kept = answered.is_ok();
         // Settings may have changed while the call was on its way, and the harness applies its value after the
@@ -1124,9 +1182,8 @@ impl Inner {
             let after = if matches!(event.body, Body::Background { .. }) { consumer::REST_AFTER_BACKGROUND } else { consumer::REST_AFTER };
             self.rest_later(session, after);
         }
-        // Nothing is due for a closed session, and a resume makes its entry again.
         if fresh && applied.follow.closed {
-            self.resting.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
+            self.forget_resting(session).await;
         }
         let mut guarded = vec![applied.run.spec.base.as_str()];
         // A wave with a base runs in a worktree cut from that base; the default branch stays off limits too.
@@ -1212,6 +1269,19 @@ impl Inner {
         f(self.resting.lock().unwrap_or_else(|p| p.into_inner()).entry(session.to_owned()).or_default())
     }
 
+    /// Drops the entry of a session the app reads closed: nothing is due for it, and a resume makes it again. One whose
+    /// lock is held stays, so a call that comes meanwhile still waits for the close that holds it; whoever holds it
+    /// asks again once done.
+    async fn forget_resting(&self, session: &str) {
+        if !matches!(self.core.session_run(session).await, Ok(Some((_, follow))) if follow.closed) {
+            return;
+        }
+        let mut resting = self.resting.lock().unwrap_or_else(|p| p.into_inner());
+        if resting.get(session).is_some_and(|rest| rest.lock.try_lock().is_ok()) {
+            resting.remove(session);
+        }
+    }
+
     /// What `f` makes of the close at rest of `session`, if it has one.
     fn resting_if<R>(&self, session: &str, f: impl FnOnce(&mut Resting) -> R) -> Option<R> {
         self.resting.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session).map(f)
@@ -1223,9 +1293,20 @@ impl Inner {
     /// and a message resumes it.
     async fn rest(&self, session: &str, due: u64) {
         let is_due = |rest: &Resting| rest.due.as_ref().is_some_and(|it| it.asked == due);
+        #[cfg(test)]
+        let _ = self.closes_held.subscribe().wait_for(|held| !*held).await;
         // Asked first too, so a session that closed meanwhile gets no entry again.
         let Some(Some(lock)) = self.resting_if(session, |rest| is_due(rest).then(|| rest.lock.clone())) else { return };
-        let _resting = lock.lock_owned().await;
+        let resting = lock.lock_owned().await;
+        self.close_at_rest(session, due).await;
+        drop(resting);
+        // Its `closed` may have come while the close held the lock, and left the entry for it.
+        self.forget_resting(session).await;
+    }
+
+    /// `rest` under the session's lock.
+    async fn close_at_rest(&self, session: &str, due: u64) {
+        let is_due = |rest: &Resting| rest.due.as_ref().is_some_and(|it| it.asked == due);
         let untouched = self.resting_if(session, |rest| {
             let untouched = is_due(rest) && rest.due.as_ref().is_some_and(|it| it.reached == rest.reached);
             if is_due(rest) {
@@ -1260,25 +1341,54 @@ impl Inner {
             eprintln!("couldn't mark session {session} to close at rest, so it is tried again later: {e}");
             return self.retry_rest(session).await;
         }
+        #[cfg(test)]
+        self.rest_checks.send_modify(|checks| *checks += 1);
         // Events still to apply ask for its close again, if it still rests once they are.
         if !rests {
             return;
         }
-        let closed = match self.connect.connect().await {
-            Ok(mut client) => client.call(Op::Close { session: session.to_owned() }).await.map(drop).map_err(|e| e.to_string()),
-            Err(why) => Err(why),
-        };
-        if let Err(e) = closed {
-            // Still open, or gone already: either way no close of this one is on its way.
-            let _ = self.core.apply_session(session, |_, follow| {
-                follow.rested &= follow.closed;
-                Vec::new()
-            }).await;
-            // One the harness no longer runs has nothing to close: its `closed`, if it has one, is on its way.
-            if !not_running(&e) {
-                eprintln!("couldn't close the idle session {session} of a finished run, so it is tried again later: {e}");
+        #[cfg(test)]
+        let _ = self.close_sends_held.subscribe().wait_for(|held| !*held).await;
+        match self.send_close(session).await {
+            Closing::Sent => self.resting_if(session, |rest| rest.retries = 0).unwrap_or(()),
+            // One the harness no longer runs is closing or closed already: its `closed` keeps the mark.
+            Closing::Refused(why) if not_running(&why) => {}
+            // Still open, so no close of it is on its way, and a message to it is no resume.
+            Closing::Refused(why) => {
+                let _ = self.core.apply_session(session, |_, follow| {
+                    follow.rested &= follow.closed;
+                    Vec::new()
+                }).await;
+                eprintln!("the harness refused to close the idle session {session} of a finished run, so it is tried again later: {why}");
                 self.retry_rest(session).await;
             }
+            // The harness may have taken it, so the mark stays for its `closed`, and the close is sent again: one it took
+            // already is refused as not running.
+            Closing::Unknown(why) => {
+                eprintln!("couldn't tell whether the harness closed the idle session {session} of a finished run, so it is sent again later: {why}");
+                self.retry_rest(session).await;
+            }
+        }
+    }
+
+    /// Sends the close of `session` on a connection of its own, and says whether the harness took it.
+    async fn send_close(&self, session: &str) -> Closing {
+        let mut client = match self.connect.connect().await {
+            Ok(client) => client,
+            Err(why) => return Closing::Refused(why),
+        };
+        #[cfg(test)]
+        let lose_reply = std::mem::take(&mut *self.lose_close_reply.lock().unwrap());
+        let closed = client.call(Op::Close { session: session.to_owned() }).await;
+        #[cfg(test)]
+        if lose_reply && closed.is_ok() {
+            return Closing::Unknown("the connection went before its answer".into());
+        }
+        match closed {
+            Ok(_) => Closing::Sent,
+            // Only the harness's own words say it did not take it; any other failure may come after it did.
+            Err(harness::error::Error::Said(why)) => Closing::Refused(why),
+            Err(e) => Closing::Unknown(e.to_string()),
         }
     }
 
