@@ -794,6 +794,28 @@ async fn serve_a_client_turned_away_because_too_many_are_proving_is_told_why() {
 }
 
 #[tokio::test]
+async fn serve_a_client_dropped_or_turned_away_before_its_proof_may_connect_again_and_one_refused_may_not() {
+    let served = serve_with(SCRIPT, Limits { proving: 1, ..Limits::default() });
+    // One proving and one being told why fill both caps: the next is dropped without a word.
+    let held = UnixStream::connect(served.dir.join(SOCKET)).await.unwrap();
+    let told = UnixStream::connect(served.dir.join(SOCKET)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let dropped = Client::connect(&served.dir, &served.token).await.err().unwrap();
+    assert!(harness::client::worth_retrying(&dropped), "{dropped:?}");
+    drop(told);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let turned = Client::connect(&served.dir, &served.token).await.err().unwrap();
+    assert!(matches!(turned, Error::Said(_)) && harness::client::worth_retrying(&turned), "{turned:?}");
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refused = Client::connect(&served.dir, &Token::random()).await.err().unwrap();
+    assert!(!harness::client::worth_retrying(&refused), "{refused:?}");
+    let mut client = Client::connect(&served.dir, &served.token).await.expect("a client once the caps are free");
+    let failed = client.call(Op::Close { session: "none".into() }).await.expect_err("no such session");
+    assert!(!harness::client::worth_retrying(&failed), "a call that went is never one to repeat: {failed:?}");
+}
+
+#[tokio::test]
 async fn limits_a_message_over_the_limit_from_another_client_closes_its_connection_with_1009() {
     let served = serve(SCRIPT);
     let (mut ws, hello) = raw(&served).await;

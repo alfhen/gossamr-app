@@ -52,6 +52,9 @@ struct Fake {
     /// Never answers `--version`.
     #[serde(default)]
     version_hangs: bool,
+    /// Drops this many connections at once, as the harness does past its caps, and logs `dropped` for each.
+    #[serde(default)]
+    drops: usize,
 }
 
 /// Is the fake harness when its variable is set, and a test that passes otherwise.
@@ -135,8 +138,14 @@ fn fake_main(fake: Fake, argv: String) -> i32 {
         std::fs::write(dir.join(DESCRIPTOR), json!({ "protocol": fake.protocol, "build": fake.build, "pid": std::process::id() }).to_string()).unwrap();
         note("serving");
         let fake = Arc::new(fake);
+        let dropped = std::sync::atomic::AtomicUsize::new(0);
         loop {
             let (stream, _) = listener.accept().await.unwrap();
+            if dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < fake.drops {
+                note("dropped");
+                drop(stream);
+                continue;
+            }
             let (fake, keys, dir) = (fake.clone(), keys.clone(), dir.clone());
             tokio::spawn(async move {
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
@@ -807,13 +816,35 @@ async fn a_client_is_proven_with_the_managers_token_and_nothing_is_started_or_st
     assert!(bed.running(old), "not stopped for it");
     bed.end(old).await;
 
-    // One that answers and goes is there but can't be reached, which is not the same as not running.
+    // One that answers and goes is tried again, and then found gone.
     let dying = Fake { protocol: PROTOCOL, build: "new".into(), log: bed.log.clone(), die_once: Some(bed.root.join("died")), ..Fake::default() };
     bed.serve_by_hand(&bed.fake_with("dying", dying), &bed.token()).await;
     let check = unstarted(&log);
     let gone = sidecar.client().await.err().unwrap();
-    assert!(gone.starts_with("Gossamr couldn't reach the harness: ") && !gone.contains(&hex), "{gone}");
+    assert!(gone.contains("isn't running") && !gone.contains(&hex), "{gone}");
     check(&log);
+    bed.none_left().await;
+}
+
+#[tokio::test]
+async fn a_connection_the_harness_drops_before_the_proof_is_made_again_a_bounded_number_of_times() {
+    let bed = Bed::new();
+    let limits = Limits { reconnects: 3, reconnect_after: Duration::from_millis(10), ..Limits::default() };
+    let sidecar = Sidecar::new(bed.dir.clone(), bed.fake("unused", PROTOCOL, "new"), Box::new(bed.vault()), limits);
+    let token = bed.token();
+    let pid = bed.serve_by_hand(&bed.fake_with("drops", Fake { protocol: PROTOCOL, build: "new".into(), log: bed.log.clone(), drops: 3, ..Fake::default() }), &token).await;
+    let client = sidecar.client().await.expect("proven on the fourth try");
+    assert_eq!(client.hello.protocol, PROTOCOL);
+    assert_eq!(bed.lines(), ["serving", "dropped", "dropped", "dropped"]);
+    drop(client);
+    bed.end(pid).await;
+
+    let pid = bed.serve_by_hand(&bed.fake_with("drops-on", Fake { protocol: PROTOCOL, build: "new".into(), log: bed.log.clone(), drops: 99, ..Fake::default() }), &token).await;
+    let before = bed.pids("dropped").len();
+    let gone = sidecar.client().await.err().unwrap();
+    assert!(gone.starts_with("Gossamr couldn't reach the harness: the connection failed: "), "{gone}");
+    assert_eq!(bed.pids("dropped").len() - before, 4, "the first try and 3 more, then it says why");
+    bed.end(pid).await;
     bed.none_left().await;
 }
 

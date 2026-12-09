@@ -251,21 +251,29 @@ async fn pips_session_names_only_its_harness_endpoint_and_no_server_of_the_apps(
     }
 }
 
-/// A driver whose every call waits forever, so a tool call that reaches it never answers.
-struct Hangs(tokio::sync::Notify);
+/// A driver whose preflight waits until the test lets it go, which plans every run into `clone`, and whose other
+/// calls never answer.
+struct Holds {
+    clone: std::path::PathBuf,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    begun: tokio::sync::Notify,
+}
 
 #[async_trait]
-impl crate::agent::AgentDriver for Hangs {
+impl crate::agent::AgentDriver for Holds {
     async fn plan(&self, _repo: &str, _key: &str, _title: &str) -> std::result::Result<crate::domain::ClonePlan, String> {
-        std::future::pending().await
+        Ok(crate::domain::ClonePlan { path: self.clone.clone(), base: "main".into(), name: "why-is-the-cart-slow-0001".into() })
     }
 
     async fn unready(&self, _workstream_choice: Option<&crate::model_choice::ModelChoice>) -> Option<String> {
-        self.0.notify_one();
-        std::future::pending().await
+        self.reached.notify_one();
+        self.release.notified().await;
+        None
     }
 
     async fn begin(self: Arc<Self>, _run_id: String) -> Result<crate::domain::Run> {
+        self.begun.notify_one();
         std::future::pending().await
     }
 
@@ -278,10 +286,70 @@ impl crate::agent::AgentDriver for Hangs {
     }
 }
 
-/// A turn whose agent calls `start_agent` on a driver that never answers, on a provider that lets turns take `limit`;
-/// returned once the call is waiting on the driver.
-async fn hung_turn(limit: Duration) -> (Served, ClaudeCodeProvider, EventStream, Fixture) {
-    let fx = fixture().await;
+/// The served harness, reached through a link that the test can stall: once stalled, nothing more the app sends
+/// reaches the harness, so a call goes unanswered while what the harness pushes still comes.
+struct Stalls {
+    _tmp: tempfile::TempDir,
+    dir: std::path::PathBuf,
+    token: harness::auth::Token,
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Stalls {
+    fn new(served: &Served) -> Stalls {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(harness::api::socket_path(&dir).unwrap()).unwrap();
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (target, stall) = (harness::api::socket_path(&served.dir).unwrap(), stalled.clone());
+        tokio::spawn(async move {
+            while let Ok((app, _)) = listener.accept().await {
+                let harness = tokio::net::UnixStream::connect(&target).await.unwrap();
+                let ((mut app_reads, mut app_writes), (mut harness_reads, mut harness_writes)) = (app.into_split(), harness.into_split());
+                tokio::spawn(async move { tokio::io::copy(&mut harness_reads, &mut app_writes).await });
+                let stall = stall.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 64 * 1024];
+                    while let Ok(n @ 1..) = app_reads.read(&mut buf).await {
+                        if !stall.load(std::sync::atomic::Ordering::SeqCst) && harness_writes.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Stalls { _tmp: tmp, dir, token: served.token.clone(), stalled }
+    }
+
+    fn stall(&self) {
+        self.stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Connect for Stalls {
+    async fn connect(&self) -> std::result::Result<harness::client::Client, String> {
+        harness::client::Client::connect(&self.dir, &self.token).await.map_err(|e| e.to_string())
+    }
+}
+
+struct Hung {
+    served: Served,
+    pip: ClaudeCodeProvider,
+    stream: EventStream,
+    fx: Fixture,
+    driver: Arc<Holds>,
+    started: std::time::Instant,
+}
+
+/// A turn whose agent calls `start_agent` on a driver that holds its preflight, on a provider that lets turns take
+/// `limit` and reaches the harness through `via` (or straight); returned once the call is waiting on the driver.
+async fn hung_turn(limit: Duration, via: impl FnOnce(&Served) -> Option<Arc<dyn Connect>>) -> Hung {
+    let fx = crate::inbox::testing::fixture_watching(&["acme/webshop"]).await;
+    let clone = fx.home.join("Gossamr/agents/acme/webshop");
+    std::fs::create_dir_all(clone.join(".git")).unwrap();
     let ws = fx.core.open_workstream(&fx.scope, None, Some("Why is the cart slow".into())).await.unwrap().id;
     let script = format!(
         r#"{{"prompt": null}}
@@ -290,18 +358,20 @@ async fn hung_turn(limit: Duration) -> (Served, ClaudeCodeProvider, EventStream,
 {{"end": "done"}}"#
     );
     let served = Served::new(&script, 4);
-    let hangs = Arc::new(Hangs(tokio::sync::Notify::new()));
-    let tools = PipTools::new(fx.core.clone(), hangs.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let connect = via(&served).unwrap_or_else(|| Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }));
+    let driver = Arc::new(Holds { clone: clone.canonicalize().unwrap(), reached: Default::default(), release: Default::default(), begun: Default::default() });
+    let tools = PipTools::new(fx.core.clone(), driver.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
     tools.runs().lock().unwrap().insert("r3".into(), PipRun::new(fx.scope.clone()));
-    let mut pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
+    let mut pip = ClaudeCodeProvider::new(connect, crate::runs::on_harness::MOCK);
     pip.limit = Some(limit);
     let req = AgentRequest { run_id: "r3".into(), system: String::new(), prompt: "go".into(), tools, sandbox: Sandbox::prepare(&fx.core.data_dir()).unwrap(), session: None, images: Vec::new(), launch: Launch::default() };
+    let started = std::time::Instant::now();
     let stream = pip.run(req).await.unwrap();
-    tokio::time::timeout(WAIT, hangs.0.notified()).await.expect("the call reaches the driver");
-    (served, pip, stream, fx)
+    tokio::time::timeout(WAIT, driver.reached.notified()).await.expect("the call reaches the driver");
+    Hung { served, pip, stream, fx, driver, started }
 }
 
-/// The turn's events to its end, and how long that took.
+/// The turn's events to its end, and when it ended.
 async fn to_the_end(stream: &mut EventStream) -> (Vec<AgentEvent>, std::time::Instant) {
     let mut events = Vec::new();
     tokio::time::timeout(WAIT, async {
@@ -314,34 +384,76 @@ async fn to_the_end(stream: &mut EventStream) -> (Vec<AgentEvent>, std::time::In
     (events, std::time::Instant::now())
 }
 
+async fn session_running(served: &Served) -> Value {
+    served.client().await.call(Op::Sessions).await.unwrap()[0]["running"].clone()
+}
+
 #[tokio::test]
 async fn stop_ends_a_turn_at_once_while_its_tool_call_never_answers_and_closes_its_session() {
-    let (served, pip, mut stream, _fx) = hung_turn(RUN_TIMEOUT).await;
+    let mut hung = hung_turn(RUN_TIMEOUT, |_| None).await;
     let asked = std::time::Instant::now();
-    pip.cancel("r3");
-    let (events, ended) = to_the_end(&mut stream).await;
+    hung.pip.cancel("r3");
+    let (events, ended) = to_the_end(&mut hung.stream).await;
     assert_eq!(done(&events), (false, Some(STOPPED.to_owned())), "{events:?}");
     assert!(ended - asked < Duration::from_secs(2), "it ended {:?} after Stop", ended - asked);
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { text } if text.contains("Started"))), "the agent never heard back: {events:?}");
-    let sessions = served.client().await.call(Op::Sessions).await.unwrap();
-    assert_eq!(sessions[0]["running"], false, "{sessions}");
+    assert_eq!(session_running(&hung.served).await, false);
 }
 
 #[tokio::test]
 async fn the_turns_limit_ends_it_on_time_while_its_tool_call_never_answers() {
     let limit = Duration::from_secs(3);
-    let started = std::time::Instant::now();
-    let (served, _pip, mut stream, _fx) = hung_turn(limit).await;
-    let (events, ended) = to_the_end(&mut stream).await;
+    let mut hung = hung_turn(limit, |_| None).await;
+    let (events, ended) = to_the_end(&mut hung.stream).await;
     assert_eq!(done(&events), (false, Some(TIMED_OUT.to_owned())), "{events:?}");
-    assert!(ended - started < limit + Duration::from_secs(2), "it ended {:?} in, for a limit of {limit:?}", ended - started);
-    let sessions = served.client().await.call(Op::Sessions).await.unwrap();
-    assert_eq!(sessions[0]["running"], false, "{sessions}");
+    let took = ended - hung.started;
+    assert!(took >= limit && took < limit + Duration::from_secs(2), "it ended {took:?} in, for a limit of {limit:?}");
+    assert_eq!(session_running(&hung.served).await, false);
+}
+
+#[tokio::test]
+async fn a_start_whose_turn_was_stopped_during_its_preflight_starts_no_agent_once_the_preflight_finishes() {
+    let mut hung = hung_turn(RUN_TIMEOUT, |_| None).await;
+    hung.pip.cancel("r3");
+    let (events, _) = to_the_end(&mut hung.stream).await;
+    assert_eq!(done(&events).1.as_deref(), Some(STOPPED));
+    hung.driver.release.notify_one();
+    let begun = tokio::time::timeout(Duration::from_secs(2), hung.driver.begun.notified()).await;
+    assert!(begun.is_err(), "no run was handed to the launcher");
+    let runs = hung.fx.core.runs_in(&hung.fx.scope, &crate::domain::RunQuery::default()).await.unwrap();
+    assert!(runs.is_empty(), "no run was stored: {runs:?}");
+}
+
+#[tokio::test]
+async fn a_harness_that_never_answers_close_does_not_hold_back_the_turns_end() {
+    let link: Arc<std::sync::Mutex<Option<Arc<Stalls>>>> = Arc::default();
+    let kept = link.clone();
+    let mut hung = hung_turn(RUN_TIMEOUT, move |served| {
+        let stalls = Arc::new(Stalls::new(served));
+        *kept.lock().unwrap() = Some(stalls.clone());
+        Some(stalls as Arc<dyn Connect>)
+    })
+    .await;
+    link.lock().unwrap().as_ref().unwrap().stall();
+    let asked = std::time::Instant::now();
+    hung.pip.cancel("r3");
+    let (events, ended) = to_the_end(&mut hung.stream).await;
+    assert_eq!(done(&events), (false, Some(STOPPED.to_owned())), "{events:?}");
+    assert!(ended - asked < CLOSE_WAIT + Duration::from_secs(2), "it ended {:?} after Stop", ended - asked);
+    let closed = tokio::time::timeout(WAIT, async {
+        while session_running(&hung.served).await != false {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the harness closed the session once the turn let its connection go");
 }
 
 #[tokio::test]
 async fn a_turn_whose_session_closes_while_its_tool_call_hangs_ends_at_once_and_the_service_keeps_the_call_it_waited_on() {
-    let fx = fixture().await;
+    let fx = crate::inbox::testing::fixture_watching(&["acme/webshop"]).await;
+    let clone = fx.home.join("Gossamr/agents/acme/webshop");
+    std::fs::create_dir_all(clone.join(".git")).unwrap();
     let ws = fx.core.open_workstream(&fx.scope, None, Some("Why is the cart slow".into())).await.unwrap().id;
     let script = format!(
         r#"{{"prompt": null}}
@@ -349,8 +461,8 @@ async fn a_turn_whose_session_closes_while_its_tool_call_hangs_ends_at_once_and_
 {{"end": "done"}}"#
     );
     let mut served = Served::new(&script, 4);
-    let hangs = Arc::new(Hangs(tokio::sync::Notify::new()));
-    let tools = PipTools::new(fx.core.clone(), hangs.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+    let driver = Arc::new(Holds { clone: clone.canonicalize().unwrap(), reached: Default::default(), release: Default::default(), begun: Default::default() });
+    let tools = PipTools::new(fx.core.clone(), driver.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
     let pip = ClaudeCodeProvider::new(Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() }), crate::runs::on_harness::MOCK);
     let svc = Arc::new(crate::agent::AgentService::new(fx.core.clone(), tools, pip));
     let (tx, mut updates) = mpsc::unbounded_channel();
@@ -368,9 +480,8 @@ async fn a_turn_whose_session_closes_while_its_tool_call_hangs_ends_at_once_and_
         event: None,
     };
     svc.ask(ask, Arc::new(move |u| drop(tx.send(u.event)))).await.expect("the turn starts");
-    tokio::time::timeout(WAIT, hangs.0.notified()).await.expect("the call reaches the driver");
+    tokio::time::timeout(WAIT, driver.reached.notified()).await.expect("the call reaches the driver");
     let closed = std::time::Instant::now();
-    // A locked session takes Close only from its own connection: a shutdown closes it from outside, as a restart does.
     served.shut_down().await;
     let done = tokio::time::timeout(WAIT, async {
         while let Some(event) = updates.recv().await {
