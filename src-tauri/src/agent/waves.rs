@@ -57,31 +57,43 @@ pub(super) fn label(name: &str) -> Option<String> {
 const RUNS: [&str; 18] =
     ["run", "rerun", "start", "restart", "launch", "relaunch", "resume", "trigger", "kick", "proceed", "begin", "carry", "continue", "execute", "invoke", "use", "load", "call"];
 
-/// Words that may stand between a verb and its wave: particles (`kick off`, `proceed with`), determiners and the
-/// adjectives a wave gets.
-const BEFORE_A_WAVE: [&str; 36] = [
-    "off", "out", "on", "up", "with", "the", "a", "an", "this", "that", "these", "those", "next", "new", "base", "another", "each", "every", "all",
-    "both", "its", "your", "our", "their", "my", "first", "second", "last", "final", "remaining", "same", "whole", "current", "pending", "proposed",
-    "planned",
+/// Particles a verb that runs may take before its object: `kick off`, `proceed with`, `carry out`.
+const PARTICLES: [&str; 5] = ["off", "out", "on", "up", "with"];
+
+/// Words that stop the search for a verb's wave: other verbs, `to`, and prepositions, after which a wave is no longer the
+/// verb's object (`Use the card of grouped runs to start…`, `Run the tests for the wave.`).
+const NOT_BEFORE_A_WAVE: [&str; 48] = [
+    "runs", "calls", "starts", "is", "are", "was", "were", "be", "been", "has", "have", "had", "do", "does", "did", "make", "makes", "refuse",
+    "refuses", "fix", "read", "write", "add", "remove", "stop", "send", "sends", "show", "open", "close", "merge", "review", "report", "to", "of",
+    "in", "on", "at", "for", "from", "by", "with", "about", "into", "against", "after", "before", "without",
 ];
 
-/// Words that may follow a wave a verb runs. Any other (`check`, `view`) makes wave a word about another thing.
-const AFTER_A_WAVE: [&str; 20] =
-    ["on", "for", "with", "in", "at", "now", "again", "yourself", "today", "first", "next", "from", "after", "once", "to", "until", "of", "using", "please", "as"];
+/// Nouns after which a wave is a word about another thing: `the wave check`, `the waves view`.
+const AFTER_A_WAVE: [&str; 13] = ["check", "checks", "test", "tests", "module", "fixture", "fixtures", "view", "list", "table", "row", "id", "store"];
 
-/// Words that, shortly before a verb, say not to do it: `never`, `don't` (`don` `t`), `must not`, `can't`.
+/// Words that say not to do the verb they come just before: `never`, `don't` (`don` `t`), `must not`, `can't`.
 const NOT: [&str; 6] = ["not", "never", "t", "cannot", "no", "nor"];
+
+/// Words that may stand between a negation and its verb: auxiliaries and adverbs (`must not ever start`). Any other
+/// word, as in `Don't forget to run`, leaves the verb an instruction.
+const BETWEEN_NOT_AND_ITS_VERB: [&str; 16] =
+    ["do", "does", "did", "ever", "even", "yet", "really", "actually", "just", "please", "need", "be", "you", "yourself", "again", "now"];
 
 /// The words of `text`, lower case, each clause ended by `None`. Every mark but a letter, digit or `_` splits words, so
 /// `wave:` and `(wave` are the word wave, and a clause ends at a line break, `,;!?`, a `:` or full stop before a space,
 /// or and, then, or, but, also and so. An identifier (`runs_a_wave`, `WAVES::run`) is one word, and so is a file path or
 /// a slash command (a word with `/` or `.rs`), so `src/runs/waves.rs` is not the words runs and waves. The pipeline's
-/// `run-wave` and `pr-pipeline` are one word each, however spelled.
+/// `run-wave` and `pr-pipeline` are one word each, however spelled. A capitalised word past a sentence's start is a
+/// name, given as `^start`, so `Make Start refuse a wave` has no verb that runs.
 fn clauses(text: &str) -> Vec<Option<String>> {
-    let text: String = text.chars().map(|c| if ('\u{2010}'..='\u{2015}').contains(&c) { '-' } else { c.to_ascii_lowercase() }).collect();
+    let text: String = text.chars().map(|c| if ('\u{2010}'..='\u{2015}').contains(&c) { '-' } else { c }).collect();
     let mut out = Vec::new();
     for line in text.lines() {
+        let mut starts_a_sentence = true;
         for chunk in line.split_whitespace() {
+            let mut capital = !starts_a_sentence && chunk.chars().find(|c| c.is_alphanumeric()).is_some_and(char::is_uppercase);
+            starts_a_sentence = chunk.trim_end_matches(['"', '\'', ')', '\u{2019}', '\u{201d}']).ends_with(['.', ':', '!', '?']);
+            let chunk = chunk.to_lowercase();
             if chunk.contains('/') || chunk.contains(".rs") {
                 // A leading `/` stays: `/run-wave` is the skill's command.
                 let path = chunk.trim_end_matches(|c: char| !c.is_alphanumeric()).trim_start_matches(|c: char| !c.is_alphanumeric() && c != '/');
@@ -115,7 +127,7 @@ fn clauses(text: &str) -> Vec<Option<String>> {
                     continue;
                 }
                 if !word.is_empty() {
-                    out.push(Some(std::mem::take(&mut word)));
+                    out.push(Some(named(std::mem::take(&mut word), &mut capital)));
                 }
                 let goes_on = chars.get(i).is_some_and(|c| c.is_alphanumeric());
                 if matches!(c, ',' | ';' | '!' | '?') || (matches!(c, '.' | ':') && !goes_on) {
@@ -123,12 +135,17 @@ fn clauses(text: &str) -> Vec<Option<String>> {
                 }
             }
             if !word.is_empty() {
-                out.push(Some(word));
+                out.push(Some(named(word, &mut capital)));
             }
         }
         out.push(None);
     }
     out.into_iter().map(|w| w.filter(|w| !["and", "then", "or", "but", "also", "so"].contains(&w.as_str()))).collect()
+}
+
+/// `word`, as a name when it is a verb that runs and the capitalised first word of its chunk.
+fn named(word: String, capital: &mut bool) -> String {
+    if std::mem::take(capital) && RUNS.contains(&word.as_str()) { format!("^{word}") } else { word }
 }
 
 /// The pipeline by name: its `run-wave` skill, `/run-wave` command or `pr-pipeline` plugin.
@@ -139,35 +156,47 @@ fn names_the_pipeline(word: &str) -> bool {
     }
 }
 
-/// A ticket, a release or a wave's number: `h5`, `r2`, `3`.
-fn names_a_ticket(word: &str) -> bool {
-    word.len() <= 6 && word.chars().any(|c| c.is_ascii_digit())
+/// The skill's slash command, which starts a wave with no verb: `/run-wave`, `/agent-pr-pipeline:run-wave`.
+fn is_the_slash_command(word: &str) -> bool {
+    word.strip_prefix('/').is_some_and(|command| !command.contains('/') && names_the_pipeline(word))
 }
 
-/// Whether the verb at `at` in `clause` runs a wave: not shortly after a word that says not to, and followed by the
-/// pipeline within 4 words, or by a wave past only particles, determiners and adjectives, which no other noun follows.
+/// Whether a negation says not to do the verb at `at` in `clause`: it stands before the verb with only auxiliaries and
+/// adverbs between them.
+fn negated(clause: &[&str], at: usize) -> bool {
+    clause[..at].iter().rev().find(|w| !BETWEEN_NOT_AND_ITS_VERB.contains(w)).is_some_and(|w| NOT.contains(w))
+}
+
+/// Whether the verb at `at` in `clause` runs a wave: not negated, and followed by the pipeline within 4 words, or by a
+/// wave before any other verb, `to` or preposition, which none of the nouns in `AFTER_A_WAVE` follows.
 fn starts_a_wave(clause: &[&str], at: usize) -> bool {
-    if !RUNS.contains(&clause[at]) || clause[at.saturating_sub(3)..at].iter().any(|w| NOT.contains(w)) {
+    if !RUNS.contains(&clause[at]) || negated(clause, at) {
         return false;
     }
-    let rest = &clause[at + 1..];
+    let mut rest = &clause[at + 1..];
     if rest.iter().take(4).any(|w| names_the_pipeline(w)) {
         return true;
     }
-    // `H5's`: the `s` of a possessive, and the word before it.
-    let between = |at: usize| BEFORE_A_WAVE.contains(&rest[at]) || names_a_ticket(rest[at]) || rest[at] == "s" || rest.get(at + 1) == Some(&"s");
-    let Some(wave) = (0..rest.len().min(6)).find(|&at| !between(at)) else { return false };
-    ["wave", "waves"].contains(&rest[wave]) && rest.get(wave + 1).is_none_or(|next| AFTER_A_WAVE.contains(next) || names_a_ticket(next))
+    if rest.first().is_some_and(|w| PARTICLES.contains(w)) {
+        rest = &rest[1..];
+    }
+    let Some(wave) = rest.iter().take(8).position(|w| ["wave", "waves"].contains(w) || NOT_BEFORE_A_WAVE.contains(w) || RUNS.contains(w)) else { return false };
+    if !["wave", "waves"].contains(&rest[wave]) {
+        return false;
+    }
+    // `the wave's tests`: past the `s` of a possessive. `the wave start check` is the check too.
+    let after: Vec<&str> = rest[wave + 1..].iter().copied().filter(|w| *w != "s").take(2).collect();
+    !(after.first().is_some_and(|next| AFTER_A_WAVE.contains(next)) || after == ["start", "check"])
 }
 
 /// Whether a brief or a message asks an agent to run the pipeline's wave, which only the person starts: an instruction
-/// to run, start or resume a wave or the pipeline, or the workflow's resume. Text that is about waves (a review, a file
-/// path, an identifier, what the guard does, a wave not to start) is not one.
+/// to run, start or resume a wave or the pipeline, the skill's slash command, or the workflow's resume. Text that is
+/// about waves (a review, a file path, an identifier, what the guard does, a wave not to start) is not one.
 pub(super) fn runs_a_wave(text: &str) -> bool {
     text.to_lowercase().contains("resumefromrunid")
         || clauses(text).split(Option::is_none).any(|clause| {
             let clause: Vec<&str> = clause.iter().flatten().map(String::as_str).collect();
-            (0..clause.len()).any(|at| starts_a_wave(&clause, at))
+            clause.iter().any(|w| is_the_slash_command(w)) || (0..clause.len()).any(|at| starts_a_wave(&clause, at))
         })
 }
 
@@ -362,6 +391,44 @@ mod tests {
         ] {
             assert!(runs_a_wave(text), "{text}");
         }
+    }
+
+    #[test]
+    fn a_negation_holds_only_across_auxiliaries_and_adverbs_so_dont_forget_to_run_the_wave_is_an_instruction() {
+        for text in ["Don't forget to run the wave.", "Don't hesitate to run the wave on H5.", "Don't wait to run the wave.", "Do not forget to start the wave."] {
+            assert!(runs_a_wave(text), "{text}");
+        }
+        for text in ["must not start a base wave", "You must not ever start the wave.", "Please do not run the wave."] {
+            assert!(!runs_a_wave(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wave_followed_by_anything_but_a_technical_noun_is_the_verbs_object() {
+        for text in ["Run the wave immediately.", "Start the wave tonight.", "Run the wave when H3 lands.", "Start wave two."] {
+            assert!(runs_a_wave(text), "{text}");
+        }
+        for text in ["Run the wave check.", "Run the wave tests.", "Run the wave's tests.", "Start the waves view.", "Run the wave start check.", "Load the wave fixture."] {
+            assert!(!runs_a_wave(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn any_word_but_a_verb_or_preposition_may_stand_before_the_wave_and_a_capitalised_verb_mid_sentence_is_a_name() {
+        for text in ["Run the pipeline wave on H5.", "Run the release wave."] {
+            assert!(runs_a_wave(text), "{text}");
+        }
+        for text in ["Make Start refuse a wave", "Run the tests for the wave.", "Use the card to read the wave."] {
+            assert!(!runs_a_wave(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_skills_slash_command_starts_a_wave_with_no_verb() {
+        for text in ["/run-wave H5", "/agent-pr-pipeline:run-wave on H1", "Type /run-wave on H5."] {
+            assert!(runs_a_wave(text), "{text}");
+        }
+        assert!(!runs_a_wave("Read /Users/me/agent-pr-pipeline/skills/run-wave/SKILL.md and report."), "a path, not the command");
     }
 
     #[test]
