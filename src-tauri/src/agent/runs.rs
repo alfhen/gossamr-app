@@ -576,6 +576,10 @@ async fn start_checked(st: &McpState, pip: &PipRun, request_id: &str, key: &str,
     let plan = st.driver.plan(&repo, ticket.unwrap_or_default(), &title).await?;
     let (spec, item) = st.core.build_pip_run(scope, ws_id, ticket, ask, repo, plan).await.map_err(|e| e.to_string())?;
     let repo = spec.repo.clone();
+    // A turn stopped while this call waited (on the preflight, say) has ended: what it asked for is not started.
+    if !st.runs.lock().expect("runs lock poisoned").contains_key(request_id) {
+        return Err("This run has ended.".into());
+    }
     let start = PipStart { request_id, key, wake: pip.wake.is_some() };
     let (run, fresh) = st.core.commit_pip_run(scope, &start, item, spec).await.map_err(|e| format!("Couldn't start it: {e}"))?;
     let name = name_of(st, pip, &run).await;

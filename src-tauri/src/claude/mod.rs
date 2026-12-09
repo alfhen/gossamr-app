@@ -25,6 +25,10 @@ use crate::error::{Error, Result};
 use crate::runs::link::Connect;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
+const STOPPED: &str = "Stopped";
+const TIMED_OUT: &str = "Claude took longer than 10 minutes and was stopped";
+/// How long a turn waits for the harness to close its session before it lets the connection go, which closes it too.
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
 /// Why a turn was stopped when its agent's tools were not exactly Pip's.
 pub const NOT_PIPS_TOOLS: &str = "Pip's Claude offered tools other than Gossamr's own, so the turn was stopped and nothing it asked for was done.";
@@ -57,6 +61,9 @@ pub struct ClaudeCodeProvider {
     /// Every `tools` a session said, for a test to read.
     #[cfg(test)]
     pub(crate) offered: Arc<Mutex<Vec<Vec<String>>>>,
+    /// How long a turn may take, in place of `RUN_TIMEOUT`.
+    #[cfg(test)]
+    pub(crate) limit: Option<Duration>,
 }
 
 /// A scripted agent that tests put where the harness session would be.
@@ -190,7 +197,11 @@ impl ClaudeCodeProvider {
             return Err(Error::Claude(format!("Pip couldn't start: {e}")));
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        let turn = Turn { client, session, gate, tools: req.tools, run_id: req.run_id, tx, #[cfg(test)] offered: self.offered.clone() };
+        #[cfg(test)]
+        let limit = self.limit.unwrap_or(RUN_TIMEOUT);
+        #[cfg(not(test))]
+        let limit = RUN_TIMEOUT;
+        let turn = Turn { client, session, gate, tools: req.tools, run_id: req.run_id, tx, limit, #[cfg(test)] offered: self.offered.clone() };
         tokio::spawn(turn.drive(cancel_rx, self.running.clone()));
         Ok(rx)
     }
@@ -215,20 +226,21 @@ struct Turn {
     tools: PipTools,
     run_id: String,
     tx: mpsc::UnboundedSender<AgentEvent>,
+    limit: Duration,
     #[cfg(test)]
     offered: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl Turn {
     async fn drive(mut self, mut cancel: oneshot::Receiver<()>, running: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>) {
-        let deadline = tokio::time::sleep(RUN_TIMEOUT);
+        let deadline = tokio::time::sleep(self.limit);
         tokio::pin!(deadline);
         let (mut provider_session, mut usage, mut streamed) = (None, None, String::new());
         let (ok, message) = loop {
             let push = tokio::select! {
                 push = self.client.push() => push,
-                _ = &mut cancel => break ended(false, "Stopped"),
-                _ = &mut deadline => break ended(false, "Claude took longer than 10 minutes and was stopped"),
+                _ = &mut cancel => break ended(false, STOPPED),
+                _ = &mut deadline => break ended(false, TIMED_OUT),
             };
             let body = match push {
                 Ok(Some(Push::Event { session, event })) if session == self.session => event.body,
@@ -267,7 +279,16 @@ impl Turn {
                         break ended(false, why);
                     }
                     let _ = self.tx.send(AgentEvent::Tool { label: tool_label(&name, &input) });
-                    let (text, error) = self.tools.call(&self.run_id, &name, &input).await;
+                    // A task of its own, so Stop and the limit end the turn while a call hangs. It is left to finish
+                    // rather than dropped: a tool cut off between its writes (a run stored but never handed to the
+                    // launcher) would leave them half done. What it says then goes nowhere.
+                    let (tools, run_id) = (self.tools.clone(), self.run_id.clone());
+                    let call = tokio::spawn(async move { tools.call(&run_id, &name, &input).await });
+                    let (text, error) = tokio::select! {
+                        answered = call => answered.unwrap_or_else(|_| ("The tool failed.".to_owned(), true)),
+                        _ = &mut cancel => break ended(false, STOPPED),
+                        _ = &mut deadline => break ended(false, TIMED_OUT),
+                    };
                     let answer = Op::ToolResult { session: self.session.clone(), call: id, output: Value::String(text), error };
                     if let Err(e) = self.client.call(answer).await {
                         break ended(false, format!("Pip's tool answer didn't reach Claude: {e}"));
@@ -286,8 +307,10 @@ impl Turn {
             }
         };
         running.lock().expect("lock poisoned").remove(&self.run_id);
+        // At once, not when the app has read the end: a call still going must not start what an ended turn asked for.
+        self.tools.runs().lock().expect("lock poisoned").remove(&self.run_id);
         // Closed here, and by the harness when this connection goes in any case.
-        let _ = self.client.call(Op::Close { session: self.session.clone() }).await;
+        let _ = tokio::time::timeout(CLOSE_WAIT, self.client.call(Op::Close { session: self.session.clone() })).await;
         let _ = self.tx.send(AgentEvent::Done { session_id: provider_session, ok, message, usage });
     }
 }

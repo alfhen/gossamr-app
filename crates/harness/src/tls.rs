@@ -41,6 +41,16 @@ fn refused(e: impl std::fmt::Display) -> Error {
     Error::Protocol(format!("TLS: {e}"))
 }
 
+/// A harness past its caps drops a connection before TLS starts, which the handshake sees as the socket closing. That is
+/// a drop before the proof, so connecting again is safe; a handshake the harness answered and failed is not.
+fn handshake_failed(e: io::Error) -> Error {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    match e.kind() {
+        BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof => Error::Dropped(format!("TLS: {e}")),
+        _ => refused(e),
+    }
+}
+
 /// TLS 1.3 only, with a raw Ed25519 key made now: nothing of it is kept, and nothing checks it but the handshake.
 pub fn acceptor() -> Result<TlsAcceptor> {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(refused)?;
@@ -74,7 +84,7 @@ pub async fn connect(stream: impl Io + 'static) -> Result<(Box<dyn Io>, Binding)
         .with_custom_certificate_verifier(Arc::new(any_key))
         .with_no_client_auth();
     let name = ServerName::try_from("harness").map_err(refused)?;
-    let tls = TlsConnector::from(Arc::new(config)).connect(name, stream).await.map_err(refused)?;
+    let tls = TlsConnector::from(Arc::new(config)).connect(name, stream).await.map_err(handshake_failed)?;
     let binding = tls.get_ref().1.export_keying_material([0u8; 32], LABEL, None).map_err(refused)?;
     Ok((Box::new(tls), binding))
 }
