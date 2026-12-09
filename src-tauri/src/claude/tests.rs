@@ -384,3 +384,26 @@ async fn a_turn_whose_session_closes_with_nothing_pending_ends_at_once_with_one_
     assert_eq!(done(&events), (false, Some("the agent stopped in the middle of a turn".to_owned())), "the harness's own reason: {events:?}");
     assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::Done { .. })).count(), 1, "{events:?}");
 }
+
+fn pushed(session: &str, body: Body) -> harness::error::Result<Option<Push>> {
+    Ok(Some(Push::Event { session: session.into(), event: harness::event::Event { seq: 1, ms: 0, body, cut: None } }))
+}
+
+#[test]
+fn a_session_that_closes_while_a_call_waits_says_in_words_why_it_closed() {
+    let closed = pushed("s", Body::Closed { by: ClosedBy::Shutdown });
+    assert_eq!(closed_while(&closed, "s", "start_agent").as_deref(), Some("Pip's session closed while it waited on start_agent: the harness shut down"));
+    let unsaid = pushed("s", Body::Closed { by: ClosedBy::Unknown });
+    assert_eq!(closed_while(&unsaid, "s", "start_agent").as_deref(), Some("Pip's session closed while it waited on start_agent: the harness did not say why"));
+    assert_eq!(closed_while(&pushed("other", Body::Closed { by: ClosedBy::Shutdown }), "s", "start_agent"), None, "another session's");
+    assert_eq!(closed_while(&pushed("s", Body::TextDelta { text: "Hm".into() }), "s", "start_agent"), None, "kept for after the call");
+}
+
+#[test]
+fn a_watch_of_pips_session_that_ends_with_no_closed_event_ends_the_turn() {
+    let end = Ok(Some(Push::End { session: "s".into() }));
+    assert_eq!(link_end(&end, "s").as_deref(), Some("Pip's session closed in the middle of the turn: the harness stopped sending its events"));
+    assert_eq!(link_end(&Ok(Some(Push::End { session: "other".into() })), "s"), None, "another session's watch");
+    assert_eq!(link_end(&pushed("s", Body::TextDelta { text: "Hm".into() }), "s"), None);
+    assert_eq!(link_end(&Ok(None), "s").as_deref(), Some("Gossamr lost the harness in the middle of Pip's turn"));
+}

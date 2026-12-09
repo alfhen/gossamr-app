@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harness::api::Op;
 use harness::client::{Client, Push};
-use harness::event::{Body, TurnEnd};
+use harness::event::{Body, ClosedBy, TurnEnd};
 use harness::tools::ToolSpec;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -129,15 +129,44 @@ fn closed_while(push: &harness::error::Result<Option<Push>>, session: &str, tool
     let why = match push {
         Ok(Some(Push::Event { session: of, event })) if of == session => match &event.body {
             Body::Failed { reason, .. } => reason.clone(),
-            Body::Closed { by } => format!("closed by {by:?}"),
+            Body::Closed { by } => closed_by(*by).to_owned(),
             _ => return None,
         },
         Ok(Some(Push::Lost { session: of, reason })) if of == session => reason.clone(),
-        Ok(Some(Push::End { session: of })) if of == session => "the harness ended it".to_owned(),
+        Ok(Some(Push::End { session: of })) if of == session => WATCH_ENDED.to_owned(),
         Ok(Some(_)) => return None,
         Ok(None) | Err(_) => "Gossamr lost the harness".to_owned(),
     };
     Some(format!("{SESSION_CLOSED} while it waited on {tool}: {why}"))
+}
+
+const WATCH_ENDED: &str = "the harness stopped sending its events";
+
+/// How a turn ends on a push that is not one of its session's events: the harness lost or stopped sending them, or
+/// the connection went. None for a push the turn reads past.
+fn link_end(push: &harness::error::Result<Option<Push>>, session: &str) -> Option<String> {
+    match push {
+        Ok(Some(Push::Lost { session: of, reason })) if of == session => Some(format!("Pip's turn was stopped: {reason}")),
+        // The harness ends its watch after the session's `closed`, which ends the turn first; one with none is ended here.
+        Ok(Some(Push::End { session: of })) if of == session => Some(format!("{SESSION_CLOSED} in the middle of the turn: {WATCH_ENDED}")),
+        Ok(Some(_)) => None,
+        Ok(None) | Err(_) => Some("Gossamr lost the harness in the middle of Pip's turn".to_owned()),
+    }
+}
+
+/// Why a session's start ended, in words.
+fn closed_by(by: ClosedBy) -> &'static str {
+    match by {
+        ClosedBy::Shutdown => "the harness shut down",
+        ClosedBy::Stop => "it was stopped",
+        ClosedBy::HandOver => "it was handed over to Terminal",
+        ClosedBy::Agent => "Claude exited",
+        ClosedBy::ClientLeft => "Gossamr's connection to the harness closed",
+        ClosedBy::Signal => "Claude was stopped from outside",
+        ClosedBy::Harness => "the harness could not go on with it",
+        ClosedBy::HarnessWent => "the harness that ran it went away",
+        ClosedBy::Unknown => "the harness did not say why",
+    }
 }
 
 /// What a turn asks the harness for: a locked session on `provider` whose only tools are `declared`, Pip's own,
@@ -265,9 +294,10 @@ impl Turn {
             };
             let body = match push {
                 Ok(Some(Push::Event { session, event })) if session == self.session => event.body,
-                Ok(Some(Push::Lost { session, reason })) if session == self.session => break ended(false, format!("Pip's turn was stopped: {reason}")),
-                Ok(Some(_)) => continue,
-                Ok(None) | Err(_) => break ended(false, "Gossamr lost the harness in the middle of Pip's turn"),
+                push => match link_end(&push, &self.session) {
+                    Some(why) => break ended(false, why),
+                    None => continue,
+                },
             };
             match body {
                 Body::Started { provider_session: id, .. } => {
