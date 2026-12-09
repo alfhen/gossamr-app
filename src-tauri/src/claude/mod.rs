@@ -27,6 +27,8 @@ use crate::runs::link::Connect;
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 const STOPPED: &str = "Stopped";
 const TIMED_OUT: &str = "Claude took longer than 10 minutes and was stopped";
+/// How long a turn waits for the harness to close its session before it lets the connection go, which closes it too.
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
 /// Why a turn was stopped when its agent's tools were not exactly Pip's.
 pub const NOT_PIPS_TOOLS: &str = "Pip's Claude offered tools other than Gossamr's own, so the turn was stopped and nothing it asked for was done.";
@@ -305,8 +307,10 @@ impl Turn {
             }
         };
         running.lock().expect("lock poisoned").remove(&self.run_id);
+        // At once, not when the app has read the end: a call still going must not start what an ended turn asked for.
+        self.tools.runs().lock().expect("lock poisoned").remove(&self.run_id);
         // Closed here, and by the harness when this connection goes in any case.
-        let _ = self.client.call(Op::Close { session: self.session.clone() }).await;
+        let _ = tokio::time::timeout(CLOSE_WAIT, self.client.call(Op::Close { session: self.session.clone() })).await;
         let _ = self.tx.send(AgentEvent::Done { session_id: provider_session, ok, message, usage });
     }
 }
