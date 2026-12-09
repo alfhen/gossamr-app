@@ -75,6 +75,13 @@ export function resetsAtSaid(resetsAt: string | null, now = new Date()): string 
 export const limitHolds = (run: Run, now = new Date()) =>
   run.failure?.type === "usageLimit" && !!run.failure.resetsAt && new Date(run.failure.resetsAt).getTime() > now.getTime();
 
+/** The soonest reset still to come of a failed run's usage limit, in ms since the epoch; null when none is to come. */
+export function nextLimitReset(runs: readonly Run[], now = Date.now()): number | null {
+  const resets = runs.flatMap((run) => (run.state === "failed" && run.failure?.type === "usageLimit" && run.failure.resetsAt ? [Date.parse(run.failure.resetsAt)] : []));
+  const ahead = resets.filter((at) => at > now);
+  return ahead.length ? Math.min(...ahead) : null;
+}
+
 /** When a usage limit resets, or reset, in a sentence. Null for a run no usage limit stopped. */
 export function resetSaid(run: Run, now = new Date()): string | null {
   if (run.failure?.type !== "usageLimit") return null;

@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import { HANDED_OVER_ASK, HANDED_OVER_CLEANUP, type Run } from "../types";
-import { CARRY_ON, failureHelp } from "./failureHelp";
+import { CARRY_ON, failureHelp, nextLimitReset } from "./failureHelp";
 import { failureAction } from "./failureActions";
 import { cleanable, cleanupReason, removerOf } from "./cleanupLogic";
 import { RunCleanupView } from "./RunCleanup";
@@ -103,6 +103,22 @@ describe("a run a usage limit stopped", () => {
     expect(held.ifYouWait).toBe("Nothing carries on by itself; it stays here until you carry on or dismiss it.");
     expect(held.primary.label).toBe("Open the run");
     expect(need(passed(limited())).primary.label).toBe("Carry on");
+  });
+
+  it("names the soonest reset still to come, which Needs you reads again at, and says it reset once read after it", () => {
+    const run = limited();
+    const later = { ...run, id: "later", failure: { type: "usageLimit" as const, resetsAt: new Date(resetOf(run) + 3_600_000).toISOString() } };
+    expect(nextLimitReset([later, run, passed(run), { ...run, failure: { type: "usageLimit", resetsAt: null } }])).toBe(resetOf(run));
+    expect(nextLimitReset([run], resetOf(run))).toBeNull();
+    expect(nextLimitReset([{ ...run, state: "working" }])).toBeNull();
+    vi.useFakeTimers({ toFake: ["Date"], now: resetOf(run) + 60_000 });
+    try {
+      const need = needs({ runs: [run], proposals: [], workstreams: [], dismissed: new Set(), connections: [] } as unknown as Parameters<typeof needs>[0]).find((n) => n.kind === "failure")!;
+      expect(need.why).toMatch(/It reset at /);
+      expect(need.primary.label).toBe("Carry on");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("sends nothing while the limit holds, and once it reset Carry on sends the agent its message and takes the run up again", async () => {
