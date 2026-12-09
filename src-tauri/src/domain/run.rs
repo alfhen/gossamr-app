@@ -581,6 +581,10 @@ pub struct Run {
     /// Why a queued run isn't launching though a slot is free: its instance or model can't run it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_reason: Option<String>,
+    /// Why a queued run waits, for the page: the agents running against the Settings limit, earlier runs in line, or
+    /// its clone being made. Kept from the launcher's last look, under the launch lock; a start clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_reason: Option<String>,
     /// Who started it: the person, by approving a draft, or Pip, directly.
     #[serde(default)]
     pub created_by: CreatedBy,
@@ -767,6 +771,7 @@ impl Run {
             unapproved_auto_start: None,
             runs_on: None,
             wait_reason: None,
+            queue_reason: None,
             created_by: CreatedBy::User,
             origin: None,
             commit_email: None,

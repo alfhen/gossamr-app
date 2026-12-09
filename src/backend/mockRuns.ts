@@ -583,6 +583,9 @@ export interface MockLaunch {
   at: string;
 }
 
+/** As `BEHIND_EARLIER` in `runs/service.rs`. */
+const BEHIND_EARLIER = "Waits for a slot: runs approved before it go first";
+
 /** States that take one of the `maxRuns` slots; a queued run takes none until it launches. */
 const RUNNING: RunState[] = ["launching", "working", "needsAnswer", "needsPermission", "systemBlocked"];
 
@@ -802,7 +805,7 @@ export class MockRuns {
     if (key) this.startKeys.set(run.id, key);
     this.workstreams?.record(made.workstream, "pip", "agent_started", { runId: run.id, detail: `${made.role} · conversation` });
     // `RunService::begin` launches it at once; over the cap, or behind runs already waiting for a slot, it waits for one.
-    if (this.full(run.id) || this.waitsBehind(run)) run = this.update(run.id, { slotWaitSince: this.now() });
+    if (this.full(run.id) || this.waitsBehind(run)) run = this.update(run.id, { slotWaitSince: this.now(), queueReason: this.whyNoSlot(run.id) });
     if (!this.full(run.id) && this.launchWaiting()) run = this.get(run.id) ?? run;
     this.changed();
     return run;
@@ -990,6 +993,15 @@ export class MockRuns {
     return this.runs.some((r) => r.id !== run.id && r.state === "queued" && !!r.slotWaitSince && byApproval(r, run) < 0 && !this.paused(r));
   }
 
+  /** Why a run can't have a slot, as `why_no_slot` and `at_the_cap` say it. */
+  private whyNoSlot(except: string): string {
+    const live = this.runs.filter((r) => r.id !== except && RUNNING.includes(r.state)).length;
+    if (live < this.limits.maxRuns) return BEHIND_EARLIER;
+    if (this.limits.maxRuns === 0) return "Waits for a slot: Settings allows no agents to run";
+    const agents = live === 1 ? "1 agent is" : `${live} agents are`;
+    return live > this.limits.maxRuns ? `Waits for a slot: ${agents} running, and Settings allows ${this.limits.maxRuns}` : `Waits for a slot: ${agents} running, as many as Settings allows`;
+  }
+
   /** Whether as many runs as the settings allow take a slot, leaving `except` out. */
   private full(except: string | null = null): boolean {
     return this.runs.filter((r) => r.id !== except && RUNNING.includes(r.state)).length >= this.limits.maxRuns;
@@ -1016,7 +1028,7 @@ export class MockRuns {
     this.launchLog.push({ runId: run.id, role: run.spec.role, guard: [GUARD, AGENT_GUARD].join(" "), at });
     if (!this.reports.has(run.id)) this.reports.set(run.id, { offered: true, report: null, revision: 0, calls: 0, rejections: 0, stale: false });
     const identity = inWork(run.spec.clonePath) ? { commitEmail: COMMIT_EMAIL } : {};
-    return this.update(run.id, { ...patch, ...identity, state: "launching", launchedAt: at, ...(run.slotWaitSince !== undefined ? { slotWaitSince: null } : {}) });
+    return this.update(run.id, { ...patch, ...identity, state: "launching", launchedAt: at, ...(run.slotWaitSince !== undefined ? { slotWaitSince: null } : {}), ...(run.queueReason ? { queueReason: null } : {}) });
   }
 
   /** Every launch so far, oldest first. */
@@ -1038,7 +1050,11 @@ export class MockRuns {
       if (run.waitReason) run = this.update(run.id, { waitReason: null });
     }
     // Over the cap a queued run stays queued, waiting for a slot from the first time it found none.
-    if (run.state === "queued" && this.full(run.id)) return run.slotWaitSince ? run : this.update(run.id, { slotWaitSince: this.now() });
+    if (run.state === "queued" && this.full(run.id)) {
+      // Said again on each pass, as the count it names can change.
+      const why = this.whyNoSlot(run.id);
+      return run.slotWaitSince && run.queueReason === why ? run : this.update(run.id, { slotWaitSince: run.slotWaitSince ?? this.now(), queueReason: why });
+    }
     const at = this.now();
     if (to === "launching") return this.markLaunching(run, { lastProgressAt: at, needs: null }, at);
     const patch: Partial<Run> = { state: to, lastProgressAt: at, needs: null };
@@ -1191,7 +1207,7 @@ export class MockRuns {
       // It has no session yet, so nothing is asked of Claude: one waiting for a slot is stopped, any other queued one
       // cancelled, before either starts.
       this.workstreams?.record(run.spec.workstream, actor, "run_stopped", { runId: id });
-      const next = this.update(id, { state: "stopped", endedAt: this.now(), slotWaitSince: null, error: NOT_STARTED });
+      const next = this.update(id, { state: "stopped", endedAt: this.now(), slotWaitSince: null, queueReason: null, error: NOT_STARTED });
       this.changed();
       return next;
     }
@@ -1288,7 +1304,7 @@ export class MockRuns {
     }
     const waiting = this.runs.filter((r) => r.state === "queued" && r.slotWaitSince && !r.shortId);
     for (const r of waiting) {
-      this.update(r.id, { state: "stopped", endedAt: this.now(), slotWaitSince: null, error: NOT_STARTED });
+      this.update(r.id, { state: "stopped", endedAt: this.now(), slotWaitSince: null, queueReason: null, error: NOT_STARTED });
       this.workstreams?.record(r.spec.workstream, "person", "run_stopped", { runId: r.id });
     }
     if (active.length || waiting.length) this.changed();
@@ -1485,14 +1501,14 @@ export class MockRuns {
     if (run?.state !== "queued") throw new Error("only a queued run can be started");
     if (this.waitsBehind(run) && !this.full(id)) {
       // The runs approved before it go first, as `start_in_line`.
-      this.update(id, { slotWaitSince: run.slotWaitSince ?? this.now() });
+      this.update(id, { slotWaitSince: run.slotWaitSince ?? this.now(), queueReason: BEHIND_EARLIER });
       this.launchWaiting();
       this.changed();
       return this.get(id) ?? run;
     }
     if (this.full(id)) {
       // Left waiting for a slot rather than refused, as `start_now` over the cap.
-      const waiting = run.slotWaitSince ? run : this.update(id, { slotWaitSince: this.now() });
+      const waiting = run.slotWaitSince ? run : this.update(id, { slotWaitSince: this.now(), queueReason: this.whyNoSlot(id) });
       this.changed();
       return waiting;
     }
