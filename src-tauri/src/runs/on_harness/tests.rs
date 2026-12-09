@@ -1943,7 +1943,8 @@ async fn a_run_a_usage_limit_failed_is_not_resumed_once_you_stopped_handed_over_
             Vec::new()
         }).await.unwrap();
         let refused = rig.svc.message_agent(&run.id, LIMIT_CARRY_ON, crate::domain::Actor::Person).await.unwrap_err().to_string();
-        assert!(!refused.is_empty(), "{how}");
+        let why = if how == "handed over" { crate::runs::message::HANDED_OVER_ASK } else { "This run is failed, so it takes no message." };
+        assert!(refused.contains(why), "{how}: {refused}");
         rig.fx.core.apply_session(&session, |run, _| {
             (run.worktree_removed_at, run.handed_over) = (None, false);
             Vec::new()

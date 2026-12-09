@@ -105,6 +105,15 @@ describe("a run a usage limit stopped", () => {
     expect(buttons(sheet(run))).not.toContain("Carry on");
   });
 
+  it("refuses a message in the mock once Clean up removed its worktree, as the harness does", () => {
+    const backend = harness();
+    const run = limited(backend);
+    expect(backend.runs.cleanup(run.id)).toMatchObject({ type: "removed" });
+    expect(limited(backend).worktreeRemovedAt).toBeTruthy();
+    expect(() => backend.runs.answer(run.id, CARRY_ON)).toThrow("This run is failed, so it takes no message.");
+    expect(limited(backend).state).toBe("failed");
+  });
+
   it("reads as a usage limit in Needs you, not a plain failure, and says what carries it on", () => {
     const need = (run: Run) => needs({ runs: [run], proposals: [], workstreams: [], dismissed: new Set(), connections: [] } as unknown as Parameters<typeof needs>[0]).find((n) => n.kind === "failure")!;
     const held = need(limited());

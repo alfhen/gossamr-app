@@ -1216,6 +1216,8 @@ export class MockRuns {
     if (run.handedOver && !tookBack) throw new Error(HANDED_OVER_ASK);
     // As on the harness: a run Resume here took back, or one whose turn failed in a session that still runs, takes your
     // message as its next prompt.
+    // A worktree Clean up removed leaves nothing to go on in, so the harness refuses as it does any failed run.
+    if (run.state === "failed" && run.failure?.type === "usageLimit" && run.worktreeRemovedAt) throw new Error("This run is failed, so it takes no message.");
     if (run.resumedHere || (run.state === "failed" && run.failure?.type === "usageLimit" && run.harnessSession)) {
       const problem = answerProblem(text);
       if (problem) throw new Error(problem);
