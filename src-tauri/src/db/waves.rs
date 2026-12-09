@@ -64,6 +64,17 @@ impl Db {
         Ok(self.conn.query_row(&format!("SELECT {COLUMNS} FROM waves WHERE id = ?1"), [id], wave).optional()?)
     }
 
+    /// Notes the default branch a wave with a base was started beside, so its agent's pushes there are refused too.
+    pub fn note_wave_default_branch(&self, id: &str, branch: &str) -> Result<()> {
+        self.conn.execute("UPDATE waves SET default_branch = ?2 WHERE id = ?1", params![id, branch])?;
+        Ok(())
+    }
+
+    /// The default branch noted for the wave run `run_id` is the agent of, when it has a base.
+    pub fn wave_default_branch(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT default_branch FROM waves WHERE run_id = ?1", [run_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+    }
+
     /// Whether run `run_id` is a wave's agent.
     pub fn is_wave_run(&self, run_id: &str) -> Result<bool> {
         Ok(self.conn.query_row("SELECT 1 FROM waves WHERE run_id = ?1", [run_id], |_| Ok(())).optional()?.is_some())

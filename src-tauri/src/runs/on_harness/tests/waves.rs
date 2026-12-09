@@ -217,6 +217,44 @@ async fn a_wave_whose_own_agent_begins_to_force_push_to_the_default_branch_is_st
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Stopped);
 }
 
+/// A wave on base `harness`, started past the Start button's refusal (the pipeline can't build on a base yet) so the
+/// worktree and the guard can be seen.
+async fn started_base_wave(rig: &Rig) -> (Run, Wave) {
+    let fx = &rig.fx;
+    let routes = fx.github_routes.as_ref().unwrap();
+    repo_files(routes, true, true);
+    crate::inbox::waves_testing::harness_files(routes, true, true, true);
+    let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".into()], Some("harness"), "Ready to build.").await.unwrap();
+    let plan = ClonePlan { path: rig.clone.clone(), base: "main".into(), name: "wave-h1-0001".into() };
+    let queued = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap();
+    (rig.svc.start_now(&queued.id).await.unwrap(), wave)
+}
+
+fn pushes_to(target: &str) -> String {
+    format!(
+        r#"{{"prompt": null}}
+{{"tool": {{"id": "p1", "name": "Bash", "input": {{"command": "git push origin {target}"}}}}}}
+"cancel"
+{{"end": "cancelled"}}
+{{"sleep": 600000}}
+{{"prompt": null}}"#
+    )
+}
+
+#[tokio::test]
+async fn a_base_waves_agent_works_from_the_base_and_is_stopped_on_sight_when_it_pushes_to_the_base_or_the_default_branch() {
+    for target in ["harness", "HEAD:harness", "HEAD:main"] {
+        let served = Served::new(&pushes_to(target), 4);
+        let rig = on_harness(&served).await;
+        let (run, wave) = started_base_wave(&rig).await;
+        assert_eq!(run.spec.base, "harness", "its worktree is cut from the base");
+        until_state(&rig, &run, RunState::Stopped).await;
+        assert!(rig.fx.core.run_events(&run.id).await.unwrap().iter().any(|e| e.text == WAVE_PUSHES), "{target}");
+        assert_eq!(wave_state(&rig, &wave).await, WaveState::Stopped, "{target}");
+    }
+}
+
 const MERGES: &str = r#"{"prompt": null}
 {"say": "Pull request 7 is open."}
 {"tool": {"id": "m1", "name": "Bash", "input": {"command": "gh  pr merge 7 --squash"}}}

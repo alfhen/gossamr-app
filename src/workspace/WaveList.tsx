@@ -1,5 +1,6 @@
 import { Button } from "../components/Button";
 import type { Need } from "../lib/needs";
+import { WAVE_BASE_NOT_YET, waveGuarded } from "../lib/waveBase";
 import type { Run, Wave, WaveAction, WaveState } from "../types";
 import { openNeed } from "./needsActions";
 import { useRuns } from "./runsStore";
@@ -66,7 +67,12 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                 </span>
               ) : (
                 <>
-                  {w.state === "proposed" && <span className="text-xs text-ws-ink3">{w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge or a push to the default branch, but only while the app runs and only for what it can see: only branch protection on the default branch, with a required review and no direct pushes, makes that certain.</span>}
+                  {w.state === "proposed" && (
+                    <span className="text-xs text-ws-ink3">
+                      {w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge or a push to {waveGuarded(w.base)}, but only while the app runs and only for what it can see: only branch protection on {waveGuarded(w.base)}, with a required review and no direct pushes, makes that certain.
+                      {w.base && ` ${WAVE_BASE_NOT_YET}`}
+                    </span>
+                  )}
                   {w.state === "interrupted" && <span className="text-xs text-ws-ink3">Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.</span>}
                   {w.state === "blocked" && <span className="text-xs text-ws-ink3">{blockedText(runs.find((r) => r.id === w.runId)?.looseEnds)}</span>}
                   {ACTIONS[w.state] && (

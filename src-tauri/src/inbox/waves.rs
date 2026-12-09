@@ -15,6 +15,7 @@ use crate::proposals;
 
 const WHY_CHARS: usize = 500;
 pub const WAVE_NOT_RESUMABLE: &str = "Only a wave that was cut short or is blocked can be resumed.";
+pub const BASE_NOT_YET: &str = "The pipeline can't build on another branch yet, so a wave with a base can't start.";
 
 fn refuse(message: impl Into<String>) -> Error {
     Error::Proposal(message.into())
@@ -137,7 +138,8 @@ impl Core {
         self.scope_of(&wave.connection_id).await
     }
 
-    /// A proposed wave, checked again before the person's start: the repo must still have both files.
+    /// A proposed wave, checked again before the person's start: the repo must still have both files, and the wave no
+    /// base, which agent-pr-pipeline can't build on yet.
     pub async fn wave_to_start(&self, scope: &Scope, id: &str) -> Result<Wave> {
         let wave = self.wave_in(scope, id).await?;
         if wave.state != WaveState::Proposed {
@@ -146,12 +148,19 @@ impl Core {
         if let Some(missing) = self.wave_missing(&wave.repo, wave.base.as_deref()).await? {
             return Err(refuse(missing));
         }
+        // The pipeline's workflow takes no base: it would build on the default branch while the brief says the base.
+        // Its base is kept, for when it can.
+        if wave.base.is_some() {
+            return Err(refuse(BASE_NOT_YET));
+        }
         Ok(wave)
     }
 
-    /// The person starts a proposed wave: its agent is queued in the wave's workstream, on the clone `plan` found.
-    /// Starting it twice queues one agent.
+    /// The person starts a proposed wave: its agent is queued in the wave's workstream, on the clone `plan` found, in a
+    /// worktree cut from the wave's base when it has one. Starting it twice queues one agent.
     pub async fn start_wave(&self, scope: &Scope, wave: &Wave, plan: ClonePlan) -> Result<Run> {
+        let default_branch = plan.base.clone();
+        let plan = ClonePlan { base: wave.base.clone().unwrap_or(plan.base), ..plan };
         let ask = super::PipRunAsk { role: Role::parse(crate::runs::consumer::WAVE_ROLE).map_err(refuse)?, brief: wave_brief(&wave.repo, &wave.plan, &wave.entries, wave.base.as_deref()), pr: None };
         let (spec, _) = self.build_pip_run(scope, &wave.workstream, None, ask, wave.repo.clone(), plan).await?;
         let now = Utc::now();
@@ -168,6 +177,9 @@ impl Core {
                 // Declined since it was read: the error rolls the queued run back.
                 if !db.settle_wave(&wave.id, WaveState::Running, Some(&run.id), now)? {
                     return Err(refuse("This wave was already started or declined."));
+                }
+                if wave.base.as_deref().is_some_and(|base| base != default_branch) {
+                    db.note_wave_default_branch(&wave.id, &default_branch)?;
                 }
                 db.append_workstream_event(&WorkstreamEvent::new(&ws, Actor::Person, "wave_started", now).run(&run.id).detail(wave.repo.clone()))?;
             }
@@ -207,6 +219,12 @@ impl Core {
     /// that can't be told counts as one, so a wave is never sent "carry on".
     pub async fn is_wave_run(&self, run_id: &str) -> bool {
         self.wave_run(run_id).await.unwrap_or(true)
+    }
+
+    /// The default branch beside the base a wave run's worktree was cut from, which its agent may not push to either;
+    /// none for a wave with no base, whose base is the default branch.
+    pub async fn wave_default_branch(&self, run_id: &str) -> Result<Option<String>> {
+        self.with_app_db(|db| db.wave_default_branch(run_id)).await
     }
 
     /// Whether run `run_id` is a wave's agent, or none when the waves can't be read.
@@ -284,11 +302,9 @@ mod tests {
         }
         harness_files(&routes, false, true, true);
         let why = propose("harness").await.unwrap_err().to_string();
-        println!("refused: {why}");
         assert!(why.contains("has no branch harness"), "{why}");
         harness_files(&routes, true, false, true);
         let why = propose("harness").await.unwrap_err().to_string();
-        println!("refused: {why}");
         assert!(why.contains("its base branch harness has no docs/goals.md") && !why.contains("pipeline.json"), "the default branch's copy doesn't count: {why}");
         assert!(fx.core.waves_in(&fx.scope).await.unwrap().is_empty());
         harness_files(&routes, true, true, true);
@@ -300,11 +316,29 @@ mod tests {
         let why = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap_err().to_string();
         assert!(why.contains("base branch harness has no .github/pipeline.json"), "checked again on the base at Start: {why}");
         harness_files(&routes, true, true, true);
-        let wave = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap();
+        let refused = fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap_err().to_string();
+        assert_eq!(refused, BASE_NOT_YET, "the pipeline can't build on a base yet");
+        assert!(refused.contains("The pipeline can't build on another branch yet"));
+        let kept = fx.core.wave_in(&fx.scope, &wave.id).await.unwrap();
+        assert_eq!((kept.state, kept.base.as_deref()), (WaveState::Proposed, Some("harness")), "the wave and its base are kept for when it can");
+        assert!(fx.core.runs_in(&fx.scope, &crate::domain::RunQuery::default()).await.unwrap().is_empty(), "Start queued nothing");
+    }
+
+    #[tokio::test]
+    async fn a_base_waves_agent_gets_a_worktree_cut_from_the_base_and_a_brief_that_builds_on_it() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        let routes = fx.github_routes.clone().unwrap();
+        repo_files(&routes, true, true);
+        harness_files(&routes, true, true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let entries = vec!["H1. Cart".to_string()];
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &entries, Some("harness"), "Ready.").await.unwrap();
         let clone = fx.home.join("Gossamr/agents/acme/webshop");
         std::fs::create_dir_all(clone.join(".git")).unwrap();
         let plan = ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: "wave-1".into() };
         let run = fx.core.start_wave(&fx.scope, &wave, plan).await.unwrap();
+        assert_eq!(run.spec.base, "harness", "the worktree is cut from the base, where its plan, goals and gates were checked");
+        assert_eq!(fx.core.wave_default_branch(&run.id).await.unwrap().as_deref(), Some("main"), "the default branch is kept for the push guard");
         assert_eq!(run.spec.brief, wave_brief("acme/webshop", "docs/plan.md", &entries, Some("harness")));
         assert!(run.spec.brief.contains("opens each pull request against `harness`"), "{}", run.spec.brief);
     }
@@ -324,6 +358,8 @@ mod tests {
         let run = fx.core.start_wave(&fx.scope, &fx.core.wave_to_start(&fx.scope, &wave.id).await.unwrap(), plan).await.unwrap();
         assert_eq!(run.spec.brief, wave_brief("acme/webshop", "docs/plan.md", &["H1".into()], None));
         assert!(run.spec.brief.contains("from the default branch.") && !run.spec.brief.contains("harness"));
+        assert_eq!(run.spec.base, "main", "its worktree is cut from the default branch, as before");
+        assert_eq!(fx.core.wave_default_branch(&run.id).await.unwrap(), None, "the guard watches the run's base alone");
     }
 
     #[tokio::test]
