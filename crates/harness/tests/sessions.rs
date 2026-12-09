@@ -105,13 +105,13 @@ async fn life_a_failure_is_an_event_and_ends_the_turn() {
     harness.send(&id, "one").unwrap();
     let failed = until(&mut events, |body| matches!(body, Body::Failed { .. })).await;
     let reason = "the model is not available".to_owned();
-    assert_eq!(failed.last().unwrap().body, Body::Failed { kind: FailKind::Provider, reason });
+    assert_eq!(failed.last().unwrap().body, Body::Failed { kind: FailKind::Provider, reason, resets_at: None });
     // With a limit of one, the next turn starts only if the failure gave its slot back.
     harness.send(&id, "two").unwrap();
     let rest = until(&mut events, |body| matches!(*body, Body::Closed { .. })).await;
     assert_eq!(types(&rest), ["prompted", "turn_started", "text", "failed", "closed"]);
     let reason = "the agent stopped in the middle of a turn".to_owned();
-    assert_eq!(rest[3].body, Body::Failed { kind: FailKind::AgentStopped, reason });
+    assert_eq!(rest[3].body, Body::Failed { kind: FailKind::AgentStopped, reason, resets_at: None });
     assert!(harness.send(&id, "three").is_err(), "a closed session takes no request");
 }
 
@@ -126,7 +126,7 @@ async fn life_a_store_that_fails_stops_the_session_and_says_so() {
     harness.send(&id, "list the files").unwrap();
     let failed = next(&mut events).await;
     assert_eq!(failed.seq, 0, "no number could be given");
-    assert!(matches!(&failed.body, Body::Failed { kind: FailKind::Harness, reason } if reason.starts_with("the store could not keep")));
+    assert!(matches!(&failed.body, Body::Failed { kind: FailKind::Harness, reason, .. } if reason.starts_with("the store could not keep")));
     let closed = until(&mut events, |body| matches!(*body, Body::Closed { .. })).await;
     assert_eq!(closed.last().unwrap().seq, 0);
     assert_eq!(closed.last().unwrap().body, Body::Closed { by: harness::event::ClosedBy::Harness }, "it ended because the store did");
@@ -317,7 +317,7 @@ async fn limit_an_agent_that_will_not_stop_is_killed_after_the_grace_and_the_ses
     assert!(*killed.lock().unwrap(), "the driver was told to kill");
     let reason = "the agent was still running 300 ms after the stop, so the driver was told to kill it".to_owned();
     assert_eq!(types(&rest), ["started", "failed", "closed"]);
-    assert_eq!(rest[1].body, Body::Failed { kind: FailKind::AgentStopped, reason });
+    assert_eq!(rest[1].body, Body::Failed { kind: FailKind::AgentStopped, reason, resets_at: None });
 }
 
 #[tokio::test]
@@ -987,13 +987,13 @@ async fn turn_a_driver_that_starts_a_turn_inside_a_turn_or_ends_one_it_never_sta
     harness.send(&id, "go").unwrap();
     let turn = until(&mut events, |body| matches!(body, Body::TurnEnded { .. })).await;
     assert_eq!(types(&turn), ["started", "prompted", "turn_started", "text", "failed", "turn_started", "turn_ended"]);
-    assert_eq!(turn[4].body, Body::Failed { kind: FailKind::Driver, reason: "the driver started a turn while one was running".into() });
+    assert_eq!(turn[4].body, Body::Failed { kind: FailKind::Driver, reason: "the driver started a turn while one was running".into(), resets_at: None });
 
     let (other, mut other_events) = open_on(&harness, "says", false).await;
     harness.send(&other, "go").unwrap();
     let turn = until(&mut other_events, |body| matches!(body, Body::Failed { .. })).await;
     assert_eq!(types(&turn), ["started", "prompted", "failed"], "the stray end is not passed on");
-    assert_eq!(turn[2].body, Body::Failed { kind: FailKind::Driver, reason: "the driver ended a turn it never started".into() });
+    assert_eq!(turn[2].body, Body::Failed { kind: FailKind::Driver, reason: "the driver ended a turn it never started".into(), resets_at: None });
     // Both turns gave their slot back: with a limit of one, a third prompt runs.
     harness.send(&id, "again").unwrap();
     until(&mut events, |body| matches!(body, Body::TurnEnded { .. })).await;
@@ -1642,7 +1642,7 @@ async fn shutdown_stops_waiting_for_an_agent_that_ignores_stop_and_kill_and_free
     // Free once a child another test's thread is starting has exec'd: until then it holds a copy of the lock.
     let store = reopen(&dir).await;
     let last = store.events(&stuck, 0).unwrap().pop().unwrap();
-    assert!(matches!(&last.body, Body::Failed { kind: FailKind::Stuck, reason } if reason.contains("shut down")), "{last:?}");
+    assert!(matches!(&last.body, Body::Failed { kind: FailKind::Stuck, reason, .. } if reason.contains("shut down")), "{last:?}");
     assert!(matches!(store.events(&gone, 0).unwrap().pop().unwrap().body, Body::Closed { .. }), "the others closed");
     let_go.notify_one();
 }
@@ -2272,7 +2272,7 @@ impl Driver for CutWhileAsking {
                 if let Command::Prompt(_) = command {
                     let _ = output.send(Body::TurnStarted);
                     let _ = output.send(Body::Permission { id: "p1".into(), kind: PermissionKind::Tool, tool: "Read".into(), input: json!({}) });
-                    let _ = output.send(Body::Failed { kind: FailKind::AgentStopped, reason: "claude exited in the middle of a turn, ended by signal 15".into() });
+                    let _ = output.send(Body::Failed { kind: FailKind::AgentStopped, reason: "claude exited in the middle of a turn, ended by signal 15".into(), resets_at: None });
                     break;
                 }
             }

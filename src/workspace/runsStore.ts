@@ -143,7 +143,7 @@ interface RunsState {
   answerPermission(id: string, request: string, decision: "allow" | "deny"): Promise<boolean>;
   retryLaunch(id: string): Promise<void>;
   /** The step a failed run needs the person for: Terminal to sign in or take over, or the install page. */
-  fix(id: string, act: Exclude<FailureAct, "pip" | "cleanup">): Promise<void>;
+  fix(id: string, act: Exclude<FailureAct, "pip" | "cleanup" | "carryOn">): Promise<void>;
   /** Notes that the person copied the command to run it themselves, which is as good as opening Terminal. */
   noteCopied(id: string): void;
   /**
@@ -420,8 +420,9 @@ export const useRuns = create<RunsState>((set, get) => ({
     if (!backend || answering.has(id)) return false;
     set({ answering: new Set([...answering, id]) });
     const asked = (on: boolean) => set({ handedOverAsked: new Set([...get().handedOverAsked].filter((x) => x !== id).concat(on ? [id] : [])) });
-    // A run Resume here took back has no question: what you send is a message.
-    const message = !!get().runs.find((r) => r.id === id)?.resumedHere;
+    // A run Resume here took back, or one whose turn failed, has no question: what you send is a message.
+    const sent = get().runs.find((r) => r.id === id);
+    const message = !!sent?.resumedHere || sent?.state === "failed";
     try {
       const run = await backend.runsAnswer(id, text, options);
       set({ answered: { ...get().answered, [id]: run.lastProgressAt } });
@@ -431,7 +432,7 @@ export const useRuns = create<RunsState>((set, get) => ({
     } catch (e) {
       // The answer box asks whether you took it back, so a toast would only repeat it.
       if (messageOf(e).includes(HANDED_OVER_ASK)) asked(true);
-      else useToasts.getState().push(`Couldn't send the answer: ${messageOf(e)}`);
+      else useToasts.getState().push(`Couldn't send the ${message ? "message" : "answer"}: ${messageOf(e)}`);
       return false;
     } finally {
       set({ answering: new Set([...get().answering].filter((x) => x !== id)) });

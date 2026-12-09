@@ -412,6 +412,23 @@ The app closes the session of a run that is Done or Failed once it has sat idle 
 
 Not checked: whether a job set with `CronCreate` or `ScheduleWakeup` in `-p` fires at all while the session sits idle with stdin open, and so whether the close loses anything an agent of a run would set.
 
+## A usage limit (Claude Code 2.1.332, read from the CLI's own schema, not a recorded run)
+
+This comes from the installed CLI's message schema, read statically. No real run hit a limit for it, and no stream of one is recorded.
+
+Claude says a `rate_limit_event` line with `rate_limit_info`: `{status: "allowed" | "allowed_warning" | "rejected", resetsAt?: int, rateLimitType?: "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet" | "seven_day_overage_included" | "overage", utilization?, overageStatus?, overageResetsAt?, …}`. `resetsAt` is `Math.round(Number(anthropic-ratelimit-unified-reset))`, the API's reset header, in seconds since the Unix epoch.
+
+The CLI emits `rate_limit_event` only when the info changes, not once per turn. A prompt sent while a limit still holds is refused with no new event. When Claude goes on with another model it says `{type: "system", subtype: "model_fallback", …}`.
+
+What the harness does with it (`crates/harness/src/claude/driver.rs`):
+
+- A `rejected` event marks the session as limited, with its reset, unless `overageStatus` is `allowed` or `allowed_warning` (extra usage carries the turn on). Any other status clears the mark, and so do `model_fallback`, a turn that succeeds and a failure of the session. The mark outlasts a turn that fails and a new prompt, because the CLI does not repeat the event.
+- A turn is a usage limit (`usage_limit`, with `resets_at`) only if its `result` is an error while marked.
+- With no event, a failed turn's text names one: "usage limit", "hit your limit", "hour limit reached", "weekly limit reached" or "out of extra usage". The older wording `Claude AI usage limit reached|<epoch>` carries its reset after the bar.
+- A `resetsAt` not after the epoch, or more than about a year ahead, is taken as unknown, in the harness and again in Gossamr (`src-tauri/src/runs/consumer.rs`).
+
+Not checked: the exact text of a real limited turn's `result`, and whether a `rejected` event always comes before it.
+
 ## Running the real tests
 
 ```

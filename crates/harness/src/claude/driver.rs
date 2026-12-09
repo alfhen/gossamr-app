@@ -420,6 +420,11 @@ pub struct Stream {
     aside: std::cell::RefCell<Vec<Body>>,
     /// The work running in the background: while any runs the session's work is not finished, though its turn ended.
     tasks: BackgroundTasks,
+    /// Claude said the login's usage limit is refusing turns, and when it resets if it said: a turn that fails while it
+    /// holds fails as one. Claude says the limit only when it changes, so the mark outlasts a turn: a prompt sent before
+    /// the reset meets it again with no new word. A turn that succeeds, a status other than rejected, a fall back to
+    /// another model and a failure of the session clear it; so does a rejected limit that extra usage carries on past.
+    limited: Option<Option<i64>>,
 }
 
 /// Claude's background tasks by task id, each a workflow or a command. The first of a kind to begin and the last of it to
@@ -599,8 +604,8 @@ impl Stream {
         let (permissions, unchecked, switches, confirmed, confirmed_mode, taken) = (None, None, VecDeque::new(), None, None, 0);
         let (streaming, aside) = (Default::default(), Default::default());
         let images = Vec::new();
-        let tasks = Default::default();
-        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside, tasks }
+        let (tasks, limited) = (Default::default(), None);
+        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside, tasks, limited }
     }
 
     /// Closes stdin, which is how Claude is told to go.
@@ -764,7 +769,8 @@ impl Stream {
         (self.turn, self.cancelled) = (false, false);
         self.asked.clear();
         self.held.clear();
-        self.emit(Body::Failed { kind, reason });
+        self.limited = None;
+        self.emit(Body::Failed { kind, reason, resets_at: None });
     }
 
     /// Opens a turn the agent started by itself, so what it says has one to belong to.
@@ -914,6 +920,14 @@ impl Stream {
                 }
             }
             Some("result") => self.ended(&line),
+            // Said when the login's limit changes: a `rejected` one refuses turns, unless extra usage carries them on.
+            Some("rate_limit_event") => {
+                let info = &line["rate_limit_info"];
+                let overage = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"));
+                self.limited = (info["status"] == "rejected" && !overage).then(|| info["resetsAt"].as_i64().and_then(crate::driver::plausible_reset));
+            }
+            // Claude went on with another model, so the limit it fell back from refuses nothing.
+            Some("system") if line["subtype"] == "model_fallback" => self.limited = None,
             _ => {}
         }
     }
@@ -945,9 +959,16 @@ impl Stream {
             (false, true) => Body::TurnEnded { how: TurnEnd::Cancelled },
             (false, false) => {
                 let reason = result["result"].as_str().or(result["subtype"].as_str()).unwrap_or("the turn failed");
-                Body::Failed { kind: FailKind::Provider, reason: reason.to_owned() }
+                match self.limited {
+                    Some(resets_at) => Body::Failed { kind: FailKind::UsageLimit, reason: reason.to_owned(), resets_at },
+                    None if crate::driver::says_usage_limit(reason) => Body::Failed { kind: FailKind::UsageLimit, reason: reason.to_owned(), resets_at: crate::driver::reset_in_text(reason) },
+                    None => Body::Failed { kind: FailKind::Provider, reason: reason.to_owned(), resets_at: None },
+                }
             }
         };
+        if ok {
+            self.limited = None;
+        }
         (self.turn, self.cancelled) = (false, false);
         self.asked.clear();
         let total = result["total_cost_usd"].as_f64().filter(|total| total.is_finite() && *total >= 0.0);
@@ -1278,6 +1299,91 @@ mod tests {
         assert_eq!(sent[0]["request"]["subtype"], "interrupt");
         w.agent(json!({"type": "result", "subtype": "error_during_execution", "is_error": true}));
         assert_eq!(w.said().last(), Some(&Body::TurnEnded { how: TurnEnd::Cancelled }));
+    }
+
+    #[test]
+    fn a_turn_a_rejected_rate_limit_refused_fails_as_a_usage_limit_with_its_reset_and_a_turn_that_succeeds_ends_it() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        let limit = |status: &str| json!({"type": "rate_limit_event", "rate_limit_info": {"status": status, "resetsAt": 1_765_040_400, "rateLimitType": "five_hour"}});
+        let errored = || json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+        w.agent(limit("allowed_warning"));
+        w.agent(limit("rejected"));
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit · resets 5pm"}));
+        let failed = Body::Failed { kind: FailKind::UsageLimit, reason: "You've hit your limit · resets 5pm".into(), resets_at: Some(1_765_040_400) };
+        assert_eq!(w.said().last(), Some(&failed));
+        w.stream.prompt("again".into());
+        w.agent(errored());
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "error_during_execution".into(), resets_at: Some(1_765_040_400) }), "Claude says the limit only when it changes, so a prompt before the reset meets it with no new word");
+        w.stream.prompt("after the reset".into());
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": false, "result": "done"}));
+        w.stream.prompt("once more".into());
+        w.agent(errored());
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::Provider, reason: "error_during_execution".into(), resets_at: None }), "a turn that succeeded ended the limit");
+        w.stream.prompt("and again".into());
+        w.agent(limit("rejected"));
+        w.agent(limit("allowed"));
+        w.agent(errored());
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a limit that allowed again refused nothing");
+    }
+
+    #[test]
+    fn a_rejected_limit_claude_falls_back_from_or_extra_usage_carries_on_past_refuses_nothing() {
+        let errored = || json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1_765_040_400, "rateLimitType": "seven_day_opus"}}));
+        w.agent(json!({"type": "system", "subtype": "model_fallback"}));
+        w.agent(errored());
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a fall back to another model");
+        for overage in ["allowed", "allowed_warning"] {
+            w.stream.prompt("again".into());
+            w.agent(json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1_765_040_400, "rateLimitType": "five_hour", "overageStatus": overage}}));
+            w.agent(errored());
+            assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "extra usage {overage}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_limit_is_forgotten_by_a_failure_of_the_session_and_a_reset_past_a_year_is_unknown() {
+        let rejected = |at: i64| json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": at, "rateLimitType": "five_hour"}});
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(rejected(1_765_040_400));
+        w.stream.fail("claude went away".into());
+        w.said();
+        // A turn Claude starts by itself after the failure.
+        w.agent(json!({"type": "result", "subtype": "error_during_execution", "is_error": true}));
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a failure forgot it");
+        let far = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + crate::driver::RESET_HORIZON_SECS + 60;
+        w.stream.prompt("and again".into());
+        w.agent(rejected(far));
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit"}));
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "You've hit your limit".into(), resets_at: None }), "a reset past a year is unknown");
+    }
+
+    #[test]
+    fn a_failed_turn_whose_text_names_a_usage_limit_is_one_with_a_reset_only_from_the_older_wordings_epoch() {
+        for text in ["Claude AI usage limit reached", "You've hit your limit · resets 5pm (UTC)", "5-hour limit reached", "You're out of extra usage · resets 5pm", "Claude AI usage limit reached|99999999999"] {
+            let mut w = wire();
+            w.stream.prompt("go".into());
+            w.agent(init());
+            w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": text}));
+            assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: text.into(), resets_at: None }), "{text}");
+        }
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "Claude AI usage limit reached|1765040400"}));
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "Claude AI usage limit reached|1765040400".into(), resets_at: Some(1_765_040_400) }), "the older wording's reset");
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "Context limit reached"}));
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a context limit is no usage limit");
     }
 
     #[test]
@@ -1857,7 +1963,7 @@ mod tests {
             }
             let kind = if cut { FailKind::AgentStopped } else { FailKind::Provider };
             assert!(
-                said.iter().any(|body| matches!(body, Body::Failed { kind: k, reason } if *k == kind && reason.starts_with("claude exited in the middle of a turn"))),
+                said.iter().any(|body| matches!(body, Body::Failed { kind: k, reason, .. } if *k == kind && reason.starts_with("claude exited in the middle of a turn"))),
                 "signal {signal}: {said:?}"
             );
         }

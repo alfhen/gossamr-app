@@ -314,7 +314,7 @@ fn retention_a_withheld_event_keeps_its_fields_with_their_json_types_at_clean_up
         Body::Permission { id: "p1".into(), kind: PermissionKind::Command, tool: "Bash".into(), input: serde_json::json!({}) },
         Body::Answered { id: "p1".into(), decision: Decision::Allow, message: None },
         Body::TurnEnded { how: TurnEnd::Done },
-        Body::Failed { kind: FailKind::Provider, reason: "private".into() },
+        Body::Failed { kind: FailKind::Provider, reason: "private".into(), resets_at: None },
     ];
     let old = now_ms() - KEEP_MS - 60_000;
     for (session, ms) in [("cleaned", now_ms()), ("aged", old)] {

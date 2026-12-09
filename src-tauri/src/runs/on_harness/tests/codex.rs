@@ -224,7 +224,7 @@ impl harness::driver::Driver for Unsupported {
         let (commands, mut asked) = mpsc::unbounded_channel();
         let (output, said) = mpsc::unbounded_channel();
         if self.0 == Fails::BeforeThread {
-            let _ = output.send(Body::Failed { kind: FailKind::VersionNotSupported, reason: NO_VERSION.into() });
+            let _ = output.send(Body::Failed { kind: FailKind::VersionNotSupported, reason: NO_VERSION.into(), resets_at: None });
             return Ok(AgentLink { commands, output: said, process: None, tree: None });
         }
         let _ = output.send(Body::Started { provider_session: THREAD.into(), resumed: launch.resume.is_some() });
@@ -235,7 +235,7 @@ impl harness::driver::Driver for Unsupported {
                     Command::Prompt(_) => {
                         let _ = output.send(Body::TurnStarted);
                         if fails {
-                            let _ = output.send(Body::Failed { kind: FailKind::VersionNotSupported, reason: NO_VERSION.into() });
+                            let _ = output.send(Body::Failed { kind: FailKind::VersionNotSupported, reason: NO_VERSION.into(), resets_at: None });
                             return;
                         }
                         let _ = output.send(Body::Text { text: "Done.".into() });
