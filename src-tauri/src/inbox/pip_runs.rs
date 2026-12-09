@@ -159,6 +159,13 @@ impl Core {
                 super::workstreams::require_startable(db, &connection_id, ws, item.as_ref())?;
             }
             run.runs_on = workstream.as_deref().map(|ws| db.workstream(ws)).transpose()?.flatten().and_then(|ws| ws.agents_model).or(default_choice);
+            // Two starts can plan before either is stored and draw the same name. This transaction holds the database,
+            // so a name checked here can't be taken before the insert.
+            let taken = db.run_names()?;
+            if taken.contains(&run.spec.name) {
+                run.spec.name = crate::runs::repo::another_name(&run.spec.name, &taken);
+                (run.digest, run.expected_worktree) = (run.spec.digest(), run.spec.worktree());
+            }
             let (run, fresh) = db.insert_started_run(&run, start.key)?;
             if let (true, Some(ws)) = (fresh, workstream.as_deref()) {
                 let how = if start.wake { "wake turn" } else { "conversation" };

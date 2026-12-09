@@ -193,6 +193,27 @@ impl Db {
         Ok(out)
     }
 
+    /// The worktree and branch names of every row in `runs`, of any connection and archived or not. It reads past this
+    /// handle's reach on purpose: `runs_worktree` is unique over the whole table, and a stored name may not be in git
+    /// yet or any more.
+    pub fn run_names(&self) -> Result<std::collections::HashSet<String>> {
+        // The column keeps the worktree the run was queued with; `data` has the one its session opened in.
+        let mut stmt = self.conn.prepare(
+            "SELECT json_extract(data, '$.spec.name'), expected_worktree, json_extract(data, '$.expectedWorktree'), json_extract(data, '$.branch') FROM runs",
+        )?;
+        let rows = stmt.query_map([], |r| Ok([r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?;
+        let mut names = std::collections::HashSet::new();
+        for row in rows {
+            let [name, queued_in, opened_in, branch] = row?;
+            names.extend(name);
+            for worktree in [queued_in, opened_in].into_iter().flatten() {
+                names.extend(std::path::Path::new(&worktree).file_name().map(|n| n.to_string_lossy().into_owned()));
+            }
+            names.extend(branch.map(|b| b.strip_prefix("worktree-").map_or(b.clone(), str::to_owned)));
+        }
+        Ok(names)
+    }
+
     /// Archives each listed run that is over and not archived already, and returns the ids that were.
     pub fn archive_runs(&self, ids: &[String], at: chrono::DateTime<chrono::Utc>) -> Result<Vec<String>> {
         self.atomically(|db| {
