@@ -1366,6 +1366,8 @@ export interface Wave {
   repo: string;
   plan: string;
   entries: string[];
+  /** The branch the wave builds on and opens its pull requests against; null for the repo's default branch. */
+  base: string | null;
   /** Why Pip proposed it, in Pip's words. */
   why: string;
   state: WaveState;

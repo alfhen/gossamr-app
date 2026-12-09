@@ -1399,6 +1399,7 @@ async fn a_waves_question_permission_or_stop_wakes_no_pip_and_its_end_does() {
         repo: "acme/webshop".into(),
         plan: "docs/plan.md".into(),
         entries: vec!["H1".into()],
+        base: None,
         why: "Ready.".into(),
         state: crate::domain::wave::WaveState::Running,
         run_id: Some(run.into()),

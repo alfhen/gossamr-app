@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn a_two_entry_waves_brief_lets_it_push_a_new_branch_for_each_entry_and_no_other() {
-        let brief = super::super::wave::wave_brief("acme/webshop", "docs/plan.md", &["H1. Cart".into(), "H2. Checkout".into()]);
+        let brief = super::super::wave::wave_brief("acme/webshop", "docs/plan.md", &["H1. Cart".into(), "H2. Checkout".into()], None);
         let wave = RunSpec { brief, ..with_role(super::super::wave::ROLE) };
         let said = render_prompt_from(&wave, Start::HarnessWorktree);
         for gone in ["push only on", "don't create another branch", "create no other branch", "Push no branch but your own"] {
@@ -1096,7 +1096,7 @@ mod tests {
 
     #[test]
     fn every_brief_says_once_to_push_only_after_the_commit_succeeded_and_to_report_a_failed_commit_without_retrying() {
-        let wave = RunSpec { brief: super::super::wave::wave_brief("acme/webshop", "docs/plan.md", &["H1. Cart".into()]), ..with_role(super::super::wave::ROLE) };
+        let wave = RunSpec { brief: super::super::wave::wave_brief("acme/webshop", "docs/plan.md", &["H1. Cart".into()], None), ..with_role(super::super::wave::ROLE) };
         let pinned = RunSpec { pr: Some(12), pr_sha: Some("a1b2c3d4e5f6".into()), ..with_role("reviewer") };
         for spec in [ticketed(), RunSpec { report: false, ..ticketed() }, with_role("planner"), pinned, wave] {
             for start in [Start::OwnCheckout, Start::HarnessWorktree] {
