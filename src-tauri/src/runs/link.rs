@@ -83,8 +83,8 @@ pub enum NotResumed {
 /// How long `caught_up` waits for an event before it asks the harness again.
 const CAUGHT_UP_TICK: Duration = Duration::from_millis(500);
 
-/// How long a start waits for the watching connection to take the watch of its new session, and for the harness to
-/// take its brief. The connection takes commands one at a time, so one held up would otherwise hold the launch lock.
+/// How long a follow waits for the watching connection to take its watch. The connection takes commands one at a
+/// time, so one held up would otherwise hold the launch lock, and every start, answer and message with it.
 pub const FOLLOW_TAKES_UP_TO: Duration = Duration::from_secs(30);
 
 enum Command {
@@ -180,16 +180,27 @@ impl Link {
         };
         let answered = self.ask(op).await?;
         if let Some(session) = resumes {
-            let applied = self.inner.core.session_run(&session).await.map_err(|e| e.to_string())?;
-            if let Some((_, follow)) = applied.filter(|(_, follow)| !follow.ended) {
-                self.follow(&session, follow.seq).await?;
-            }
+            self.follow_taken(&session).await?;
         }
         Ok(answered)
     }
 
+    /// The follow `call` makes once the harness took a call that can start `session` again.
+    pub(crate) async fn follow_taken(&self, session: &str) -> Result<(), String> {
+        let applied = self.inner.core.session_run(session).await.map_err(|e| e.to_string())?;
+        if let Some((_, follow)) = applied.filter(|(_, follow)| !follow.ended) {
+            // The harness took the call. A watch that is slow still comes once the watching connection gets to it, so
+            // the call is not reported as failed for it.
+            match self.follow_within(session, follow.seq).await {
+                Some(followed) => followed?,
+                None => eprintln!("{}; session {session} is watched once the watching connection gets to it", self.slow_watch()),
+            }
+        }
+        Ok(())
+    }
+
     /// The harness's answer to `op`, and nothing more: `call` without its follow.
-    async fn ask(&self, mut op: Op) -> Result<Value, String> {
+    pub(crate) async fn ask(&self, mut op: Op) -> Result<Value, String> {
         let now = self.permissions();
         let asked = match &mut op {
             Op::Send { session, permissions, .. } | Op::AnswerQuestion { session, permissions, .. } | Op::Resume { session, permissions, .. } | Op::TakeBack { session, permissions } => {
@@ -322,7 +333,7 @@ impl Link {
             "it opened a session but Gossamr couldn't keep it with its run".to_owned()
         });
         let followed = match bound {
-            Ok(()) => self.follow_new(&session).await.map_err(|e| format!("it opened a session but Gossamr couldn't follow it: {e}")),
+            Ok(()) => self.follow(&session, 0).await.map_err(|e| format!("it opened a session but Gossamr couldn't follow it: {e}")),
             Err(e) => Err(e),
         };
         if let Err(why) = followed {
@@ -580,30 +591,36 @@ impl Link {
 
     /// Watches a session from after `after`, once the watching connection is up.
     pub async fn follow(&self, session: &str, after: u64) -> Result<(), String> {
+        self.follow_within(session, after).await.unwrap_or_else(|| Err(self.slow_watch()))
+    }
+
+    /// `follow`, or None when the watching connection didn't take the watch within `follow_limit`. Starts, answers and
+    /// messages follow under the launch lock, so one watching connection that is held up must not hold up every
+    /// other action, and Pip's start with them. The command stays queued, so the watch is still taken later.
+    async fn follow_within(&self, session: &str, after: u64) -> Option<Result<(), String>> {
         #[cfg(test)]
         {
             use std::sync::atomic::Ordering::SeqCst;
             let left = self.inner.failing_follows.load(SeqCst);
             if left > 0 {
                 self.inner.failing_follows.store(left - 1, SeqCst);
-                return Err("the watch failed, for a test".into());
+                return Some(Err("the watch failed, for a test".into()));
             }
         }
         let (done, answered) = oneshot::channel();
-        self.inner.commands.send(Command::Follow { session: session.to_owned(), after, done }).map_err(|_| "the link to the harness has stopped".to_owned())?;
-        answered.await.map_err(|_| "the link to the harness has stopped".to_owned())?
-    }
-
-    /// `follow` for a session just opened, which gives up after `follow_limit`: a start holds the launch lock, so a
-    /// watching connection that is held up must not hold up every other start, and Pip's with them.
-    async fn follow_new(&self, session: &str) -> Result<(), String> {
-        let limit = self.follow_limit();
-        match tokio::time::timeout(limit, self.follow(session, 0)).await {
-            Ok(followed) => followed,
-            Err(_) => Err(format!("the harness didn't start sending its events within {} seconds", limit.as_secs())),
+        if self.inner.commands.send(Command::Follow { session: session.to_owned(), after, done }).is_err() {
+            return Some(Err("the link to the harness has stopped".to_owned()));
         }
+        let answered = tokio::time::timeout(self.follow_limit(), answered).await.ok()?;
+        Some(answered.unwrap_or_else(|_| Err("the link to the harness has stopped".to_owned())))
     }
 
+    /// What a follow that gave up says.
+    fn slow_watch(&self) -> String {
+        format!("Gossamr's watch of the harness was slow: it didn't take this session within {} seconds", self.follow_limit().as_secs())
+    }
+
+    /// How long a follow waits for its watch; see `FOLLOW_TAKES_UP_TO`.
     pub fn follow_limit(&self) -> Duration {
         #[cfg(test)]
         if let Some(limit) = *self.inner.follow_limit.lock().unwrap_or_else(|e| e.into_inner()) {

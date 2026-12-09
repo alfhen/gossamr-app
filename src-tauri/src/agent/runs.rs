@@ -592,10 +592,11 @@ async fn start_checked(st: &McpState, pip: &PipRun, request_id: &str, key: &str,
     };
     (st.workstreams)(&run.connection_id);
     let on = run.item.as_ref().map_or_else(|| format!("in {repo} with no ticket"), |i| format!("on {} in {repo}", i.key));
-    let wait = match (&run.wait_reason, run.slot_wait_since) {
-        (Some(why), _) => format!(" {why}"),
-        (None, Some(_)) => " It waits for a free slot.".to_owned(),
-        (None, None) => String::new(),
+    let wait = match (&run.wait_reason, &run.queue_reason, run.slot_wait_since) {
+        (Some(why), _, _) => format!(" {why}"),
+        (None, Some(why), _) => format!(" {why}."),
+        (None, None, Some(_)) => " It waits for a free slot.".to_owned(),
+        (None, None, None) => String::new(),
     };
     Ok(format!("Started {name} (run {}): {} {on}.{wait}", run.id, role.as_str()))
 }

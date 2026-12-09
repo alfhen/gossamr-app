@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, SecondsFormat, Utc};
@@ -305,12 +305,15 @@ pub struct Core {
     /// judged on. `app.sqlite` keeps only the copy the app's redactor masked, so this one lives in memory, and a restart
     /// reads it again from the harness's events.
     shown: Mutex<HashMap<(String, String), crate::domain::PermissionRequest>>,
-    /// The queued runs whose start waits for the launch lock while another run's start holds it. In memory, since
+    /// The queued runs whose start waits for the launch lock, with how many starts of each wait. In memory, since
     /// nothing may write a run's row without that lock.
-    held_back: Mutex<HashSet<String>>,
+    held_back: Mutex<HashMap<String, usize>>,
+    /// Set while a run's start holds the launch lock, so a run held back by it can say so; anything else that holds
+    /// the lock (an answer, a message, a stop) leaves it unset.
+    start_holds: AtomicBool,
 }
 
-/// A queued run's mark that its start waits for another's, dropped once it has the launch lock.
+/// A queued run's mark that its start waits for the launch lock, dropped once it has it.
 pub struct HeldBack {
     core: Arc<Core>,
     run_id: String,
@@ -318,7 +321,25 @@ pub struct HeldBack {
 
 impl Drop for HeldBack {
     fn drop(&mut self) {
-        self.core.held_back.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.run_id);
+        let mut held = self.core.held_back.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = held.get_mut(&self.run_id) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.run_id);
+            }
+        }
+    }
+}
+
+/// The launch lock as a start holds it: the lock's holder reads as a start until it is dropped.
+pub struct StartTurn<'a> {
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+    core: &'a Core,
+}
+
+impl Drop for StartTurn<'_> {
+    fn drop(&mut self) {
+        self.core.start_holds.store(false, Ordering::SeqCst);
     }
 }
 
@@ -360,16 +381,30 @@ impl Core {
                 *open = copy.clone();
             }
         }
-        if run.state == RunState::Queued && self.held_back.lock().unwrap_or_else(|e| e.into_inner()).contains(&run.id) {
-            run.queue_reason = Some(crate::runs::service::BEHIND_A_START.into());
+        if run.state == RunState::Queued && self.held_back.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&run.id) {
+            run.queue_reason = Some(self.lock_holder_words().into());
         }
         run
     }
 
-    /// Marks `run_id` as waiting for another run's start to finish, until the mark is dropped.
+    /// Why a run whose start waits for the launch lock waits: another run's start, or another action on an agent.
+    pub fn lock_holder_words(&self) -> &'static str {
+        match self.start_holds.load(Ordering::SeqCst) {
+            true => crate::runs::service::BEHIND_A_START,
+            false => crate::runs::service::BEHIND_AN_ACTION,
+        }
+    }
+
+    /// Marks `run_id` as waiting for the launch lock, until the mark is dropped.
     pub fn hold_back(self: &Arc<Self>, run_id: &str) -> HeldBack {
-        self.held_back.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.to_owned());
+        *self.held_back.lock().unwrap_or_else(|e| e.into_inner()).entry(run_id.to_owned()).or_default() += 1;
         HeldBack { core: self.clone(), run_id: run_id.to_owned() }
+    }
+
+    /// Marks the launch lock, which `turn` holds, as held by a start until the result is dropped.
+    pub fn as_start<'a>(&'a self, turn: tokio::sync::MutexGuard<'a, ()>) -> StartTurn<'a> {
+        self.start_holds.store(true, Ordering::SeqCst);
+        StartTurn { _turn: turn, core: self }
     }
 
     /// The runs as the page sees them (`shown`).
@@ -402,7 +437,8 @@ impl Core {
             schedules: Mutex::new(HashMap::new()),
             radar: Mutex::new(HashMap::new()),
             shown: Mutex::new(HashMap::new()),
-            held_back: Mutex::new(HashSet::new()),
+            held_back: Mutex::new(HashMap::new()),
+            start_holds: AtomicBool::new(false),
             asks: Asks::default(),
             wake: Notify::new(),
             sign_in: tokio::sync::Mutex::new(()),

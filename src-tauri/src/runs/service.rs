@@ -32,14 +32,21 @@ pub const MAX_CONCURRENT: usize = 3;
 
 /// Why a queued run waits while another run's start holds the launch lock.
 pub const BEHIND_A_START: &str = "Waits while another agent starts";
+/// Why a queued run waits while something else holds the launch lock: an answer, a message, a stop or a clean-up.
+pub const BEHIND_AN_ACTION: &str = "Waits for another agent's action";
 /// Why a queued run waits behind runs approved before it, which take the next free slot.
 pub const BEHIND_EARLIER: &str = "Waits for a slot: runs approved before it go first";
 /// Why a queued run waits while its repository's clone is made or fetched into for another run.
 pub const BEHIND_A_CLONE: &str = "Waits while its repository's clone is made";
 
-/// Why a queued run waits when as many agents run as Settings allows.
+/// Why a queued run waits when as many agents run as Settings allows, or more, after the limit was lowered.
 pub fn at_the_cap(live: usize, cap: usize) -> String {
-    format!("Waits for a slot: {live} of {cap} agents are running")
+    let agents = |n: usize| if n == 1 { "1 agent is".to_owned() } else { format!("{n} agents are") };
+    match live > cap {
+        _ if cap == 0 => "Waits for a slot: Settings allows no agents to run".to_owned(),
+        true => format!("Waits for a slot: {} running, and Settings allows {cap}", agents(live)),
+        false => format!("Waits for a slot: {} running, as many as Settings allows", agents(live)),
+    }
 }
 
 pub struct RunService {
@@ -378,7 +385,15 @@ impl RunService {
     /// it, so the approval can say so. The launch checks again under the lock. While another run's start holds the
     /// lock, the run is returned as it is: Pip's start never waits on another agent's.
     pub async fn note_slot_wait(&self, run_id: &str) -> Result<Run> {
-        let Ok(_turn) = self.launching.try_lock() else { return self.load(run_id).await };
+        let Ok(_turn) = self.launching.try_lock() else {
+            // Read only, since nothing writes the run without the lock: what to say now, kept when the launch gets it.
+            let mut run = self.load(run_id).await?;
+            if run.state == RunState::Queued && run.wait_reason.is_none() {
+                let why = self.why_no_slot(&run).await;
+                run.queue_reason = Some(why.unwrap_or_else(|| self.core.lock_holder_words().into()));
+            }
+            return Ok(run);
+        };
         let mut run = self.load(run_id).await?;
         if run.state == RunState::Queued {
             if let Some(why) = self.why_no_slot(&run).await {
@@ -400,15 +415,15 @@ impl RunService {
 
     /// Takes the launch lock for `run_id`'s start. While another start holds it, the run is shown as waiting for that
     /// one, so a start that takes long never leaves the queue with no reason.
-    pub(super) async fn take_launch_lock(&self, run_id: &str) -> tokio::sync::MutexGuard<'_, ()> {
+    pub(super) async fn take_launch_lock(&self, run_id: &str) -> crate::inbox::StartTurn<'_> {
         if let Ok(turn) = self.launching.try_lock() {
-            return turn;
+            return self.core.as_start(turn);
         }
         let held = self.core.hold_back(run_id);
         if let Ok(run) = self.load(run_id).await {
             (self.changed)(&run.connection_id);
         }
-        let turn = self.launching.lock().await;
+        let turn = self.core.as_start(self.launching.lock().await);
         drop(held);
         if let Ok(run) = self.load(run_id).await {
             (self.changed)(&run.connection_id);
@@ -483,7 +498,7 @@ impl RunService {
         // A run in a paused workstream waits for the person, not for another start.
         let _turn = match may {
             true => self.take_launch_lock(run_id).await,
-            false => self.launching.lock().await,
+            false => self.core.as_start(self.launching.lock().await),
         };
         let mut run = self.load(run_id).await?;
         if run.state != RunState::Queued || !self.may_start(&run).await {
@@ -502,8 +517,12 @@ impl RunService {
             self.wait_for_slot(&mut run, at_the_cap(live, self.cap())).await?;
             return Ok(false);
         }
+        // Not prepared because the cap was full or the clone busy when it looked: a slot that freed since is taken on
+        // the next pass, and only a clone still being made is a reason to say.
         if skipped {
-            self.wait_for_slot(&mut run, BEHIND_A_CLONE.into()).await?;
+            if self.clone_busy(&run.spec.repo) {
+                self.wait_for_slot(&mut run, BEHIND_A_CLONE.into()).await?;
+            }
             return Ok(false);
         }
         if self.held_for_clone(&mut run).await? {

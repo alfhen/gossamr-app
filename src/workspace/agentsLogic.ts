@@ -90,8 +90,8 @@ export const heldForBackground = (run: Partial<Pick<Run, "state" | "backgroundHe
  * a done run reads "Approved" instead of "Ready to review". `unfinished` is `leftUnfinished`: such a run reads what it
  * left, in the warning tone, as Needs you lists it.
  */
-export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "looseEnds" | "backgroundHeld">>, now: number, approved = false, unfinished = false): StateView {
-  if (waitsForSlot(run)) return { ...VIEWS.queued, label: SLOT_WAIT };
+export function stateView(run: Pick<Run, "state" | "lastProgressAt" | "slotWaitSince"> & Partial<Pick<Run, "looseEnds" | "backgroundHeld" | "queueReason">>, now: number, approved = false, unfinished = false): StateView {
+  if (waitsForSlot(run)) return { ...VIEWS.queued, label: waitsForClone(run) ? CLONE_WAIT : SLOT_WAIT };
   if (heldForBackground(run, now)) return { ...VIEWS.working, label: BACKGROUND_LABEL, live: false };
   if (unfinished && run.state === "done" && run.looseEnds) return { ...VIEWS.done, label: unfinishedLabel(run.looseEnds), tone: "warn", icon: "alert" };
   if (approved && run.state === "done") return { ...VIEWS.done, label: APPROVED_LABEL };
@@ -157,6 +157,12 @@ export function resultHeadline(result: string | null): string | null {
 }
 
 export const SLOT_WAIT = "Waiting for a slot";
+export const CLONE_WAIT = "Waiting for its clone";
+/** As `BEHIND_A_CLONE` in `runs/service.rs`: the queue reason of a run whose repository's clone is being made. */
+export const BEHIND_A_CLONE = "Waits while its repository's clone is made";
+
+/** A queued run marked as waiting whose wait is its repository's clone, not a slot. */
+export const waitsForClone = (run: Partial<Pick<Run, "queueReason">>) => run.queueReason === BEHIND_A_CLONE;
 
 /** An approved run that stays queued only because as many agents as the settings allow are running. */
 export const waitsForSlot = (run: Pick<Run, "state" | "slotWaitSince">) => run.state === "queued" && !!run.slotWaitSince;

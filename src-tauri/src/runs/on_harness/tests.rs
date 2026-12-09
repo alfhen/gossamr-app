@@ -3298,7 +3298,7 @@ async fn a_start_whose_watch_the_harness_never_takes_fails_with_why_closes_its_s
     let started = tokio::time::timeout(WAIT, rig.svc.start_now(&first.id)).await.expect("the start gives up rather than hang");
     let failed = started.unwrap();
     assert_eq!(failed.state, RunState::Failed);
-    assert!(failed.error.as_deref().is_some_and(|why| why.contains("didn't start sending its events within")), "{:?}", failed.error);
+    assert!(failed.error.as_deref().is_some_and(|why| why.contains("watch of the harness was slow")), "{:?}", failed.error);
     let session = failed.harness_session.clone().expect("the session it opened stays named on the run");
     tokio::time::timeout(WAIT, async {
         while sessions(&served).await.iter().any(|row| row["id"] == session.as_str() && row["running"] == true) {
@@ -3310,4 +3310,44 @@ async fn a_start_whose_watch_the_harness_never_takes_fails_with_why_closes_its_s
     let second = rig.queued(2).await;
     let next = tokio::time::timeout(WAIT, rig.svc.start_now(&second.id)).await.expect("the launch lock is free again");
     assert_eq!(next.unwrap().state, RunState::Failed, "the held watch fails it too, and says so");
+}
+
+#[tokio::test]
+async fn a_run_held_back_by_another_start_says_so_and_a_message_under_a_slow_watch_is_delivered_within_the_limit() {
+    let served = Served::new(FINISHES, 4);
+    let rig = on_harness(&served).await;
+    let done = until_state(&rig, &rig.launched(1).await, RunState::Done).await;
+    let session = done.harness_session.clone().unwrap();
+    let link = rig.svc.harness.as_ref().unwrap().link.clone();
+    link.hold_follows(std::time::Duration::from_millis(1500));
+
+    // A message holds the launch lock through its call and follow: the follow gives up, and the message still counts.
+    let sent = tokio::time::timeout(WAIT, rig.svc.message_agent(&done.id, "One more thing.", crate::domain::Actor::Person)).await;
+    sent.expect("a slow watch does not hold the message").expect("the harness took it, so it is delivered");
+    assert!(prompted(&served, &session, "One more thing.").await);
+
+    // A start whose watch is slow holds the lock; a run queued behind it says it waits for that start.
+    let (first, second) = (rig.queued(2).await, rig.queued(3).await);
+    let svc = rig.svc.clone();
+    let starting = tokio::spawn(async move { svc.start_now(&first.id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let svc = rig.svc.clone();
+    let behind = tokio::spawn({
+        let id = second.id.clone();
+        async move { svc.start_now(&id).await }
+    });
+    let shown = tokio::time::timeout(WAIT, async {
+        loop {
+            let run = rig.fx.core.shown(rig.get(&second).await);
+            if run.queue_reason.is_some() {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the page reads why it waits");
+    assert_eq!(shown.queue_reason.as_deref(), Some(crate::runs::service::BEHIND_A_START));
+    starting.await.unwrap().unwrap();
+    behind.await.unwrap().unwrap();
 }

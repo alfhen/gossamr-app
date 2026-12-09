@@ -462,9 +462,13 @@ impl RunService {
             Ok(session) => session,
             Err(why) => return Ok(Err(self.not_opened(run, &why, &provider))),
         };
-        let limit = on.link.follow_limit();
-        let briefed = tokio::time::timeout(limit, on.link.call(Op::Send { permissions: None, session: session.clone(), text: first_prompt(run) })).await;
-        let briefed = briefed.unwrap_or_else(|_| Err(format!("the harness didn't answer within {} seconds", limit.as_secs())));
+        // `call` in two steps, so a slow answer to the brief gives up too, under the launch lock, and each step says its own why.
+        let limit = on.link.follow_limit() * 2;
+        let briefed = match tokio::time::timeout(limit, on.link.ask(Op::Send { permissions: None, session: session.clone(), text: first_prompt(run) })).await {
+            Ok(Ok(_)) => on.link.follow_taken(&session).await.map_err(|why| format!("it took the brief, but Gossamr couldn't watch it: {why}")),
+            Ok(Err(why)) => Err(format!("it didn't take the brief: {why}")),
+            Err(_) => Err(format!("the harness didn't answer when it was sent the brief, within {} seconds", limit.as_secs())),
+        };
         if let Err(why) = briefed {
             let mut applied = on.link.applied();
             let _ = on.link.stop(&session).await;
@@ -482,7 +486,7 @@ impl RunService {
             if matches!(run.failure, Some(crate::domain::RunFailure::VersionNotSupported { .. })) {
                 return Ok(Ok(()));
             }
-            return Ok(Err(Failure::Harness(format!("it didn't take the brief: {why}"))));
+            return Ok(Err(Failure::Harness(why)));
         }
         // Kept so the start-up pass never takes a run whose brief waits for a slot for one that never got it.
         let kept = self.core.apply_session(&session, |_, follow| {
