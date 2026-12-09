@@ -1936,7 +1936,7 @@ async fn a_run_a_usage_limit_failed_whose_session_closed_resumes_with_the_carry_
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     let working = until_resumed(&rig, &run).await;
     assert_eq!(working.failure, None);
-    assert!(prompted(&served, &session, LIMIT_CARRY_ON).await, "the Carry on message is the resumed session's prompt");
+    assert!(prompted(&served, &session, &from_you(LIMIT_CARRY_ON)).await, "the Carry on message is the resumed session's prompt");
 }
 
 #[tokio::test]
@@ -1962,7 +1962,7 @@ async fn a_run_a_usage_limit_failed_is_not_resumed_once_you_stopped_handed_over_
             Vec::new()
         }).await.unwrap();
     }
-    assert!(!prompted(&served, &session, LIMIT_CARRY_ON).await, "none was resumed");
+    assert!(!prompted(&served, &session, &from_you(LIMIT_CARRY_ON)).await, "none was resumed");
 }
 
 #[tokio::test]
