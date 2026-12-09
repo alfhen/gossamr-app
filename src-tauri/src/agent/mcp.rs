@@ -47,7 +47,7 @@ pub struct PipRun {
     /// The request is a wake turn (Gossamr asked Pip, the person didn't): what it was woken for. A wake given back and
     /// run again has the same facts, so an agent it started comes back instead of starting twice.
     pub wake: Option<String>,
-    /// The wave check refused a brief in this request, and no agent has started since.
+    /// The wave check refused a brief or message in this request, and none has gone through since.
     pub wave_refused: bool,
     /// Steps a call added after it ran, for the person to see in the turn: the wave check's refusal and the reworded text.
     pub notes: Vec<String>,

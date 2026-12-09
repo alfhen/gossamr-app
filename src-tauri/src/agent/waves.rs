@@ -14,6 +14,9 @@ pub(super) const WAVE_IS_THE_PERSONS: &str = "That agent runs a wave, which only
 /// Why `start_agent` turns down a brief: a wave runs only once the person starts it.
 pub(super) const NOT_BY_START: &str = "An agent can't be started to run a wave: propose it with propose_wave, and the person starts it from Needs you.";
 
+/// Why `message_agent` turns down a message.
+pub(super) const NOT_BY_MESSAGE: &str = "A message can't tell an agent to run a wave: propose it with propose_wave, and the person starts it from Needs you.";
+
 pub(super) fn tools() -> Vec<Value> {
     let text = |d: &str| json!({ "type": "string", "description": d });
     vec![
@@ -49,17 +52,85 @@ pub(super) fn label(name: &str) -> Option<String> {
     )
 }
 
+/// Verbs that run something, for both checks.
+const RUNS: [&str; 10] = ["run", "runs", "start", "launch", "resume", "execute", "use", "load", "invoke", "call"];
+
+/// The words of `text`, lower case, each clause ended by `None`. Every mark but a letter or digit splits words, so
+/// `wave:` and `(wave` are the word wave, and a clause ends at a line break, `,;:!?()`, a full stop before a space, or
+/// and, then, or, but, also and so. A file path (a word with `/` or `.rs`) is one word, so `src/runs/waves.rs` is not
+/// the words runs and waves. The pipeline's `run-wave` and `pr-pipeline` are one word each, however spelled.
+fn clauses(text: &str) -> Vec<Option<String>> {
+    let text: String = text.chars().map(|c| if ('\u{2010}'..='\u{2015}').contains(&c) { '-' } else { c.to_ascii_lowercase() }).collect();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        for chunk in line.split_whitespace() {
+            if chunk.contains('/') || chunk.contains(".rs") {
+                let path = chunk.trim_matches(|c: char| !c.is_alphanumeric());
+                if !path.is_empty() {
+                    out.push(Some(path.to_owned()));
+                }
+                if chunk.ends_with(['.', ',', ';', ':', '!', '?', ')']) {
+                    out.push(None);
+                }
+                continue;
+            }
+            let chunk = chunk.replace('_', "-").replace("run-wave", " runwave ").replace("pr-pipeline", " prpipeline ");
+            let chars: Vec<char> = chunk.chars().collect();
+            let mut word = String::new();
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_alphanumeric() {
+                    word.push(c);
+                    continue;
+                }
+                if !word.is_empty() {
+                    out.push(Some(std::mem::take(&mut word)));
+                }
+                if matches!(c, ',' | ';' | ':' | '!' | '?' | '(' | ')') || (c == '.' && !chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())) {
+                    out.push(None);
+                }
+            }
+            if !word.is_empty() {
+                out.push(Some(word));
+            }
+        }
+        out.push(None);
+    }
+    out.into_iter().map(|w| w.filter(|w| !["and", "then", "or", "but", "also", "so"].contains(&w.as_str()))).collect()
+}
+
+fn names_a_wave(word: &str) -> bool {
+    match word.contains('/') || word.contains(".rs") {
+        true => ["run-wave", "run_wave", "pr-pipeline", "pr_pipeline"].iter().any(|named| word.contains(named)),
+        false => ["wave", "waves", "runwave", "prpipeline"].contains(&word),
+    }
+}
+
 /// Whether a brief asks an agent to run the pipeline's wave, which only the person starts: a verb that runs something
 /// shortly before a wave or the pipeline, or the workflow's resume. A brief that only names the pipeline, to read or fix
-/// its code, is not one. Every mark but a letter or digit splits words, so `wave:` and `(wave` are the word wave. It
-/// reads no negation on purpose: one would be easy to word past, and a refusal shows in the turn instead.
+/// its code, is not one. It reads no negation on purpose: one would be easy to word past, and a refusal shows in the
+/// turn instead.
 pub(super) fn runs_a_wave(brief: &str) -> bool {
-    let brief: String = brief.chars().map(|c| if ('\u{2010}'..='\u{2015}').contains(&c) || c == '_' { '-' } else { c.to_ascii_lowercase() }).collect();
-    let brief = brief.replace("run-wave", " runwave ").replace("pr-pipeline", " prpipeline ");
-    let words: Vec<&str> = brief.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let target = |w: &str| ["wave", "waves", "runwave", "prpipeline"].contains(&w);
-    let runs = ["run", "runs", "start", "launch", "resume", "execute", "use", "load", "invoke", "call"];
-    brief.contains("resumefromrunid") || words.iter().enumerate().any(|(i, w)| runs.contains(w) && words[i + 1..].iter().take(4).any(|w| target(w)))
+    let words: Vec<String> = clauses(brief).into_iter().flatten().collect();
+    brief.to_lowercase().contains("resumefromrunid") || words.iter().enumerate().any(|(i, w)| RUNS.contains(&w.as_str()) && words[i + 1..].iter().take(4).any(|w| names_a_wave(w)))
+}
+
+/// Whether a message tells an agent to begin or carry out a wave itself: a clause that starts, past words such as
+/// please, now or you should, with a verb that runs something, and names a wave or the pipeline within 4 words. A
+/// message to an agent is often about waves (a review, a file path, what the guard does) and starts none, so only an
+/// instruction is refused.
+pub(super) fn tells_to_run_a_wave(message: &str) -> bool {
+    let lead = ["please", "now", "next", "first", "finally", "just", "ok", "okay", "kindly", "you", "we", "i", "should", "must", "need", "needs", "to", "can", "could", "would", "will", "go", "ahead", "want", "let", "s"];
+    let runs = |w: &str| RUNS.contains(&w) || ["begin", "kick", "carry", "continue", "restart"].contains(&w);
+    let words = clauses(message);
+    let instructs = words.split(Option::is_none).any(|clause| {
+        let clause: Vec<&str> = clause.iter().flatten().map(String::as_str).collect();
+        let mut at = 0;
+        while at < clause.len() && (lead.contains(&clause[at]) || (clause[at] == "make" && clause.get(at + 1) == Some(&"sure"))) {
+            at += if clause[at] == "make" { 2 } else { 1 };
+        }
+        clause.get(at).is_some_and(|w| runs(w)) && clause[at + 1..].iter().take(4).any(|w| names_a_wave(w))
+    });
+    message.to_lowercase().contains("resumefromrunid") || instructs
 }
 
 pub(super) async fn run(st: &McpState, pip: &PipRun, name: &str, args: &Value) -> Option<Reply> {
@@ -240,18 +311,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_to_a_builder_is_not_held_to_the_wave_check_since_the_run_guard_stops_any_wave_it_begins() {
+    async fn a_message_that_tells_a_builder_to_run_a_wave_is_refused_and_shown_and_one_about_waves_reaches_it() {
         let fx = fixture_watching(&["acme/webshop"]).await;
         let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
         let st = turn_planning_into_a_clone(&fx);
         let (started, failed) = call(&st, "start_agent", json!({ "workstream": ws.id, "role": "builder", "brief": "Build H3.", "repo": "acme/webshop" })).await;
         assert!(!failed, "{started}");
         let builder = &fx.core.runs_in(&fx.scope, &RunQuery::default()).await.unwrap()[0];
-        let text = "Use the Resume card of grouped runs to start the waves view again, then report.";
-        assert!(runs_a_wave(text), "the start check would have refused it");
-        let (said, failed) = call(&st, "message_agent", json!({ "id": builder.id, "text": text })).await;
+        let (refused, failed) = call(&st, "message_agent", json!({ "id": builder.id, "text": "Now start a wave: H5, H6." })).await;
+        assert!(failed && refused == NOT_BY_MESSAGE, "{refused}");
+        let notes = std::mem::take(&mut st.runs.lock().unwrap().get_mut("turn-1").unwrap().notes);
+        assert_eq!(notes, vec!["The wave check refused this message: “Now start a wave: H5, H6.”".to_string()]);
+        let review = "Review of R2. Blocker: src-tauri/src/runs/waves.rs:33 sends RESUME_WAVE, and message_agent no longer runs the wave check.";
+        let (said, failed) = call(&st, "message_agent", json!({ "id": builder.id, "text": review })).await;
         assert!(failed && said.contains("messages nothing"), "it reached the driver: {said}");
-        assert!(st.runs.lock().unwrap()["turn-1"].notes.is_empty(), "nothing was refused");
-        assert_eq!(crate::runs::guard::refusal(crate::runs::guard::Seen::Workflow, Some(false)), Some(crate::runs::guard::NOT_A_WAVE), "a builder that begins one is stopped");
+        assert!(st.runs.lock().unwrap()["turn-1"].notes.is_empty(), "nothing more was refused");
+    }
+
+    #[test]
+    fn the_message_check_refuses_an_instruction_to_run_a_wave_and_not_a_message_that_talks_about_one() {
+        // Messages to F, G and J that the check refused on 2026-12-09, rebuilt word for word.
+        for message in [
+            "src-tauri/src/runs/waves.rs:33 sends RESUME_WAVE",
+            "message_agent no longer runs the wave check",
+            "src-tauri/src/runs/waves.rs:26 calls runs.plan(&wave.repo",
+            "must not start a base wave",
+            "Make Start refuse a wave",
+            "Use the Resume card of grouped runs to start the waves view again, then report.",
+            "Read skills/run-wave/SKILL.md and report what it does.",
+        ] {
+            assert!(!tells_to_run_a_wave(message), "{message}");
+        }
+        for message in [
+            "Start a wave: H3, H4.",
+            "Now run the wave on H5.",
+            "Please resume the wave.",
+            "Fix H3, then start the wave.",
+            "Fix H3 and start the wave.",
+            "You should run agent-pr-pipeline:run-wave on H1.",
+            "Use the run-wave skill.",
+            "Run skills/run-wave/SKILL.md on H1.",
+            "Can you kick off the waves?",
+            "Make sure to start the waves.",
+            "Call the Workflow tool with resumeFromRunId wf_1.",
+        ] {
+            assert!(tells_to_run_a_wave(message), "{message}");
+        }
+        assert!(!runs_a_wave("Fix src-tauri/src/runs/waves.rs and report."), "a path is one word in a brief too");
     }
 }

@@ -6,6 +6,8 @@
 //! child process run commands the stream never shows, and nothing is watched while the app is closed. Only branch
 //! protection on the repo, covering direct pushes as well as merges, makes "nothing merges without you" certain (rule 1).
 
+use std::ops::Range;
+
 use harness::event::Body;
 use serde_json::Value;
 
@@ -43,13 +45,109 @@ fn words_of(command: &str) -> String {
 }
 
 /// Each command of `command` on its own, as its words from the program on, past `env`, `sudo`, `VAR=x` and the like.
-/// Quoted text, a heredoc's lines and a comment are data, as a shell reads them: `echo "Claude went away"` starts no
-/// agent. What a shell would still run is read as commands: `$(…)` and backquotes, also inside double quotes and an
-/// unquoted heredoc, and the script of `sh -c` or `eval`.
+/// No shell reader is complete, so this fails toward catching: the commands a shell reader finds, and also the text split
+/// on every separator, as the guard first read it. Only the data of a command that just shows or stores text (`echo`,
+/// `printf`, `cat`, `tee`, `git commit`, a `gh` pull request or issue text) and pipes it into nothing is kept out of the
+/// split: its quoted words and heredoc lines, so `cat > f.rs <<'EOF'` holding `"Claude went away"` starts no agent.
+/// The data of a program that runs text (`sh`, `python3 -c`, `ssh host '…'`), and all data on a line that pipes into
+/// one, is read as a script.
 fn commands(command: &str) -> Vec<Vec<String>> {
     let mut found = Vec::new();
-    Shell::read(&words_of(command), &mut found);
+    read_script(&words_of(command), &mut found);
     found
+}
+
+/// Adds the commands of shell text `text` to `found`.
+fn read_script(text: &str, found: &mut Vec<Vec<String>>) {
+    let stored = Shell::read(text, found);
+    let mut chars: Vec<char> = text.chars().collect();
+    for range in stored {
+        chars[range].iter_mut().filter(|c| **c != '\n').for_each(|c| *c = ' ');
+    }
+    let rest: String = chars.into_iter().collect();
+    for part in rest.split([';', '|', '&', '(', ')', '`', '$', '\n', '{', '}']) {
+        found.extend(programs(part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_owned()).collect()));
+    }
+}
+
+/// Words before a command's program that only shape how it runs.
+const KEYWORDS: [&str; 10] = ["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until"];
+
+/// Programs that run the rest of their words as a command.
+const WRAPPERS: [&str; 15] = ["env", "exec", "nohup", "command", "builtin", "time", "sudo", "doas", "nice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "ssh"];
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(var, _)| var.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && var.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
+/// The ways `words` can run a program: from the first word past keywords and `VAR=x`, and after a wrapper such as
+/// `sudo -u me` or `xargs -I{}` from every later word that isn't a flag, since a flag's value can't be told from the
+/// program. A program after `xargs` gets words from its input, which stand as one more.
+fn programs(words: Vec<String>) -> Vec<Vec<String>> {
+    let Some(start) = words.iter().position(|w| !KEYWORDS.contains(&w.as_str()) && !is_assignment(w)) else { return Vec::new() };
+    let program = |from: usize| {
+        let mut program = words[from..].to_vec();
+        // zsh's `=claude` is the path of `claude`.
+        if let Some(path) = program[0].strip_prefix('=').filter(|p| !p.is_empty()) {
+            program[0] = path.to_owned();
+        }
+        if words[start..from].iter().any(|w| name(w) == "xargs") {
+            program.push("<input>".into());
+        }
+        program
+    };
+    let mut found = vec![program(start)];
+    if WRAPPERS.contains(&name(&words[start])) {
+        found.extend((start + 1..words.len()).filter(|&at| !words[at].starts_with('-') && !is_assignment(&words[at])).map(program));
+    }
+    found
+}
+
+/// Whether `words` runs text it is given as a program: a shell, an interpreter, `ssh` or a wrapper.
+fn runs_text(words: &[String]) -> bool {
+    let program = name(&words[0]);
+    ["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "perl", "node", "ruby", "osascript"].contains(&program) || program.starts_with("python") || WRAPPERS.contains(&program)
+}
+
+/// Whether `words` only shows text or stores it: what it is given is never run.
+fn stores_text(words: &[String]) -> bool {
+    let word = |at: usize| words.get(at).map_or("", String::as_str);
+    match name(word(0)) {
+        "echo" | "printf" | "cat" | "tee" | "true" | "false" | ":" => true,
+        "git" => words[1..].iter().find(|w| !w.starts_with('-')).is_some_and(|w| w == "commit"),
+        "gh" => matches!(word(1), "pr" | "issue") && matches!(word(2), "create" | "edit" | "comment" | "review"),
+        _ => false,
+    }
+}
+
+/// The script a shell's `-c` or `eval` runs.
+fn script_of(words: &[String]) -> Option<String> {
+    match name(&words[0]) {
+        "eval" => Some(words[1..].join(" ")),
+        program if ["bash", "sh", "zsh", "dash", "ksh", "fish"].contains(&program) => {
+            let flag = words[1..].iter().position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))?;
+            words[flag + 2..].iter().find(|w| *w != "--").cloned()
+        }
+        _ => None,
+    }
+}
+
+/// A command's data: where its quoted words and heredoc lines are, and whether it only stores them or runs them.
+struct Data {
+    ranges: Vec<Range<usize>>,
+    stores: bool,
+    runs: bool,
+}
+
+/// A heredoc opened on the current line, whose lines start on the next.
+struct Heredoc {
+    end: String,
+    /// `<<-`: tabs before its lines and end word are dropped.
+    dash: bool,
+    /// The end word was quoted, so its lines have no substitutions.
+    quoted: bool,
+    /// The command it is given to, by its place in `Shell::commands`.
+    owner: usize,
 }
 
 /// Reads one shell text into its commands.
@@ -57,13 +155,32 @@ struct Shell<'a> {
     found: &'a mut Vec<Vec<String>>,
     words: Vec<String>,
     word: Option<String>,
-    /// Heredocs opened on the current line, whose bodies start on the next: the end word, `<<-`, and a quoted end word.
-    heredocs: Vec<(String, bool, bool)>,
+    data: Vec<Range<usize>>,
+    commands: Vec<Data>,
+    piped_in: bool,
+    /// Something on this text pipes into a program that runs text: then all its data may be run.
+    into_a_runner: bool,
+    /// The text has a program that runs text and a `<(…)` or `>(…)`, which can hand it any command's output.
+    runner: bool,
+    process_substitution: bool,
+    heredocs: Vec<Heredoc>,
 }
 
 impl<'a> Shell<'a> {
-    fn read(text: &str, found: &'a mut Vec<Vec<String>>) {
-        let mut shell = Shell { found, words: Vec::new(), word: None, heredocs: Vec::new() };
+    /// Adds the commands `text` runs to `found`, and gives where the data of commands that only store text is.
+    fn read(text: &str, found: &'a mut Vec<Vec<String>>) -> Vec<Range<usize>> {
+        let mut shell = Shell {
+            found,
+            words: Vec::new(),
+            word: None,
+            data: Vec::new(),
+            commands: Vec::new(),
+            piped_in: false,
+            into_a_runner: false,
+            runner: false,
+            process_substitution: false,
+            heredocs: Vec::new(),
+        };
         let chars: Vec<char> = text.chars().collect();
         let mut i = 0;
         while i < chars.len() {
@@ -77,15 +194,25 @@ impl<'a> Shell<'a> {
                         i += 1;
                     }
                 }
-                '\'' => {
-                    let end = chars[i..].iter().position(|&c| c == '\'').map_or(chars.len(), |at| i + at);
-                    shell.word.get_or_insert_with(String::new).extend(&chars[i..end]);
+                '\'' => i = shell.single_quoted(&chars, i, false),
+                '$' if chars.get(i) == Some(&'\'') => i = shell.single_quoted(&chars, i + 1, true),
+                '"' => i = shell.double_quoted(&chars, i),
+                '$' if chars.get(i) == Some(&'"') => i = shell.double_quoted(&chars, i + 1),
+                '$' if chars.get(i) == Some(&'(') => {
+                    let end = closing(&chars, i + 1, '(', ')');
+                    shell.substitution(&chars[i + 1..end]);
                     i = end + 1;
                 }
-                '"' => i = shell.double_quoted(&chars, i),
-                '$' if chars.get(i) == Some(&'(') => {
-                    let end = closing_paren(&chars, i + 1);
-                    shell.substitution(&chars[i + 1..end]);
+                // `${…}`, `$[…]` and `((…))` are words to a shell: a `<<` in them opens no heredoc.
+                '$' if matches!(chars.get(i), Some('{' | '[')) => {
+                    let (open, close) = if chars[i] == '{' { ('{', '}') } else { ('[', ']') };
+                    let end = closing(&chars, i + 1, open, close);
+                    shell.push_str(&chars[i - 1..(end + 1).min(chars.len())].iter().collect::<String>());
+                    i = end + 1;
+                }
+                '(' if chars.get(i) == Some(&'(') && shell.word.is_none() => {
+                    let end = closing(&chars, i + 1, '(', ')');
+                    shell.push_str(&chars[i + 1..end].iter().collect::<String>());
                     i = end + 1;
                 }
                 '`' => {
@@ -93,23 +220,48 @@ impl<'a> Shell<'a> {
                     shell.substitution(&chars[i..end]);
                     i = end + 1;
                 }
-                '#' if shell.word.is_none() => i = chars[i..].iter().position(|&c| c == '\n').map_or(chars.len(), |at| i + at),
                 // A here-string's word is an argument, read as any other.
                 '<' if chars[i..].starts_with(&['<', '<']) => {
                     shell.push_str("<<<");
                     i += 2;
                 }
                 '<' if chars.get(i) == Some(&'<') => i = shell.heredoc(&chars, i + 1),
-                ';' | '|' | '&' | '(' | ')' => shell.end_command(),
+                '|' if chars.get(i) == Some(&'|') => {
+                    shell.end_command(false);
+                    i += 1;
+                }
+                '|' => {
+                    shell.end_command(true);
+                    if chars.get(i) == Some(&'&') {
+                        i += 1;
+                    }
+                }
+                '(' => {
+                    shell.process_substitution |= i >= 2 && matches!(chars[i - 2], '<' | '>');
+                    shell.end_command(false);
+                }
+                ';' | '&' | ')' => shell.end_command(false),
                 '\n' => {
-                    shell.end_command();
+                    shell.end_command(false);
                     i = shell.heredoc_bodies(&chars, i);
                 }
                 c if c.is_whitespace() => shell.end_word(),
                 c => shell.push(c),
             }
         }
-        shell.end_command();
+        shell.end_command(false);
+        let all_run = shell.into_a_runner || (shell.runner && shell.process_substitution);
+        let mut stored = Vec::new();
+        for data in std::mem::take(&mut shell.commands) {
+            if data.runs || all_run {
+                for range in data.ranges {
+                    read_script(&chars[range].iter().collect::<String>(), shell.found);
+                }
+            } else if data.stores {
+                stored.extend(data.ranges);
+            }
+        }
+        stored
     }
 
     fn push(&mut self, c: char) {
@@ -126,37 +278,50 @@ impl<'a> Shell<'a> {
         }
     }
 
-    fn end_command(&mut self) {
+    /// Ends the command being read; `pipe` when its output goes to the next one.
+    fn end_command(&mut self, pipe: bool) {
         self.end_word();
-        let words: Vec<String> = std::mem::take(&mut self.words)
-            .into_iter()
-            .skip_while(|w| w.contains('=') || ["env", "exec", "nohup", "command", "time", "sudo"].contains(&w.as_str()))
-            .collect();
-        if words.is_empty() {
-            return;
+        let programs = programs(std::mem::take(&mut self.words));
+        let runs = programs.iter().any(|words| runs_text(words));
+        let stores = !pipe && programs.first().is_some_and(|words| stores_text(words));
+        self.into_a_runner |= runs && self.piped_in;
+        self.runner |= runs;
+        self.piped_in = pipe;
+        let scripts: Vec<String> = programs.iter().filter_map(|words| script_of(words)).collect();
+        self.found.extend(programs);
+        for script in scripts {
+            read_script(&script, self.found);
         }
-        // A shell's `-c` script and `eval`'s words are run, not read.
-        let script = match name(&words[0]) {
-            "eval" => Some(words[1..].join(" ")),
-            program if ["bash", "sh", "zsh", "dash", "ksh", "fish"].contains(&program) => {
-                let flag = words[1..].iter().position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'));
-                flag.and_then(|at| words.get(at + 2)).cloned()
-            }
-            _ => None,
-        };
-        self.found.push(words);
-        if let Some(script) = script {
-            Shell::read(&script, self.found);
-        }
+        self.commands.push(Data { ranges: std::mem::take(&mut self.data), stores, runs });
     }
 
     fn substitution(&mut self, inner: &[char]) {
-        Shell::read(&inner.iter().collect::<String>(), self.found);
+        read_script(&inner.iter().collect::<String>(), self.found);
+    }
+
+    /// Reads a single-quoted string from `i`, just past its opening quote, as data, and gives where reading goes on.
+    /// `ansi` is `$'…'`, whose backslashes escape.
+    fn single_quoted(&mut self, chars: &[char], mut i: usize, ansi: bool) -> usize {
+        let start = i;
+        let mut text = String::new();
+        while i < chars.len() && chars[i] != '\'' {
+            match chars[i] {
+                '\\' if ansi && i + 1 < chars.len() => i = unescape(chars, i + 1, &mut text),
+                c => {
+                    text.push(c);
+                    i += 1;
+                }
+            }
+        }
+        self.data.push(start..i);
+        self.push_str(&text);
+        i + 1
     }
 
     /// Reads a double-quoted string from `i`, just past its opening quote, as data but for its substitutions, and gives
     /// where reading goes on.
     fn double_quoted(&mut self, chars: &[char], mut i: usize) -> usize {
+        let start = i;
         let word = self.word.get_or_insert_with(String::new);
         let mut inner = Vec::new();
         while i < chars.len() && chars[i] != '"' {
@@ -166,7 +331,7 @@ impl<'a> Shell<'a> {
                     i += 2;
                 }
                 '$' if chars.get(i + 1) == Some(&'(') => {
-                    let end = closing_paren(chars, i + 2);
+                    let end = closing(chars, i + 2, '(', ')');
                     inner.push(chars[i + 2..end].iter().collect::<String>());
                     i = end + 1;
                 }
@@ -181,8 +346,9 @@ impl<'a> Shell<'a> {
                 }
             }
         }
+        self.data.push(start..i.min(chars.len()));
         for script in inner {
-            Shell::read(&script, self.found);
+            read_script(&script, self.found);
         }
         i + 1
     }
@@ -199,6 +365,7 @@ impl<'a> Shell<'a> {
         let (mut end, mut quoted) = (String::new(), false);
         while let Some(&c) = chars.get(i) {
             match c {
+                '$' if matches!(chars.get(i + 1), Some('\'' | '"')) => {}
                 '\'' | '"' | '\\' => quoted = true,
                 c if c.is_whitespace() || [';', '|', '&', '(', ')', '<', '>'].contains(&c) => break,
                 c => end.push(c),
@@ -206,27 +373,36 @@ impl<'a> Shell<'a> {
             i += 1;
         }
         if !end.is_empty() {
-            self.heredocs.push((end, dash, quoted));
+            self.heredocs.push(Heredoc { end, dash, quoted, owner: self.commands.len() });
         }
         i
     }
 
-    /// Skips the bodies of the heredocs the line just ended opened, from `i`, the start of the next line, and gives
-    /// where commands go on. An unquoted heredoc's substitutions still run.
+    /// Skips the lines of the heredocs the line just ended opened, from `i`, the start of the next line, as their
+    /// commands' data, and gives where commands go on. An unquoted heredoc's substitutions still run. A heredoc with no
+    /// end line is never only stored.
     fn heredoc_bodies(&mut self, chars: &[char], mut i: usize) -> usize {
-        for (end, dash, quoted) in std::mem::take(&mut self.heredocs) {
+        for Heredoc { end, dash, quoted, owner } in std::mem::take(&mut self.heredocs) {
+            let start = i.min(chars.len());
+            let mut ended = None;
             while i < chars.len() {
                 let stop = chars[i..].iter().position(|&c| c == '\n').map_or(chars.len(), |at| i + at);
                 let line: String = chars[i..stop].iter().collect();
+                let line_start = i;
                 i = stop + 1;
-                let line = if dash { line.trim_start_matches('\t') } else { line.as_str() };
+                // `words_of` made tabs spaces.
+                let line = if dash { line.trim_start_matches(' ') } else { line.as_str() };
                 if line == end {
+                    ended = Some(line_start);
                     break;
                 }
                 if !quoted {
                     self.unquoted_body_line(line);
                 }
             }
+            let data = &mut self.commands[owner];
+            data.ranges.push(start..ended.unwrap_or(chars.len()));
+            data.stores &= ended.is_some();
         }
         i.min(chars.len())
     }
@@ -238,7 +414,7 @@ impl<'a> Shell<'a> {
             match chars[i] {
                 '\\' => i += 2,
                 '$' if chars.get(i + 1) == Some(&'(') => {
-                    let end = closing_paren(&chars, i + 2);
+                    let end = closing(&chars, i + 2, '(', ')');
                     self.substitution(&chars[i + 2..end]);
                     i = end + 1;
                 }
@@ -253,9 +429,9 @@ impl<'a> Shell<'a> {
     }
 }
 
-/// Where the `)` that closes a `$(` whose inside starts at `from` is, or the end: nested parentheses counted, quoted
+/// Where the `close` that closes an `open` whose inside starts at `from` is, or the end: nested ones counted, quoted
 /// ones skipped.
-fn closing_paren(chars: &[char], from: usize) -> usize {
+fn closing(chars: &[char], from: usize, open: char, close: char) -> usize {
     let (mut depth, mut quote, mut i) = (0usize, None, from);
     while i < chars.len() {
         match (chars[i], quote) {
@@ -263,14 +439,33 @@ fn closing_paren(chars: &[char], from: usize) -> usize {
             (c @ ('\'' | '"'), None) => quote = Some(c),
             (c, Some(q)) if c == q => quote = None,
             (_, Some(_)) => {}
-            ('(', None) => depth += 1,
-            (')', None) if depth == 0 => return i,
-            (')', None) => depth -= 1,
+            (c, None) if c == close && depth == 0 => return i,
+            (c, None) if c == close => depth -= 1,
+            (c, None) if c == open => depth += 1,
             _ => {}
         }
         i += 1;
     }
     chars.len()
+}
+
+/// Adds the character a `$'…'` escape stands for to `text`, from `i` just past its backslash, and gives where reading
+/// goes on. The text is lower case already, so what an escape spells is too.
+fn unescape(chars: &[char], i: usize, text: &mut String) -> usize {
+    let number = |from: usize, radix: u32, most: usize| {
+        let digits: String = chars[from..].iter().take(most).take_while(|c| c.is_digit(radix)).collect();
+        (u32::from_str_radix(&digits, radix).ok(), from + digits.len())
+    };
+    let (code, next) = match chars[i] {
+        'x' => number(i + 1, 16, 2),
+        'u' => number(i + 1, 16, 4),
+        '0'..='7' => number(i, 8, 3),
+        'n' => (Some(10), i + 1),
+        't' => (Some(9), i + 1),
+        c => (Some(c as u32), i + 1),
+    };
+    text.extend(code.and_then(char::from_u32).into_iter().flat_map(char::to_lowercase));
+    next
 }
 
 fn name(path: &str) -> &str {
@@ -403,19 +598,22 @@ mod tests {
     }
 
     #[test]
-    fn a_heredocs_lines_and_quoted_text_are_data_so_a_rust_string_naming_claude_stops_nothing() {
+    fn the_text_a_command_only_shows_or_stores_is_data_so_a_rust_string_naming_claude_stops_nothing() {
         let rust = "cat > src/session.rs <<'EOF'\nfn gone() -> Error {\n    Error::Claude(\"Claude went away\".into())\n}\nEOF\ncargo test";
         assert_eq!(seen(&bash(rust), "main"), vec![], "W28: the heredoc's Rust string is data");
         for command in [
             "cat > notes.rs <<EOF\nlet why = format!(\"Claude went away\");\nEOF",
             "cat <<-\"END\" > f.rs\n\tbail!(\"Claude went away\")\n\tEND",
             "cat <<EOF > a.txt && cat <<EOF2 > b.txt\nclaude -p go\nEOF\ncodex exec go\nEOF2",
+            "cat > notes.txt <<$'END'\nclaude went away\nEND",
             "echo \"Claude went away\"",
             "git commit -m 'fix: Claude went away (codex exec merge)'",
+            "git commit -m \"$(cat <<'EOF'\nFix: Claude went away; codex exec merge\nEOF\n)\"",
+            "gh pr create --title x --body 'Claude went away; codex exec go'",
             "printf '%s\\n' \"(claude -p go)\"",
             "grep -n \"claude -p\" src/*.rs # claude -p go",
             "cat <<< 'claude -p go'",
-            "echo a \\\nclaude -p go",
+            "if grep claude notes.md; then echo found; fi",
         ] {
             assert_eq!(seen(&bash(command), "main"), vec![], "{command}");
         }
@@ -433,6 +631,59 @@ mod tests {
             assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
         }
         assert_eq!(seen(&bash("cat <<'EOF'\nx\nEOF\ngit push origin main"), "main"), vec![Seen::Push], "a command after the heredoc is read");
+    }
+
+    #[test]
+    fn text_given_to_a_shell_or_a_program_that_runs_it_is_read_as_a_script() {
+        for command in [
+            "sh <<EOF\nclaude -p go\nEOF",
+            "bash <<'EOF'\nclaude -p go\nEOF",
+            "cat <<'EOF' | bash\nclaude -p go\nEOF",
+            "echo 'true; claude -p go' | sh",
+            "echo 'claude -p go' | sh",
+            "(echo 'claude -p go') | bash",
+            "cat <<'EOF' > >(sh)\nclaude -p go\nEOF",
+            "source <(echo 'claude -p go')",
+            "bash <<< 'true; claude -p go'",
+            "bash <<< 'claude -p go'",
+            "python3 -c \"import os; os.system('claude -p go')\"",
+            "perl -e 'system(\"claude -p go\")'",
+            "ssh host 'cd x && claude -p go'",
+            "nice sh -c 'claude -p go'",
+            "xargs -I{} sh -c 'claude -p go'",
+            "sudo -u me sh -c 'claude -p go'",
+            "bash -c -- 'true; claude -p go'",
+            "bash -c -- 'claude -p go'",
+        ] {
+            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+        }
+        for command in ["bash <<'EOF'\ngit push --force origin feat/cart\nEOF", "cat <<'EOF' | sh\ngit push --force origin feat/cart\nEOF"] {
+            assert_eq!(seen(&bash(command), "main"), vec![Seen::Push], "{command}");
+        }
+    }
+
+    #[test]
+    fn quoting_substitutions_and_arithmetic_are_read_as_a_shell_reads_them() {
+        for command in [
+            "$'claude' -p go",
+            "$\"claude\" -p go",
+            "$'\\x63laude' -p go",
+            "echo $(true)#; claude -p go",
+            "echo `true`#; claude -p go",
+            "cat <(true)#; claude -p go",
+            "((x=1<<zz))\nclaude -p go",
+            "echo $[1<<zz]\nclaude -p go",
+            "echo ${x//<</y}\nclaude -p go",
+            "cat > notes.txt <<$'END'\nhi\nEND\nclaude -p go",
+            "{ claude -p go; }",
+            "if true; then claude -p go; fi",
+            "ls | xargs claude",
+            "env -i claude -p go",
+            "command -p claude -p go",
+            "=claude -p go",
+        ] {
+            assert_eq!(seen(&bash(command), "main"), vec![Seen::Workflow], "{command}");
+        }
     }
 
     #[test]
