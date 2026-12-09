@@ -122,12 +122,8 @@ struct Inner {
     runtime: tokio::runtime::Handle,
     /// Where a working run's streamed text goes.
     live: std::sync::OnceLock<LiveSink>,
-    /// Each session whose close at rest is due, by the number of the latest ask for it. A message, answer or resume
-    /// takes it off, under the session's lock in `resting`, which the close holds too: what the harness takes first
-    /// wins, so a close never cuts the turn a message started, and a message after the close finds the session closing
-    /// and resumes it.
-    rest_due: std::sync::Mutex<HashMap<String, (u64, tokio::time::Instant)>>,
-    resting: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What each open session that the app may close at rest has for it, until its `closed` is applied.
+    resting: std::sync::Mutex<HashMap<String, Resting>>,
     rest_asks: std::sync::atomic::AtomicU64,
     /// How long a test's finished runs rest before their close, or never: in place of `REST_AFTER` and
     /// `REST_AFTER_BACKGROUND`.
@@ -139,6 +135,29 @@ struct Inner {
     #[cfg(test)]
     failing_follows: std::sync::atomic::AtomicUsize,
 }
+
+/// A session's close at rest. A message, answer, resume, hand over or stop takes the due close off under `lock`, which
+/// the close holds too: what the harness takes first wins, so a close never cuts the turn a message started, and a
+/// message after the close finds the session closing and resumes it.
+#[derive(Default)]
+struct Resting {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    due: Option<RestDue>,
+    /// Calls that reached the session: one since the close was asked for may have started a turn the app has not read.
+    reached: u64,
+    /// Closes tried again after a failure, since the last that went through.
+    retries: u32,
+}
+
+struct RestDue {
+    /// The number of the ask, so only the latest is acted on.
+    asked: u64,
+    at: tokio::time::Instant,
+    reached: u64,
+}
+
+/// How many times a close at rest that failed is tried again; the next connect judges the session afresh.
+const REST_RETRIES: u32 = 3;
 
 pub type LiveSink = Arc<dyn Fn(&LiveBlock) + Send + Sync>;
 
@@ -165,7 +184,7 @@ impl Link {
     /// Starts the watching task, which follows every session the app's runs still follow.
     pub fn start(core: Arc<Core>, connect: Arc<dyn Connect>, tools: Arc<dyn ClientTools>, notifier: Arc<dyn RunNotifier>, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Link {
         let (commands, received) = mpsc::unbounded_channel();
-        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), rest_due: Default::default(), resting: Default::default(), rest_asks: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] rest_after: Default::default() });
+        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), resting: Default::default(), rest_asks: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] rest_after: Default::default() });
         tokio::spawn(watching(Arc::downgrade(&inner), received));
         Link { inner }
     }
@@ -174,6 +193,12 @@ impl Link {
     #[cfg(test)]
     pub fn rest_after(&self, after: Option<Duration>) {
         *self.inner.rest_after.lock().unwrap() = Some(after);
+    }
+
+    /// Asks for a close at rest of `session` now, as a refused call or a connect does, from the app's copy of it.
+    #[cfg(test)]
+    pub async fn rest_again(&self, session: &str) {
+        self.inner.rest_again(session, consumer::REST_AFTER).await;
     }
 
     /// Sends each run's streamed text to `sink` from now on.
@@ -219,20 +244,30 @@ impl Link {
             | Op::Close { session } => Some(session.clone()),
             _ => None,
         };
+        // A session the app read closed has no close at rest to race, and gets no entry for one.
+        let reaches = match reaches {
+            Some(session) if matches!(self.inner.core.session_run(&session).await, Ok(Some((_, follow))) if follow.closed) => None,
+            reaches => reaches,
+        };
         let resting = match &reaches {
             Some(session) => {
-                let guard = self.inner.rest_lock(session).lock_owned().await;
-                self.inner.rest_due.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
+                let lock = self.inner.resting(session, |rest| rest.lock.clone());
+                let guard = lock.lock_owned().await;
+                self.inner.resting(session, |rest| rest.due = None);
                 Some(guard)
             }
             None => None,
         };
         let answered = self.ask_once(op).await;
-        drop(resting);
-        // Refused, so nothing reached the agent: the close it took off is due again.
-        if let (Some(session), Err(_)) = (&reaches, &answered) {
-            self.inner.rest_again(session, consumer::REST_AFTER).await;
+        if let Some(session) = &reaches {
+            match &answered {
+                Ok(_) => self.inner.resting(session, |rest| rest.reached += 1),
+                // Refused, so nothing reached the agent: the close it took off is due again, asked for under the lock,
+                // so a call that follows takes it off again.
+                Err(_) => self.inner.rest_again(session, consumer::REST_AFTER).await,
+            }
         }
+        drop(resting);
         let Some((session, mut sent)) = asked else { return answered };
         let mut kept = answered.is_ok();
         // Settings may have changed while the call was on its way, and the harness applies its value after the
@@ -808,6 +843,7 @@ async fn follow_all(link: &Inner, client: &mut Client) -> Result<(), String> {
             Some(_) => Some(consumer::REST_AFTER),
             None => Some(consumer::REST_AFTER_BACKGROUND),
         };
+        link.resting_if(&session, |rest| rest.retries = 0);
         if let Some(after) = after {
             link.rest_again(&session, after).await;
         }
@@ -1033,9 +1069,8 @@ impl Inner {
             let after = if matches!(event.body, Body::Background { .. }) { consumer::REST_AFTER_BACKGROUND } else { consumer::REST_AFTER };
             self.rest_later(session, after);
         }
-        // Nothing is due for a closed session, and a resume makes its lock again.
+        // Nothing is due for a closed session, and a resume makes its entry again.
         if fresh && applied.follow.closed {
-            self.rest_due.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
             self.resting.lock().unwrap_or_else(|p| p.into_inner()).remove(session);
         }
         let seen = super::guard::seen(&event.body, &applied.run.spec.base);
@@ -1089,52 +1124,78 @@ impl Inner {
             None => after,
         };
         let at = tokio::time::Instant::now() + after;
-        let due = self.rest_asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        {
-            let mut rest_due = self.rest_due.lock().unwrap_or_else(|p| p.into_inner());
-            if rest_due.get(session).is_some_and(|(_, later)| *later > at) {
-                return;
+        let asked = self.rest_asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let armed = self.resting(session, |rest| {
+            if rest.due.as_ref().is_some_and(|due| due.at > at) {
+                return false;
             }
-            rest_due.insert(session.to_owned(), (due, at));
+            rest.due = Some(RestDue { asked, at, reached: rest.reached });
+            true
+        });
+        if !armed {
+            return;
         }
         let (commands, session) = (self.commands.clone(), session.to_owned());
         tokio::spawn(async move {
             tokio::time::sleep_until(at).await;
-            let _ = commands.send(Command::Rest { session, due });
+            let _ = commands.send(Command::Rest { session, due: asked });
         });
     }
 
-    /// The lock a close at rest and every call that reaches the agent of `session` take, one at a time.
-    fn rest_lock(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.resting.lock().unwrap_or_else(|p| p.into_inner()).entry(session.to_owned()).or_default().clone()
+    /// What `f` makes of the close at rest of `session`, made if it has none.
+    fn resting<R>(&self, session: &str, f: impl FnOnce(&mut Resting) -> R) -> R {
+        f(self.resting.lock().unwrap_or_else(|p| p.into_inner()).entry(session.to_owned()).or_default())
+    }
+
+    /// What `f` makes of the close at rest of `session`, if it has one.
+    fn resting_if<R>(&self, session: &str, f: impl FnOnce(&mut Resting) -> R) -> Option<R> {
+        self.resting.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session).map(f)
     }
 
     /// Closes the session of a run that finished and sits idle, so its agent's process ends, unless anything reached
-    /// it since rest `due` was asked for. The close is no Stop: the run reads as it did, and a message resumes it.
+    /// it since rest `due` was asked for, or the harness holds events of it the app has not applied: the app's copy of
+    /// the session can lag, so it alone never says the agent is idle. The close is no Stop: the run reads as it did,
+    /// and a message resumes it.
     async fn rest(&self, session: &str, due: u64) {
-        let is_due = || self.rest_due.lock().unwrap_or_else(|p| p.into_inner()).get(session).map(|(asked, _)| *asked) == Some(due);
-        // Asked first too, so a session that closed meanwhile gets no lock again.
-        if !is_due() {
+        let is_due = |rest: &Resting| rest.due.as_ref().is_some_and(|it| it.asked == due);
+        // Asked first too, so a session that closed meanwhile gets no entry again.
+        let Some(Some(lock)) = self.resting_if(session, |rest| is_due(rest).then(|| rest.lock.clone())) else { return };
+        let _resting = lock.lock_owned().await;
+        let untouched = self.resting_if(session, |rest| {
+            let untouched = is_due(rest) && rest.due.as_ref().is_some_and(|it| it.reached == rest.reached);
+            if is_due(rest) {
+                rest.due = None;
+            }
+            untouched
+        });
+        // Anything that reached it since asks for its own close once its events are applied.
+        if untouched != Some(true) {
             return;
         }
-        let _resting = self.rest_lock(session).lock_owned().await;
-        {
-            let mut rest_due = self.rest_due.lock().unwrap_or_else(|p| p.into_inner());
-            if rest_due.get(session).map(|(asked, _)| *asked) != Some(due) {
-                return;
+        let stored = match self.connect.connect().await {
+            Ok(mut client) => client.call(Op::Sessions).await.map_err(|e| e.to_string()),
+            Err(why) => Err(why),
+        };
+        let stored = match stored {
+            Ok(listed) => listed.as_array().into_iter().flatten().find(|row| row["id"] == session).map(|row| row["last_seq"].as_u64().unwrap_or(0)),
+            Err(e) => {
+                eprintln!("couldn't list the harness's sessions before a close at rest, so it is tried again later: {e}");
+                return self.retry_rest(session).await;
             }
-            rest_due.remove(session);
-        }
+        };
+        // Not listed: the harness has nothing to close.
+        let Some(stored) = stored else { return };
         let mut rests = false;
         let marked = self.core.apply_session(session, |run, follow| {
-            rests = consumer::rests(run, follow);
+            rests = consumer::rests(run, follow) && follow.seq >= stored;
             follow.rested |= rests;
             Vec::new()
         });
         if let Err(e) = marked.await {
             eprintln!("couldn't mark session {session} to close at rest, so it is tried again later: {e}");
-            return self.rest_later(session, consumer::REST_AFTER_BACKGROUND);
+            return self.retry_rest(session).await;
         }
+        // Events still to apply ask for its close again, if it still rests once they are.
         if !rests {
             return;
         }
@@ -1151,8 +1212,21 @@ impl Inner {
             // One the harness no longer runs has nothing to close: its `closed`, if it has one, is on its way.
             if !not_running(&e) {
                 eprintln!("couldn't close the idle session {session} of a finished run, so it is tried again later: {e}");
-                self.rest_again(session, consumer::REST_AFTER_BACKGROUND).await;
+                self.retry_rest(session).await;
             }
+        }
+    }
+
+    /// Asks for `rest` again after a failure, up to `REST_RETRIES` times in a row.
+    async fn retry_rest(&self, session: &str) {
+        let retries = self.resting(session, |rest| {
+            rest.retries += 1;
+            rest.retries
+        });
+        if retries <= REST_RETRIES {
+            self.rest_later(session, consumer::REST_AFTER_BACKGROUND);
+        } else {
+            eprintln!("gave up closing the idle session {session} of a finished run for now: the next connect judges it again");
         }
     }
 

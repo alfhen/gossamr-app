@@ -2834,6 +2834,36 @@ async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_b
 }
 
 #[tokio::test]
+async fn a_close_asked_for_from_the_apps_copy_before_it_read_a_messages_turn_leaves_the_turn_running() {
+    let served = Served::new(SECOND_TURN_TAKES_A_WHILE, 4);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.rest_after(None);
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    let (_, idle) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Queued);
+    until_detail(&rig, &run, "On it.").await;
+    // As the app reads it while its watch is held up: done and idle, none of the message's events applied yet.
+    rig.fx.core.apply_session(&session, move |run, follow| {
+        *follow = idle;
+        run.state = RunState::Done;
+        Vec::new()
+    }).await.unwrap();
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    link.rest_again(&session).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(closes(&served, &session).await.is_empty(), "the harness holds events the app has not read, so nothing is closed");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!(row["running"].as_bool(), Some(true));
+    until_detail(&rig, &run, "Back again.").await;
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.clone(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    assert!(events.iter().filter(|e| matches!(e.body, Body::TurnEnded { how: harness::event::TurnEnd::Done })).count() == 2, "the message's turn ran to its end");
+}
+
+#[tokio::test]
 async fn a_call_the_harness_refuses_while_a_close_at_rest_is_due_leaves_it_due() {
     let served = Served::new(FINISHES, 4);
     let rig = on_harness(&served).await;

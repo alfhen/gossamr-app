@@ -435,7 +435,8 @@ pub(crate) struct BackgroundTasks {
     foreground: std::collections::HashSet<String>,
 }
 
-/// Claude's own tasks between turns, which the agent never started.
+/// Claude's own tasks between turns, which the agent never started. Claude marks its housekeeping `ambient` too, which
+/// a host is to leave out (a fork worker, a watcher it starts by itself); these are left out even unmarked.
 const HOUSEKEEPING: [&str; 3] = ["post_turn_memory", "dream", "auto_mode_scan"];
 
 impl BackgroundTasks {
@@ -445,6 +446,7 @@ impl BackgroundTasks {
     pub(crate) fn read(&mut self, line: &Value) -> Option<Body> {
         let task = line["task_id"].as_str()?;
         match line["subtype"].as_str()? {
+            "task_started" if line["ambient"] == true => None,
             "task_started" => {
                 let foreground = match line["task_type"].as_str() {
                     Some(own) if HOUSEKEEPING.contains(&own) => return None,
@@ -1145,6 +1147,10 @@ mod tests {
         for (id, kind) in [("memory", "post_turn_memory"), ("dream", "dream"), ("scan", "auto_mode_scan")] {
             w.agent(started(id, json!({"task_type": kind})));
         }
+        // Whatever its type, an ambient task is Claude's own.
+        w.agent(started("fork", json!({"task_type": "local_agent", "ambient": true, "skip_transcript": true})));
+        w.agent(started("watch", json!({"task_type": "monitor_ws", "ambient": true})));
+        w.agent(json!({"type": "system", "subtype": "task_updated", "task_id": "fork", "patch": {"is_backgrounded": true}}));
         assert_eq!(w.said(), vec![Body::TurnEnded { how: TurnEnd::Done }]);
     }
 
