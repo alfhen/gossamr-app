@@ -481,8 +481,9 @@ pub fn origin_matches(url: &str, repo: &str) -> bool {
     parts.len() == 2 && want.len() == 2 && parts.iter().zip(&want).all(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
 }
 
-/// Worktree folder names and `worktree-*` branches already in the clone. A branch left behind by a removed worktree
-/// would otherwise be reused at its old commit.
+/// Worktree folder names and local branches already in the clone, a `worktree-*` branch without its prefix. A branch
+/// left behind by a removed worktree would otherwise be reused at its old commit; a harness run's branch is its bare
+/// name, so every branch counts, not only `worktree-*` ones.
 pub async fn existing_names(git: &Git, clone: &Path) -> HashSet<String> {
     let mut names = HashSet::new();
     if let Some(list) = git.out(clone, &["worktree", "list", "--porcelain"]).await {
@@ -493,8 +494,8 @@ pub async fn existing_names(git: &Git, clone: &Path) -> HashSet<String> {
                 .map(|n| n.to_string_lossy().into_owned()),
         );
     }
-    if let Some(list) = git.out(clone, &["branch", "--list", "worktree-*", "--format=%(refname:short)"]).await {
-        names.extend(list.lines().filter_map(|b| b.trim().strip_prefix("worktree-")).map(str::to_owned));
+    if let Some(list) = git.out(clone, &["branch", "--format=%(refname:short)"]).await {
+        names.extend(list.lines().map(str::trim).filter(|b| !b.is_empty()).map(|b| b.strip_prefix("worktree-").unwrap_or(b).to_owned()));
     }
     names
 }
@@ -529,7 +530,15 @@ pub fn new_name(key: &str, title: &str, existing: &HashSet<String>) -> String {
     let mut stem = stem.join("-");
     // Room for `-` and eight hex digits within a run's name limit.
     stem.truncate(NAME_LIMIT - 9);
-    let stem = stem.trim_end_matches('-');
+    suffixed(stem.trim_end_matches('-'), existing)
+}
+
+/// `name` with its hex suffix drawn again, not in `existing`.
+pub fn another_name(name: &str, existing: &HashSet<String>) -> String {
+    suffixed(name.rsplit_once('-').map_or("", |(stem, _)| stem), existing)
+}
+
+fn suffixed(stem: &str, existing: &HashSet<String>) -> String {
     for attempt in 0.. {
         let digits = if attempt < 20 { 4 } else { 8 };
         let name = if stem.is_empty() { format!("agent-{}", random_hex(digits)) } else { format!("{stem}-{}", random_hex(digits)) };
@@ -580,7 +589,7 @@ case "$*" in
   "config --local --list --name-only -z") sed 's/=.*//' "$dir/.fake-config" 2>/dev/null | tr '\n' '\0' ;;
   "config --local --get-all "*) sed -n "s/^$4=//p" "$dir/.fake-config" 2>/dev/null; true ;;
   "worktree list --porcelain") cat "$dir/.fake-worktrees" 2>/dev/null ;;
-  "branch --list worktree-* --format=%(refname:short)") cat "$dir/.fake-branches" 2>/dev/null ;;
+  "branch --format=%(refname:short)") cat "$dir/.fake-branches" 2>/dev/null ;;
   "worktree prune") ;;
   "worktree remove -- "*) [ ! -f "$dir/.fake-worktree-dirty" ] || { echo "fatal: '$4' contains modified or untracked files, use --force to delete it" >&2; exit 128; }; rm -rf "$4" ;;
   "branch --list --format=%(refname:short) -- "*) cat "$dir/.fake-branches" 2>/dev/null | grep -Fx -- "$5"; true ;;
@@ -943,9 +952,9 @@ mod tests {
         let clone = dir.join("webshop");
         clone_with_origin(&clone, "https://github.com/acme/webshop");
         std::fs::write(clone.join(".fake-worktrees"), format!("worktree {0}\nHEAD abc\n\nworktree {0}/.claude/worktrees/eng-1-a-0001\nHEAD def\n", clone.display())).unwrap();
-        std::fs::write(clone.join(".fake-branches"), "worktree-eng-2-b-0002\nworktree-eng-1-a-0001\n").unwrap();
+        std::fs::write(clone.join(".fake-branches"), "worktree-eng-2-b-0002\nworktree-eng-1-a-0001\neng-3-c-0003\nmain\n").unwrap();
         let names = existing_names(&git, &clone).await;
-        assert_eq!(names, ["webshop", "eng-1-a-0001", "eng-2-b-0002"].map(String::from).into());
+        assert_eq!(names, ["webshop", "eng-1-a-0001", "eng-2-b-0002", "eng-3-c-0003", "main"].map(String::from).into(), "a harness run's branch is its bare name");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1004,5 +1013,16 @@ mod tests {
             taken.insert(n);
         }
         assert!(taken.len() > 200);
+    }
+
+    #[test]
+    fn another_name_keeps_the_stem_and_draws_a_suffix_not_taken() {
+        let taken: HashSet<String> = ["eng-1-fix-cart-0001".to_owned()].into();
+        for _ in 0..50 {
+            let n = another_name("eng-1-fix-cart-0001", &taken);
+            let (stem, hex) = n.rsplit_once('-').unwrap();
+            assert!(stem == "eng-1-fix-cart" && hex.len() == 4 && !taken.contains(&n), "{n}");
+        }
+        assert!(another_name("agent-0001", &HashSet::new()).starts_with("agent-"));
     }
 }

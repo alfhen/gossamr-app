@@ -1,7 +1,7 @@
 //! Pip's messages to an agent. Its harness session takes each one: the answer to a question it waits on, the next
 //! prompt of a turn that ended, or a message to the turn under way.
 
-use super::answer::{checked, NOT_ON_THE_HARNESS};
+use super::answer::{checked, labelled, Source, NOT_ON_THE_HARNESS};
 use super::service::RunService;
 use crate::domain::{Actor, Run};
 use crate::error::{Error, Result};
@@ -36,9 +36,19 @@ impl RunService {
         view.paused_reason.is_some().then(|| format!("The workstream “{}” is paused; only the person resumes it.", view.title))
     }
 
-    /// Sends `text` to run `run_id` as `by`. Refused for a run that hasn't started, one handed over to Terminal, and
+    /// Sends `text` to run `run_id` as `by`, under `by`'s label. Refused for a run that hasn't started, one handed over to Terminal, and
     /// one an earlier release started.
     pub async fn message_agent(&self, run_id: &str, text: &str, by: Actor) -> Result<(Run, Delivery)> {
+        self.message_as(run_id, text, by, by.into()).await
+    }
+
+    /// Sends Gossamr's own `text` to run `run_id` because the person acted, such as a wave's Resume. It is held and
+    /// refused as the person's message, but reaches the agent under Gossamr's label: the person did not write it.
+    pub async fn message_for_the_person(&self, run_id: &str, text: &str) -> Result<(Run, Delivery)> {
+        self.message_as(run_id, text, Actor::Person, Source::Gossamr).await
+    }
+
+    async fn message_as(&self, run_id: &str, text: &str, by: Actor, source: Source) -> Result<(Run, Delivery)> {
         let text = checked(text)?;
         let run = self.load(run_id).await?;
         if run.handed_over {
@@ -56,7 +66,7 @@ impl RunService {
         if let Some(why) = self.workstream_hold(&run).await.filter(|_| by == Actor::Pip) {
             return Err(refuse(why));
         }
-        match self.send_on_harness(&run, text).await {
+        match self.send_on_harness(&run, &labelled(source, text)).await {
             Some(sent) => sent,
             None => Err(refuse(format!("This run is {}, so it takes no message.", run.state.as_str()))),
         }

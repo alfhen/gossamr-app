@@ -38,16 +38,17 @@ fn wave(r: &Row<'_>) -> rusqlite::Result<Wave> {
         run_id: r.get(8)?,
         proposed_at: parse_at(&r.get::<_, String>(9)?),
         decided_at: r.get::<_, Option<String>>(10)?.as_deref().map(parse_at),
+        base: r.get(11)?,
     })
 }
 
-const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at";
+const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base";
 
 impl Db {
     pub fn insert_wave(&self, w: &Wave) -> Result<()> {
         self.conn.execute(
-            &format!("INSERT INTO waves ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
-            params![w.id, w.connection_id, w.workstream, w.repo, w.plan, serde_json::to_string(&w.entries)?, w.why, stored(w.state), w.run_id, w.proposed_at.to_rfc3339(), w.decided_at.map(|d| d.to_rfc3339())],
+            &format!("INSERT INTO waves ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
+            params![w.id, w.connection_id, w.workstream, w.repo, w.plan, serde_json::to_string(&w.entries)?, w.why, stored(w.state), w.run_id, w.proposed_at.to_rfc3339(), w.decided_at.map(|d| d.to_rfc3339()), w.base],
         )?;
         Ok(())
     }
@@ -61,6 +62,17 @@ impl Db {
 
     pub fn wave(&self, id: &str) -> Result<Option<Wave>> {
         Ok(self.conn.query_row(&format!("SELECT {COLUMNS} FROM waves WHERE id = ?1"), [id], wave).optional()?)
+    }
+
+    /// Notes the default branch a wave with a base was started beside, so its agent's pushes there are refused too.
+    pub fn note_wave_default_branch(&self, id: &str, branch: &str) -> Result<()> {
+        self.conn.execute("UPDATE waves SET default_branch = ?2 WHERE id = ?1", params![id, branch])?;
+        Ok(())
+    }
+
+    /// The default branch noted for the wave run `run_id` is the agent of, when it has a base.
+    pub fn wave_default_branch(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT default_branch FROM waves WHERE run_id = ?1", [run_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
     /// Whether run `run_id` is a wave's agent.

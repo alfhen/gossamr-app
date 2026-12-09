@@ -346,6 +346,10 @@ impl Core {
         Ok(self.with_proposals(|db| db.runs(query)).await?.into_iter().map(|run| self.in_work_folder(run)).collect())
     }
 
+    pub async fn run_names(&self) -> Result<std::collections::HashSet<String>> {
+        self.with_app_db(|db| db.run_names()).await
+    }
+
     pub async fn run(&self, id: &str) -> Result<Option<Run>> {
         Ok(self.with_proposals(|db| db.run(id)).await?.map(|run| self.in_work_folder(run)))
     }

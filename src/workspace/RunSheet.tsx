@@ -11,7 +11,7 @@ import { Box, BoxTitle, Btn, CodeBox, Details, Sec, SheetFrame } from "./AgentSh
 import { RunsOnLine, SignInCommand, StateChip, TerminalGate, useSlotQueue } from "./AgentParts";
 import { useRunInstance } from "./runInstance";
 import { opensInTerminal, unclearHint } from "./providerLogic";
-import { agentGroups, ageText, formatTokens, ordinal, progressText, quietMinutes, quietText, repoName, runTitle, slotPosition } from "./agentsLogic";
+import { agentGroups, ageText, formatTokens, ordinal, progressText, quietMinutes, quietText, repoName, runTitle, slotPosition, waitsForClone } from "./agentsLogic";
 import { useStateView } from "./useStateView";
 import { openTicket } from "./jump";
 import { failureHelp, retryEnabled, type FailureAct } from "./failureHelp";
@@ -211,6 +211,7 @@ function Attention({ run, label, opened, answering, slotPlace, on }: { run: Run;
  */
 export function waitingText(run: Run, place: number | null = null): string {
   if (run.waitReason) return `${run.waitReason} It starts on its own once that changes.`;
+  if (run.slotWaitSince && waitsForClone(run)) return "It is approved and starts on its own once its repository's clone is ready. Stop it if you no longer want it.";
   if (run.slotWaitSince && !run.spec.workstream) return `It is approved and starts on its own when one of the running agents finishes${place ? ` (${ordinal(place)} in line)` : ""}. Stop it if you no longer want it.`;
   if (run.spec.workstream) return `${run.proposalId ? "It is approved and" : "Pip started it, and it"} launches on its own once a slot is free and its workstream isn't paused. Until then it waits.`;
   return "It is approved but has not been launched, as after a restart. Nothing runs until you start it.";

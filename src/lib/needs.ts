@@ -11,6 +11,7 @@ import { shownKey, shownKeyOf } from "./shownKey";
 import { pausedText } from "./workstreamPause";
 import { roleLabel, stepOf } from "./roles";
 import { runWorkstream } from "./workstreamStage";
+import { WAVE_BASE_NOT_YET, waveGuarded } from "./waveBase";
 
 /**
  * Needs you: the one place that says what waits on the person, and the only source of its count. It reads what the stores
@@ -549,11 +550,11 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     // A blocked wave you dismissed leaves Needs you for that finish, as a run's loose ends do; its next one shows again.
     if (w.state === "blocked" && run && dismissed.has(unfinishedKey(run))) continue;
     const id = byId.has(w.workstream) ? w.workstream : null;
-    const what = `${w.entries.join(", ")} in ${w.repo}`;
+    const what = `${w.entries.join(", ")} in ${w.repo}${w.base ? ` on ${w.base}` : ""}`;
     const base = { key: `wave:${w.id}`, ...where(id, null), target: { type: "wave", id: w.id } as const, secondary: [], batchable: false };
     out.push(
       w.state === "proposed"
-        ? { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: "Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to the default branch it sees, and only branch protection makes that certain.", at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
+        ? { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: `${w.base ? `${WAVE_BASE_NOT_YET} ` : ""}Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to ${waveGuarded(w.base)} it sees, and only branch protection makes that certain.`, at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
         : w.state === "blocked"
           ? { ...base, ...(run ? { runId: run.id } : {}), group: "unblock", kind: "waveCut", title: "A wave is blocked", why: `The wave building ${what} ${waveBlockedSaid(run)}`, ifYouWait: "Nothing is sent to it until you resume it; it stays here until you resume or dismiss it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: run ? [action("dismiss", "Dismiss")] : [] }
           : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.`, ifYouWait: "Nothing is sent to it until you resume it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave") },

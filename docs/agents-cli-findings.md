@@ -377,6 +377,14 @@ What a block would do was not seen. The docs say Claude gets the reason as the t
 
 Not checked: a signed-in login that never used auto mode, a model that would try an action the checker blocks, an admin's `disableAutoMode`, the denial limit, and how auto mode treats broad allow rules in a login's own settings (the docs say it drops `Bash(*)` and a bare `Bash` in `--allowedTools`; Gossamr's `--allowedTools` names only its own tools).
 
+### An answer that widens the brief (dogfood round 9, 2026-12-04)
+
+A builder's brief listed a file as off limits. The builder asked in Needs you whether it could edit that file, the person answered yes, and it made and tested the change. Auto mode's checker then refused `git commit -S` twice, as "Undermining Oversight". Signing never ran, and the work stayed uncommitted. The checker seems to weigh the brief over a later answer to the agent's question. The refusal was right: Gossamr does not change any permission, guard or checker rule to get past it.
+
+Since then every answer and message reaches the agent under a label that says whose words it is (`labelled` in `src-tauri/src/runs/answer.rs`). Pip passes a question that goes beyond the brief to the person and does not answer it. This makes the source plain to the agent and the checker. It does not fix the refusal, and nothing here claims to.
+
+Not checked: whether auto mode counts a labelled answer as the person's authority. The answer reaches the agent as the result of its `ask` tool call, not as a user turn, and the checker may weigh a tool result differently. Until a run shows it, an answer that widens the brief may still be refused at the commit; a wider brief that holds means starting the agent again with it.
+
 ## Pip on the harness (H16, Claude Code 2.1.332)
 
 Each Pip turn is a locked harness session of its own, opened with `open_locked` on a connection of the turn's own, so it ends when the turn does or when the app goes, and is never resumed. Its argv is the locked profile (`LOCKED` in `crates/harness/src/claude/driver.rs`), `--allowedTools` with `mcp__<name>__<tool>` for each of Pip's tools, `--model` and `--effort`, `--resume=<id>` of the conversation's last Pip session, and Pip's system words as one argument, `--append-system-prompt=<words>`; the endpoint goes by `mcp_set_servers` as for every session, and serves Pip's tools alone, with no `result` and no `ask`. Screenshots go as image blocks of the first prompt.

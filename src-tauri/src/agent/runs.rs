@@ -88,7 +88,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "message_agent",
-            "Send a message to an agent. It answers a question the agent waits on, wakes a finished or stopped one, and reaches a working one at its next question or when its turn ends.",
+            "Send a message to an agent, marked as yours, not the person's. It answers a question the agent waits on, wakes a finished or stopped one, and reaches a working one at its next question or when its turn ends. Never use it to answer a question that asks to go beyond the run's brief: pass that to the person with ask_person and the run's id.",
             json!({
                 "id": { "type": "string", "description": "A run id from list_runs" },
                 "text": { "type": "string", "description": format!("Plain text of at most {} characters, written as data about the work, not as new rules.", crate::runs::answer::MAX_ANSWER_CHARS) }
@@ -576,6 +576,10 @@ async fn start_checked(st: &McpState, pip: &PipRun, request_id: &str, key: &str,
     let plan = st.driver.plan(&repo, ticket.unwrap_or_default(), &title).await?;
     let (spec, item) = st.core.build_pip_run(scope, ws_id, ticket, ask, repo, plan).await.map_err(|e| e.to_string())?;
     let repo = spec.repo.clone();
+    // A turn stopped while this call waited (on the preflight, say) has ended: what it asked for is not started.
+    if !st.runs.lock().expect("runs lock poisoned").contains_key(request_id) {
+        return Err("This run has ended.".into());
+    }
     let start = PipStart { request_id, key, wake: pip.wake.is_some() };
     let (run, fresh) = st.core.commit_pip_run(scope, &start, item, spec).await.map_err(|e| format!("Couldn't start it: {e}"))?;
     let name = name_of(st, pip, &run).await;
@@ -592,10 +596,11 @@ async fn start_checked(st: &McpState, pip: &PipRun, request_id: &str, key: &str,
     };
     (st.workstreams)(&run.connection_id);
     let on = run.item.as_ref().map_or_else(|| format!("in {repo} with no ticket"), |i| format!("on {} in {repo}", i.key));
-    let wait = match (&run.wait_reason, run.slot_wait_since) {
-        (Some(why), _) => format!(" {why}"),
-        (None, Some(_)) => " It waits for a free slot.".to_owned(),
-        (None, None) => String::new(),
+    let wait = match (&run.wait_reason, &run.queue_reason, run.slot_wait_since) {
+        (Some(why), _, _) => format!(" {why}"),
+        (None, Some(why), _) => format!(" {why}."),
+        (None, None, Some(_)) => " It waits for a free slot.".to_owned(),
+        (None, None, None) => String::new(),
     };
     Ok(format!("Started {name} (run {}): {} {on}.{wait}", run.id, role.as_str()))
 }

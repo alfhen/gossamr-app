@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type UIEvent } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type UIEvent } from "react";
 import { useClaude, type Turn } from "../claudeStore";
 import { itemKey } from "../lib/filter";
 import type { Need } from "../lib/needs";
@@ -25,7 +25,25 @@ import { openNeed } from "./needsActions";
 import { isTypingTarget } from "../lib/keys";
 import { useReviewVerdicts } from "./reviewVerdicts";
 import { useRuns } from "./runsStore";
-import { ENTRY_FOCUS, TIMELINE_ENTRY, anchoredScrollTop, firstShowing, followsEnd, nearBottom, readingAnchor, revealEntry, stepIndex, timelineKeyAction, timelineStop, type ReadingAnchor } from "./timelineKeys";
+import {
+  ENTRY_FOCUS,
+  OWN_END_MS,
+  TIMELINE_ENTRY,
+  anchoredScrollTop,
+  firstShowing,
+  followsEnd,
+  holdsPlace,
+  nearBottom,
+  ownTurnEnded,
+  readingAnchor,
+  revealEntry,
+  stepIndex,
+  takesText,
+  timelineKeyAction,
+  timelineStop,
+  typingIn,
+  type ReadingAnchor,
+} from "./timelineKeys";
 import { PipRunCard } from "./PipRunCard";
 import { TimelineFilterBar, showAllRuns } from "./TimelineFilterBar";
 import { useWorkstreams } from "./workstreamsStore";
@@ -205,11 +223,32 @@ export function TimelineView({
   /** Whether the person is at the end: only then does new text follow it down, so reading older entries isn't undone. */
   const stickToBottom = useRef(true);
   const turnCount = useRef(0);
+  /** The turns as last committed, and when one of the person's own last ended; read by the resize watcher, which a render does not reach. */
+  const turnsNow = useRef(turns);
+  const ownEndedAt = useRef(-Infinity);
+  // A layout effect, so both are current before the resize watcher sees the commit's new heights.
+  useLayoutEffect(() => {
+    if (ownTurnEnded(turnsNow.current, turns)) ownEndedAt.current = Date.now();
+    turnsNow.current = turns;
+  }, [turns]);
+  /** The field the person last pressed a key in, and when. */
+  const lastKey = useRef<{ el: EventTarget | null; at: number } | null>(null);
+  useEffect(() => {
+    const onKey = (ev: globalThis.KeyboardEvent) => {
+      if (takesText(ev.target)) lastKey.current = { el: ev.target, at: Date.now() };
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, []);
+  const held = () => {
+    const now = Date.now();
+    return holdsPlace(typingIn(document.activeElement, lastKey.current, now), turnsNow.current, now - ownEndedAt.current < OWN_END_MS);
+  };
   useEffect(() => {
     const el = ref.current;
     const before = turnCount.current;
     turnCount.current = turns.length;
-    if (!el || !followsEnd(stickToBottom.current, before, turns)) return;
+    if (!el || !followsEnd(stickToBottom.current, before, turns, held())) return;
     stickToBottom.current = true;
     el.scrollTo({ top: el.scrollHeight });
   }, [turns, shown.length]);
@@ -223,11 +262,16 @@ export function TimelineView({
     const box = first?.getBoundingClientRect();
     anchor.current = box ? readingAnchor(top, [{ key: first.getAttribute("data-timeline-entry") ?? "", top: box.top, bottom: box.bottom }]) : null;
   };
+  /** Where the timeline last put itself to keep the reading entry still: that scroll is not the person leaving the end. */
+  const anchoredTo = useRef<number | null>(null);
   const onScroll = (ev: UIEvent<HTMLDivElement>) => {
-    stickToBottom.current = nearBottom(ev.currentTarget);
+    const own = anchoredTo.current === ev.currentTarget.scrollTop;
+    anchoredTo.current = null;
+    if (!own) stickToBottom.current = nearBottom(ev.currentTarget);
     markAnchor(ev.currentTarget);
   };
   // When the timeline's content changes height: at the end it stays at the end, elsewhere the entry being read stays where it was.
+  // This is the only anchoring: the browser's own is off on the scroller, as it anchored to entries at the end and followed them while the person typed.
   const hasEntries = shown.length > 0;
   useEffect(() => {
     const el = ref.current;
@@ -235,7 +279,8 @@ export function TimelineView({
     if (!el || !list || typeof ResizeObserver === "undefined") return;
     markAnchor(el);
     const watch = new ResizeObserver(() => {
-      if (stickToBottom.current) {
+      // Held at the end, it keeps the reading entry still and stays stuck, so the first change that is not held follows the end again.
+      if (stickToBottom.current && !held()) {
         el.scrollTop = el.scrollHeight;
         return;
       }
@@ -243,7 +288,10 @@ export function TimelineView({
       const li = at ? Array.from(el.querySelectorAll<HTMLElement>(TIMELINE_ENTRY)).find((x) => x.getAttribute("data-timeline-entry") === at.key) : undefined;
       if (at && li) {
         const next = anchoredScrollTop(el.scrollTop, at, li.getBoundingClientRect().top, el.getBoundingClientRect().top);
-        if (next !== el.scrollTop) el.scrollTop = next;
+        if (next !== el.scrollTop) {
+          el.scrollTop = next;
+          anchoredTo.current = el.scrollTop;
+        }
       }
       markAnchor(el);
     });
@@ -315,7 +363,7 @@ export function TimelineView({
       <div className="border-b border-ws-sep px-3 py-1.5">
         <TimelineFilterBar label="Filter" value={filter} counts={counts} onChange={setFilter} after={filter === "runs" && toAllRuns} />
       </div>
-      <div ref={ref} data-pip-conversation-body data-timeline tabIndex={-1} onKeyDown={onKeyDown} onScroll={onScroll} className="grid min-h-0 flex-1 content-start gap-4 overflow-auto px-3 pt-3 pb-4 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-ws-pip">
+      <div ref={ref} data-pip-conversation-body data-timeline tabIndex={-1} onKeyDown={onKeyDown} onScroll={onScroll} className="grid min-h-0 flex-1 content-start gap-4 overflow-auto [overflow-anchor:none] px-3 pt-3 pb-4 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-ws-pip">
         {empty &&
           filter === "all" &&
           (workstream ? (
