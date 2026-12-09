@@ -25,7 +25,7 @@ import { openNeed } from "./needsActions";
 import { isTypingTarget } from "../lib/keys";
 import { useReviewVerdicts } from "./reviewVerdicts";
 import { useRuns } from "./runsStore";
-import { ENTRY_FOCUS, TIMELINE_ENTRY, anchoredScrollTop, firstShowing, followsEnd, nearBottom, readingAnchor, revealEntry, stepIndex, timelineKeyAction, timelineStop, type ReadingAnchor } from "./timelineKeys";
+import { ENTRY_FOCUS, TIMELINE_ENTRY, anchoredScrollTop, firstShowing, followsEnd, holdsPlace, nearBottom, readingAnchor, revealEntry, stepIndex, timelineKeyAction, timelineStop, type ReadingAnchor } from "./timelineKeys";
 import { PipRunCard } from "./PipRunCard";
 import { TimelineFilterBar, showAllRuns } from "./TimelineFilterBar";
 import { useWorkstreams } from "./workstreamsStore";
@@ -205,11 +205,13 @@ export function TimelineView({
   /** Whether the person is at the end: only then does new text follow it down, so reading older entries isn't undone. */
   const stickToBottom = useRef(true);
   const turnCount = useRef(0);
+  const turnsNow = useRef(turns);
+  turnsNow.current = turns;
   useEffect(() => {
     const el = ref.current;
     const before = turnCount.current;
     turnCount.current = turns.length;
-    if (!el || !followsEnd(stickToBottom.current, before, turns)) return;
+    if (!el || !followsEnd(stickToBottom.current, before, turns, isTypingTarget(document.activeElement))) return;
     stickToBottom.current = true;
     el.scrollTo({ top: el.scrollHeight });
   }, [turns, shown.length]);
@@ -228,6 +230,7 @@ export function TimelineView({
     markAnchor(ev.currentTarget);
   };
   // When the timeline's content changes height: at the end it stays at the end, elsewhere the entry being read stays where it was.
+  // This is the only anchoring: the browser's own is off on the scroller, as it anchored to entries at the end and followed them while the person typed.
   const hasEntries = shown.length > 0;
   useEffect(() => {
     const el = ref.current;
@@ -235,10 +238,13 @@ export function TimelineView({
     if (!el || !list || typeof ResizeObserver === "undefined") return;
     markAnchor(el);
     const watch = new ResizeObserver(() => {
-      if (stickToBottom.current) {
+      const held = holdsPlace(isTypingTarget(document.activeElement), turnsNow.current);
+      if (stickToBottom.current && !held) {
         el.scrollTop = el.scrollHeight;
         return;
       }
+      // Held at the end, it stops following until the person comes back to the end or sends.
+      if (held) stickToBottom.current = nearBottom(el);
       const at = anchor.current;
       const li = at ? Array.from(el.querySelectorAll<HTMLElement>(TIMELINE_ENTRY)).find((x) => x.getAttribute("data-timeline-entry") === at.key) : undefined;
       if (at && li) {
@@ -315,7 +321,7 @@ export function TimelineView({
       <div className="border-b border-ws-sep px-3 py-1.5">
         <TimelineFilterBar label="Filter" value={filter} counts={counts} onChange={setFilter} after={filter === "runs" && toAllRuns} />
       </div>
-      <div ref={ref} data-pip-conversation-body data-timeline tabIndex={-1} onKeyDown={onKeyDown} onScroll={onScroll} className="grid min-h-0 flex-1 content-start gap-4 overflow-auto px-3 pt-3 pb-4 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-ws-pip">
+      <div ref={ref} data-pip-conversation-body data-timeline tabIndex={-1} onKeyDown={onKeyDown} onScroll={onScroll} className="grid min-h-0 flex-1 content-start gap-4 overflow-auto [overflow-anchor:none] px-3 pt-3 pb-4 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-[-2px] focus-visible:outline-ws-pip">
         {empty &&
           filter === "all" &&
           (workstream ? (

@@ -127,11 +127,19 @@ export function readingAnchor(top: number, entries: readonly { key: string; top:
 /** The scroll position that puts the anchor's entry, now at `entryTop`, back where it was under the scroller's `top`. */
 export const anchoredScrollTop = (scrollTop: number, anchor: ReadingAnchor, entryTop: number, top: number) => Math.max(0, scrollTop + (entryTop - top - anchor.offset));
 
+type TurnLike = { kind?: "user" | "wake"; status?: "queued" | "running" | "done" | "failed" };
+
 /**
- * Whether the timeline should follow its end after a change: while the person is at the end, and when they just sent
- * something (a new turn of theirs, not one the supervisor woke), wherever they were reading.
+ * Whether the timeline keeps its place even at the end: while the person types in a field, what arrives on its own (a
+ * run's question, the wake it starts) must not scroll the pane under them. Pip's answer to their own turn still follows.
  */
-export function followsEnd(stuck: boolean, before: number, turns: readonly { kind?: "user" | "wake" }[]): boolean {
+export const holdsPlace = (typing: boolean, turns: readonly TurnLike[]): boolean => typing && !turns.some((t) => t.kind !== "wake" && (t.status === "queued" || t.status === "running"));
+
+/**
+ * Whether the timeline should follow its end after a change: while the person is at the end and not typing (`holdsPlace`),
+ * and when they just sent something (a new turn of theirs, not one the supervisor woke), wherever they were reading.
+ */
+export function followsEnd(stuck: boolean, before: number, turns: readonly TurnLike[], typing = false): boolean {
   const sent = turns.length > before && turns[turns.length - 1]?.kind !== "wake";
-  return stuck || sent;
+  return sent || (stuck && !holdsPlace(typing, turns));
 }

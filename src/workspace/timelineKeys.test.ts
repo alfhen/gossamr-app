@@ -5,7 +5,7 @@ import { MockBackend } from "../backend/mock";
 import type { Proposal, Run, WorkstreamView } from "../types";
 import { HINTS, keyHint } from "./keyMap";
 import { entryLabel, timelineDrafts, timelineRuns, withTicket } from "./Timeline";
-import { ENTRY_FOCUS, anchoredScrollTop, followsEnd, nearBottom, firstShowing, readingAnchor, revealEntry, stepIndex, timelineKeyAction, timelineStop, upToTimeline } from "./timelineKeys";
+import { ENTRY_FOCUS, anchoredScrollTop, followsEnd, holdsPlace, nearBottom, firstShowing, readingAnchor, revealEntry, stepIndex, timelineKeyAction, timelineStop, upToTimeline } from "./timelineKeys";
 import { TimelineFilterBar } from "./TimelineFilterBar";
 
 const press = (key: string, mods: { shiftKey?: boolean; metaKey?: boolean } = {}) => ({ key, ...mods });
@@ -145,6 +145,18 @@ describe("following the timeline's end", () => {
     expect(followsEnd(false, 2, [user, user, wake])).toBe(false);
     expect(followsEnd(false, 2, [user, user, {}])).toBe(true);
     expect(followsEnd(false, 0, [user])).toBe(true);
+  });
+  it("holds its place at the end while the person types, unless Pip is answering a turn of theirs or they just sent one", () => {
+    const done = { kind: "user" as const, status: "done" as const };
+    const waking = { kind: "wake" as const, status: "running" as const };
+    expect(followsEnd(true, 1, [done], true)).toBe(false);
+    expect(followsEnd(true, 1, [done, waking], true)).toBe(false);
+    expect(followsEnd(true, 1, [done], false)).toBe(true);
+    expect(followsEnd(true, 1, [done, { kind: "user", status: "running" }], true)).toBe(true);
+    expect(followsEnd(true, 2, [done, { kind: "user", status: "queued" }], true)).toBe(true);
+    expect(followsEnd(false, 1, [done, { kind: "user", status: "running" }], true)).toBe(true);
+    expect(holdsPlace(true, [done, waking])).toBe(true);
+    expect(holdsPlace(false, [done, waking])).toBe(false);
   });
 });
 
