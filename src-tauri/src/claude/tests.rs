@@ -450,6 +450,22 @@ async fn a_harness_that_never_answers_close_does_not_hold_back_the_turns_end() {
 }
 
 #[tokio::test]
+async fn a_start_whose_turns_session_closed_during_its_preflight_starts_no_agent_once_the_preflight_finishes() {
+    let mut hung = hung_turn(RUN_TIMEOUT, |_| None).await;
+    let closed = std::time::Instant::now();
+    // A locked session takes Close only from its own connection: a shutdown closes it from outside, as a restart does.
+    hung.served.shut_down().await;
+    let (events, ended) = to_the_end(&mut hung.stream).await;
+    assert!(ended - closed < Duration::from_secs(2), "it ended {:?} after its session closed", ended - closed);
+    assert!(done(&events).1.is_some_and(|why| why.starts_with(SESSION_CLOSED)), "{events:?}");
+    hung.driver.release.notify_one();
+    let begun = tokio::time::timeout(Duration::from_secs(2), hung.driver.begun.notified()).await;
+    assert!(begun.is_err(), "no run was handed to the launcher");
+    let runs = hung.fx.core.runs_in(&hung.fx.scope, &crate::domain::RunQuery::default()).await.unwrap();
+    assert!(runs.is_empty(), "no run was stored: {runs:?}");
+}
+
+#[tokio::test]
 async fn a_turn_whose_session_closes_while_its_tool_call_hangs_ends_at_once_and_the_service_keeps_the_call_it_waited_on() {
     let fx = crate::inbox::testing::fixture_watching(&["acme/webshop"]).await;
     let clone = fx.home.join("Gossamr/agents/acme/webshop");
