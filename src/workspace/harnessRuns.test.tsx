@@ -94,6 +94,17 @@ describe("a run a usage limit stopped", () => {
     expect(failureHelp({ ...limited(), harnessSession: undefined })).toMatchObject({ kind: "usageLimit", primary: { act: "pip" } });
   });
 
+  it("asks Pip to start it again once Clean up removed its worktree, and says so, though it keeps its session", () => {
+    const run = { ...limited(), worktreeRemovedAt: new Date().toISOString() };
+    expect(run.harnessSession).toBeTruthy();
+    const help = failureHelp(run)!;
+    expect(help).toMatchObject({ kind: "usageLimit", primary: { act: "pip" } });
+    expect(help.detail).toContain("Its worktree was removed, so the agent can't go on from where it stopped. Ask Pip to start it again once the limit resets.");
+    expect(help.detail).not.toContain("keeps what the agent did");
+    expect(failureHelp(passed(run))!.detail).toMatch(/Ask Pip to start it again\.$/);
+    expect(buttons(sheet(run))).not.toContain("Carry on");
+  });
+
   it("reads as a usage limit in Needs you, not a plain failure, and says what carries it on", () => {
     const need = (run: Run) => needs({ runs: [run], proposals: [], workstreams: [], dismissed: new Set(), connections: [] } as unknown as Parameters<typeof needs>[0]).find((n) => n.kind === "failure")!;
     const held = need(limited());

@@ -7,7 +7,7 @@ import type { FailureAct, FailureStepHelp } from "./failureHelp";
 import { refuserOf } from "./cleanupLogic";
 import { useRuns } from "./runsStore";
 import { ownKey } from "./agentKeys";
-import { useNow } from "./useNow";
+import { usePassed } from "./useNow";
 
 const ACT_ICONS = { terminal: "term", install: "ext", cleanup: "folder", carryOn: "retry" } as const;
 
@@ -25,11 +25,10 @@ export function FailureStep(props: FailureStepProps) {
   return props.step.waits ? <WaitingStep {...props} /> : stepButton(props, null);
 }
 
-/** A step that waits for a time, which turns ready once it passes without anything else changing the run. */
+/** A step that waits for a time, which turns ready the moment it passes without anything else changing the run. */
 function WaitingStep(props: FailureStepProps) {
-  const now = useNow();
-  const until = props.step.waits ? Date.parse(props.step.waits.until) : 0;
-  return stepButton(props, until > now ? props.step.waits!.said : null);
+  const passed = usePassed(props.step.waits ? Date.parse(props.step.waits.until) : 0);
+  return stepButton(props, passed ? null : props.step.waits!.said);
 }
 
 function stepButton({ run, step, primary, size, onAct }: FailureStepProps, waits: string | null) {

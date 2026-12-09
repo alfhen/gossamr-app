@@ -1901,6 +1901,57 @@ async fn a_run_you_stopped_or_a_crash_failed_is_not_resumed_by_a_message() {
     assert!(!prompted(&served, &session, "Go on.").await, "the app did not resume it");
 }
 
+/// The Carry on message the page sends a run a usage limit stopped; `CARRY_ON` in src/workspace/failureHelp.ts.
+const LIMIT_CARRY_ON: &str = "Your last turn stopped at the usage limit. Carry on from where you stopped.";
+
+/// As the fold leaves a run a usage limit failed whose session then closed with no cut, as a restart closes it.
+async fn limited_and_closed(rig: &Rig, session: &str) {
+    rig.fx.core.apply_session(session, |run, f| {
+        (f.closed, f.ended, f.cut, f.question) = (true, false, None, None);
+        run.state = RunState::Failed;
+        run.failure = Some(crate::domain::RunFailure::UsageLimit { resets_at: None });
+        run.error = Some("You've hit your limit".into());
+        Vec::new()
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_run_a_usage_limit_failed_whose_session_closed_resumes_with_the_carry_on_message() {
+    let mut served = Served::new(BUILDS_ON, 4);
+    let (rig, run, session) = cut_by_a_shutdown(&mut served).await;
+    limited_and_closed(&rig, &session).await;
+    let (_, delivery) = rig.svc.message_agent(&run.id, LIMIT_CARRY_ON, crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    let working = until_resumed(&rig, &run).await;
+    assert_eq!(working.failure, None);
+    assert!(prompted(&served, &session, LIMIT_CARRY_ON).await, "the Carry on message is the resumed session's prompt");
+}
+
+#[tokio::test]
+async fn a_run_a_usage_limit_failed_is_not_resumed_once_you_stopped_handed_over_or_cleaned_it_up_or_while_it_asks() {
+    let mut served = Served::new(BUILDS_ON, 4);
+    let (rig, run, session) = cut_by_a_shutdown(&mut served).await;
+    for how in ["cleaned up", "stopped", "handed over", "asks"] {
+        limited_and_closed(&rig, &session).await;
+        rig.fx.core.apply_session(&session, move |run, f| {
+            match how {
+                "cleaned up" => run.worktree_removed_at = Some(chrono::Utc::now()),
+                "stopped" => f.ended = true,
+                "handed over" => run.handed_over = true,
+                _ => f.question = Some("q-1".into()),
+            }
+            Vec::new()
+        }).await.unwrap();
+        let refused = rig.svc.message_agent(&run.id, LIMIT_CARRY_ON, crate::domain::Actor::Person).await.unwrap_err().to_string();
+        assert!(!refused.is_empty(), "{how}");
+        rig.fx.core.apply_session(&session, |run, _| {
+            (run.worktree_removed_at, run.handed_over) = (None, false);
+            Vec::new()
+        }).await.unwrap();
+    }
+    assert!(!prompted(&served, &session, LIMIT_CARRY_ON).await, "none was resumed");
+}
+
 #[tokio::test]
 async fn a_cut_run_whose_session_the_harness_keeps_is_not_carried_on_or_resumed_by_a_message_and_says_why() {
     let mut served = Served::new(BUILDS_ON, 4);

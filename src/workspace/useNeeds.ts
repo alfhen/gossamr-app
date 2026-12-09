@@ -5,6 +5,7 @@ import { lastPausedAt } from "./workViewLogic";
 import { useRuns } from "./runsStore";
 import { useWorkstreams } from "./workstreamsStore";
 import { nextLimitReset } from "./failureHelp";
+import { whenPassed } from "./useNow";
 
 /**
  * When each paused open workstream was last paused, read from its audit once per pause, so a pause ranks in the list by when
@@ -42,31 +43,26 @@ function usePausedTimes(): Record<string, string> {
   return times;
 }
 
-/** setTimeout's longest delay; a later reset is waited for in steps. */
-const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
-
 /**
  * How many usage-limit resets have passed while the page watched, kept by one timer to the soonest reset still to come
  * among the runs, so every list of needs that says "It resets at" reads again then.
  */
 const resets = (() => {
   let passed = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
   let unwatch: (() => void) | undefined;
   const listeners = new Set<() => void>();
   const schedule = () => {
-    clearTimeout(timer);
+    cancel?.();
     const { runs, archived } = useRuns.getState();
     const next = nextLimitReset([...runs, ...archived]);
     if (next === null) return;
-    timer = setTimeout(
-      () => {
-        passed++;
-        listeners.forEach((l) => l());
-        schedule();
-      },
-      Math.min(Math.max(0, next - Date.now()) + 50, LONGEST_TIMEOUT_MS),
-    );
+    // A step past the reset, so the needs read then find it passed.
+    cancel = whenPassed(next + 1, () => {
+      passed++;
+      listeners.forEach((l) => l());
+      schedule();
+    });
   };
   return {
     subscribe(listener: () => void) {
@@ -79,7 +75,7 @@ const resets = (() => {
         listeners.delete(listener);
         if (listeners.size) return;
         unwatch?.();
-        clearTimeout(timer);
+        cancel?.();
       };
     },
     passed: () => passed,

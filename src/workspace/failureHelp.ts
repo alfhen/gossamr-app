@@ -95,6 +95,8 @@ function usageLimitHelp(run: Run, resetsAt: string | null, now: Date): FailureHe
   const reset = resetSaid(run, now);
   const base = { kind: "usageLimit", summary: `The usage limit was reached, so the agent stopped. ${reset}`, command: null, retryNeedsTerminal: false, retry: false } as const;
   if (!run.harnessSession) return { ...base, detail: `${reset} Ask Pip to start it again once it has.`, primary: START_AGAIN };
+  // Clean up keeps the session's id, but there is nothing left for the agent to go on in.
+  if (run.worktreeRemovedAt) return { ...base, detail: `${reset} Its worktree was removed, so the agent can't go on from where it stopped. Ask Pip to start it again${holds ? " once the limit resets" : ""}.`, primary: START_AGAIN };
   return {
     ...base,
     detail: `${reset} The worktree keeps what the agent did so far. Once the limit resets, Carry on tells the agent to go on from where it stopped, in the same session.`,
