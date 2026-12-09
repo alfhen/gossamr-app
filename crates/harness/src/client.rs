@@ -5,7 +5,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::net::UnixStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -74,9 +73,9 @@ impl Client {
 
     async fn prove_on(stream: Box<dyn Io>, binding: Option<Binding>, token: &Token, any_protocol: bool) -> Result<Client> {
         let config = crate::server::config();
-        let (ws, _) = client_async_with_config("ws://harness/", stream, Some(config)).await.map_err(|e| Error::Protocol(e.to_string()))?;
+        let (ws, _) = client_async_with_config("ws://harness/", stream, Some(config)).await.map_err(|e| Error::Dropped(e.to_string()))?;
         let mut client = Client { ws, next_id: 0, pushes: VecDeque::new(), read: VecDeque::new(), hello: Hello { protocol: 0, build: String::new(), challenge: String::new() } };
-        let hello = client.read_text().await?;
+        let hello = client.read_text().await.map_err(dropped)?;
         // A harness that turns the connection away says why instead of hello.
         if let Ok(Reply { error: Some(error), .. }) = serde_json::from_str::<Reply>(&hello) {
             return Err(Error::Said(error));
@@ -86,8 +85,8 @@ impl Client {
             return Err(Error::Protocol(format!("the harness speaks protocol {}, this client {PROTOCOL}", client.hello.protocol)));
         }
         let answer = token.answer_bound(hello.as_bytes(), binding.as_ref());
-        client.write(&Proof { proof: encode(&answer) }).await?;
-        let reply: Reply = client.read().await?;
+        client.write(&Proof { proof: encode(&answer) }).await.map_err(dropped)?;
+        let reply: Reply = serde_json::from_str(&client.read_text().await.map_err(dropped)?)?;
         if let Some(error) = reply.error {
             return Err(Error::Said(error));
         }
@@ -159,10 +158,6 @@ impl Client {
         send_reading(&mut self.ws, Message::text(text), &mut self.read, |_| true).await.map_err(|e| Error::Protocol(e.to_string()))
     }
 
-    async fn read<T: DeserializeOwned>(&mut self) -> Result<T> {
-        Ok(serde_json::from_str(&self.read_text().await?)?)
-    }
-
     async fn read_text(&mut self) -> Result<String> {
         loop {
             let incoming = match self.read.pop_front() {
@@ -180,6 +175,27 @@ impl Client {
 }
 
 const CLOSED: &str = "the harness closed the connection";
+
+/// A connection that failed before its proof was accepted: no call was written on it.
+fn dropped(e: Error) -> Error {
+    match e {
+        Error::Protocol(why) => Error::Dropped(why),
+        e => e,
+    }
+}
+
+/// Whether `connect` failed because the harness dropped or turned away the connection before the proof, as one does
+/// past its cap of connections still proving a token. Connecting again may work, and repeats nothing: no call goes on a
+/// connection until its proof is accepted.
+pub fn worth_retrying(e: &Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    match e {
+        Error::Dropped(_) => true,
+        Error::Said(said) => said.ends_with(crate::server::STILL_PROVING),
+        Error::Io(e) => matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof),
+        _ => false,
+    }
+}
 
 /// What a harness of any protocol answers a proof of a token it does not hold.
 const NOT_PROVEN: &str = "refused: the client did not prove a token";
