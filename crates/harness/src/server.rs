@@ -2,13 +2,14 @@
 //! proves a client token first (see `auth`), then sends calls and gets the events of the sessions it opened or
 //! watches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -18,8 +19,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::tungstenite::protocol::frame::{CloseFrame, coding::CloseCode};
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config};
 
@@ -45,6 +46,13 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 const PUSH_QUEUE: usize = 256;
 /// How long a connection being ended has to take its close frame before its socket is dropped.
 const CLOSE_WITHIN: Duration = Duration::from_secs(1);
+/// Messages from one client read while a write to it was under way, at most, and their bytes. Past either the harness
+/// reads no more from it until the write is done, so a client that sends without reading cannot make it hold more. A
+/// message's size is known only once it is read, so the last one can take the bytes held to just under twice this.
+const CALLS_WAITING: usize = 64;
+const CALL_BYTES_WAITING: usize = MAX_MESSAGE;
+/// Messages read in one turn of a write, so a peer that never pauses cannot keep the write from being polled.
+const READS_A_TURN: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -254,13 +262,16 @@ fn same_user(stream: &UnixStream) -> bool {
     stream.peer_cred().is_ok_and(|cred| cred.uid() == unsafe { libc::geteuid() })
 }
 
+/// Why a connection past the cap of those proving is turned away, after their count.
+pub(crate) const STILL_PROVING: &str = "connections still proving a token: try again";
+
 /// Tells a connection past the cap of those proving why it is closed, within a second.
 async fn turn_away(stream: UnixStream, tls: TlsAcceptor, proving: usize, _slot: Counted) {
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
         let (stream, _) = open(stream, &tls).await.ok()?;
         let mut ws = accept_async_with_config(stream, Some(config())).await.ok()?;
-        let error = format!("the harness has {proving} connections still proving a token: try again");
-        let _ = send(&mut ws, &Reply { error: Some(error), ..Reply::default() }).await;
+        let error = format!("the harness has {proving} {STILL_PROVING}");
+        let _ = send(&mut ws, &Reply { error: Some(error), ..Reply::default() }, &mut VecDeque::new()).await;
         ws.close(None).await.ok()
     })
     .await;
@@ -271,7 +282,10 @@ pub(crate) fn config() -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE))
 }
 
-type Ws = WebSocketStream<Box<dyn Io>>;
+pub(crate) type Ws = WebSocketStream<Box<dyn Io>>;
+
+/// What one read of a connection gave.
+pub(crate) type Incoming = Option<std::result::Result<Message, WsError>>;
 
 /// The connection as the client began it: TLS, with the channel's binding, or the plain socket.
 async fn open(stream: UnixStream, tls: &TlsAcceptor) -> std::io::Result<(Box<dyn Io>, Option<Binding>)> {
@@ -281,13 +295,67 @@ async fn open(stream: UnixStream, tls: &TlsAcceptor) -> std::io::Result<(Box<dyn
     }
 }
 
-async fn send(ws: &mut Ws, reply: &Reply) -> Result<()> {
+async fn send(ws: &mut Ws, reply: &Reply, read: &mut VecDeque<Incoming>) -> Result<()> {
     let mut text = serde_json::to_string(reply)?;
     if text.len() > MAX_MESSAGE {
         let error = format!("the answer is over the {MAX_MESSAGE}-byte limit of a message");
         text = serde_json::to_string(&Reply { id: reply.id, session: reply.session.clone(), error: Some(error), ..Reply::default() })?;
     }
-    ws.send(Message::text(text)).await.map_err(|e| Error::Protocol(e.to_string()))
+    let room = |read: &VecDeque<Incoming>| read.len() < CALLS_WAITING && read.iter().map(size).sum::<usize>() < CALL_BYTES_WAITING;
+    send_reading(ws, Message::text(text), read, room).await.map_err(|e| Error::Protocol(e.to_string()))
+}
+
+/// Sends `message`, and reads what the other end sends meanwhile into `read`, in order, while `room` says so and up to
+/// the end of the connection. A socket holds a few KB each way, so two ends that each wrote without reading would wait
+/// on each other for ever. A cancelled send leaves its frame whole in the connection's buffer, for the next write.
+pub(crate) async fn send_reading(ws: &mut Ws, message: Message, read: &mut VecDeque<Incoming>, room: impl Fn(&VecDeque<Incoming>) -> bool) -> std::result::Result<(), WsError> {
+    let mut message = Some(message);
+    std::future::poll_fn(|cx| {
+        if message.is_some() {
+            match ws.poll_ready_unpin(cx) {
+                Poll::Ready(Ok(())) => ws.start_send_unpin(message.take().expect("a message to send"))?,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {}
+            }
+        }
+        if message.is_none() && ws.poll_flush_unpin(cx)?.is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        for _ in 0..READS_A_TURN {
+            if read.back().is_some_and(ends) || !room(read) {
+                return Poll::Pending;
+            }
+            match ws.poll_next_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {}
+                Poll::Ready(incoming) => read.push_back(incoming),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
+}
+
+/// Whether nothing can be read after it.
+fn ends(incoming: &Incoming) -> bool {
+    matches!(incoming, None | Some(Err(_)) | Some(Ok(Message::Close(_))))
+}
+
+fn size(incoming: &Incoming) -> usize {
+    match incoming {
+        Some(Ok(Message::Text(text))) => text.len(),
+        Some(Ok(Message::Binary(bytes))) => bytes.len(),
+        _ => 0,
+    }
+}
+
+/// The next message: first those read while a write was under way.
+async fn next(ws: &mut Ws, read: &mut VecDeque<Incoming>) -> Incoming {
+    match read.pop_front() {
+        Some(incoming) => incoming,
+        None => ws.next().await,
+    }
 }
 
 async fn connection(harness: Harness, stream: UnixStream, tls: TlsAcceptor, limits: Limits, proving: Counted, proven: Arc<AtomicUsize>, asks: Asks) {
@@ -305,7 +373,7 @@ async fn connection(harness: Harness, stream: UnixStream, tls: TlsAcceptor, limi
         Ok(Some((mut ws, proof))) => match proof.and_then(|key| Ok((key, Counted::take(&proven, limits.proven).ok_or(Error::Refused(format!("the harness has {} clients already", limits.proven)))?))) {
             Ok((key, slot)) => (ws, slot, key),
             Err(e) => {
-                let _ = send(&mut ws, &Reply { error: Some(e.to_string()), ..Reply::default() }).await;
+                let _ = send(&mut ws, &Reply { error: Some(e.to_string()), ..Reply::default() }, &mut VecDeque::new()).await;
                 let _ = ws.close(None).await;
                 return;
             }
@@ -315,7 +383,9 @@ async fn connection(harness: Harness, stream: UnixStream, tls: TlsAcceptor, limi
     let _slot = slot;
     // Over TLS the client takes the connection only with the harness's own proof.
     let ok = back.map_or(json!(true), |back| json!({ "harness": encode(&back) }));
-    if send(&mut ws, &Reply { ok: Some(ok), ..Reply::default() }).await.is_err() {
+    // Messages read while a write was under way, handled in order before any more are read.
+    let mut read = VecDeque::new();
+    if send(&mut ws, &Reply { ok: Some(ok), ..Reply::default() }, &mut read).await.is_err() {
         return;
     }
     let (out, mut pushes) = mpsc::channel(PUSH_QUEUE);
@@ -336,7 +406,7 @@ async fn connection(harness: Harness, stream: UnixStream, tls: TlsAcceptor, limi
                 true => break,
                 false => continue,
             },
-            message = ws.next() => match message {
+            message = next(&mut ws, &mut read) => match message {
                 Some(Ok(Message::Text(text))) => client.call(text.as_str()).await,
                 Some(Ok(Message::Binary(_))) => Reply { error: Some("a call is a JSON text message".into()), ..Reply::default() },
                 Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_))) => {
@@ -350,7 +420,7 @@ async fn connection(harness: Harness, stream: UnixStream, tls: TlsAcceptor, limi
             Some(push) = pushes.recv() => push,
             Some(_) = client.watches.join_next(), if !client.watches.is_empty() => continue,
         };
-        let sending = send(&mut ws, &reply);
+        let sending = send(&mut ws, &reply, &mut read);
         tokio::pin!(sending);
         let sent = loop {
             tokio::select! {
