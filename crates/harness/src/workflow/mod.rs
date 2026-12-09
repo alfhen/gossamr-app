@@ -825,7 +825,7 @@ impl Followed {
             Body::PermissionClosed { id } | Body::Answered { id, .. } => drop(self.asks.remove(&id)),
             Body::Background { running, kind: BackgroundKind::Workflow } => self.background = running,
             Body::TurnEnded { how } => (self.ended, self.cancelled) = (how != TurnEnd::Cancelled, how == TurnEnd::Cancelled),
-            Body::Failed { kind, reason } => {
+            Body::Failed { kind, reason, .. } => {
                 self.ended = false;
                 if !matches!(kind, FailKind::AgentStopped | FailKind::Stuck | FailKind::Harness) {
                     self.failed = Some(format!("{reason} ({kind:?})"));

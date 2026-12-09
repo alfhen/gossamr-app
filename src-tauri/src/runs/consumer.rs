@@ -276,7 +276,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         // row says so and the run stays as it was, so nobody is woken. One before the first turn, a setup that failed,
         // still fails its run below.
         // A Codex that fails the protocol check at a resume fails before its turn, and fails the run: it can't go on.
-        Body::Failed { kind, reason } if kind != FailKind::VersionNotSupported && !follow.in_turn && matches!(run.state, RunState::Done | RunState::Failed | RunState::Stopped) => {
+        Body::Failed { kind, reason, .. } if kind != FailKind::VersionNotSupported && !follow.in_turn && matches!(run.state, RunState::Done | RunState::Failed | RunState::Stopped) => {
             follow.permissions.clear();
             follow.calls.clear();
             rows.add("update", &reason, None);
@@ -286,7 +286,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.permissions.clear();
             follow.calls.clear();
         }
-        Body::Failed { kind: FailKind::AgentStopped, reason } => {
+        Body::Failed { kind: FailKind::AgentStopped, reason, .. } => {
             follow.in_turn = false;
             follow.cut = Some(reason.clone());
             follow.permissions.clear();
@@ -296,7 +296,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             run.ended_at = Some(now);
             rows.add("stop", CUT, Some(&reason));
         }
-        Body::Failed { kind, reason } => {
+        Body::Failed { kind, reason, resets_at } => {
             follow.in_turn = false;
             follow.permissions.clear();
             follow.calls.clear();
@@ -306,6 +306,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             run.failure = Some(match kind {
                 FailKind::SignedOut => RunFailure::NotSignedIn,
                 FailKind::VersionNotSupported => RunFailure::VersionNotSupported { version: None },
+                FailKind::UsageLimit => RunFailure::UsageLimit { resets_at: resets_at.filter(|at| *at > 0 && *at <= now.timestamp() + harness::driver::RESET_HORIZON_SECS).and_then(|at| DateTime::from_timestamp(at, 0)) },
                 _ => RunFailure::Other,
             });
             run.ended_at = Some(now);

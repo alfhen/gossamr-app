@@ -742,7 +742,7 @@ impl Harness {
         if let Some(store) = store.as_ref() {
             for id in &stuck {
                 let reason = "the harness shut down without waiting longer for this agent, which may still run".to_owned();
-                let _ = store.append(id, &Body::Failed { kind: FailKind::Stuck, reason }, now_ms());
+                let _ = store.append(id, &Body::Failed { kind: FailKind::Stuck, reason, resets_at: None }, now_ms());
                 let _ = store.set_given_up(id, crate::store::SHUT_DOWN);
             }
         }
@@ -2222,7 +2222,7 @@ impl Task {
             return false;
         }
         let (body, cut) = crate::event::fit(redact::body(body, &self.secrets), crate::event::EVENT_MAX);
-        let failed = Body::Failed { kind: FailKind::Driver, reason: CANNOT_RESUME.to_owned() };
+        let failed = Body::Failed { kind: FailKind::Driver, reason: CANNOT_RESUME.to_owned(), resets_at: None };
         let store = self.inner.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         match store.as_ref().ok_or(Error::ShutDown).and_then(|store| store.refuse_resume(&self.id, &body, cut, &failed, now_ms())) {
             Ok(events) => {
@@ -2413,7 +2413,7 @@ impl Task {
     }
 
     fn fail(&self, kind: FailKind, reason: &str) {
-        self.emit(Body::Failed { kind, reason: reason.to_owned() });
+        self.emit(Body::Failed { kind, reason: reason.to_owned(), resets_at: None });
     }
 
     /// Stores the event and sends it to the session's clients. True when it was stored. When the store fails, the
@@ -2535,7 +2535,7 @@ impl Task {
         eprintln!("harness: session {}: {e}", self.id);
         if !self.broken.swap(true, Ordering::Relaxed) {
             let reason = format!("the store could not keep this session's events, so it stops: {e}");
-            let body = Body::Failed { kind: FailKind::Harness, reason };
+            let body = Body::Failed { kind: FailKind::Harness, reason, resets_at: None };
                     self.publish(Event { seq: 0, ms: now_ms(), body, cut: None });
         }
     }
@@ -2904,7 +2904,7 @@ mod tests {
             hand.gone(AgentEnd::Signalled { signal, sent: false });
             let seen = events_until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
             let failed = seen.iter().find_map(|body| match body {
-                Body::Failed { kind: FailKind::AgentStopped, reason } => Some(reason.as_str()),
+                Body::Failed { kind: FailKind::AgentStopped, reason, .. } => Some(reason.as_str()),
                 _ => None,
             });
             assert_eq!(failed, Some(format!("the agent stopped in the middle of a turn: {named}").as_str()));

@@ -414,7 +414,7 @@ impl Turn {
     /// How a turn agy ended ends: failed on agy's tool name conflict, denied after a deny, else done.
     fn outcome(&self) -> Body {
         match (self.conflict, self.denied) {
-            (true, _) => Body::Failed { kind: FailKind::Provider, reason: format!("agy could not start its tools: {CONFLICT}. Another MCP server's tool has the same flat name as one of the session's own.") },
+            (true, _) => Body::Failed { kind: FailKind::Provider, reason: format!("agy could not start its tools: {CONFLICT}. Another MCP server's tool has the same flat name as one of the session's own."), resets_at: None },
             (false, true) => Body::TurnEnded { how: TurnEnd::Denied },
             (false, false) => Body::TurnEnded { how: TurnEnd::Done },
         }
@@ -508,7 +508,7 @@ impl Acp {
         self.ended_calls.extend(self.executing.iter().cloned());
         self.held.clear();
         self.text.clear();
-        self.emit(Body::Failed { kind, reason });
+        self.emit(Body::Failed { kind, reason, resets_at: None });
     }
 
     fn setup_failed(&mut self, kind: FailKind, reason: String) {
@@ -766,10 +766,10 @@ impl Acp {
                     self.emit(used);
                 }
                 let body = match (error, result["stopReason"].as_str()) {
-                    (Some(error), _) => Body::Failed { kind: failed_as(&error), reason: error },
+                    (Some(error), _) => Body::Failed { kind: failed_as(&error), reason: error, resets_at: None },
                     (None, Some("end_turn")) => turn.outcome(),
                     (None, Some("cancelled")) => Body::TurnEnded { how: TurnEnd::Cancelled },
-                    (None, other) => Body::Failed { kind: FailKind::Provider, reason: format!("the turn stopped: {}", other.unwrap_or("with no reason")) },
+                    (None, other) => Body::Failed { kind: FailKind::Provider, reason: format!("the turn stopped: {}", other.unwrap_or("with no reason")), resets_at: None },
                 };
                 self.permissions.clear();
                 // A command that still runs as agy ends its prompted turn runs on after it: said before the turn's end,

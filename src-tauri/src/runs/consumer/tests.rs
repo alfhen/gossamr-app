@@ -107,7 +107,7 @@ fn an_event_applied_once_is_passed_over_and_one_never_stored_moves_nothing() {
     p.play(started());
     let again = Event { seq: 2, ms: 0, body: Body::Text { text: "again".into() }, cut: None };
     assert!(fold(&mut p.run, &mut p.follow, &again, Utc::now()).is_empty());
-    let unstored = Event { seq: 0, ms: 0, body: Body::Failed { kind: FailKind::Harness, reason: "the store failed".into() }, cut: None };
+    let unstored = Event { seq: 0, ms: 0, body: Body::Failed { kind: FailKind::Harness, reason: "the store failed".into(), resets_at: None }, cut: None };
     fold(&mut p.run, &mut p.follow, &unstored, Utc::now());
     assert_eq!((p.run.state, p.follow.seq), (RunState::Failed, 3));
 }
@@ -137,7 +137,7 @@ fn a_deny_that_ends_the_turn_reads_stopped_after_a_deny() {
 fn a_failure_keeps_its_reason_redacted_and_a_signed_out_login_says_so() {
     let mut p = Played::new();
     p.play(started());
-    p.play([Body::Failed { kind: FailKind::SignedOut, reason: "not signed in, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789".into() }]);
+    p.play([Body::Failed { kind: FailKind::SignedOut, reason: "not signed in, token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789".into(), resets_at: None }]);
     assert_eq!((p.run.state, p.run.failure.clone()), (RunState::Failed, Some(RunFailure::NotSignedIn)));
     assert!(!p.run.error.as_deref().unwrap().contains("abcdefghijklmnop"), "the reason is redacted");
     assert!(p.rows.iter().all(|row| !row.text.contains("abcdefghijklmnop")), "and so is its row");
@@ -170,7 +170,7 @@ fn a_hand_over_reads_handed_over() {
 
 #[test]
 fn a_turn_cut_by_a_stop_the_app_asked_for_reads_stopped_and_one_nobody_asked_for_reads_stopped_without_failing() {
-    let cut = || Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() };
+    let cut = || Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into(), resets_at: None };
     let mut asked = Played::new();
     asked.play(started());
     asked.follow.stop_asked = true;
@@ -189,7 +189,7 @@ fn a_shutdown_keeps_the_question_open_and_a_resumed_start_takes_the_session_up_a
     let mut p = Played::new();
     p.play(started());
     p.play([Body::Question { id: "q1".into(), text: "Which colour?".into() }]);
-    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }, Body::Closed { by: ClosedBy::Unknown }]);
+    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into(), resets_at: None }, Body::Closed { by: ClosedBy::Unknown }]);
     assert_eq!((p.run.state, p.run.needs.as_deref(), p.follow.closed), (RunState::NeedsAnswer, Some("Which colour?"), true), "the question outlasts the shutdown");
     p.play([Body::Started { provider_session: "p".into(), resumed: true }]);
     assert!(!p.follow.closed && !p.follow.stop_asked);
@@ -205,7 +205,7 @@ fn a_shutdown_keeps_the_question_open_and_a_resumed_start_takes_the_session_up_a
 fn a_new_turn_after_a_failed_one_takes_the_run_out_of_failed_and_its_requests_show() {
     let mut p = Played::new();
     p.play(started());
-    p.play([Body::Failed { kind: FailKind::Provider, reason: "overloaded".into() }]);
+    p.play([Body::Failed { kind: FailKind::Provider, reason: "overloaded".into(), resets_at: None }]);
     assert_eq!(p.run.state, RunState::Failed);
     p.play([Body::Prompted { text: "try again".into() }, Body::TurnStarted]);
     assert_eq!((p.run.state, p.run.error.as_deref(), p.run.failure.clone()), (RunState::Working, None, None));
@@ -355,7 +355,7 @@ fn a_known_event_with_a_value_this_build_does_not_know_still_moves_the_run() {
     assert_eq!((p.run.state, p.follow.in_turn, p.follow.turns), (RunState::Stopped, false, 1), "an unknown end ends the turn");
     let mut f = Played::new();
     f.play(started());
-    f.play([Body::Failed { kind: FailKind::Other, reason: "quota".into() }]);
+    f.play([Body::Failed { kind: FailKind::Other, reason: "quota".into(), resets_at: None }]);
     assert_eq!((f.run.state, f.run.failure.clone()), (RunState::Failed, Some(RunFailure::Other)));
 }
 
@@ -400,7 +400,7 @@ fn a_waiting_answer_ends_with_a_failed_turn_or_a_stop_and_outlasts_a_close_a_res
         p
     };
     let mut failed = asked();
-    failed.play([Body::Failed { kind: FailKind::Provider, reason: "overloaded".into() }]);
+    failed.play([Body::Failed { kind: FailKind::Provider, reason: "overloaded".into(), resets_at: None }]);
     assert_eq!((failed.run.answer_waits, failed.run.last_detail.as_deref()), (false, None));
     let mut stopped = asked();
     stopped.follow.stop_asked = true;
@@ -809,7 +809,7 @@ fn the_mark_outlasts_a_turn_that_ends_on_a_question_and_fails_the_turn_its_answe
 
 #[test]
 fn a_take_back_that_fails_or_closes_again_no_longer_counts_as_starting() {
-    for end in [Body::Failed { kind: FailKind::Provider, reason: "the agent could not open".into() }, Body::Closed { by: ClosedBy::Unknown }] {
+    for end in [Body::Failed { kind: FailKind::Provider, reason: "the agent could not open".into(), resets_at: None }, Body::Closed { by: ClosedBy::Unknown }] {
         let mut p = Played::new();
         p.play(started());
         p.follow.taken_back = true;
@@ -843,7 +843,7 @@ fn a_signing_refusal_whose_session_then_closed_says_to_ask_pip_since_a_message_c
 #[test]
 fn a_message_dropped_as_the_session_ended_is_said_not_to_have_reached_the_agent() {
     let mut p = Played::new();
-    p.play(started()).play([Body::Failed { kind: FailKind::Provider, reason: "the provider failed".into() }, Body::PromptsDropped]);
+    p.play(started()).play([Body::Failed { kind: FailKind::Provider, reason: "the provider failed".into(), resets_at: None }, Body::PromptsDropped]);
     assert_eq!(p.run.last_detail.as_deref(), Some(NOT_DELIVERED));
     assert!(p.rows.iter().any(|row| row.kind == "error" && row.text == NOT_DELIVERED));
 }
@@ -876,7 +876,7 @@ fn a_command_that_only_quotes_git_commit_does_not_clear_a_refused_signature() {
 
 #[test]
 fn a_turn_the_agent_or_the_harness_ended_fails_and_says_why_while_a_shutdown_or_a_signal_stays_a_cut_to_carry_on() {
-    let cut = || Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn: killed by SIGKILL".into() };
+    let cut = || Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn: killed by SIGKILL".into(), resets_at: None };
     for by in [ClosedBy::Agent, ClosedBy::Harness] {
         let mut p = Played::new();
         p.play(started()).play([cut(), Body::Closed { by }]);
@@ -905,7 +905,7 @@ fn a_turn_the_agent_or_the_harness_ended_fails_and_says_why_while_a_shutdown_or_
 
 #[test]
 fn a_turn_cut_again_after_three_carry_ons_in_a_row_fails_and_one_that_ends_well_starts_the_count_again() {
-    let cut = || Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() };
+    let cut = || Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into(), resets_at: None };
     let resumed = || [Body::Started { provider_session: "p".into(), resumed: true }, Body::Prompted { text: "carry on".into() }, Body::TurnStarted];
     let mut p = Played::new();
     p.play(started()).play([cut(), Body::Closed { by: ClosedBy::Shutdown }]);
@@ -936,7 +936,7 @@ fn a_turn_cut_again_after_three_carry_ons_in_a_row_fails_and_one_that_ends_well_
 fn a_harness_that_went_without_a_shutdown_leaves_a_cut_to_carry_on_and_a_new_turn_clears_it() {
     let mut p = Played::new();
     let went = "the harness that ran this agent went, and the next one stopped it";
-    p.play(started()).play([Body::Failed { kind: FailKind::AgentStopped, reason: went.into() }, Body::Closed { by: ClosedBy::HarnessWent }]);
+    p.play(started()).play([Body::Failed { kind: FailKind::AgentStopped, reason: went.into(), resets_at: None }, Body::Closed { by: ClosedBy::HarnessWent }]);
     assert_eq!((p.run.state, p.run.error.as_deref(), p.follow.cut.as_deref()), (RunState::Stopped, None, Some(went)), "not a failure: carry on may take it up");
     p.play([Body::Started { provider_session: "p1".into(), resumed: true }, Body::TurnStarted]);
     assert_eq!((p.run.state, p.follow.cut.as_deref()), (RunState::Working, None), "the new turn is not the one that was cut");
@@ -950,7 +950,7 @@ fn an_agent_that_stopped_between_turns_cut_nothing_and_a_finished_run_stays_done
     let went = "the harness that ran this agent went, and the next one stopped it";
     p.play(started()).play([Body::TurnEnded { how: TurnEnd::Done }]);
     assert_eq!(p.run.state, RunState::Done);
-    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: went.into() }, Body::Closed { by: ClosedBy::HarnessWent }]);
+    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: went.into(), resets_at: None }, Body::Closed { by: ClosedBy::HarnessWent }]);
     assert_eq!((p.run.state, p.run.error.as_deref(), p.follow.cut.as_deref(), p.follow.closed), (RunState::Done, None, None, true), "no cut to carry on");
     assert!(!p.rows.iter().any(|row| row.text == CUT), "no cut is said either");
 }
@@ -961,12 +961,12 @@ fn a_failed_between_turns_of_a_finished_run_says_so_and_leaves_it_done_but_a_set
     let stuck = "the shutdown could not stop it";
     for (kind, reason) in [(FailKind::Provider, signal), (FailKind::Stuck, stuck)] {
         let mut p = Played::new();
-        p.play(started()).play([Body::TurnEnded { how: TurnEnd::Done }, Body::Failed { kind, reason: reason.into() }]);
+        p.play(started()).play([Body::TurnEnded { how: TurnEnd::Done }, Body::Failed { kind, reason: reason.into(), resets_at: None }]);
         assert_eq!((p.run.state, p.run.error.as_deref(), p.run.failure), (RunState::Done, None, None), "{kind:?}: a finished run stays done");
         assert_eq!(p.rows.last().map(|row| row.text.as_str()), Some(reason), "{kind:?}: and its row says why");
     }
     let mut setup = Played::new();
-    setup.play([Body::Failed { kind: FailKind::Provider, reason: "claude wouldn't start".into() }]);
+    setup.play([Body::Failed { kind: FailKind::Provider, reason: "claude wouldn't start".into(), resets_at: None }]);
     assert_eq!(setup.run.state, RunState::Failed, "a run that never began a turn still fails");
 }
 
@@ -1025,10 +1025,30 @@ fn a_failed_run_taken_up_again_keeps_when_it_last_went_back_to_work_so_a_failure
     p.play(started()).play([Body::TurnEnded { how: TurnEnd::Done }, Body::Prompted { text: "Push it.".into() }, Body::TurnStarted]);
     let carried = p.run.continued_at;
     assert!(carried.is_some());
-    p.play([Body::Failed { kind: FailKind::Provider, reason: "usage limit".into() }]);
+    p.play([Body::Failed { kind: FailKind::Provider, reason: "usage limit".into(), resets_at: None }]);
     assert_eq!(p.run.state, RunState::Failed);
     p.play([Body::Prompted { text: "Try again.".into() }, Body::TurnStarted]);
     assert_eq!((p.run.state, p.run.continued_at), (RunState::Working, carried));
+}
+
+#[test]
+fn a_turn_a_usage_limit_refused_fails_the_run_as_one_and_keeps_when_it_resets() {
+    let mut p = Played::new();
+    p.play(started());
+    p.play([Body::Failed { kind: FailKind::UsageLimit, reason: "You've hit your limit · resets 5pm".into(), resets_at: Some(1_765_040_400) }]);
+    let resets_at = DateTime::from_timestamp(1_765_040_400, 0);
+    assert_eq!((p.run.state, p.run.failure.clone()), (RunState::Failed, Some(RunFailure::UsageLimit { resets_at })));
+    assert_eq!(p.run.error.as_deref(), Some("You've hit your limit · resets 5pm"));
+    assert_eq!(serde_json::to_value(&p.run.failure).unwrap(), json!({ "type": "usageLimit", "resetsAt": "2025-12-06T17:00:00Z" }), "as the page reads it");
+    let mut q = Played::new();
+    q.play(started()).play([Body::Failed { kind: FailKind::UsageLimit, reason: "usage limit".into(), resets_at: None }]);
+    assert_eq!(q.run.failure, Some(RunFailure::UsageLimit { resets_at: None }), "a limit that named no reset");
+    let far = Utc::now().timestamp() + harness::driver::RESET_HORIZON_SECS + 60;
+    let mut r = Played::new();
+    r.play(started()).play([Body::Failed { kind: FailKind::UsageLimit, reason: "usage limit".into(), resets_at: Some(far) }]);
+    assert_eq!(r.run.failure, Some(RunFailure::UsageLimit { resets_at: None }), "a reset past about a year ahead is unknown");
+    p.play([Body::Prompted { text: "Carry on.".into() }, Body::TurnStarted]);
+    assert_eq!(p.run.state, RunState::Working, "a message after the reset takes it up again");
 }
 
 #[test]
@@ -1056,13 +1076,13 @@ fn a_codex_that_fails_the_protocol_check_as_resume_here_starts_it_fails_the_run_
     p.play([Body::TurnEnded { how: TurnEnd::Done }, Body::HandedOver, Body::Closed { by: ClosedBy::HandOver }]);
     p.follow.taken_back = true;
     let reason = "this Codex version is not supported: its initialize answer names no version";
-    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into() }]);
+    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into(), resets_at: None }]);
     assert_eq!((p.run.state, p.run.failure.clone()), (RunState::Failed, Some(RunFailure::VersionNotSupported { version: None })));
     assert_eq!(p.run.error.as_deref(), Some(reason));
     // Any other failure between turns still leaves a finished run as it was.
     let mut q = Played::new();
     q.play(started());
-    q.play([Body::TurnEnded { how: TurnEnd::Done }, Body::Failed { kind: FailKind::Provider, reason: "gone".into() }]);
+    q.play([Body::TurnEnded { how: TurnEnd::Done }, Body::Failed { kind: FailKind::Provider, reason: "gone".into(), resets_at: None }]);
     assert_eq!(q.run.state, RunState::Done);
 }
 
@@ -1072,16 +1092,16 @@ fn a_cut_kept_from_an_earlier_start_never_replaces_a_failed_protocol_check_when_
     for by in [ClosedBy::Agent, ClosedBy::Harness, ClosedBy::Shutdown] {
         let mut p = Played::new();
         p.play(started());
-        p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }]);
+        p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into(), resets_at: None }]);
         assert!(p.follow.cut.is_some(), "the cut is kept for a carry on");
-        p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into() }, Body::Closed { by }]);
+        p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::VersionNotSupported, reason: reason.into(), resets_at: None }, Body::Closed { by }]);
         assert_eq!((p.run.state, p.run.failure.clone(), p.run.error.as_deref()), (RunState::Failed, Some(RunFailure::VersionNotSupported { version: None }), Some(reason)), "{by:?}");
     }
     // Any other failure keeps what a kept cut does at the close.
     let mut p = Played::new();
     p.play(started());
-    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into() }]);
-    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::Provider, reason: "overloaded".into() }, Body::Closed { by: ClosedBy::Agent }]);
+    p.play([Body::Failed { kind: FailKind::AgentStopped, reason: "the agent stopped in the middle of a turn".into(), resets_at: None }]);
+    p.play([Body::Started { provider_session: "p".into(), resumed: true }, Body::Failed { kind: FailKind::Provider, reason: "overloaded".into(), resets_at: None }, Body::Closed { by: ClosedBy::Agent }]);
     assert_eq!((p.run.failure.clone(), p.run.error.as_deref()), (Some(RunFailure::Other), Some("the agent stopped in the middle of a turn")));
 }
 

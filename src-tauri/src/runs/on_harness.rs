@@ -12,7 +12,7 @@ use super::failure::Failure;
 use super::link::{Connect, Link};
 use super::message::Delivery;
 use super::service::RunService;
-use crate::domain::{render_prompt_from, Run, RunEvent, RunState, Start};
+use crate::domain::{render_prompt_from, Run, RunEvent, RunFailure, RunState, Start};
 use crate::error::{Error, Result};
 use crate::connections::Driver;
 use crate::model_choice::AgentPermissions;
@@ -346,6 +346,18 @@ fn resumable(follow: &crate::domain::SessionFollow) -> bool {
 /// handed over or cleaned up, and not one whose question waits for its answer.
 fn wakes(run: &Run, follow: &crate::domain::SessionFollow) -> bool {
     run.state == RunState::Done && follow.closed && !follow.ended && !run.handed_over && run.worktree_removed_at.is_none() && follow.question.is_none()
+}
+
+/// A run a usage limit failed whose session closed while it waited for the reset (a restart, Claude exiting), which a
+/// message resumes: not one you stopped, handed over or cleaned up, and not one whose question waits for its answer.
+fn limit_resumes(run: &Run, follow: &crate::domain::SessionFollow) -> bool {
+    run.state == RunState::Failed
+        && matches!(run.failure, Some(RunFailure::UsageLimit { .. }))
+        && follow.closed
+        && !follow.ended
+        && !run.handed_over
+        && run.worktree_removed_at.is_none()
+        && follow.question.is_none()
 }
 
 /// What an agent of the old path reads when the move to the harness stopped it.
@@ -886,7 +898,7 @@ impl RunService {
         // Only a run Resume here took back: a Stopped run whose turn a cancel or a deny ended takes no message, as before.
         // So does one whose first prompt was dropped while Terminal held it: a message tries again once it lets go.
         let runs_on = runs_on || run.state == RunState::Stopped && (follow.resumed_here || follow.waits_for_terminal) && !follow.closed;
-        if !starting && !runs_on && (matches!(run.state, RunState::Stopped | RunState::Failed) && resumable(&follow) || wakes(run, &follow)) {
+        if !starting && !runs_on && (matches!(run.state, RunState::Stopped | RunState::Failed) && resumable(&follow) || wakes(run, &follow) || limit_resumes(run, &follow)) {
             return Some(self.resume_on_harness(link, session, run, text).await);
         }
         if !starting && !runs_on && matches!(run.state, RunState::Queued | RunState::Launching | RunState::Failed | RunState::Stopped) {
