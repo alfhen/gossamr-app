@@ -1832,6 +1832,11 @@ pub(super) fn from_you(text: &str) -> String {
     crate::runs::answer::labelled(crate::runs::answer::Source::Person, text)
 }
 
+/// `text` as it reaches the agent when Pip sends it.
+pub(super) fn from_pip(text: &str) -> String {
+    crate::runs::answer::labelled(crate::runs::answer::Source::Pip, text)
+}
+
 /// Gossamr's own `text` as it reaches the agent, such as what a wave's Resume sends.
 pub(super) fn from_gossamr(text: &str) -> String {
     crate::runs::answer::labelled(crate::runs::answer::Source::Gossamr, text)
@@ -2737,7 +2742,7 @@ async fn a_finished_runs_idle_session_closes_so_its_agent_ends_and_a_message_the
     let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Pip).await.unwrap();
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     until_detail(&rig, &run, "Back again.").await;
-    assert!(prompted(&served, &session, "Make it darker.").await, "the same session got the message");
+    assert!(prompted(&served, &session, &from_pip("Make it darker.")).await, "the same session got the message");
     assert_eq!(rig.get(&run).await.harness_session.as_deref(), Some(session.as_str()));
 }
 
@@ -2765,7 +2770,7 @@ async fn a_failed_runs_idle_session_closes_too_and_a_message_resumes_it_the_same
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     let done = until_state(&rig, &run, RunState::Done).await;
     assert_eq!((done.last_detail.as_deref(), done.error), (Some("Back again."), None));
-    assert!(prompted(&served, &session, "Try again.").await);
+    assert!(prompted(&served, &session, &from_you("Try again.")).await);
 }
 
 /// A turn that ends while a dev server it started runs on, which never ends.
@@ -2842,7 +2847,7 @@ async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_b
     assert!(!follow.closed && !follow.rested && follow.prompt_waits, "its message waits for the slot: {follow:?}");
     assert_eq!(rig.get(&holds).await.state, RunState::Working, "the slot is still taken");
     until_detail(&rig, &waits, "Back again.").await;
-    assert!(prompted(&served, &session, "Make it darker.").await, "the message ran once the slot freed");
+    assert!(prompted(&served, &session, &from_pip("Make it darker.")).await, "the message ran once the slot freed");
 }
 
 #[tokio::test]
@@ -2923,7 +2928,7 @@ async fn a_message_that_finds_the_session_closing_at_rest_resumes_it_once_the_cl
     reads_the_close.await.unwrap();
     assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
     until_detail(&rig, &run, "Back again.").await;
-    assert!(prompted(&served, &session, "Make it darker.").await);
+    assert!(prompted(&served, &session, &from_you("Make it darker.")).await);
 }
 
 #[tokio::test]
