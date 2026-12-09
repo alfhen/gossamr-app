@@ -1825,7 +1825,12 @@ async fn until_resumed(rig: &Rig, run: &Run) -> Run {
 
 /// `text` as it reaches the agent when you send it.
 pub(super) fn from_you(text: &str) -> String {
-    crate::runs::answer::labelled(crate::domain::Actor::Person, text)
+    crate::runs::answer::labelled(crate::runs::answer::Source::Person, text)
+}
+
+/// Gossamr's own `text` as it reaches the agent, such as what a wave's Resume sends.
+pub(super) fn from_gossamr(text: &str) -> String {
+    crate::runs::answer::labelled(crate::runs::answer::Source::Gossamr, text)
 }
 
 /// Whether `text` reached the session's agent as a prompt.
@@ -1848,6 +1853,8 @@ async fn a_message_to_a_cut_run_resumes_its_session_with_the_message_and_starts_
     until_resumed(&rig, &run).await;
     assert!(prompted(&served, &session, &from_you("Go on with the build.")).await, "the message is the resumed session's prompt");
     assert_eq!(rig.fx.core.session_run(&session).await.unwrap().unwrap().1.carry_ons, 0);
+    let shown: Vec<Option<String>> = rig.fx.core.run_events(&run.id).await.unwrap().into_iter().filter(|e| e.text == "Message sent").map(|e| e.detail).collect();
+    assert_eq!(shown, [Some("Go on with the build.".to_owned())], "the timeline shows your words as you wrote them, without the agent's label");
 }
 
 #[tokio::test]
@@ -2932,7 +2939,7 @@ async fn hand_over_a_message_the_harness_drops_for_terminal_says_why_and_keeps_i
     let said = format!("Its agent {} (pid {pid}). Quit it there, then Resume here.", harness::session::STILL_IN_TERMINAL);
     let dropped = until_detail(&rig, &run, &said).await;
     let rows: Vec<String> = rig.fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| e.text).collect();
-    assert!(rows.contains(&format!("{} {}", harness::session::NOT_SENT, from_you("Go on."))), "{rows:?}");
+    assert!(rows.contains(&format!("{} Go on.", harness::session::NOT_SENT)), "your words as you wrote them, without the agent's label: {rows:?}");
     assert!(!rows.iter().any(|text| text == crate::runs::consumer::NOT_DELIVERED), "not said as a session that ended: {rows:?}");
     assert_eq!(dropped.last_detail.as_deref(), Some(said.as_str()));
     late.kill().await.unwrap();
