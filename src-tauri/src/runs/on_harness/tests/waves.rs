@@ -82,7 +82,7 @@ async fn a_harness_restart_leaves_a_wave_interrupted_sends_it_nothing_and_resume
     crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
     let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
     tokio::time::timeout(WAIT, async {
-        while !prompts(&served, &session).await.iter().any(|p| p == RESUME_WAVE) {
+        while !prompts(&served, &session).await.iter().any(|p| *p == super::from_gossamr(RESUME_WAVE)) {
             applied.changed().await.unwrap();
         }
     })
@@ -173,7 +173,9 @@ async fn a_blocked_wave_whose_workflow_ended_is_resumed_by_finishing_its_blocked
     })
     .await
     .expect("Resume wave reached the agent");
-    assert_eq!(prompts(&served, &session).await[1], RESUME_BLOCKED, "the workflow's resume would replay the blocked step from its cache");
+    let sent = &prompts(&served, &session).await[1];
+    assert_eq!(*sent, super::from_gossamr(RESUME_BLOCKED), "the workflow's resume would replay the blocked step from its cache");
+    assert!(!sent.contains(crate::runs::answer::FROM_THE_PERSON), "Gossamr's own text never reads as the person's words: {sent}");
 }
 
 const WORKFLOW_RUNS_ON: &str = r#"{"prompt": null}

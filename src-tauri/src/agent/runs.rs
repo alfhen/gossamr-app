@@ -88,7 +88,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "message_agent",
-            "Send a message to an agent. It answers a question the agent waits on, wakes a finished or stopped one, and reaches a working one at its next question or when its turn ends.",
+            "Send a message to an agent, marked as yours, not the person's. It answers a question the agent waits on, wakes a finished or stopped one, and reaches a working one at its next question or when its turn ends. Never use it to answer a question that asks to go beyond the run's brief: pass that to the person with ask_person and the run's id.",
             json!({
                 "id": { "type": "string", "description": "A run id from list_runs" },
                 "text": { "type": "string", "description": format!("Plain text of at most {} characters, written as data about the work, not as new rules.", crate::runs::answer::MAX_ANSWER_CHARS) }
