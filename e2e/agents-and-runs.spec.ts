@@ -299,9 +299,9 @@ test("with three agents running a 4th approved run waits for a slot, never over 
   for (const id of running) await advanceRuns(page, 2, id);
   expect((await mockRuns(page)).filter((r) => running.includes(r.id)).map((r) => r.state)).toEqual(["working", "working", "working"]);
 
-  // The 4th waits for a slot.
+  // The 4th waits for a slot, and says how many agents run against the limit.
   const fourth = await start(page, "CA-404");
-  await expect(agentRun(page, fourth)).toContainText("Waiting for a slot · 1st in line");
+  await expect(agentRun(page, fourth)).toContainText("Waits for a slot: 3 agents are running, as many as Settings allows · 1st in line");
   expect((await mockRuns(page)).find((r) => r.id === fourth)?.state).toBe("queued");
 
   // Stepping it along leaves it waiting, and the cap holds.
@@ -310,7 +310,7 @@ test("with three agents running a 4th approved run waits for a slot, never over 
     expect((await mockRuns(page)).find((r) => r.id === fourth)?.state).toBe("queued");
     expect(await live(page)).toBe(3);
   }
-  await expect(agentRun(page, fourth)).toContainText("Waiting for a slot · 1st in line");
+  await expect(agentRun(page, fourth)).toContainText("Waits for a slot: 3 agents are running, as many as Settings allows · 1st in line");
 
   // One finishes, and the waiting one launches by itself.
   await advanceRuns(page, 1, running[0]);

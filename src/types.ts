@@ -677,6 +677,8 @@ export interface Run {
   runsOn?: ModelChoice | null;
   /** Why a queued run isn't launching though a slot is free: its instance or model can't run it yet. */
   waitReason?: string | null;
+  /** Why a queued run waits: the agents running against Agents running at once, runs approved before it, its clone being made, or another agent's start. */
+  queueReason?: string | null;
   /** Who started it; absent in sample data and in runs stored before Pip started agents, which are the person's. */
   createdBy?: ProposalMaker;
   /** The Pip turn that started it, when Pip did. */
