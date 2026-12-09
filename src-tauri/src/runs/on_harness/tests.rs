@@ -3336,7 +3336,7 @@ async fn a_run_held_back_by_another_start_says_so_and_a_message_under_a_slow_wat
     // A message holds the launch lock through its call and follow: the follow gives up, and the message still counts.
     let sent = tokio::time::timeout(WAIT, rig.svc.message_agent(&done.id, "One more thing.", crate::domain::Actor::Person)).await;
     sent.expect("a slow watch does not hold the message").expect("the harness took it, so it is delivered");
-    assert!(prompted(&served, &session, "One more thing.").await);
+    assert!(prompted(&served, &session, &from_you("One more thing.")).await);
 
     // A start whose watch is slow holds the lock; a run queued behind it says it waits for that start.
     let (first, second) = (rig.queued(2).await, rig.queued(3).await);
