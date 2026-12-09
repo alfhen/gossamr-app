@@ -646,7 +646,7 @@ async fn message(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) ->
     not_a_wave(st, &run).await?;
     let text = crate::runs::result::scrub(required(args, "text")?).trim().to_string();
     // A first line: `runs::guard` sees only some of an agent's calls, and only while the app runs.
-    if super::waves::tells_to_run_a_wave(&text) {
+    if super::waves::runs_a_wave(&text) {
         refused_as_a_wave(st, request_id, "message", &text);
         return Err(super::waves::NOT_BY_MESSAGE.into());
     }
