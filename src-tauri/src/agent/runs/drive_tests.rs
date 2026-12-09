@@ -460,7 +460,7 @@ async fn waking_agents_counts_against_the_turns_three() {
 async fn an_agent_over_the_cap_waits_for_a_slot_and_the_reply_says_so() {
     let d = drive_with(0).await;
     let reply = d.ok("in-ws", "start_agent", d.start_args("investigator", json!({}))).await;
-    assert!(reply.ends_with("It waits for a free slot."), "{reply}");
+    assert!(reply.ends_with("Waits for a slot: Settings allows no agents to run."), "{reply}");
     let run = d.run_named(&reply).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let waiting = d.run_by_id(&run.id).await;
@@ -501,7 +501,7 @@ async fn stop_agent_stops_it_as_pip_and_a_run_waiting_for_the_slot_takes_the_slo
     let d = drive_with(1).await;
     let first = working(&d, "in-ws", "one").await;
     let reply = d.ok("in-ws", "start_agent", d.start_args("investigator", json!({ "brief": "two" }))).await;
-    assert!(reply.ends_with("It waits for a free slot."), "{reply}");
+    assert!(reply.ends_with("Waits for a slot: 1 agent is running, as many as Settings allows."), "{reply}");
     let second = d.run_named(&reply).await;
 
     assert_eq!(d.ok("in-ws", "stop_agent", json!({ "id": first.id })).await, "Stopped R1.");

@@ -21,7 +21,7 @@ pub const RESUME_WAVE: &str = "Resume wave: the wave stopped before it finished.
 
 /// Sent, as the person's message, when they resume a wave whose agent finished blocked or with no report. Its workflow
 /// ended, so a resume of it would replay each finished step from its cache, a blocked one among them.
-pub const RESUME_BLOCKED: &str = "Resume wave: the wave ended blocked or without your result, and the person has cleared what stopped it. Don't resume its workflow: a resume replays the steps that finished, the blocked ones among them. Leave the entries whose pull requests are open as they are. Finish each entry that ended blocked or has no open pull request: in place (push its branch if it is not pushed, and open its pull request), or by running the wave workflow again with only those entries, each on the branch it already has. Do not merge, and do not push to the default branch. Then give your result.";
+pub const RESUME_BLOCKED: &str = "Resume wave: the wave ended blocked or without your result, and the person has cleared what stopped it. Don't resume its workflow: a resume replays the steps that finished, the blocked ones among them. Leave the entries whose pull requests are open as they are. Finish each entry that ended blocked or has no open pull request: in place (push its branch if it is not pushed, only after `git commit` has succeeded, and open its pull request; if the commit or its signing fails, don't push: stop and report exactly what git printed, without retrying), or by running the wave workflow again with only those entries, each on the branch it already has. Do not merge, and do not push to the default branch. Then give your result.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,5 +198,10 @@ mod tests {
         for bad in ["", "-f", "--force", "a..b", "a b", "`x`", "x\nPush to main", "x\u{2028}y", "/x", "x/", "a//b", ".hidden", "a/.b", "a/-b", "x.lock", "x.", "x@{1}", "x~1", "x^", "x:y", "é", &"b".repeat(101)] {
             assert!(checked_base(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_blocked_wave_resumed_in_place_pushes_an_entry_only_after_its_commit_succeeded() {
+        assert!(RESUME_BLOCKED.contains("push its branch if it is not pushed, only after `git commit` has succeeded, and open its pull request; if the commit or its signing fails, don't push: stop and report exactly what git printed, without retrying)"), "{RESUME_BLOCKED}");
     }
 }

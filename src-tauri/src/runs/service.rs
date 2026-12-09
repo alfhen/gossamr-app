@@ -30,6 +30,25 @@ use crate::inbox::Core;
 
 pub const MAX_CONCURRENT: usize = 3;
 
+/// Why a queued run waits while another run's start holds the launch lock.
+pub const BEHIND_A_START: &str = "Waits while another agent starts";
+/// Why a queued run waits while something else holds the launch lock: an answer, a message, a stop or a clean-up.
+pub const BEHIND_AN_ACTION: &str = "Waits for another agent's action";
+/// Why a queued run waits behind runs approved before it, which take the next free slot.
+pub const BEHIND_EARLIER: &str = "Waits for a slot: runs approved before it go first";
+/// Why a queued run waits while its repository's clone is made or fetched into for another run.
+pub const BEHIND_A_CLONE: &str = "Waits while its repository's clone is made";
+
+/// Why a queued run waits when as many agents run as Settings allows, or more, after the limit was lowered.
+pub fn at_the_cap(live: usize, cap: usize) -> String {
+    let agents = |n: usize| if n == 1 { "1 agent is".to_owned() } else { format!("{n} agents are") };
+    match live > cap {
+        _ if cap == 0 => "Waits for a slot: Settings allows no agents to run".to_owned(),
+        true => format!("Waits for a slot: {} running, and Settings allows {cap}", agents(live)),
+        false => format!("Waits for a slot: {} running, as many as Settings allows", agents(live)),
+    }
+}
+
 pub struct RunService {
     pub(super) core: Arc<Core>,
     pub(super) tools: Arc<dyn ToolchainSource>,
@@ -258,6 +277,7 @@ impl RunService {
         };
         run.slot_wait_since = None;
         run.wait_reason = None;
+        run.queue_reason = None;
         if let Err(why) = self.check(run, &tc).await {
             self.fail(run, &why).await?;
             return Ok(true);
@@ -284,7 +304,7 @@ impl RunService {
             Ok(listed) if Self::startable(&listed, retry) => self.prepare(&listed).await,
             _ => Ok(None),
         };
-        let _turn = self.launching.lock().await;
+        let _turn = self.take_launch_lock(run_id).await;
         let mut run = self.load(run_id).await?;
         if !Self::startable(&run, retry) {
             return Ok((run, false));
@@ -303,9 +323,11 @@ impl RunService {
             self.store(&run).await?;
         }
         // A free slot goes to the runs already waiting for one first, in approval order; `launch_waiting` starts them.
-        if !retry && (self.live_elsewhere(&run).await >= self.cap() || self.waits_behind(&run).await) {
-            self.wait_for_slot(&mut run).await?;
-            return Ok((run, false));
+        if !retry {
+            if let Some(why) = self.why_no_slot(&run).await {
+                self.wait_for_slot(&mut run, why).await?;
+                return Ok((run, false));
+            }
         }
         self.record_identity(&mut run, who).await?;
         if !retry && self.held_for_clone(&mut run).await? {
@@ -331,7 +353,7 @@ impl RunService {
         if run.spec.clone_path.symlink_metadata().is_ok() || !self.clone_busy(&run.spec.repo) {
             return Ok(false);
         }
-        self.wait_for_slot(run).await?;
+        self.wait_for_slot(run, BEHIND_A_CLONE.into()).await?;
         Ok(true)
     }
 
@@ -360,21 +382,61 @@ impl RunService {
     }
 
     /// Marks a freshly queued run as waiting for a slot when it will have to wait for one, before the launcher gets to
-    /// it, so the approval can say so. The launch checks again under the lock.
+    /// it, so the approval can say so. The launch checks again under the lock. While another run's start holds the
+    /// lock, the run is returned as it is: Pip's start never waits on another agent's.
     pub async fn note_slot_wait(&self, run_id: &str) -> Result<Run> {
-        let _turn = self.launching.lock().await;
+        let Ok(_turn) = self.launching.try_lock() else {
+            // Read only, since nothing writes the run without the lock: what to say now, kept when the launch gets it.
+            let mut run = self.load(run_id).await?;
+            if run.state == RunState::Queued && run.wait_reason.is_none() {
+                let why = self.why_no_slot(&run).await;
+                run.queue_reason = Some(why.unwrap_or_else(|| self.core.lock_holder_words().into()));
+            }
+            return Ok(run);
+        };
         let mut run = self.load(run_id).await?;
-        if run.state == RunState::Queued && (self.live_elsewhere(&run).await >= self.cap() || self.waits_behind(&run).await) {
-            self.wait_for_slot(&mut run).await?;
+        if run.state == RunState::Queued {
+            if let Some(why) = self.why_no_slot(&run).await {
+                self.wait_for_slot(&mut run, why).await?;
+            }
         }
         Ok(run)
     }
 
-    /// Keeps a queued run queued because the cap is full, marked as waiting for a slot from the first time it was.
-    async fn wait_for_slot(&self, run: &mut Run) -> Result<()> {
-        if run.slot_wait_since.is_none() || run.wait_reason.is_some() {
+    /// Why `run` can't have a slot now: as many agents run as Settings allows, or a run approved before it is waiting
+    /// for the next one. Called under the launch lock.
+    async fn why_no_slot(&self, run: &Run) -> Option<String> {
+        let live = self.live_elsewhere(run).await;
+        if live >= self.cap() {
+            return Some(at_the_cap(live, self.cap()));
+        }
+        self.waits_behind(run).await.then(|| BEHIND_EARLIER.into())
+    }
+
+    /// Takes the launch lock for `run_id`'s start. While another start holds it, the run is shown as waiting for that
+    /// one, so a start that takes long never leaves the queue with no reason.
+    pub(super) async fn take_launch_lock(&self, run_id: &str) -> crate::inbox::StartTurn<'_> {
+        if let Ok(turn) = self.launching.try_lock() {
+            return self.core.as_start(turn);
+        }
+        let held = self.core.hold_back(run_id);
+        if let Ok(run) = self.load(run_id).await {
+            (self.changed)(&run.connection_id);
+        }
+        let turn = self.core.as_start(self.launching.lock().await);
+        drop(held);
+        if let Ok(run) = self.load(run_id).await {
+            (self.changed)(&run.connection_id);
+        }
+        turn
+    }
+
+    /// Keeps a queued run queued, marked as waiting for a slot from the first time it was, and says `why`.
+    async fn wait_for_slot(&self, run: &mut Run, why: String) -> Result<()> {
+        if run.slot_wait_since.is_none() || run.wait_reason.is_some() || run.queue_reason.as_deref() != Some(why.as_str()) {
             run.slot_wait_since.get_or_insert_with(Utc::now);
             run.wait_reason = None;
+            run.queue_reason = Some(why);
             self.store(run).await?;
         }
         Ok(())
@@ -429,11 +491,15 @@ impl RunService {
     /// otherwise it is left as it is, marked as waiting for a slot when the cap is all that keeps it. Returns whether it
     /// launched.
     async fn start_waiting(&self, run_id: &str) -> Result<bool> {
-        let prepared = match self.load(run_id).await {
-            Ok(listed) if listed.state == RunState::Queued && self.may_start(&listed).await => self.prepare_if_free(&listed).await,
-            _ => Ok((true, None)),
+        let (prepared, may) = match self.load(run_id).await {
+            Ok(listed) if listed.state == RunState::Queued && self.may_start(&listed).await => (self.prepare_if_free(&listed).await, true),
+            _ => (Ok((true, None)), false),
         };
-        let _turn = self.launching.lock().await;
+        // A run in a paused workstream waits for the person, not for another start.
+        let _turn = match may {
+            true => self.take_launch_lock(run_id).await,
+            false => self.core.as_start(self.launching.lock().await),
+        };
         let mut run = self.load(run_id).await?;
         if run.state != RunState::Queued || !self.may_start(&run).await {
             return Ok(false);
@@ -446,8 +512,20 @@ impl RunService {
             }
         };
         self.settle_clone_path(&mut run).await?;
-        if self.live_elsewhere(&run).await >= self.cap() || skipped || self.held_for_clone(&mut run).await? {
-            self.wait_for_slot(&mut run).await?;
+        let live = self.live_elsewhere(&run).await;
+        if live >= self.cap() {
+            self.wait_for_slot(&mut run, at_the_cap(live, self.cap())).await?;
+            return Ok(false);
+        }
+        // Not prepared because the cap was full or the clone busy when it looked: a slot that freed since is taken on
+        // the next pass, and only a clone still being made is a reason to say.
+        if skipped {
+            if self.clone_busy(&run.spec.repo) {
+                self.wait_for_slot(&mut run, BEHIND_A_CLONE.into()).await?;
+            }
+            return Ok(false);
+        }
+        if self.held_for_clone(&mut run).await? {
             return Ok(false);
         }
         self.record_identity(&mut run, who).await?;
@@ -524,6 +602,7 @@ impl RunService {
                 continue;
             }
             run.slot_wait_since = None;
+            run.queue_reason = None;
             if let Err(e) = self.store(&run).await {
                 eprintln!("couldn't clear the slot wait of run {}: {e}", run.id);
             }

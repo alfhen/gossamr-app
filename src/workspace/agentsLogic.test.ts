@@ -24,6 +24,7 @@ import {
   stoppedText,
   permissionRequest,
   progressText,
+  BEHIND_A_CLONE,
   quietMinutes,
   quietText,
   resultHeadline,
@@ -431,6 +432,17 @@ describe("a run waiting for a slot", () => {
     expect(stateView(first, NOW).label).toBe("Waiting for a slot");
     expect(stateView(run("queued"), NOW).label).toBe("Queued");
     expect(progressText(run("queued"))).toBe("Waiting to start");
+  });
+
+  it("says why a queued run waits, with its place in line when it waits for a slot", () => {
+    const full = { ...waiting("a", 1), queueReason: "Waits for a slot: 5 agents are running, as many as Settings allows" };
+    expect(progressText(full, [full, waiting("b", 2)])).toBe("Waits for a slot: 5 agents are running, as many as Settings allows · 1st in line");
+    expect(progressText(full)).toBe("Waits for a slot: 5 agents are running, as many as Settings allows");
+    const clone = { ...waiting("c", 3), queueReason: BEHIND_A_CLONE };
+    expect(stateView(clone, NOW).label).toBe("Waiting for its clone");
+    expect(stateView(full, NOW).label).toBe("Waiting for a slot");
+    expect(progressText(run("queued", { queueReason: "Waits while another agent starts" }))).toBe("Waits while another agent starts");
+    expect(progressText(run("launching", { queueReason: "Waits while another agent starts" }))).toBe("Starting up");
   });
 
   it("counts in ordinals", () => {
