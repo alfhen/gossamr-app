@@ -342,10 +342,12 @@ fn resumable(follow: &crate::domain::SessionFollow) -> bool {
     follow.closed && !follow.ended && follow.cut.is_some() && follow.question.is_none()
 }
 
-/// A finished run whose session a restart closed, which a message wakes, as on the old path: not one you stopped,
-/// handed over or cleaned up, and not one whose question waits for its answer.
+/// A finished run whose session a restart closed, or the app closed at rest, which a message wakes, as on the old
+/// path: not one you stopped, handed over or cleaned up, and not one whose question waits for its answer. A failed run
+/// wakes only from a close at rest: it took a message while its session ran.
 fn wakes(run: &Run, follow: &crate::domain::SessionFollow) -> bool {
-    run.state == RunState::Done && follow.closed && !follow.ended && !run.handed_over && run.worktree_removed_at.is_none() && follow.question.is_none()
+    let over = run.state == RunState::Done || run.state == RunState::Failed && follow.rested;
+    over && follow.closed && !follow.ended && !run.handed_over && run.worktree_removed_at.is_none() && follow.question.is_none()
 }
 
 /// A run a usage limit failed whose session closed while it waited for the reset (a restart, Claude exiting), which a
@@ -510,6 +512,8 @@ impl RunService {
             *run = self.load(&run.id).await?;
             return Ok(Err(Failure::Harness(format!("it took the brief, but Gossamr couldn't keep that it did: {e}"))));
         }
+        // A first turn that ended before the brief was kept found its run not briefed, so nothing asked for its close.
+        on.link.rest_again(&session).await;
         // The branch and worktree are the harness's: the run's pull request and its clean-up are found by them.
         match on.link.listed(&session).await {
             Some(row) => {
@@ -906,11 +910,33 @@ impl RunService {
         }
         Some(match link.send(session, text).await {
             Ok(answered) => self.load(&run.id).await.map(|run| (run, if answered { Delivery::Answered } else { Delivery::Queued })),
+            // It found the session closing at rest: once it has closed, the message resumes it.
+            Err(why) if why == super::link::NOT_RUNNING && self.closed_at_rest(link, session).await => self.resume_on_harness(link, session, run, text).await,
             Err(why) if why == super::link::ANSWER_ON_ITS_WAY || why == super::link::NOT_RUNNING => Err(Error::Proposal(why)),
             // The message found the agent lost: it starts it again, as the run now says to.
             Err(why) if why == super::consumer::AGENT_LOST => self.resume_on_harness(link, session, run, text).await,
             Err(why) => Err(Error::Proposal(format!("The harness didn't take it: {why}"))),
         })
+    }
+
+    /// Whether `session` is one the app closed at rest, once its close has come, which waits up to `CLOSE_TAKES_UP_TO`.
+    async fn closed_at_rest(&self, link: &Link, session: &str) -> bool {
+        let mut applied = link.applied();
+        let closed = tokio::time::timeout(CLOSE_TAKES_UP_TO, async {
+            loop {
+                match self.core.session_run(session).await {
+                    Ok(Some((_, follow))) if !follow.rested => return false,
+                    Ok(Some((_, follow))) if follow.closed => return true,
+                    Ok(Some(_)) => {}
+                    _ => return false,
+                }
+                // Read again on each event applied, or after a moment: the close is written in its own transaction.
+                if let Ok(Err(_)) = tokio::time::timeout(std::time::Duration::from_millis(100), applied.changed()).await {
+                    return false;
+                }
+            }
+        });
+        closed.await.unwrap_or(false)
     }
 
     async fn resume_on_harness(&self, link: &Link, session: &str, run: &Run, text: &str) -> Result<(Run, Delivery)> {

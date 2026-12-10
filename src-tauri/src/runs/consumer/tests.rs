@@ -1138,3 +1138,63 @@ fn a_close_after_a_finish_held_for_background_work_lets_its_wake_go_after_the_se
     finish_settled(&mut p.run, &mut p.follow, Utc::now());
     assert_eq!((p.run.state, p.run.background_held), (RunState::Done, None));
 }
+
+#[test]
+fn a_done_or_failed_run_at_rest_rests_and_one_waiting_on_anyone_or_running_work_does_not() {
+    let finished = |end: Vec<Body>| {
+        let mut p = Played::new();
+        p.follow.briefed = true;
+        p.play(started()).play(end);
+        p
+    };
+    let done = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(rests(&done.run, &done.follow), "done and idle");
+    let failed = finished(vec![Body::Failed { kind: FailKind::Provider, reason: "You've hit your usage limit".into(), resets_at: None }]);
+    assert_eq!(failed.run.state, RunState::Failed);
+    assert!(rests(&failed.run, &failed.follow), "a turn that failed holds its agent for nothing too");
+    let stopped = finished(vec![Body::TurnEnded { how: TurnEnd::Cancelled }]);
+    assert!(!rests(&stopped.run, &stopped.follow), "a stopped run is not finished");
+    let commands = finished(vec![Body::Background { running: true, kind: BackgroundKind::Command }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(!rests(&commands.run, &commands.follow), "its dev server would end with the close");
+    let asked = finished(vec![Body::Question { id: "q1".into(), text: "Which colour?".into() }, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(!rests(&asked.run, &asked.follow), "it waits on your answer");
+    let closed = finished(vec![Body::TurnEnded { how: TurnEnd::Done }, Body::Closed { by: ClosedBy::Stop }]);
+    assert!(!rests(&closed.run, &closed.follow), "already closed");
+    let mut unbriefed = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
+    unbriefed.follow.briefed = false;
+    assert!(!rests(&unbriefed.run, &unbriefed.follow));
+    let mut no_id = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
+    no_id.follow.provider_session = None;
+    assert!(!rests(&no_id.run, &no_id.follow), "nothing could resume it");
+    let mut queued = finished(vec![Body::TurnEnded { how: TurnEnd::Done }, Body::Waiting]);
+    assert!(!rests(&queued.run, &queued.follow), "a message waits for a turn slot");
+    queued.play([Body::Prompted { text: "Make it darker.".into() }]);
+    assert!(!rests(&queued.run, &queued.follow), "sent, and its turn not started yet");
+    queued.play([Body::TurnStarted, Body::TurnEnded { how: TurnEnd::Done }]);
+    assert!(rests(&queued.run, &queued.follow), "its turn came and ended");
+    let mut dropped = finished(vec![Body::TurnEnded { how: TurnEnd::Done }, Body::Waiting]);
+    dropped.play([Body::PromptsDropped]);
+    assert!(rests(&dropped.run, &dropped.follow), "nothing waits once the prompt is dropped");
+    let mut marked = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
+    marked.follow.rested = true;
+    assert!(rests(&marked.run, &marked.follow), "marked, and its close may never have reached the harness: it is sent again");
+    marked.play([Body::Closed { by: ClosedBy::Stop }]);
+    assert!(!rests(&marked.run, &marked.follow) && marked.follow.rested, "closed, and still marked as closed at rest");
+    let mut asked_to_stop = finished(vec![Body::TurnEnded { how: TurnEnd::Done }]);
+    asked_to_stop.follow.stop_asked = true;
+    assert!(!rests(&asked_to_stop.run, &asked_to_stop.follow), "a stop already closes it");
+}
+
+#[test]
+fn a_close_at_rest_leaves_a_finished_run_as_it_was_and_resumable_and_a_resume_clears_the_mark() {
+    let mut p = Played::new();
+    p.play(started()).play([bash("t1", "git commit -m fix"), Body::ToolResult { id: "t1".into(), output: json!(REFUSED), error: true }, Body::TurnEnded { how: TurnEnd::Done }]);
+    let rows = p.rows.len();
+    p.follow.rested = true;
+    p.play([Body::Closed { by: ClosedBy::Stop }]);
+    assert_eq!((p.run.state, p.run.error.as_deref()), (RunState::Failed, Some(SIGNING_NEEDS_YOU)), "a message still reaches it, by a resume");
+    assert!(p.follow.closed && !p.follow.ended, "closed, not ended: a message resumes it");
+    assert_eq!(p.rows.len(), rows, "nothing on its timeline");
+    p.play([Body::Started { provider_session: "p".into(), resumed: true }]);
+    assert!(!p.follow.rested);
+}
