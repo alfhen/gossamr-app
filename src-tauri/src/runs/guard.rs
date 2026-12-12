@@ -58,9 +58,26 @@ fn words_of(command: &str) -> String {
 /// no agent. When any command of the text runs text (`sh`, `python3 -c`, `ssh host '…'`, `$SHELL`), the rest of its
 /// data is read as a script.
 fn commands(command: &str) -> Vec<Vec<String>> {
-    let mut found = Vec::new();
+    let mut found = Found::default();
     read_script(&words_of(command), &mut found);
-    found
+    found.commands
+}
+
+/// How many texts may be read as a shell does inside each other, and in all, for one command. A text can nest so deep,
+/// or be read again at each level so often, that reading it all would overflow the stack or never end. Past either, a
+/// text is only split on every separator, as the guard's first reader did, and none of it is data.
+const DEEPEST: usize = 32;
+const MOST_TEXTS: usize = 1000;
+
+/// How many words after a wrapper may be its program.
+const MOST_PROGRAMS: usize = 200;
+
+/// The commands found so far, and how much has been read to find them.
+#[derive(Default)]
+struct Found {
+    commands: Vec<Vec<String>>,
+    depth: usize,
+    texts: usize,
 }
 
 /// How a shell text is read.
@@ -80,13 +97,21 @@ enum Reading {
 }
 
 /// Adds the commands of shell text `text` to `found`.
-fn read_script(text: &str, found: &mut Vec<Vec<String>>) {
+fn read_script(text: &str, found: &mut Found) {
     read_text(text, found, Reading::Script);
 }
 
 /// Adds the commands of `text`, read as `reading` says, to `found`.
-fn read_text(text: &str, found: &mut Vec<Vec<String>>, reading: Reading) {
-    let stored = Shell::read(text, found, reading);
+fn read_text(text: &str, found: &mut Found, reading: Reading) {
+    let stored = if found.depth < DEEPEST && found.texts < MOST_TEXTS {
+        found.depth += 1;
+        found.texts += 1;
+        let stored = Shell::read(text, found, reading);
+        found.depth -= 1;
+        stored
+    } else {
+        Vec::new()
+    };
     let mut chars: Vec<char> = text.chars().collect();
     for range in stored {
         chars[range].iter_mut().filter(|c| **c != '\n').for_each(|c| *c = ' ');
@@ -94,7 +119,7 @@ fn read_text(text: &str, found: &mut Vec<Vec<String>>, reading: Reading) {
     let rest: String = chars.into_iter().collect();
     for part in rest.split([';', '|', '&', '(', ')', '`', '$', '\n', '{', '}']) {
         let words = part.split(|c: char| c.is_whitespace() || c == '<' || c == '>').filter(|w| !w.is_empty());
-        found.extend(programs(words.map(|w| w.trim_matches(['"', '\'']).to_owned()).collect()));
+        found.commands.extend(programs(words.map(|w| w.trim_matches(['"', '\'']).to_owned()).collect()));
     }
 }
 
@@ -146,7 +171,7 @@ fn programs(words: Vec<String>) -> Vec<Vec<String>> {
     };
     let mut found = vec![program(start)];
     if WRAPPERS.contains(&name(&words[start])) {
-        found.extend((start + 1..words.len()).filter(|&at| !words[at].starts_with('-') && !is_assignment(&words[at])).map(program));
+        found.extend((start + 1..words.len()).filter(|&at| !words[at].starts_with('-') && !is_assignment(&words[at])).take(MOST_PROGRAMS).map(program));
     }
     found
 }
@@ -260,7 +285,7 @@ struct Heredoc {
 
 /// Reads one shell text into its commands.
 struct Shell<'a> {
-    found: &'a mut Vec<Vec<String>>,
+    found: &'a mut Found,
     words: Vec<String>,
     word: Option<String>,
     /// A substitution or `)` began the word being read, so a `#` there starts no comment.
@@ -290,7 +315,7 @@ impl<'a> Shell<'a> {
     /// only into commands that store or read, and nothing on the line makes a function or alias of a program that stores
     /// or reads, or sets an editor or git alias to an agent start. A file the line writes and then runs is out of reach,
     /// as one the agent's Write tool makes is.
-    fn read(text: &str, found: &'a mut Vec<Vec<String>>, reading: Reading) -> Vec<Range<usize>> {
+    fn read(text: &str, found: &'a mut Found, reading: Reading) -> Vec<Range<usize>> {
         let mut shell = Shell {
             found,
             words: Vec::new(),
@@ -455,10 +480,9 @@ impl<'a> Shell<'a> {
                     self.runs_any = true;
                     continue;
                 };
-                let mut set = Vec::new();
-                read_script(&value, &mut set);
-                self.runs_any |= set.iter().any(|words| starts_an_agent(words));
-                self.found.extend(set);
+                let set = self.found.commands.len();
+                read_script(&value, self.found);
+                self.runs_any |= self.found.commands[set..].iter().any(|words| starts_an_agent(words));
             }
         }
         let programs = programs(words);
@@ -481,7 +505,7 @@ impl<'a> Shell<'a> {
         }
         self.piped_in |= piped;
         scripts.extend(programs.iter().filter_map(|words| script_of(words)));
-        self.found.extend(programs);
+        self.found.commands.extend(programs);
         for script in scripts {
             read_script(&script, self.found);
         }
@@ -1064,6 +1088,17 @@ mod tests {
     fn a_grep_or_rg_pattern_in_a_substitution_is_a_search_not_a_script() {
         for command in ["n=$(grep -c 'claude -p' f)", "files=$(rg -l 'codex exec' src)", "n=`grep -c 'claude -p' f`", "echo \"found $(grep -c 'codex exec' src/x.rs)\""] {
             assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_nested_past_any_real_one_is_read_in_bounded_time_and_still_seen() {
+        let nested = |open: &str, close: &str, deep: usize| format!("{}claude -p go{}", open.repeat(deep), close.repeat(deep));
+        let deep = [nested("sh -c \"$(", ")\"", 60), nested("nohup eval ", "", 60), nested("$(", ")", 20_000), nested("env ", "", 150)];
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || deep.iter().for_each(|command| tell.send(seen(&bash(command), &["main"])).unwrap_or_default()));
+        for _ in 0..4 {
+            assert_eq!(told.recv_timeout(std::time::Duration::from_secs(20)), Ok(vec![Seen::Workflow]));
         }
     }
 
