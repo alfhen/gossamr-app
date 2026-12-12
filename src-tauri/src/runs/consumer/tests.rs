@@ -460,7 +460,7 @@ fn a_refused_commit_whose_call_succeeded_still_needs_you_unless_a_commit_after_i
     assert_eq!(ended("git commit -m fix 2>&1; git log --oneline -1", format!("{refused}\n1a2b3c4 Add the cart")), needs_you, "the log's success hides git's failure");
     assert_eq!(ended("git commit -m fix 2>&1 | tail -5", refused.into()), needs_you);
     assert_eq!(ended("git commit -m fix || git commit -m fix", format!("{refused}\n[eng-1-fix 1a2b3c4] fix\n 1 file changed")), (RunState::Done, None), "made at the second try");
-    assert_eq!(ended("git commit -m fix && cat notes.md", "[eng-1-fix 1a2b3c4] fix\nThe signing agent said \"failed to write commit object\".".into()), (RunState::Done, None), "text that only quotes it");
+    assert_eq!(ended("git commit -m fix && cat notes.md", "[eng-1-fix 1a2b3c4] fix\nWhen the signing agent refuses,\ngit says \"fatal: failed to write commit object\".".into()), (RunState::Done, None), "text that only quotes it");
     assert_eq!(ended("git commit -m fix; true", "error: unable to write file\nfatal: failed to write commit object".into()), (RunState::Done, None), "no signer refused it");
 }
 

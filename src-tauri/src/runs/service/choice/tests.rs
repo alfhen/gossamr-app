@@ -397,3 +397,23 @@ async fn a_queued_wave_put_on_codex_waits_for_a_claude_login_and_starts_once_it_
     let started = rig.svc.set_model(&run.id, pick("claude", "default")).await.unwrap();
     assert!(opened(started.state) && started.wait_reason.is_none(), "a Claude login is tried at once");
 }
+
+#[tokio::test]
+async fn a_wave_the_launcher_does_not_reach_still_waits_for_claude_when_it_is_put_on_another_provider() {
+    let rig = ready().await;
+    AppConfig::update(&rig.fx.core.data_dir(), |config| config.providers.push(ProviderInstance { id: "codex".into(), driver: Driver::Codex, display_name: "Codex".into(), ..connections::default_claude() })).unwrap();
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, Some(rig.fx.item("CA-1")), None).await.unwrap().id;
+    let run = rig.queued(1).await;
+    rig.set(&run, |r| {
+        r.spec.role = crate::domain::Role::parse(crate::runs::consumer::WAVE_ROLE).unwrap();
+        r.spec.workstream = Some(ws.clone());
+        r.unapproved_auto_start = Some(serde_json::json!({ "rule": "investigate_triage", "afterRun": "r0" }));
+        r.wait_reason = Some("Waits for Claude, which is off.".into());
+    })
+    .await;
+    let after = rig.svc.set_model(&run.id, pick("codex", "default")).await.unwrap();
+    assert_eq!((after.state, after.wait_reason.as_deref()), (RunState::Queued, Some(crate::domain::wave::WAITS_FOR_CLAUDE)));
+    let after = rig.svc.set_model(&run.id, pick("claude", "default")).await.unwrap();
+    assert_eq!((after.state, after.wait_reason), (RunState::Queued, None), "a Claude login clears it");
+    assert_eq!(rig.launches().await, 0);
+}

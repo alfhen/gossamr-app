@@ -1266,7 +1266,7 @@ mod tests {
             "git grep -nE 'x|claude -p' -- crates",
             "git -C ../app grep -nE 'x|claude -p'",
             "n=$(git grep -cE 'x|claude -p')",
-            "git apply <<'EOF'\n+claude -p go\nEOF\ncargo test",
+            "git apply <<'EOF'\n+    run(\"x; claude -p go\")\nEOF\ncargo test",
             "git log --grep='x|claude -p' --oneline | head -5",
             "sort <<'EOF' | uniq -c\nclaude -p go\nEOF",
             "sed -i '' 's|claude -p|codex exec|' docs/a.md",

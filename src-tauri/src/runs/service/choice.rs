@@ -1,6 +1,7 @@
 //! The instance and model a run launches on, and what a queued run does while they can't run it.
 
 use super::*;
+use crate::connections::ProviderInstance;
 use crate::model_choice::{ModelChoice, Reason, Use};
 use crate::runs::toolchain::ToolchainError;
 
@@ -54,13 +55,19 @@ impl RunService {
         self.observing_toolchain_of(run).await.map_err(|e| Error::Claude(Failure::from(e).to_string()))
     }
 
+    /// What `run` launches on, or why it waits. Start checked that a wave runs on Claude, but a queued run's login and
+    /// the Settings default can change after it.
+    fn choice_for(&self, run: &Run) -> std::result::Result<(ModelChoice, ProviderInstance), String> {
+        let target = self.core.agents_target(run.runs_on.as_ref())?;
+        if is_wave(run) && target.1.driver != Driver::Claude {
+            return Err(crate::domain::wave::WAITS_FOR_CLAUDE.into());
+        }
+        Ok(target)
+    }
+
     /// Settles what `run` launches on and freezes it on the run. A run with no choice takes the Settings default.
     pub(super) async fn launch_target(&self, run: &mut Run) -> std::result::Result<Target, Blocked> {
-        let (choice, instance) = self.core.agents_target(run.runs_on.as_ref()).map_err(Blocked::Waits)?;
-        // Start checked this, but a queued run's login and the Settings default can change after it.
-        if is_wave(run) && instance.driver != Driver::Claude {
-            return Err(Blocked::Waits(crate::domain::wave::WAITS_FOR_CLAUDE.into()));
-        }
+        let (choice, instance) = self.choice_for(run).map_err(Blocked::Waits)?;
         let model = choice.explicit_model();
         run.runs_on = Some(choice);
         let tc = self.toolchain_of(run).await.map_err(|e| match waiting_words(&e, &instance.display_name) {
@@ -95,7 +102,7 @@ impl RunService {
         if run.state != RunState::Queued || run.wait_reason.is_none() || run.slot_wait_since.is_some() || self.may_start(&run).await {
             return Ok(());
         }
-        let words = self.core.agents_target(run.runs_on.as_ref()).err();
+        let words = self.choice_for(&run).err();
         if run.wait_reason != words {
             run.wait_reason = words;
             self.store(&run).await?;
