@@ -3,9 +3,10 @@ import { useAutoHeight } from "../components/autoHeight";
 import { useBackend } from "../backend/useBackend";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
-import { containerKey } from "../lib/filter";
-import { leftByRun } from "../lib/proposals";
-import type { Person, Proposal, WorkContainer, WorkItemKind } from "../types";
+import { containerKey, itemKey } from "../lib/filter";
+import { attemptUnconfirmed, leftByRun } from "../lib/proposals";
+import { isProjectRef, shownKey } from "../lib/shownKey";
+import type { ItemRef, Person, Proposal, WorkContainer, WorkItemKind } from "../types";
 import { allContainers, useWorkspace } from "../workspaceStore";
 import { createdItemKey, draftAfter, draftItem, draftKey, editFor, fieldsOf, ITEM_KINDS, placeOf, waitingCreates, type DraftFields, type DraftPlace } from "./draftTicket";
 import { askPip } from "./askPip";
@@ -36,6 +37,8 @@ export interface DraftPeekViewProps extends Pick<PeekViewProps, "motion" | "wide
   proposal: Create;
   fields: DraftFields;
   containers: WorkContainer[];
+  /** For a GitHub Project's new item, the repositories it can be an issue in; undefined for any other. */
+  repos?: string[];
   people: Person[];
   working: boolean;
   error: string | null;
@@ -89,7 +92,7 @@ function DraftNav({ place, onStep }: { place: DraftPlace; onStep(id: string, how
   );
 }
 
-export function DraftPeekView({ proposal: p, fields, containers, people, working, error, onChange, onCommit, onCreate, onSkip, place, onStep, onOpenRun, onFinishWithPip, ...view }: DraftPeekViewProps) {
+export function DraftPeekView({ proposal: p, fields, containers, repos, people, working, error, onChange, onCommit, onCreate, onSkip, place, onStep, onOpenRun, onFinishWithPip, ...view }: DraftPeekViewProps) {
   const { state } = p;
   const open = state.type === "pending";
   const created = state.type === "applied" ? (p.created[0]?.key ?? null) : null;
@@ -99,6 +102,8 @@ export function DraftPeekView({ proposal: p, fields, containers, people, working
   const parent = p.intent.fields.parent;
   const priority = p.intent.fields.priority;
   const held = useHeldNote(p);
+  // The next approval looks for what the last attempt may have made, by the title and place it was sent with.
+  const maybeMade = open && isProjectRef(p.intent.container) && attemptUnconfirmed(p);
 
   const slots: DraftSlots = {
     banner: (
@@ -114,10 +119,15 @@ export function DraftPeekView({ proposal: p, fields, containers, people, working
           <span className="font-normal">· not created yet</span>
           <span className="ml-auto font-normal text-ws-ink3">{state.type === "applied" ? "Created" : state.type === "applying" ? "Creating…" : "Needs your approval"}</span>
         </div>
+        {maybeMade && (
+          <p data-draft-maybe-made role="note" className="m-0 text-sm font-semibold text-ws-blocked">
+            This may already be on GitHub, so its title and where it goes stay as they were sent. Check GitHub, then approve it again or skip it.
+          </p>
+        )}
       </div>
     ),
     title: (
-      <TitleField value={fields.title} disabled={!open} onChange={(title) => onChange({ title })} onBlur={onCommit} />
+      <TitleField value={fields.title} disabled={!open || maybeMade} onChange={(title) => onChange({ title })} onBlur={onCommit} />
     ),
     meta: (
       <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-ws-ink2">
@@ -126,7 +136,7 @@ export function DraftPeekView({ proposal: p, fields, containers, people, working
           <select
             aria-label="Project"
             value={containerKey(fields.container)}
-            disabled={!open || inProject.length < 2}
+            disabled={!open || maybeMade || inProject.length < 2}
             onChange={(e) => {
               const next = inProject.find((c) => containerKey(c.ref) === e.target.value);
               if (next) onChange({ container: next.ref });
@@ -142,16 +152,30 @@ export function DraftPeekView({ proposal: p, fields, containers, people, working
             ))}
           </select>
         </label>
-        <label className="flex items-center gap-1.5">
-          Type
-          <select aria-label="Type" value={fields.kind} disabled={!open} onChange={(e) => onChange({ kind: e.target.value as WorkItemKind })} onBlur={onCommit} className={`${CHIP_SELECT} capitalize`}>
-            {ITEM_KINDS.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-        </label>
+        {repos ? (
+          <label className="flex items-center gap-1.5">
+            Repository
+            <select aria-label="Repository" value={fields.repo} disabled={!open || maybeMade} onChange={(e) => onChange({ repo: e.target.value })} onBlur={onCommit} className={CHIP_SELECT}>
+              <option value="">None, a draft issue</option>
+              {[...new Set([...repos, fields.repo].filter(Boolean))].map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          <label className="flex items-center gap-1.5">
+            Type
+            <select aria-label="Type" value={fields.kind} disabled={!open} onChange={(e) => onChange({ kind: e.target.value as WorkItemKind })} onBlur={onCommit} className={`${CHIP_SELECT} capitalize`}>
+              {ITEM_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         {parent && (
           <span>
             Parent <b className="font-mono font-semibold text-ws-ink">{parent.key}</b>
@@ -260,6 +284,13 @@ export function DraftPeekView({ proposal: p, fields, containers, people, working
   );
 }
 
+/** Says a draft created `made`, with Open. Two notices are the same by the item they name, never by their words: two items
+ * whose short ids end alike read the same. */
+export function pushCreated(made: ItemRef | undefined) {
+  if (!made) return void useToasts.getState().push("Created.", "info");
+  useToasts.getState().push(`Created ${shownKey(made)}.`, "info", { label: "Open", run: () => void openTicket(made) }, { same: `created:${itemKey(made)}` });
+}
+
 const openRunOf = (p: Proposal) => p.origin.type === "run" && useRuns.getState().openRun(p.origin.runId);
 
 function finishWithPip(p: Proposal) {
@@ -279,6 +310,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
   const backend = useBackend();
   const names = useWorkspace((s) => s.names);
   const containers = useWorkspace((s) => s.containers);
+  const project = useWorkspace((s) => s.connections.find((c) => c.kind === "githubProject" && c.id === p.intent.container.connectionId));
   const people = useMemo(() => Object.entries(names).map(([accountId, name]) => ({ accountId, name })), [names]);
   const [fields, setFields] = useState(() => fieldsOf(p));
   const [working, setWorking] = useState(false);
@@ -300,6 +332,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
       mentions: f.body === was.body ? now.mentions : f.mentions,
       kind: f.kind === was.kind ? now.kind : f.kind,
       container: containerKey(f.container) === containerKey(was.container) ? now.container : f.container,
+      repo: f.repo === was.repo ? now.repo : f.repo,
     }));
   }, [p]);
 
@@ -355,7 +388,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
     const done = await run(job);
     if (!done || !next) return;
     const made = done.created[0];
-    if (made) useToasts.getState().push(`Created ${made.key}.`, "info", { label: "Open", run: () => void openTicket(made) });
+    if (made) pushCreated(made);
     useTabs.getState().select(draftKey(next));
   };
 
@@ -417,8 +450,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
     const timeout = setTimeout(() => {
       if (!here()) return;
       useTabs.getState().select(null);
-      const made = p.created[0];
-      useToasts.getState().push(made ? `Created ${made.key}.` : "Created.", "info", made ? { label: "Open", run: () => void openTicket(made) } : undefined);
+      pushCreated(p.created[0]);
     }, HANDOVER_MS);
     return () => clearTimeout(timeout);
   }, [applied, createdKey, arrived, p.id]);
@@ -428,6 +460,7 @@ function OpenDraft({ proposal: p, ...motion }: { proposal: Create } & Motion) {
       proposal={p}
       fields={fields}
       containers={allContainers({ containers })}
+      repos={project ? (project.repos ?? []) : undefined}
       people={people}
       working={working}
       error={error}

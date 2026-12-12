@@ -1,5 +1,6 @@
 import type { FormEvent } from "react";
 import { Button } from "./Button";
+import { VERBATIM } from "./verbatim";
 
 interface AddModelFieldProps {
   field: string;
@@ -26,9 +27,7 @@ export function AddModelField({ field, value, busy, problem, autoFocus, onChange
           disabled={busy}
           autoFocus={autoFocus}
           onChange={(ev) => onChange(ev.target.value)}
-          autoComplete="off"
-          autoCapitalize="off"
-          spellCheck={false}
+          {...VERBATIM}
           className="min-w-0 flex-1 rounded-lg border border-ws-sep2 bg-ws-win px-2 py-1 font-mono text-sm font-normal outline-none focus:border-ws-accent"
         />
         <Button type="submit" variant="primary" size="sm" disabled={busy || !value.trim()}>

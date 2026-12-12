@@ -1,4 +1,4 @@
-import type { ClearFilter, ClearPreview, DeleteResult, WorktreeInfo } from "../types";
+import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, Wave, WaveAction, WorktreeInfo } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -19,11 +19,16 @@ import type {
   RunQuery,
   RunOutcome,
   RunsChanged,
+  RunText,
   AgentSettings,
+  HarnessAction,
+  HarnessServer,
+  HarnessStatus,
   WorkFolderGit,
   ModelChoice,
   ModelDefaults,
   ModelOption,
+  ProviderKind,
   CleanupResult,
   CodeRef,
   ConnectionInfo,
@@ -54,6 +59,7 @@ import type {
   WorkstreamsChanged,
 } from "../types";
 import { auth, type TokenSignIn } from "./auth";
+import type { Driver } from "../lib/models";
 import { EVENTS, onChanged } from "./events";
 import type { Backend, ReadScope } from "./types";
 
@@ -120,7 +126,11 @@ export class JiraBackend implements Backend {
     return invoke<void>("provider_reveal_folder", { instanceId });
   }
 
-  providerAdd(driver: "claude" | "codex", displayName: string, configDir?: string) {
+  providerKinds() {
+    return invoke<ProviderKind[]>("provider_kinds");
+  }
+
+  providerAdd(driver: Driver, displayName: string, configDir?: string) {
     return invoke<ConnectionInfo>("provider_add", { driver, displayName, configDir });
   }
 
@@ -139,6 +149,30 @@ export class JiraBackend implements Backend {
   githubConnect(login?: string) {
     return invoke<ConnectionInfo>("github_connect", { login });
   }
+
+  githubProjectAdd(login: string, owner: string, number: number) {
+    return invoke<string>("github_project_add", { login, owner, number });
+  }
+
+  githubProjectField(connectionId: string, field: string | null) {
+    return invoke<void>("github_project_field", { connectionId, field });
+  }
+  landingSettings(connectionId: string) {
+    return invoke<RepoLanding[]>("landing_settings", { connectionId });
+  }
+
+  wavesList() {
+    return invoke<Wave[]>("waves_list");
+  }
+
+  wavesAct(id: string, action: WaveAction) {
+    return invoke<void>("waves_act", { id, action });
+  }
+
+  setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null) {
+    return invoke<void>("set_landing_settings", { connectionId, repo, mode, reviewBot });
+  }
+
 
   githubAccounts() {
     return invoke<GhAccounts>("github_gh_accounts");
@@ -232,12 +266,12 @@ export class JiraBackend implements Backend {
     return invoke<Run>("runs_set_model", { id, choice });
   }
 
-  runsAnswer(id: string, text: string) {
-    return invoke<Run>("runs_answer", { id, text });
+  runsAnswer(id: string, text: string, options?: { tookBack?: boolean }) {
+    return invoke<Run>("runs_answer", { id, text, tookBack: options?.tookBack ?? false });
   }
 
-  runsAdoptSession(id: string, session: string) {
-    return invoke<Run>("runs_adopt_session", { id, session });
+  runsAnswerPermission(id: string, request: string, decision: "allow" | "deny") {
+    return invoke<Run>("runs_answer_permission", { id, request, decision });
   }
 
   runsStopAll() {
@@ -248,12 +282,16 @@ export class JiraBackend implements Backend {
     return invoke<void>("runs_open_terminal", { id, purpose: { type: "session" } });
   }
 
-  runsTrustFolder(id: string) {
-    return invoke<void>("runs_open_terminal", { id, purpose: { type: "trust" } });
+  runsTakeOver(id: string) {
+    return invoke<void>("runs_open_terminal", { id, purpose: { type: "takeOver" } });
   }
 
-  runsAcceptMode(id: string, mode: "auto" | "bypass") {
-    return invoke<void>("runs_open_terminal", { id, purpose: { type: "mode", mode } });
+  runsResumeCommand(id: string) {
+    return invoke<string>("runs_resume_command", { id });
+  }
+
+  runsTakeBack(id: string) {
+    return invoke<Run>("runs_take_back", { id });
   }
 
   runsSignIn(id: string) {
@@ -282,10 +320,6 @@ export class JiraBackend implements Backend {
 
   runsRevealWorkFolder() {
     return invoke<void>("runs_reveal_work_folder");
-  }
-
-  runsDisk(id: string) {
-    return invoke<number>("runs_disk", { id });
   }
 
   runsSettings() {
@@ -360,12 +394,16 @@ export class JiraBackend implements Backend {
     return invoke<DeleteResult>("runs_delete", { id, removeWorktree });
   }
 
-  runsRetryLaunch(id: string, options?: { trust?: boolean }) {
-    return invoke<Run>("runs_start", { id, retry: true, ...(options?.trust && { trust: true }) });
+  runsRetryLaunch(id: string) {
+    return invoke<Run>("runs_start", { id, retry: true });
   }
 
   onRunsChanged(listener: (change: RunsChanged) => void) {
     return onChanged("runs", listener);
+  }
+
+  onRunText(listener: (live: RunText) => void) {
+    return onChanged("liveText", (change) => change.live && listener(change.live));
   }
 
   onOpenRun(listener: (runId: string) => void) {
@@ -473,5 +511,17 @@ export class JiraBackend implements Backend {
 
   openUrl(url: string) {
     return openUrl(url);
+  }
+
+  harnessStatus(action?: HarnessAction) {
+    return invoke<HarnessStatus>("harness_status", { action: action ?? null });
+  }
+
+  harnessHome(server: HarnessServer | null, token?: string) {
+    return invoke<HarnessStatus>("harness_home", { server, token: token ?? null });
+  }
+
+  onHarnessChanged(listener: () => void) {
+    return onChanged("harness", () => listener());
   }
 }

@@ -6,6 +6,9 @@
 // Search by filter, comments and capabilities wait for the views and the assistant that will call them.
 #![allow(dead_code)]
 
+mod github_project;
+pub(crate) use github_project::hold_retry as project_hold_retry;
+pub use github_project::{no_comments as project_no_comments, redacted as project_redacted, unsupported_write as project_unsupported};
 mod jira;
 
 use std::collections::HashMap;
@@ -27,6 +30,17 @@ use crate::model::Uploaded;
 pub enum ConnectionKind {
     Jira,
     Github,
+    GithubProject,
+}
+
+impl ConnectionKind {
+    /// The tracker's own name, for text that says where a ticket lives: a GitHub Project's items live on GitHub.
+    pub fn tracker_name(self) -> &'static str {
+        match self {
+            ConnectionKind::Jira => "Jira",
+            ConnectionKind::Github | ConnectionKind::GithubProject => "GitHub",
+        }
+    }
 }
 
 /// One signed-in account on one workspace (a Jira site, a Linear organisation).
@@ -112,6 +126,20 @@ pub struct Followed {
     pub items: Vec<WorkItem>,
     /// Containers the tracker refused and the query went on without.
     pub inaccessible: Vec<ContainerRef>,
+    /// The read holds every item the connection has, so a cached item not among them is gone.
+    pub complete: bool,
+    /// Ids of items the read saw but couldn't answer in full, which stay as cached.
+    pub kept: Vec<String>,
+    /// The read stopped before it held every item, so nothing may be taken out of the cache for not being in it.
+    pub cut_short: bool,
+    /// The next sync waits until then, so the login keeps points for its other work.
+    pub slow_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Something the person must fix that didn't stop the read.
+    pub notice: Option<String>,
+    /// Why the connection's drafts can't be approved yet, when it can read but not write.
+    pub held: Option<String>,
+    /// The containers the read saw, which then need no read of their own.
+    pub containers: Option<Vec<Container>>,
 }
 
 /// A way to move an item, as offered to the person.
@@ -150,6 +178,11 @@ pub trait WorkTracker: Send + Sync {
 
     async fn item(&self, item: &ItemRef, history_since: &str) -> Result<WorkItem>;
 
+    /// The items this tracker wrote too recently for a read of many to be sure of, which `item` reads one by one.
+    fn settling(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Every container with its workflow.
     async fn containers(&self) -> Result<Vec<Container>>;
 
@@ -186,6 +219,13 @@ pub trait WorkTracker: Send + Sync {
         self.apply_with_files(write, &[]).await
     }
 
+    /// `write` as the person approved it in `draft`. A tracker that can check the item against the draft just before
+    /// writing does so here. `taken` are the external ids of the items other drafts made, which a look for what this
+    /// draft made earlier leaves out.
+    async fn apply_draft(&self, write: &Write, _draft: &crate::domain::Proposal, _taken: &[String]) -> Result<Applied> {
+        self.apply(write).await
+    }
+
     async fn attach(&self, item: &ItemRef, filename: &str, mime_type: &str, bytes: Vec<u8>) -> Result<Uploaded>;
 
     /// The per-file upload limit in bytes, or `None` when attachments are off.
@@ -214,6 +254,24 @@ impl Registry {
 
     pub fn jira(http: reqwest::Client, auth: Arc<Auth>) -> Self {
         Self::new(move |c| Arc::new(jira::JiraTracker::new(http.clone(), auth.clone(), c)))
+    }
+
+    /// Jira trackers, and GitHub Project ones that ask `gh` for each token and read the picked field from `config.json`.
+    pub fn app(http: reqwest::Client, auth: Arc<Auth>, data_dir: std::path::PathBuf) -> Self {
+        let github = crate::auth::GithubAuth::new(http.clone());
+        Self::app_with(http, auth, data_dir, github)
+    }
+
+    pub(crate) fn app_with(http: reqwest::Client, auth: Arc<Auth>, data_dir: std::path::PathBuf, github: crate::auth::GithubAuth) -> Self {
+        Self::new(move |c| -> Arc<dyn WorkTracker> {
+            match c.kind {
+                ConnectionKind::GithubProject => {
+                    let field = crate::connections::project_field(&crate::config::AppConfig::load(&data_dir), &c.id);
+                    Arc::new(github_project::GithubProjectTracker::new(http.clone(), github.api(), github.credentials(&c.account), c, field))
+                }
+                _ => Arc::new(jira::JiraTracker::new(http.clone(), auth.clone(), c)),
+            }
+        })
     }
 
     /// Adds a signed-in connection, or replaces it after a new sign-in so its tracker is built from the new details.
@@ -246,7 +304,7 @@ impl Registry {
 pub fn item_from_ticket(connection: &Connection, t: &crate::model::CachedTicket) -> Option<WorkItem> {
     match connection.kind {
         ConnectionKind::Jira => Some(jira::item_from_ticket(&connection.id, t)),
-        ConnectionKind::Github => None,
+        ConnectionKind::Github | ConnectionKind::GithubProject => None,
     }
 }
 
@@ -254,7 +312,7 @@ pub fn item_from_ticket(connection: &Connection, t: &crate::model::CachedTicket)
 pub fn comments_from_ticket(connection: &Connection, t: &crate::model::CachedTicket) -> Vec<Comment> {
     match connection.kind {
         ConnectionKind::Jira => jira::comments_from_ticket(&connection.id, t),
-        ConnectionKind::Github => Vec::new(),
+        ConnectionKind::Github | ConnectionKind::GithubProject => Vec::new(),
     }
 }
 
@@ -262,7 +320,7 @@ pub fn comments_from_ticket(connection: &Connection, t: &crate::model::CachedTic
 pub fn flattened_by_rewrite(connection: &Connection, t: &crate::model::CachedTicket) -> Vec<String> {
     match connection.kind {
         ConnectionKind::Jira => t.description_doc.as_ref().map(jira::flattened).unwrap_or_default(),
-        ConnectionKind::Github => Vec::new(),
+        ConnectionKind::Github | ConnectionKind::GithubProject => Vec::new(),
     }
 }
 
@@ -281,6 +339,8 @@ pub(crate) mod testing {
 
     use super::*;
     use crate::model::CachedTicket;
+
+    pub(crate) use super::github_project::tests as project;
 
     /// A tracker that only records what it is asked to apply and answers from a script (success when it runs out).
     #[derive(Default)]

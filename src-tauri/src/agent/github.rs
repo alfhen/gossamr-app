@@ -732,7 +732,6 @@ mod tests {
             .insert("run-1".into(), PipRun::new(lx.fx.scope.clone()));
         let st = McpState {
             core: lx.fx.core.clone(),
-            tokens: Default::default(),
             sink: Arc::new(|_| {}),
             workstreams: Arc::new(|_| {}),
             view: Arc::new(|_, _, _| {}),

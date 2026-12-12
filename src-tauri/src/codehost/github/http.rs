@@ -253,9 +253,14 @@ impl Api {
     /// after a 401 with a token `gh` has since renewed. A write that failed in transit may still have gone through, so
     /// nothing else is retried. Nothing is cached. The rate-limit guard and bookkeeping apply as for reads.
     pub async fn post_json(&self, target: &str, body: &serde_json::Value) -> Result<(u16, HeaderMap, String)> {
+        self.write_json(reqwest::Method::POST, target, body).await
+    }
+
+    /// `post_json` with another method, for the merge's `PUT`.
+    pub async fn write_json(&self, method: reqwest::Method, target: &str, body: &serde_json::Value) -> Result<(u16, HeaderMap, String)> {
         let url = self.url(target);
         self.guard(&url)?;
-        let send = |token: &str| self.http.post(&url).bearer_auth(token).header(ACCEPT, JSON).header("X-GitHub-Api-Version", API_VERSION).json(body).send();
+        let send = |token: &str| self.http.request(method.clone(), &url).bearer_auth(token).header(ACCEPT, JSON).header("X-GitHub-Api-Version", API_VERSION).json(body).send();
         let token = self.credentials.token().await?;
         let mut res = send(&token).await?;
         // GitHub did not act on a 401, so this is the one resend that cannot post twice.

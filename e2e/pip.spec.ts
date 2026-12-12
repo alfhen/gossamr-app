@@ -79,6 +79,41 @@ async function investigating(page: Page) {
   return (await newest(page, "investigate"))!;
 }
 
+test("a long question grows the input over several lines: Shift+Enter breaks a line, Enter sends it and the input shrinks back", async ({ page }) => {
+  await openApp(page);
+  await openPip(page);
+  const pane = pipPane(page);
+  const input = page.locator(PIP_INPUT);
+  await expect(input).toBeFocused();
+  const oneLine = (await input.boundingBox())!.height;
+  await input.pressSequentially("First line");
+  await input.press("Shift+Enter");
+  await input.pressSequentially("second line");
+  await input.press("Alt+Enter");
+  await input.pressSequentially("third line");
+  await expect(input).toHaveValue("First line\nsecond line\nthird line");
+  // All three lines show at once: the box grew and has nothing hidden to scroll to. A height in pixels would depend on the fonts.
+  await expect
+    .poll(() => input.evaluate((el) => ({ grew: el.clientHeight, hidden: el.scrollHeight - el.clientHeight })))
+    .toEqual({ grew: expect.any(Number), hidden: 0 });
+  expect((await input.boundingBox())!.height).toBeGreaterThan(oneLine);
+
+  await input.press("Enter");
+  await expect(input).toHaveValue("");
+  await expect(pane.locator("[data-user-bubble]").last()).toHaveText("First line\nsecond line\nthird line");
+  await expect.poll(async () => (await input.boundingBox())!.height).toBe(oneLine);
+});
+
+test("a very long question stops growing and scrolls inside the input", async ({ page }) => {
+  await openApp(page);
+  await openPip(page);
+  const input = page.locator(PIP_INPUT);
+  await input.fill(Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n"));
+  const box = await input.evaluate((el) => ({ height: el.clientHeight, content: el.scrollHeight, pane: el.closest("aside")!.clientHeight }));
+  expect(box.content).toBeGreaterThan(box.height);
+  expect(box.height).toBeLessThan(box.pane / 2);
+});
+
 test("the pane keeps its header and input", async ({ page }) => {
   await openApp(page);
   await openPip(page);

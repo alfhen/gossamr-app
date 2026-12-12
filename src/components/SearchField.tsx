@@ -1,5 +1,6 @@
 import type { InputHTMLAttributes } from "react";
 import { Icon } from "./icons";
+import { VERBATIM } from "./verbatim";
 
 export interface SearchFieldProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "onChange" | "value" | "className"> {
   value: string;
@@ -12,7 +13,7 @@ export function SearchField({ value, onChange, className = "", ...input }: Searc
   return (
     <label className={`ws-search ${className}`}>
       <Icon name="search" className="size-[13px] shrink-0" />
-      <input {...input} type="search" value={value} onChange={(ev) => onChange(ev.target.value)} />
+      <input {...VERBATIM} {...input} type="search" value={value} onChange={(ev) => onChange(ev.target.value)} />
     </label>
   );
 }

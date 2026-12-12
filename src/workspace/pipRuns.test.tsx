@@ -77,6 +77,12 @@ describe("the strip of live runs", () => {
     expect(view([theirs, loose], "ws-1")).toBe("");
   });
 
+  it("shows a project item's id on a card by its end, with the whole id in a tooltip", () => {
+    const out = renderToStaticMarkup(<PipRunCard run={run("working", { item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } })} now={NOW} ticketTitle={null} onOpen={() => {}} />);
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain(">…abc123</span>");
+  });
+
   it("gives each card its state, the ticket and what the run is doing, with an Open button", () => {
     const html = (r: Run) => renderToStaticMarkup(<PipRunCard run={r} now={NOW} ticketTitle="Checkout totals" onOpen={() => {}} />);
     const needs = html(run("needsAnswer", { needs: "Keep the old rounding?" }));

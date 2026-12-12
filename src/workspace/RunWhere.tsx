@@ -1,27 +1,7 @@
-import { useEffect, useState } from "react";
-import type { Backend } from "../backend/types";
 import type { Run } from "../types";
 import { Btn, Box, CodeBox, Sec } from "./AgentSheet";
 import { branchOf } from "./agentsLogic";
 import { CommitsAs } from "./CommitsAs";
-import { formatBytes } from "./runSheetLogic";
-
-/** What the session's files take up, read when the sheet opens; null while loading and "unknown" when it can't be read. */
-export function useDisk(backend: Backend | null, runId: string): number | null | "unknown" {
-  const [size, setSize] = useState<number | null | "unknown">(null);
-  useEffect(() => {
-    let live = true;
-    setSize(null);
-    backend?.runsDisk(runId).then(
-      (n) => live && setSize(n),
-      () => live && setSize("unknown"),
-    );
-    return () => {
-      live = false;
-    };
-  }, [backend, runId]);
-  return size;
-}
 
 export interface Place {
   label: string;
@@ -43,7 +23,7 @@ export const whereText = (run: Pick<Run, "spec" | "inWorkFolder" | "state" | "sh
       : "This agent started in your own clone, before Gossamr kept its own. It keeps working there until it's done."
     : `A worktree of Gossamr's own clone of ${run.spec.repo}. Your own clones are not touched, and stopping keeps everything it wrote.`;
 
-export function RunWhere({ run, disk, onReveal }: { run: Run; disk: number | null | "unknown"; onReveal(path: string): void }) {
+export function RunWhere({ run, onReveal }: { run: Run; onReveal(path: string): void }) {
   return (
     <Sec title="Where it runs" aside={<Btn tone="ghost" icon="folder" className="py-px" onClick={() => onReveal(run.expectedWorktree)}>Reveal in Finder</Btn>}>
       <Box>
@@ -53,11 +33,7 @@ export function RunWhere({ run, disk, onReveal }: { run: Run; disk: number | nul
             <CodeBox text={p.value} what={p.what} />
           </div>
         ))}
-        <p className="m-0 text-sm text-ws-ink2">
-          {whereText(run)}
-          {typeof disk === "number" && disk > 0 && <> Its session files take up {formatBytes(disk)}.</>}
-          {disk === "unknown" && <> The size of its session files couldn&apos;t be read.</>}
-        </p>
+        <p className="m-0 text-sm text-ws-ink2">{whereText(run)}</p>
         <CommitsAs run={run} />
       </Box>
     </Sec>

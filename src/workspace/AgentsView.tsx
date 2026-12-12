@@ -10,7 +10,7 @@ import { ArchivedSection } from "./ArchivedSection";
 import { ClearFinished } from "./ClearFinished";
 import { AgentsBanners } from "./AgentsBanners";
 import { AgentsEmpty, NoMatch } from "./AgentsEmpty";
-import { agentGroups, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
+import { agentGroups, filterOutlived, stepRun, slotWaiters, stopAllText, stoppable, needsScope, type AgentFilters, type NeedsScope, type WorkstreamGroup } from "./agentsLogic";
 import { useFooterHeight } from "./CanvasFooter";
 import { failureAction } from "./failureActions";
 import type { FailureAct } from "./failureHelp";
@@ -31,11 +31,12 @@ import { ShortcutHint } from "./ShortcutHint";
 import { undoLatest } from "./undo";
 import { NO_WORKSTREAM_ID, useWorkView } from "./workViewStore";
 import { currentNeeds, useNeedsYou } from "./useNeeds";
-import { needsIn } from "../lib/needs";
+import { needsIn, wavesWaitingSaid } from "../lib/needs";
 import { PipGlyph } from "../components/PipGlyph";
 import { Button } from "../components/Button";
 import { ScreenBar } from "./ScreenBar";
 import { Segmented } from "../components/Segmented";
+import { shownKeyOf, wholeKeyOf } from "../lib/shownKey";
 
 
 export { useNow };
@@ -125,16 +126,21 @@ export interface AgentsActions {
 
 /** The Work screen's one filter: Needs you, with the same count as the rail badge. */
 function NeedsFilter({ needsYou, filters, on }: { needsYou: number; filters: AgentFilters; on: AgentsActions }) {
+  // Nothing to narrow to: on, it would only hide every run. aria-disabled, not disabled, because the last need can
+  // clear while the chip has focus, and a disabled button drops focus to the page.
+  const idle = needsYou === 0 && !filters.needs;
   return (
     <Segmented
       label="Show"
       attrs={{ "data-summary-chips": true }}
       value={filters.needs ? "needs" : null}
-      onChange={() => on.filter({ needs: !filters.needs })}
+      onChange={() => {
+        if (!idle) on.filter({ needs: !filters.needs });
+      }}
       options={[
         {
           value: "needs",
-          attrs: { "data-chip": "needs" },
+          attrs: { "data-chip": "needs", "aria-disabled": idle || undefined },
           label: (
             <>
               Needs you
@@ -156,35 +162,57 @@ function WorkstreamSection({ group, view, current, onOpen, children }: { group: 
   const mine = needsIn(needs, group.id);
   const openId = group.id ?? (mine ? NO_WORKSTREAM_ID : null);
   const title = group.itemKey ? rowTitle({ itemKey: group.itemKey, title: group.title }) : group.title;
-  const name = group.itemKey ? `${group.itemKey} ${title}` : title;
+  const name = group.itemKey && title !== shownKeyOf(group.itemKey) ? `${shownKeyOf(group.itemKey)} ${title}` : title;
   return (
-    <section aria-label={group.title} data-workstream-group={group.id ?? "none"} data-has-needs={mine ? "" : undefined} aria-current={current || undefined} className="relative grid">
-      <div className="flex min-w-0 items-center gap-2 border-b border-ws-sep pb-2">
-        {group.id && (
-          <span aria-hidden className={mine ? "text-ws-accent" : "text-ws-ink3"}>
-            ◆
-          </span>
-        )}
-        <h3 className={`m-0 flex min-w-0 items-baseline gap-1.5 truncate text-sm font-semibold ${group.id ? "text-ws-ink" : "text-ws-ink2"}`}>
-          {group.itemKey ? (
-            <>
-              <b className="shrink-0 font-mono font-semibold">{group.itemKey}</b>
-              <span className="min-w-0 truncate">{title}</span>
-            </>
-          ) : (
-            group.title
+    <section aria-label={name} data-workstream-group={group.id ?? "none"} data-has-needs={mine ? "" : undefined} aria-current={current || undefined} className="relative grid">
+      <div className="grid min-w-0 gap-0.5 border-b border-ws-sep pb-2">
+        {/* The title keeps a line of its own: it is what tells two workstreams that stand the same apart, so nothing beside it may squeeze it out. */}
+        <div data-workstream-title-row className="flex min-w-0 items-center gap-2">
+          {group.id && (
+            <span aria-hidden className={mine ? "text-ws-accent" : "text-ws-ink3"}>
+              ◆
+            </span>
           )}
-        </h3>
-        {view ? <WorkstreamHeadExtras view={view} /> : <NeedsBadge count={mine} total={needs.length} />}
-        <span className="text-xs text-ws-ink3">· {group.runs.length} {group.runs.length === 1 ? "agent" : "agents"}</span>
-        {openId && onOpen && (
-          <Button variant="plain" size="sm" className="ml-auto shrink-0" data-workstream-open={openId} aria-label={group.id ? `Open workstream ${name}` : `Open ${group.title}`} aria-expanded={current} onClick={() => onOpen(openId)}>
-            Open
-          </Button>
-        )}
+          <h3 title={name} className={`m-0 flex min-w-0 flex-1 items-baseline gap-1.5 truncate text-sm font-semibold ${group.id ? "text-ws-ink" : "text-ws-ink2"}`}>
+            {group.itemKey ? (
+              <>
+                <b title={wholeKeyOf(group.itemKey)} className="shrink-0 font-mono font-semibold">{shownKeyOf(group.itemKey)}</b>
+                {title !== shownKeyOf(group.itemKey) && <span className="min-w-0 truncate">{title}</span>}
+              </>
+            ) : (
+              group.title
+            )}
+          </h3>
+          {openId && onOpen && (
+            <Button variant="plain" size="sm" className="shrink-0" data-workstream-open={openId} aria-label={group.id ? `Open workstream ${name}` : `Open ${group.title}`} aria-expanded={current} onClick={() => onOpen(openId)}>
+              Open
+            </Button>
+          )}
+        </div>
+        <div data-workstream-status-row className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          {view ? <WorkstreamHeadExtras view={view} /> : <NeedsBadge count={mine} total={needs.length} />}
+          <span className="text-xs text-ws-ink3">
+            {view || mine ? "· " : ""}
+            {group.runs.length} {group.runs.length === 1 ? "agent" : "agents"}
+          </span>
+        </div>
       </div>
       {children}
     </section>
+  );
+}
+
+/** A workstream with no agent to show: the waves waiting in it by plan, else what to do. */
+function EmptyWorkstream({ waves, needs }: { waves: readonly string[]; needs: boolean }) {
+  if (!waves.length) return <p data-workstream-empty className="m-0 text-sm text-ws-ink3">{needs ? "Open it to see what needs you." : "No agents on this workstream yet."}</p>;
+  return (
+    <div data-workstream-empty className="grid gap-0.5">
+      {waves.map((line, i) => (
+        <p key={i} className="m-0 text-sm break-words text-ws-ink2">
+          {line}
+        </p>
+      ))}
+    </div>
   );
 }
 
@@ -200,6 +228,8 @@ export interface AgentsScreenProps {
   openWorkstream?: string | null;
   /** Which runs and workstreams hold a need, for the Needs you filter. */
   needed?: NeedsScope;
+  /** The waves waiting on you in a workstream (null is General's), a line each: "Wave proposed: docs/plan.md". */
+  wavesWaiting?(workstreamId: string | null): string[];
   /** A workstream's detail, docked beside the list. */
   side?: ReactNode;
   /** What the toolbar adds for workstreams: starting one, and the closed ones. */
@@ -212,9 +242,6 @@ export interface AgentsScreenProps {
   archivedSection?: ReactNode;
   /** Failed runs the person has taken the Terminal step for. */
   opened: ReadonlySet<string>;
-  /** Failed runs whose clone Gossamr is trusting now, and why it wouldn't for others, by run id. */
-  trusting?: ReadonlySet<string>;
-  trustRefused?: ReadonlyMap<string, string>;
   /** How many things need the person, as Needs you counts them (the rail badge and the composer say the same). */
   needsYou?: number;
   /** The runs that are one of those things, by run id, with the need's key; each shows an "In Needs you" pill that opens it. */
@@ -238,7 +265,7 @@ export interface AgentsScreenProps {
 }
 
 /** The whole screen as a function of its state; `AgentsView` connects it to the stores. */
-export function AgentsScreen({ runs, status, error, filters, selectedId, workstreams = NO_WORKSTREAMS, openWorkstream = null, needed, tools, closedSection, side, stopping, clear, archivedSection, opened, trusting, trustRefused, needsYou, inNeeds, asking, now, ticketTitle, draftReady, breakdownReady, descriptionReady, reviewThis, reviewOf, on, onOrder }: AgentsScreenProps) {
+export function AgentsScreen({ runs, status, error, filters, selectedId, workstreams = NO_WORKSTREAMS, openWorkstream = null, needed, wavesWaiting, tools, closedSection, side, stopping, clear, archivedSection, opened, needsYou, inNeeds, asking, now, ticketTitle, draftReady, breakdownReady, descriptionReady, reviewThis, reviewOf, on, onOrder }: AgentsScreenProps) {
   const footer = useFooterHeight();
   // While the pointer is over the list or focus is in it, cards keep their places; the normal sort applies once both leave.
   const [hovered, setHovered] = useState(false);
@@ -285,7 +312,7 @@ export function AgentsScreen({ runs, status, error, filters, selectedId, workstr
     onDraftComment: run.state === "done" && commentControl(run).enabled ? () => on.draftComment(run.id) : undefined,
     onOpenNeed: inNeeds?.has(run.id) ? () => on.openNeed?.(inNeeds.get(run.id)!) : undefined,
     asking: asking && inNeeds?.get(run.id)?.key === asking.key ? asking.text : undefined,
-    failure: { opened: opened.has(run.id), trust: { trusting: !!trusting?.has(run.id), refused: trustRefused?.get(run.id) ?? null }, on: { act: (act) => on.fix(run.id, act), retry: () => on.retryLaunch(run.id), copied: () => on.copied(run.id) } },
+    failure: { opened: opened.has(run.id), on: { act: (act) => on.fix(run.id, act), retry: () => on.retryLaunch(run.id), copied: () => on.copied(run.id) } },
   });
 
   let position = 0;
@@ -358,7 +385,7 @@ export function AgentsScreen({ runs, status, error, filters, selectedId, workstr
             ) : (
               wsGroups.map((g) => (
                 <WorkstreamSection key={g.id ?? "none"} group={g} view={g.id ? workstreams.find((w) => w.workstream.id === g.id) : undefined} current={(g.id ?? NO_WORKSTREAM_ID) === openWorkstream} onOpen={on.openWorkstream}>
-                  {g.runs.length ? items(g.title, g.runs, g.labels) : <p data-workstream-empty className="m-0 text-sm text-ws-ink3">{filters.needs ? "Open it to see what needs you." : "No agents on this workstream yet."}</p>}
+                  {g.runs.length ? items(g.title, g.runs, g.labels) : <EmptyWorkstream waves={wavesWaiting?.(g.id) ?? []} needs={filters.needs} />}
                 </WorkstreamSection>
               ))
             )}
@@ -420,13 +447,13 @@ export function AgentsView() {
   const selectedId = useRuns((s) => s.selectedId);
   const stopping = useRuns((s) => s.stopping);
   const opened = useRuns((s) => s.terminalOpened);
-  const trusting = useRuns((s) => s.trusting);
-  const trustRefused = useRuns((s) => s.trustRefused);
   const needs = useNeedsYou();
   const asking = useWorkView((s) => s.asking);
   const needed = useMemo(() => needsScope(needs), [needs]);
   const inNeeds = useMemo(() => new Map(needs.flatMap((n) => (n.runId ? [[n.runId, n] as const] : []))), [needs]);
   const workstreams = useWorkstreams((s) => s.list);
+  const waves = useWorkstreams((s) => s.waves);
+  const wavesWaiting = useCallback((id: string | null) => wavesWaitingSaid(needs, waves, id), [needs, waves]);
   const closed = useWorkstreams((s) => s.closed);
   const showClosed = useWorkView((s) => s.showClosed);
   const openWorkstream = useWorkView((s) => s.selected);
@@ -445,6 +472,12 @@ export function AgentsView() {
   useEffect(() => {
     if (status === "idle") useRuns.getState().recover();
   }, [status]);
+
+  // Whatever turned the filter on, the list never stays empty behind it once the last need is dealt with.
+  const outlived = status === "ready" && filterOutlived(filters, needs.length);
+  useEffect(() => {
+    if (outlived) useRuns.getState().clearFilters();
+  }, [outlived]);
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -514,6 +547,7 @@ export function AgentsView() {
         workstreams={workstreams}
         openWorkstream={openWorkstream}
         needed={needed}
+        wavesWaiting={wavesWaiting}
       side={openWorkstream ? <WorkstreamSheet id={openWorkstream} /> : null}
         tools={<WorkstreamTools showClosed={showClosed} onShowClosed={onShowClosed} />}
         closedSection={showClosed ? <ClosedWorkstreams closed={closed} open={workstreams} /> : null}
@@ -521,8 +555,6 @@ export function AgentsView() {
         clear={<ClearFinished runs={runs} />}
         archivedSection={<ArchivedSection runs={archived} now={now} />}
         opened={opened}
-        trusting={trusting}
-        trustRefused={trustRefused}
         needsYou={needs.length}
         inNeeds={inNeeds}
         asking={asking}

@@ -11,6 +11,7 @@ import { useAttention } from "./CanvasBits";
 import type { ItemCardProps } from "./ItemCard";
 import { useTabs } from "./tabsStore";
 import { useNow } from "./useNow";
+import { shownKey } from "../lib/shownKey";
 
 /** Cards age by whole days, so an open board only needs to look at the clock again each hour. */
 const HOUR_MS = 3_600_000;
@@ -81,7 +82,7 @@ export function useCards(items: readonly WorkItem[], order: readonly string[]) {
       setMenuFor(null);
       await useWorkspace.getState().draftTransition(item.item, to);
       useTabs.getState().select(itemKey(item.item));
-      say(`Drafted ${item.item.key} → ${to.name}.`);
+      say(`Drafted ${shownKey(item.item)} → ${to.name}.`);
     });
 
   const decide = (id: string, what: "approve" | "skip") =>
@@ -147,7 +148,7 @@ export function useCards(items: readonly WorkItem[], order: readonly string[]) {
         const { moves, skipped } = bulkMoves(markedItems, workflowOf, name);
         for (const m of moves) await useWorkspace.getState().draftTransition(m.item.item, m.to);
         const drafted = `Drafted ${moves.length} move${moves.length === 1 ? "" : "s"} to ${name}.`;
-        say(skipped.length ? `${drafted} ${skipped.length} can't get there: ${skipped.map((i) => i.item.key).join(", ")}.` : drafted, skipped.length ? "error" : "info");
+        say(skipped.length ? `${drafted} ${skipped.length} can't get there: ${skipped.map((i) => shownKey(i.item)).join(", ")}.` : drafted, skipped.length ? "error" : "info");
       }),
     ask: () => setConfirming(true),
     cancel: () => setConfirming(false),

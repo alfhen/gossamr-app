@@ -38,7 +38,7 @@ impl Core {
     }
 
     /// The instance and launch for a Pip turn on `choice`, or the words that say why it can't. It never falls back to another instance.
-    /// `find` looks for the instance's binary on the shell's PATH.
+    /// `find` looks for the instance's binary on the shell's PATH, so a turn is refused before it starts when it isn't there.
     pub async fn pip_launch(&self, choice: Option<&ModelChoice>, find: impl Fn(&RunEnv) -> Option<PathBuf>) -> Result<(String, Launch)> {
         let config = AppConfig::load(&self.data_dir);
         if let Some(problem) = config.providers_error.as_ref().or(config.connections_error.as_ref()) {
@@ -46,7 +46,7 @@ impl Core {
         }
         let shell = self.shell.get().await.inspect_err(|e| eprintln!("{e}")).ok();
         let places = Places { home: self.home.as_deref(), data_dir: &self.data_dir };
-        let states = states(&config.providers, &places, shell.as_deref());
+        let states = states(&crate::connections::logins(&config.providers), &places, shell.as_deref());
         let state_of = |id: &str| states.iter().find(|(i, _)| i == id).map(|(_, s)| s);
         let none = RunEnv::from_pairs::<&str, &str>([]);
         let binary = find(shell.as_deref().unwrap_or(&none));
@@ -65,10 +65,11 @@ impl Core {
                 Err(Error::Claude(reason.words(Use::Pip, name)))
             }
             Resolution::Ready { instance_id, model, effort } => match state_of(&instance_id) {
-                Some(ProviderState::Ready(env)) => {
+                Some(ProviderState::Ready(_)) => {
                     let effort = effort.or_else(|| Some(DEFAULT_EFFORT.to_string()));
-                    let launch = Launch { binary: binary.expect("standing found it"), env: env.clone(), model, effort };
-                    Ok((instance_id, launch))
+                    // The login folder as the person typed it, which the harness reads as its own runs' are.
+                    let login = config.providers.iter().find(|p| p.id == instance_id).and_then(|p| p.config.config_dir.clone());
+                    Ok((instance_id, Launch { login, model, effort }))
                 }
                 Some(ProviderState::Error(problem)) => Err(Error::Claude(problem.clone())),
                 _ => Err(Error::Claude(crate::model_choice::Reason::Removed.words(Use::Pip, &instance_id))),
@@ -106,7 +107,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!((instance.as_str(), launch.binary, launch.model.as_deref()), ("claude", PathBuf::from("/shell/bin/claude"), Some("sonnet")));
+        assert_eq!((instance.as_str(), launch.model.as_deref(), launch.login), ("claude", Some("sonnet"), None), "the usual login, as it has no folder");
         assert_eq!(seen.into_inner().unwrap().unwrap(), "/shell/bin");
     }
 

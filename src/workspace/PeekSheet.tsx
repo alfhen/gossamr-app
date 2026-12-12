@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useBackend } from "../backend/useBackend";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
@@ -35,6 +35,8 @@ import { ButtonGroup } from "../components/ButtonGroup";
 import { focusPip, useItemWorkstream, useWorkstreams } from "./workstreamsStore";
 import { useToasts } from "./toasts";
 import { isTypingTarget } from "../lib/keys";
+import { isProjectRef, keyTip, shownKey, wholeKey, shownKeyOf } from "../lib/shownKey";
+import { ProjectFacts, ProjectKey, ToIssue } from "./ProjectBits";
 
 /**
  * The peek's "Start a workstream": the workstream opens as `start` shows it, which over Agents is its detail, so closing the
@@ -42,7 +44,7 @@ import { isTypingTarget } from "../lib/keys";
  */
 export async function startFromPeek(ref: ItemRef) {
   const started = await useWorkstreams.getState().start(ref);
-  if (started && useTabs.getState().route === "agents") useToasts.getState().push(`Started a workstream on ${ref.key}.`, "info", undefined, { lifetime: 2500 });
+  if (started && useTabs.getState().route === "agents") useToasts.getState().push(`Started a workstream on ${shownKey(ref)}.`, "info", undefined, { lifetime: 2500 });
 }
 
 const CATEGORY_TONE = {
@@ -141,7 +143,7 @@ export function PeekView(p: PeekViewProps) {
     <aside
       id="peek-sheet"
       data-item={draft ? undefined : itemKey(item.item)}
-      aria-label={draft ? "Details for a new ticket draft" : `Details for ${item.item.key}`}
+      aria-label={draft ? "Details for a new ticket draft" : `Details for ${shownKey(item.item)}`}
       onAnimationEnd={(ev) => ev.target === ev.currentTarget && p.onMotionEnd?.()}
       tabIndex={draft ? -1 : undefined}
       className={`selectable ws-legacy pointer-events-none absolute inset-y-0 right-0 z-20 max-w-full p-2 outline-none motion-safe:transition-[width] motion-safe:duration-200 ws-sized ${
@@ -156,7 +158,11 @@ export function PeekView(p: PeekViewProps) {
       )}
       <div className={`ws-sheet pointer-events-auto flex h-full min-h-0 flex-col ${draft ? "outline-2 -outline-offset-[5px] outline-dashed outline-ws-pip" : ""}`}>
         <div data-peek-head data-under={under || undefined} className="ws-sheet-head z-10 flex shrink-0 items-center gap-2 px-3 py-2.5">
-          <span title={draft ? undefined : "j and k browse, esc closes"} className={`shrink-0 font-mono text-sm font-semibold ${draft ? "text-ws-pip" : "text-ws-ink2"}`}>{item.item.key}</span>
+          {!draft && isProjectRef(item.item) ? (
+            <ProjectKey item={item.item} hint="j and k browse, esc closes" />
+          ) : (
+            <span title={draft ? undefined : "j and k browse, esc closes"} className={`min-w-0 shrink truncate font-mono text-sm font-semibold ${draft ? "text-ws-pip" : "text-ws-ink2"}`}>{shownKey(item.item)}</span>
+          )}
           <SiteChip site={p.site} />
           {draft?.nav}
           <span className="min-w-0 flex-1" />
@@ -178,14 +184,15 @@ export function PeekView(p: PeekViewProps) {
             {p.banner}
             {p.crumb && (
               <p className="m-0 font-mono text-sm text-ws-ink3">
-                <button type="button" onClick={() => open(p.crumb!.ref)} title={p.crumb.title ?? undefined} className="font-semibold text-ws-accent hover:underline">
-                  {p.crumb.ref.key}
+                <button type="button" onClick={() => open(p.crumb!.ref)} title={keyTip(p.crumb.ref, p.crumb.title)} className="font-semibold text-ws-accent hover:underline">
+                  {shownKey(p.crumb.ref)}
                 </button>
                 {" / "}
-                {item.item.key}
+                {isProjectRef(item.item) ? <span title={item.item.key}>{shownKey(item.item)}</span> : item.item.key}
               </p>
             )}
             {draft ? draft.title : <h2 className="font-display m-0 text-[20px] leading-tight font-semibold [overflow-wrap:anywhere]">{item.title}</h2>}
+            {!draft && <ProjectFacts project={item.project} />}
             {draft ? (
               draft.meta
             ) : (
@@ -203,7 +210,7 @@ export function PeekView(p: PeekViewProps) {
                     {p.moves.length > 0 && <span aria-hidden className="text-[11px] opacity-70">▾</span>}
                   </button>
                   {p.menuOpen && (
-                    <ul role="menu" aria-label={`Draft a move for ${item.item.key}`} className="absolute top-full left-0 z-30 m-0 mt-1 grid min-w-44 list-none gap-px ws-glass ws-glass-regular rounded-lg p-1 text-sm font-medium text-ws-ink">
+                    <ul role="menu" aria-label={`Draft a move for ${shownKey(item.item)}`} className="absolute top-full left-0 z-30 m-0 mt-1 grid min-w-44 list-none gap-px ws-glass ws-glass-regular rounded-lg p-1 text-sm font-medium text-ws-ink">
                       <li className="px-2 py-1 text-xs font-medium text-ws-ink">{p.checking ? "Checking where it can move…" : "Draft a move to"}</li>
                       {p.moves.map((s) => (
                         <li key={s.id} role="none">
@@ -246,8 +253,8 @@ export function PeekView(p: PeekViewProps) {
                 {blockedBy.map((l, i) => (
                   <span key={itemKey(l.ref)}>
                     {i > 0 && ", "}
-                    <button type="button" onClick={() => p.onLink(l)} title={l.title ?? undefined} className="font-mono font-semibold hover:underline">
-                      {l.ref.key}
+                    <button type="button" onClick={() => p.onLink(l)} title={keyTip(l.ref, l.title)} className="font-mono font-semibold hover:underline">
+                      {shownKey(l.ref)}
                     </button>
                   </span>
                 ))}
@@ -285,7 +292,7 @@ export function PeekView(p: PeekViewProps) {
                   <li key={itemKey(r.ref)} className="border-b border-ws-sep">
                     <button type="button" onClick={() => open(r.ref)} className="flex w-full items-center gap-2 py-1.5 text-left hover:bg-ws-hover">
                       <input type="checkbox" checked={r.done} disabled readOnly aria-label={r.done ? "Done" : "Not done"} className="shrink-0" />
-                      <span className="shrink-0 font-mono text-sm font-semibold text-ws-ink2">{r.ref.key}</span>
+                      <span title={wholeKey(r.ref)} className="shrink-0 font-mono text-sm font-semibold text-ws-ink2">{shownKey(r.ref)}</span>
                       <span className={`min-w-0 flex-1 truncate ${r.done ? "text-ws-ink3 line-through" : ""}`}>{r.title}</span>
                       <span className={`${chip} shrink-0 py-0 text-xs ${CATEGORY_TONE[r.status.category]}`}>{r.status.name}</span>
                     </button>
@@ -302,7 +309,7 @@ export function PeekView(p: PeekViewProps) {
                   <li key={`${l.kind}:${itemKey(l.ref)}`} className="flex items-baseline gap-2">
                     <span className="w-24 shrink-0 text-sm text-ws-ink3">{l.label}</span>
                     <button type="button" onClick={() => p.onLink(l)} className="min-w-0 text-left hover:underline">
-                      <span className="font-mono text-sm font-semibold">{l.ref.key}</span>
+                      <span title={wholeKey(l.ref)} className="font-mono text-sm font-semibold">{shownKey(l.ref)}</span>
                       {l.title && <span className="ml-1.5 text-ws-ink2">{l.title}</span>}
                     </button>
                   </li>
@@ -438,6 +445,32 @@ function Composer({ item, disabled, reply, onCancelReply }: { item: WorkItem; di
   );
 }
 
+/**
+ * The peek's Ask Pip. Without a workstream it opens one at once, so a note beside it says so before the click.
+ */
+export function AskPip({ itemKey, workstream, onAsk }: { itemKey: string; workstream: WorkstreamView | null; onAsk(): void }) {
+  const noteId = useId();
+  return (
+    <>
+      <Button
+        variant="pip"
+        data-ask-pip
+        onClick={onAsk}
+        aria-describedby={workstream ? undefined : noteId}
+        title={workstream ? `Ask Pip about ${itemKey} in its workstream` : `Open a workstream on ${itemKey} and ask Pip there: it can start agents, and they stay with the ticket`}
+      >
+        <PipGlyph />
+        Ask Pip
+      </Button>
+      {!workstream && (
+        <span id={noteId} data-ask-pip-note className="text-sm text-ws-ink3">
+          Opens a workstream on {itemKey}
+        </span>
+      )}
+    </>
+  );
+}
+
 interface WorkstreamControlProps {
   workstream: WorkstreamView | null;
   onOpen(): void;
@@ -481,7 +514,7 @@ export function WorkstreamControl({ workstream, onOpen, confirmingClose = false,
             </Button>
           </span>
         ) : (
-          <Button variant="quiet" size="sm" onClick={() => onAskClose(true)} title={`Close ${workstream.workstream.itemKey ?? "this"} workstream; its conversation goes back to General, and its agents and drafts are kept in General`}>
+          <Button variant="quiet" size="sm" onClick={() => onAskClose(true)} title={`Close ${workstream.workstream.itemKey ? shownKeyOf(workstream.workstream.itemKey) : "this"} workstream; its conversation goes back to General, and its agents and drafts are kept in General`}>
             Close…
           </Button>
         ))}
@@ -687,7 +720,10 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
   const pendingMove = drafts.find((d) => d.intent.type === "transition");
   const proposedMove = pendingMove ? (draftStatus(pendingMove, wf)?.name ?? pendingMove.label) : null;
   const checking = opaque && known === null && !movesFailed;
-  const moves = known && opaque ? known : wf && !checking ? targetsFor(wf, item) : [];
+  // No write reaches a redacted project item, and a draft issue has no comments.
+  const redacted = item.project?.content === "redacted";
+  const commentable = !readOnly && !redacted && item.project?.content !== "draftIssue";
+  const moves = redacted ? [] : known && opaque ? known : wf && !checking ? targetsFor(wf, item) : [];
 
   const comments: Note[] = useMemo(
     () => shownComments(loadedComments, events, (id) => displayName(names, id), isMine),
@@ -705,7 +741,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
     setMenuOpen(false);
     try {
       await useWorkspace.getState().draftTransition(ref, to);
-      setNotice(`Drafted ${ref.key} → ${to.name}.`);
+      setNotice(`Drafted ${shownKey(ref)} → ${to.name}.`);
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
     }
@@ -735,7 +771,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
       collapsed={collapsed}
       onToggleSection={(id) => usePrefs.getState().setPeekSection(id, !collapsed[id])}
       onJump={jump}
-      onReply={readOnly ? undefined : startReply}
+      onReply={commentable ? startReply : undefined}
       development={<Development item={item} collapsed={isCollapsed(collapsed, "development")} onToggle={() => usePrefs.getState().setPeekSection("development", !collapsed.development)} onCount={setDevCount} />}
       developmentCount={devCount}
       description={description}
@@ -752,15 +788,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
       agentMenu={
         !readOnly ? (
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="pip"
-              data-ask-pip
-              onClick={() => (workstream ? focusPip(workstream.workstream.id) : void startFromPeek(ref))}
-              title={`Ask Pip about ${ref.key}: it can start agents, and they stay with the ticket`}
-            >
-              <PipGlyph />
-              Ask Pip
-            </Button>
+            <AskPip itemKey={shownKey(ref)} workstream={workstream} onAsk={() => (workstream ? focusPip(workstream.workstream.id) : void startFromPeek(ref))} />
             <WorkstreamControl
               workstream={workstream}
               onOpen={() => focusPip(workstream?.workstream.id)}
@@ -778,7 +806,7 @@ function OpenPeek({ item, motion, wide, onWide, onMotionEnd }: { item: WorkItem 
           </SectionCard>
         ) : undefined
       }
-      composer={readOnly ? null : <Composer item={item} disabled={!backend} reply={replyTo} onCancelReply={() => setReplyTo(null)} />}
+      composer={commentable ? <Composer item={item} disabled={!backend} reply={replyTo} onCancelReply={() => setReplyTo(null)} /> : !readOnly && item.project?.content === "draftIssue" ? <ToIssue item={item} /> : null}
       notice={notice}
       onMenu={setMenuOpen}
       onMove={(s) => void move(s)}

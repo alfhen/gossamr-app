@@ -16,10 +16,10 @@ mod model_choice;
 mod net;
 mod notify;
 mod probe;
-mod provider_probe;
 mod proposals;
 mod runs;
 mod secrets;
+mod sidecar;
 mod sync;
 mod tracker;
 mod wire;
@@ -48,8 +48,11 @@ const EVENT_LIMIT: usize = 100;
 
 type CoreState = Arc<Core>;
 type AgentState = Arc<AgentService>;
+type SupervisorState = Arc<agent::supervisor::Supervisor>;
 type LauncherState = Arc<dyn runs::launcher::RunLauncher>;
 type RunsState = Arc<runs::service::RunService>;
+/// None when there is no folder for the harness's data.
+type SidecarState = Arc<Option<sidecar::Sidecar>>;
 
 /// Tells the window something changed. It carries nothing: the window reads what it shows through the cache commands.
 fn publish(app: &AppHandle) {
@@ -144,8 +147,9 @@ impl runs::tracker::RunNotifier for RunNotices {
     }
 }
 
-/// Looks at `claude agents` every few seconds while a run is under way and the window is in front, and every half
-/// minute otherwise; the window gaining focus brings the next look forward. It runs for the life of the app.
+/// Sends the notifications that are due and starts the runs waiting for a slot, every few seconds while a run is under
+/// way and the window is in front, and every half minute otherwise; the window gaining focus brings the next look
+/// forward. It runs for the life of the app.
 fn spawn_run_tracker(app: AppHandle, service: RunsState) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -173,6 +177,35 @@ fn use_freed_slot(service: &RunsState) {
             eprintln!("couldn't start the runs waiting for a slot: {e}");
         }
     });
+}
+
+/// Starts or adopts the harness, unless you stopped it, and says how it stands; or does `action`.
+#[tauri::command]
+async fn harness_status(sidecar: State<'_, SidecarState>, action: Option<sidecar::Action>) -> Result<sidecar::Status> {
+    let Some(sidecar) = sidecar.as_ref().as_ref() else { return Ok(sidecar::Status::no_folder()) };
+    // A start or restart here is counted in `starts`, and the runs it cut carry on from the app's start-up task.
+    let mut status = match action {
+        None => sidecar.ensure().await,
+        Some(action) => sidecar.act(action).await,
+    };
+    // What the harness serves, not what this app was started with: an adopted harness may serve no mock.
+    status.mock = sidecar::mock_script().is_some() && sidecar.serves(runs::on_harness::MOCK).await;
+    Ok(status)
+}
+
+/// Moves agents to the harness on your server, reached over SSH, with its token when it is new; or back to this Mac.
+#[tauri::command]
+async fn harness_home(app: AppHandle, core: State<'_, CoreState>, sidecar: State<'_, SidecarState>, server: Option<sidecar::server::Server>, token: Option<String>) -> Result<sidecar::Status> {
+    let Some(sidecar) = sidecar.as_ref().as_ref() else { return Ok(sidecar::Status::no_folder()) };
+    let before = sidecar.status().server;
+    let mut status = sidecar.choose(server.map(|server| (server, token))).await.map_err(error::Error::Input)?;
+    if status.server != before {
+        core.forget_pip_sessions().await?;
+        // The logins Settings shows, and runs wait on, are now the other machine's.
+        probe_connections(&app, &core, Probe::Refresh).await;
+    }
+    status.mock = sidecar::mock_script().is_some() && sidecar.serves(runs::on_harness::MOCK).await;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -437,6 +470,58 @@ async fn github_connect(app: AppHandle, core: State<'_, CoreState>, login: Optio
     Ok(connected)
 }
 
+/// Adds a GitHub Project, read as `login` with the token `gh` holds, once a first read works. It writes nothing to GitHub.
+#[tauri::command]
+async fn github_project_add(app: AppHandle, core: State<'_, CoreState>, login: String, owner: String, number: u64) -> Result<String> {
+    let id = core.add_github_project(&login, &owner, number).await?;
+    publish(&app);
+    // Its first sync starts here rather than in the sync loop, which may be minutes into a first code sync.
+    let (app, core, connection_id) = (app.clone(), core.inner().clone(), id.clone());
+    tauri::async_runtime::spawn(async move {
+        if let Some((connection_id, result)) = core.sync_connection_now(&connection_id).await {
+            tracker_synced(&app, &core, &connection_id, result);
+        }
+    });
+    Ok(id)
+}
+
+/// Picks the single-select field a project's columns come from; none goes back to Status.
+#[tauri::command]
+async fn github_project_field(app: AppHandle, core: State<'_, CoreState>, connection_id: String, field: Option<String>) -> Result<()> {
+    core.set_project_field(&connection_id, field.as_deref()).await?;
+    publish(&app);
+    core.wake.notify_one();
+    Ok(())
+}
+
+/// Each repo's landing settings for a GitHub connection: who merges and the review bot whose approval counts.
+#[tauri::command]
+async fn landing_settings(core: State<'_, CoreState>, connection_id: String) -> Result<Vec<inbox::landing::RepoLanding>> {
+    core.landing_settings(&connection_id).await
+}
+
+/// Sets who merges in a repo and its review bot. Writes nothing to GitHub.
+#[tauri::command]
+async fn set_landing_settings(core: State<'_, CoreState>, connection_id: String, repo: String, mode: inbox::landing::LandingMode, review_bot: Option<String>) -> Result<()> {
+    core.set_landing_settings(&connection_id, &repo, mode, review_bot.as_deref()).await
+}
+
+/// Every account's waves, newest first. A started wave's state is its agent run's.
+#[tauri::command]
+async fn waves_list(core: State<'_, CoreState>) -> Result<Vec<domain::wave::Wave>> {
+    core.all_waves().await
+}
+
+/// The person decides a wave Pip proposed, or resumes one a restart cut. Only the person reaches this: Pip can only
+/// propose a wave (`runs::waves::act`).
+#[tauri::command]
+async fn waves_act(app: AppHandle, core: State<'_, CoreState>, runs: State<'_, RunsState>, id: String, action: runs::waves::WaveAction) -> Result<()> {
+    let connection = runs::waves::act(&core, runs.inner(), &id, action).await?;
+    runs_changed(&app, &connection);
+    workstreams_changed(&app, &connection);
+    Ok(())
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -570,6 +655,12 @@ fn runs_reveal_work_folder(runs: State<'_, RunsState>) -> Result<()> {
     tauri_plugin_opener::reveal_item_in_dir(folder).map_err(|e| error::Error::Claude(format!("Finder didn't open it: {e}")))
 }
 
+/// The harness's provider table, as Settings, the pickers and a run's help read it.
+#[tauri::command]
+fn provider_kinds() -> Vec<inbox::ProviderKind> {
+    inbox::provider_kinds()
+}
+
 /// The models a provider instance offers: the driver's own (for Codex, what `codex debug models` lists), then the ones added to it.
 #[tauri::command]
 async fn provider_models(core: State<'_, CoreState>, instance_id: String) -> Result<Vec<model_choice::ModelOption>> {
@@ -597,7 +688,7 @@ fn model_defaults(app: AppHandle, core: State<'_, CoreState>, set: Option<model_
     Ok(defaults)
 }
 
-/// Removes a finished run's worktree with `claude rm`, never forcing it.
+/// Removes a finished run's worktree, never forcing it.
 #[tauri::command]
 async fn runs_cleanup(runs: State<'_, RunsState>, id: String) -> Result<runs::cleanup::Cleanup> {
     runs.cleanup(&id).await
@@ -640,16 +731,13 @@ async fn runs_delete(runs: State<'_, RunsState>, id: String, remove_worktree: bo
     runs.delete(&id, remove_worktree).await
 }
 
-/// Starts a run that is still queued, as after a restart. With `retry`, launches one whose launch failed, looking for its
-/// session first and starting one only if there is none. With `retry` and `trust`, first trusts the run's own clone for
-/// its login, for a run that failed because Claude doesn't trust it.
+/// Starts a run that is still queued, as after a restart. With `retry`, launches again one whose launch failed before
+/// it got a session.
 #[tauri::command]
-async fn runs_start(runs: State<'_, RunsState>, id: String, retry: bool, trust: Option<bool>) -> Result<Run> {
-    match (retry, trust.unwrap_or(false)) {
-        (true, true) => runs.retry_with_trust(&id).await,
-        (true, false) => runs.retry_launch(&id).await,
-        (false, false) => runs.start_now(&id).await,
-        (false, true) => Err(crate::error::Error::Input("Trust goes with a retry.".into())),
+async fn runs_start(runs: State<'_, RunsState>, id: String, retry: bool) -> Result<Run> {
+    match retry {
+        true => runs.retry_launch(&id).await,
+        false => runs.start_now(&id).await,
     }
 }
 
@@ -680,14 +768,17 @@ enum WorkstreamState {
 }
 
 #[tauri::command]
-async fn workstreams_set_state(app: AppHandle, core: State<'_, CoreState>, agent: State<'_, AgentState>, id: String, state: WorkstreamState) -> Result<Workstream> {
+async fn workstreams_set_state(app: AppHandle, core: State<'_, CoreState>, agent: State<'_, AgentState>, supervisor: State<'_, SupervisorState>, id: String, state: WorkstreamState) -> Result<Workstream> {
     let scope = core.workstream_scope(&id).await?;
     let ws = match state {
         WorkstreamState::Close => core.close_workstream(&scope, &id).await?,
         WorkstreamState::Reopen => core.reopen_workstream(&scope, &id).await?,
         WorkstreamState::Pause => core.pause_workstream(&scope, &id, domain::workstream::PauseReason::Person, domain::Actor::Person).await?,
-        WorkstreamState::Resume => core.resume_workstream(&scope, &id).await?,
+        WorkstreamState::Resume => agent::supervisor::resume(&core, &supervisor, &scope, &id).await?,
     };
+    if matches!(state, WorkstreamState::Reopen) {
+        supervisor.resumed(&scope, &id);
+    }
     if matches!(state, WorkstreamState::Close | WorkstreamState::Pause) {
         agent.cancel_workstream_turns(&id).await;
     }
@@ -753,16 +844,17 @@ async fn runs_stop(runs: State<'_, RunsState>, id: String) -> Result<Run> {
     Ok(stopped)
 }
 
-/// Sends the person's answer to an agent that asked a question: stops its session and wakes it with the answer.
+/// Sends the person's answer to an agent that asked a question.
 #[tauri::command]
-async fn runs_answer(runs: State<'_, RunsState>, id: String, text: String) -> Result<Run> {
-    runs.answer(&id, &text).await
+async fn runs_answer(runs: State<'_, RunsState>, id: String, text: String, took_back: Option<bool>) -> Result<Run> {
+    runs.answer_took_back(&id, &text, took_back.unwrap_or(false)).await
 }
 
-/// Takes a listed session over as the continuation of a stopped or finished run, when it still passes every check.
+/// Allows or denies one open permission request of a run on the harness, once. Only the person answers one: no Pip or
+/// agent tool reaches this (`no_pip_or_agent_tool_reaches_a_permission_answer`).
 #[tauri::command]
-async fn runs_adopt_session(runs: State<'_, RunsState>, id: String, session: String) -> Result<Run> {
-    runs.adopt_session(&id, &session).await
+async fn runs_answer_permission(runs: State<'_, RunsState>, id: String, request: String, decision: harness::event::Decision) -> Result<Run> {
+    runs.answer_permission(&id, &request, decision).await
 }
 
 /// Stops every run Gossamr started, in any account, and the runs waiting for a slot, and nothing else. Nothing is
@@ -797,16 +889,14 @@ async fn workstreams_stop(app: AppHandle, core: State<'_, CoreState>, runs: Stat
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 enum TerminalFor {
-    /// The run's worktree, attached to its session.
+    /// The run's session, handed over to Terminal.
     Session,
-    /// The run's clone running `claude`, so the person can accept Claude's trust question there. Only for a run that
-    /// failed because the folder isn't trusted; the folder is the one stored with the run.
-    Trust,
-    /// The run's clone running `claude`, so the person can sign in. Only for a run that failed because Claude isn't signed in.
+    /// Take over in Terminal, from a permission request Gossamr can only deny: the session, with the turn that waits
+    /// on it cut.
+    TakeOver,
+    /// The run's clone running its CLI, so the person can sign in. Only for a run that failed because its login isn't
+    /// signed in.
     SignIn,
-    /// The run's clone running `claude` in the permission mode `--bg` refused, so the person can accept it once. Only for
-    /// a run that failed because of that mode.
-    Mode { mode: domain::RefusedMode },
 }
 
 /// Opens Terminal for a run.
@@ -814,16 +904,21 @@ enum TerminalFor {
 async fn runs_open_terminal(runs: State<'_, RunsState>, id: String, purpose: TerminalFor) -> Result<()> {
     match purpose {
         TerminalFor::Session => runs.attach(&id).await,
-        TerminalFor::Trust => runs.open_claude(&id, runs::backend::Purpose::Trust).await,
-        TerminalFor::SignIn => runs.open_claude(&id, runs::backend::Purpose::SignIn).await,
-        TerminalFor::Mode { mode } => runs.open_claude(&id, runs::backend::Purpose::Mode(mode)).await,
+        TerminalFor::TakeOver => runs.take_over(&id).await,
+        TerminalFor::SignIn => runs.open_sign_in(&id).await,
     }
 }
 
-/// Bytes the run's session folder uses; a lower bound if counting took too long.
+/// The provider's own resume of a run handed over to Terminal, as one line to type there.
 #[tauri::command]
-async fn runs_disk(runs: State<'_, RunsState>, id: String) -> Result<u64> {
-    runs.disk(&id).await
+async fn runs_resume_command(runs: State<'_, RunsState>, id: String) -> Result<String> {
+    runs.resume_command(&id).await
+}
+
+/// Resume here: you took a run handed over to Terminal back, so the harness takes its session back and starts it again.
+#[tauri::command]
+async fn runs_take_back(runs: State<'_, RunsState>, id: String) -> Result<Run> {
+    runs.take_back(&id).await
 }
 
 #[tauri::command]
@@ -833,14 +928,13 @@ async fn runs_events(runs: State<'_, RunsState>, id: String) -> Result<Vec<RunEv
 
 /// How many agents are still running in any account, for the sign-out and quit messages.
 #[tauri::command]
-fn runs_keep_running(runs: State<'_, RunsState>) -> usize {
-    runs.keep_running()
+async fn runs_keep_running(runs: State<'_, RunsState>) -> Result<usize> {
+    Ok(runs.keep_running().await)
 }
 
 /// What a run's result holds for the tracker, the tickets it names and the change it produced.
 #[tauri::command]
-async fn runs_outcome(core: State<'_, CoreState>, runs: State<'_, RunsState>, id: String) -> Result<inbox::RunOutcome> {
-    runs.refresh_result(&id).await;
+async fn runs_outcome(core: State<'_, CoreState>, id: String) -> Result<inbox::RunOutcome> {
     core.run_outcome(&id).await
 }
 
@@ -848,7 +942,8 @@ async fn runs_outcome(core: State<'_, CoreState>, runs: State<'_, RunsState>, id
 
 #[tauri::command]
 async fn runs_list(core: State<'_, CoreState>, query: Option<RunQuery>) -> Result<Vec<Run>> {
-    core.runs_list(&query.unwrap_or_default()).await
+    // The page sees each open permission request as the harness sent it; `app.sqlite` keeps the app-masked copy.
+    core.runs_shown(&query.unwrap_or_default()).await
 }
 
 #[tauri::command]
@@ -890,33 +985,43 @@ async fn cancel_claude(agent: State<'_, AgentState>, request_id: String) -> Resu
     Ok(())
 }
 
+/// Shows what a tracker connection's sync found: its error or notice on its row, and the page re-reads what changed.
+fn tracker_synced(app: &AppHandle, core: &CoreState, connection_id: &str, result: Result<inbox::Synced>) {
+    match result {
+        Ok(synced) => {
+            core.set_error(connection_id, synced.notice.clone());
+            if synced.changed {
+                cache_changed(app, &synced.connection_id);
+                // On its own task, so a wake that holds the waker never holds up the next sync.
+                if let Some(supervisor) = app.try_state::<SupervisorState>().map(|state| state.inner().clone()) {
+                    let connection_id = synced.connection_id.clone();
+                    tauri::async_runtime::spawn(async move { supervisor.items_synced(&connection_id).await });
+                }
+            }
+            if synced.proposals_changed {
+                proposals_changed(app, &synced.connection_id);
+            }
+            if synced.watch_changed {
+                watch_changed(app, &synced.connection_id);
+            }
+        }
+        Err(e) => {
+            core.set_sync_failure(connection_id, &e);
+            if e.is_unauthorized() {
+                probe_in_background(app, core, Probe::Unauthorized);
+            }
+        }
+    }
+    publish(app);
+}
+
 fn spawn_sync_loop(app: AppHandle, core: CoreState) {
     tauri::async_runtime::spawn(async move {
         // Launch catches up straight away, from the cursor the last run left in the cache.
         let mut trigger = Trigger::Now;
         loop {
             for (connection_id, result) in core.sync_if_due(trigger).await {
-                match result {
-                    Ok(synced) => {
-                        core.set_error(&connection_id, None);
-                        if synced.changed {
-                            cache_changed(&app, &synced.connection_id);
-                        }
-                        if synced.proposals_changed {
-                            proposals_changed(&app, &synced.connection_id);
-                        }
-                        if synced.watch_changed {
-                            watch_changed(&app, &synced.connection_id);
-                        }
-                    }
-                    Err(e) => {
-                        core.set_sync_failure(&connection_id, &e);
-                        if e.is_unauthorized() {
-                            probe_in_background(&app, &core, Probe::Unauthorized);
-                        }
-                    }
-                }
-                publish(&app);
+                tracker_synced(&app, &core, &connection_id, result);
             }
             for (connection_id, result) in core.sync_code_if_due(trigger).await {
                 // A failure shows on the connection's own row. It can follow repositories that were stored, so what
@@ -1019,11 +1124,17 @@ pub fn run() {
             display::watch(app.handle().clone());
             let http = net::client();
             let auth = Arc::new(Auth::load(http.clone()));
-            let registry = tracker::Registry::jira(http.clone(), auth.clone());
-            let data_dir = app.path().app_data_dir()?;
-            if let Err(e) = legacy::adopt_legacy_data(&data_dir) {
-                eprintln!("couldn't move data from the previous app name, starting fresh: {e}");
-            }
+            let data_dir = match config::app_data_override() {
+                Some(dir) => dir,
+                None => {
+                    let dir = app.path().app_data_dir()?;
+                    if let Err(e) = legacy::adopt_legacy_data(&dir) {
+                        eprintln!("couldn't move data from the previous app name, starting fresh: {e}");
+                    }
+                    dir
+                }
+            };
+            let registry = tracker::Registry::app(http.clone(), auth.clone(), data_dir.clone());
             let code = inbox::CodeService::new(http.clone());
             let core: CoreState = Arc::new(Core::new(auth, registry, data_dir).with_code(code));
             tauri::async_runtime::block_on(core.adopt_instances());
@@ -1035,7 +1146,6 @@ pub fn run() {
             let runs_handle = app.handle().clone();
             let open_on_focus = Arc::new(runs::tracker::OpenOnFocus::default());
             app.manage(open_on_focus.clone());
-            let bound = tauri::async_runtime::block_on(agent::mcp::bind(runs::agent_config::config_dir(&core.data_dir())))?;
             // The supervisor hears about runs from the run service and wakes Pip through the agent service, which is
             // built after both; until it is bound it does nothing.
             let (emit_handle, changed_handle) = (app.handle().clone(), app.handle().clone());
@@ -1045,39 +1155,68 @@ pub fn run() {
                 Arc::new(move |connection_id| workstreams_changed(&changed_handle, connection_id)),
             );
             let notices: Arc<dyn runs::tracker::RunNotifier> = Arc::new(RunNotices { app: app.handle().clone(), open: open_on_focus });
-            let service = runs::service::RunService::new(
+            let notifier: Arc<dyn runs::tracker::RunNotifier> = Arc::new(agent::supervisor::FanoutNotifier(vec![notices, supervisor.clone()]));
+            let runs_changed_too = runs_handle.clone();
+            let mut service = runs::service::RunService::new(
                     core.clone(),
                     Arc::new(runs::toolchain::SystemToolchain::new(core.clone())),
-                    runs::index::RunIndex::load(&core.data_dir()),
                     Arc::new(move |connection_id| runs_changed(&runs_handle, connection_id)),
                 )
-                .with_notifier(Arc::new(agent::supervisor::FanoutNotifier(vec![notices, supervisor.clone()])))
-                .with_settings(config.agents)
-                .with_agent_channel(bound.channel());
+                .with_notifier(notifier.clone())
+                .with_settings(config.agents);
+            let sidecar: SidecarState = Arc::new(sidecar::Sidecar::bundled(sidecar::Limits::default()));
+            core.set_harness(Arc::new(runs::on_harness::ViaSidecar(sidecar.clone())));
+            // Every run opens a session on the harness.
+            {
+                let connect = Arc::new(runs::on_harness::ViaSidecar(sidecar.clone()));
+                let changed: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |connection_id| runs_changed(&runs_changed_too, connection_id));
+                let link = tauri::async_runtime::block_on(async { runs::link::Link::start(core.clone(), connect, Arc::new(agent::agent_tools::HarnessReads(core.clone())), notifier, changed) });
+                let live_handle = app.handle().clone();
+                link.on_live_text(Arc::new(move |block| wire::live_text(&live_handle, block.connection_id, block.run_id, block.text)));
+                let provider = runs::on_harness::provider(sidecar::mock_script().is_some());
+                service = service.with_harness(runs::on_harness::OnHarness { link: Arc::new(link), provider: provider.into() });
+            }
+            // Pip's turns are locked sessions on the same harness, each on a connection of its own.
+            let pip = claude::ClaudeCodeProvider::new(Arc::new(runs::on_harness::ViaSidecar(sidecar.clone())), runs::on_harness::provider(sidecar::mock_script().is_some()));
             let service = Arc::new(service);
             let handle = app.handle().clone();
             let (view_handle, ws_handle) = (handle.clone(), handle.clone());
-            let mcp = agent::mcp::McpServer::start_on(
-                bound,
+            let pip_tools = agent::mcp::PipTools::new(
                 core.clone(),
                 service.clone(),
                 Arc::new(move |connection_id| proposals_changed(&handle, connection_id)),
                 Arc::new(move |connection_id| workstreams_changed(&ws_handle, connection_id)),
                 Arc::new(move |request_id, filter, note| pip_view(&view_handle, request_id, filter, note)),
-            )?;
+            );
             app.manage::<LauncherState>(service.clone());
             app.manage::<RunsState>(service.clone());
             spawn_run_tracker(app.handle().clone(), service.clone());
             service.clean_attach_files();
-            service.clean_trust_leftovers();
             tauri::async_runtime::spawn(async move {
                 service.warm().await;
                 service.recover().await;
             });
-            let agent = Arc::new(AgentService::new(core.clone(), mcp));
+            let agent = Arc::new(AgentService::new(core.clone(), pip_tools, pip));
             supervisor.bind(&agent);
-            tauri::async_runtime::spawn(supervisor.clone().run_sweeps());
+            // Once at start, for what happened while Gossamr was closed; after that runs' events wake Pip.
+            let sweeping_once = supervisor.clone();
+            tauri::async_runtime::spawn(async move { sweeping_once.sweep_at(chrono::Utc::now()).await });
             app.manage::<AgentState>(agent);
+            app.manage::<SupervisorState>(supervisor.clone());
+
+            app.manage(sidecar.clone());
+            let (harness_handle, sweeping) = (app.handle().clone(), app.state::<RunsState>().inner().clone());
+            tauri::async_runtime::spawn(async move {
+                if let Some(sidecar) = sidecar.as_ref() {
+                    // Before the start, so the start it makes is one the first carry on covers.
+                    let starts = sidecar.starts();
+                    sidecar.start_up().await;
+                    wire::changed(&harness_handle, wire::Topic::Harness, "");
+                    sweeping.move_to_harness().await;
+                    sweeping.sweep_harness().await;
+                    sweeping.carry_on_at_each_start(starts).await;
+                }
+            });
 
             let checked = core.clone();
             tauri::async_runtime::spawn(async move { checked.check_providers().await });
@@ -1120,6 +1259,12 @@ pub fn run() {
             code_review_access,
             code_pull_diff,
             github_connect,
+            github_project_add,
+            github_project_field,
+            landing_settings,
+            waves_list,
+            waves_act,
+            set_landing_settings,
             github_gh_accounts,
             github_open_login,
             proposals_list,
@@ -1129,6 +1274,7 @@ pub fn run() {
             proposals_approve,
             proposals_post_review,
             agent_settings,
+            provider_kinds,
             provider_models,
             provider_add_model,
             model_defaults,
@@ -1142,11 +1288,12 @@ pub fn run() {
             runs_stop,
             runs_set_model,
             runs_answer,
-            runs_adopt_session,
+            runs_answer_permission,
             runs_stop_all,
             workstreams_stop,
             runs_open_terminal,
-            runs_disk,
+            runs_resume_command,
+            runs_take_back,
             runs_reveal_work_folder,
             agent_work_folder_git,
             runs_events,
@@ -1166,8 +1313,20 @@ pub fn run() {
             mentionable,
             ask_claude,
             cancel_claude,
-            pip_turns
+            pip_turns,
+            harness_status,
+            harness_home
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // The `ssh` of a forward to your server is the app's child, and would outlive it.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(sidecar) = app.try_state::<SidecarState>() {
+                    if let Some(sidecar) = sidecar.inner().as_ref().as_ref() {
+                        sidecar.let_go();
+                    }
+                }
+            }
+        });
 }

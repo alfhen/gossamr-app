@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { DRIVERS, MODEL_ID_RULE, validModelId } from "../lib/models";
+import { MODEL_ID_RULE, validModelId } from "../lib/models";
+import { providerKind } from "../lib/providerKinds";
 import { choiceLabel, listedId, type PickerInstance } from "../lib/modelPicker";
 import { usePopover } from "../workspace/Popover";
 import type { ModelChoice, ModelOption } from "../types";
@@ -148,7 +149,7 @@ export function ModelMenu({ name = "Runs on", instances, models, value, onPick, 
           <div key={instance.id} role="group" aria-label={instance.name}>
             <div className={`flex flex-wrap items-baseline gap-x-2 px-2 pt-1.5 pb-1 font-semibold ${instance.unavailable ? "text-ws-ink3" : "text-ws-ink"}`}>
               <span className="max-w-full truncate">{instance.name}</span>
-              {DRIVERS[instance.driver].beta && <Beta />}
+              {providerKind(instance.driver)?.beta && <Beta />}
               {instance.unavailable && <span className="ml-auto font-normal text-ws-ink2">{instance.unavailable}</span>}
             </div>
             {!instance.unavailable &&

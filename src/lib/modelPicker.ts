@@ -1,5 +1,6 @@
 import type { ConnectionInfo, ModelChoice, ModelOption } from "../types";
-import { DEFAULT_MODEL, DRIVERS, type Driver } from "./models";
+import { DEFAULT_MODEL, type Driver } from "./models";
+import { providerKind } from "./providerKinds";
 
 /** What a picker chooses for: Pip's turns or the agents that runs start. */
 export type PickerPurpose = "pip" | "agents";
@@ -18,7 +19,7 @@ export interface PickerInstance {
  * config folder that breaks the folder rules; the launch refuses both.
  */
 export function unavailableReason(c: Pick<ConnectionInfo, "enabled" | "driver" | "status">, purpose: PickerPurpose = "pip"): string | null {
-  if (c.driver && !(purpose === "pip" ? DRIVERS[c.driver].runsPip : DRIVERS[c.driver].runsAgents)) return purpose === "pip" ? "Pip runs on Claude only." : `Agents can't run on ${DRIVERS[c.driver].label} yet`;
+  if (c.driver && purpose === "pip" && !providerKind(c.driver)?.runsPip) return "Pip runs on Claude only.";
   if (!c.enabled) return "Off";
   switch (c.status?.state) {
     case "notSignedIn":
@@ -34,10 +35,10 @@ export function unavailableReason(c: Pick<ConnectionInfo, "enabled" | "driver" |
   }
 }
 
-/** The provider instances in `connections`, in the order given. The row standing in for an unreadable providers list is left out. */
+/** The provider instances in `connections`, in the order given. The row standing in for an unreadable providers list, and one whose driver the table doesn't have, are left out. */
 export function pickerInstances(connections: readonly ConnectionInfo[], purpose: PickerPurpose = "pip"): PickerInstance[] {
   return connections
-    .filter((c) => c.kind === "provider" && c.driver)
+    .filter((c) => c.kind === "provider" && providerKind(c.driver))
     .map((c) => ({ id: c.instanceId, name: c.displayName, driver: c.driver!, unavailable: unavailableReason(c, purpose) }));
 }
 

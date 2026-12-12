@@ -10,7 +10,6 @@ import { useTabs } from "./tabsStore";
 import { useToasts } from "./toasts";
 import { answerKey, keepAnswer, keptAnswer } from "./keptAnswers";
 import { browseList, useRuns } from "./runsStore";
-import { STILL_UNTRUSTED } from "./failureHelp";
 import { needsAttention } from "./agentsLogic";
 
 const memory = () => {
@@ -86,13 +85,13 @@ describe("the runs store", () => {
     s().init(new MockBackend({ runs: { seed: "failures" } }));
     await settle();
     const waiting = () => s().runs.filter((r) => needsAttention(r, s().dismissed)).length;
-    expect(waiting()).toBe(7);
-    // Nothing the store does on its own is a look that clears a failure: reloading leaves all seven.
+    expect(waiting()).toBe(6);
+    // Nothing the store does on its own is a look that clears a failure: reloading leaves all six.
     await s().reload();
-    expect(waiting()).toBe(7);
+    expect(waiting()).toBe(6);
     const [first] = s().runs;
     s().dismiss(first.id);
-    expect(waiting()).toBe(6);
+    expect(waiting()).toBe(5);
     expect(s().dismissed.has(first.id)).toBe(true);
     expect(JSON.parse(localStorage.getItem("gossamr-runs-dismissed")!)).toEqual([first.id]);
     // Dismissing twice is one.
@@ -248,7 +247,6 @@ describe("the run sheet", () => {
   it("starts a queued run and retries a failed launch", async () => {
     await settle();
     const failed = s().runs.find((r) => r.state === "failed")!;
-    await s().fix(failed.id, "terminal");
     await s().retryLaunch(failed.id);
     await settle();
     expect(s().runs.find((r) => r.id === failed.id)?.state).toBe("queued");
@@ -268,16 +266,12 @@ describe("the run sheet", () => {
     };
     const find = (id: string) => s().runs.find((r) => r.id === id)!;
 
-    it("opens Terminal for an untrusted folder, then lets Retry through to Queued", async () => {
+    it("retries a run an earlier release stored as untrusted straight to Queued, with no step in Terminal", async () => {
       const run = await failing("untrustedFolder");
-      expect(s().terminalOpened.has(run.id)).toBe(false);
-      await s().fix(run.id, "terminal");
-      expect(backend.runs.terminals).toEqual([run.id]);
-      expect(s().terminalOpened.has(run.id)).toBe(true);
       await s().retryLaunch(run.id);
       await settle();
       expect(find(run.id)).toMatchObject({ state: "queued", error: null, failure: null, endedAt: null });
-      expect(s().terminalOpened.has(run.id)).toBe(false);
+      expect(backend.runs.terminals).toEqual([]);
       backend.runs.advance(run.id);
       await settle();
       expect(find(run.id).state).toBe("launching");
@@ -286,56 +280,12 @@ describe("the run sheet", () => {
       expect(find(run.id).state).toBe("working");
     });
 
-    it("says it is still blocked when Retry is pressed before the folder was trusted", async () => {
-      const run = await failing("untrustedFolder");
+    it("says it is still blocked when Retry is pressed before Claude was signed in", async () => {
+      const run = await failing("notSignedIn");
       await s().retryLaunch(run.id);
       await settle();
-      expect(find(run.id)).toMatchObject({ state: "failed", failure: { type: "untrustedFolder" } });
-      expect(useToasts.getState().toasts[0].text).toMatch(/^Still blocked: Claude hasn't trusted Gossamr's clone of acme\/storefront yet/);
-    });
-
-    it("trusts the clone with one click, then starts the run", async () => {
-      const run = await failing("untrustedFolder");
-      const retry = vi.spyOn(backend, "runsRetryLaunch");
-      const pending = s().fix(run.id, "trust");
-      expect(s().trusting.has(run.id)).toBe(true);
-      await pending;
-      await settle();
-      expect(retry).toHaveBeenCalledWith(run.id, { trust: true });
-      expect(find(run.id)).toMatchObject({ state: "queued", failure: null });
-      expect([s().trusting.has(run.id), s().trustRefused.has(run.id), useToasts.getState().toasts.length]).toEqual([false, false, 0]);
-    });
-
-    it("keeps the reason on the run's card, not in a toast, when Gossamr won't trust the clone", async () => {
-      backend = new MockBackend({ runs: { seed: "failures", trustRefused: true } });
-      s().init(backend);
-      await settle();
-      const run = s().runs.find((r) => r.failure?.type === "untrustedFolder")!;
-      await s().retryLaunch(run.id, { trust: true });
-      expect(s().trustRefused.get(run.id)).toBe("Claude hasn't made its settings for Claude yet. Trust it in Terminal.");
-      expect([s().trusting.has(run.id), find(run.id).state, useToasts.getState().toasts.length]).toEqual([false, "failed", 0]);
-      await s().retryLaunch(run.id);
-      expect(s().trustRefused.get(run.id)).toBeDefined();
-    });
-
-    it("says Claude still doesn't trust it when the launch fails the same way after the trust was saved", async () => {
-      const run = await failing("untrustedFolder");
-      vi.spyOn(backend, "runsRetryLaunch").mockResolvedValueOnce(run);
-      await s().retryLaunch(run.id, { trust: true });
-      expect(s().trustRefused.get(run.id)).toBe(STILL_UNTRUSTED);
-      expect(useToasts.getState().toasts).toHaveLength(0);
-    });
-
-    it("accepts the refused mode through Terminal, then lets Retry through to Queued", async () => {
-      const run = await failing("modeRefused");
-      await s().retryLaunch(run.id);
-      await settle();
-      expect(find(run.id).state).toBe("failed");
-      await s().fix(run.id, "terminal");
-      expect(backend.runs.terminals).toEqual([run.id]);
-      await s().retryLaunch(run.id);
-      await settle();
-      expect(find(run.id).state).toBe("queued");
+      expect(find(run.id)).toMatchObject({ state: "failed", failure: { type: "notSignedIn" } });
+      expect(useToasts.getState().toasts[0].text).toMatch(/^Still blocked: Claude isn't signed in\./);
     });
 
     it("signs in through Terminal for a run that failed on a sign-in, and not for any other", async () => {
@@ -347,14 +297,14 @@ describe("the run sheet", () => {
       expect(find(run.id).state).toBe("queued");
       const other = await failing("other");
       await s().fix(other.id, "terminal");
-      expect(useToasts.getState().toasts[0].text).toMatch(/^Couldn't open Terminal: /);
+      expect(backend.runs.terminals).toEqual([]);
       expect(s().terminalOpened.has(other.id)).toBe(false);
     });
 
     it("does not carry the Terminal step over to a retry that fails for another reason", async () => {
-      const run = await failing("untrustedFolder");
+      const run = await failing("notSignedIn");
       await s().fix(run.id, "terminal");
-      vi.spyOn(backend, "runsRetryLaunch").mockResolvedValueOnce({ ...run, failure: { type: "notSignedIn" }, error: "Claude isn't signed in." });
+      vi.spyOn(backend, "runsRetryLaunch").mockResolvedValueOnce({ ...run, failure: { type: "claudeMissing" }, error: "Claude Code isn't installed." });
       await s().retryLaunch(run.id);
       expect(s().terminalOpened.has(run.id)).toBe(false);
       expect(useToasts.getState().toasts[0].text).toMatch(/^It failed again: /);
@@ -370,7 +320,7 @@ describe("the run sheet", () => {
     });
 
     it("counts copying the command as taking the step, since that is how someone uses their own terminal", async () => {
-      const run = await failing("untrustedFolder");
+      const run = await failing("notSignedIn");
       s().noteCopied(run.id);
       expect(s().terminalOpened.has(run.id)).toBe(true);
     });
@@ -405,7 +355,7 @@ describe("the run sheet", () => {
       useWorkspace.setState({ connections: [] });
     });
 
-    it("keeps every failure, a folder to trust among them, waiting on the person until it is dismissed", async () => {
+    it("keeps every failure, one an earlier release left untrusted among them, waiting on the person until it is dismissed", async () => {
       const run = await failing("untrustedFolder");
       const other = s().runs.find((r) => r.failure?.type === "other")!;
       expect(s().dismissed.has(run.id)).toBe(false);
@@ -448,7 +398,7 @@ describe("the run sheet", () => {
       await done;
       await settle();
       expect(send).toHaveBeenCalledTimes(1);
-      expect(send).toHaveBeenCalledWith(run.id, "Yes, keep it.");
+      expect(send).toHaveBeenCalledWith(run.id, "Yes, keep it.", undefined);
       expect(s().runs.find((r) => r.id === run.id)).toMatchObject({ state: "working", needs: null, shortId: run.shortId });
       expect(s().answering.size).toBe(0);
     });
@@ -457,7 +407,7 @@ describe("the run sheet", () => {
       const run = await asking();
       await s().answer(run.id, "Yes, keep it.");
       await settle();
-      expect(useToasts.getState().toasts.map((t) => [t.text, t.tone])).toContainEqual(["Answer sent. The agent is picking it back up. Only the agent sees your answer; nothing goes to Jira.", "info"]);
+      expect(useToasts.getState().toasts.map((t) => [t.text, t.tone])).toContainEqual(["Answer sent. The agent is picking it back up. Only the agent sees your answer.", "info"]);
       const now = s().runs.find((r) => r.id === run.id)!;
       expect(s().answered[run.id]).toBe(now.lastProgressAt);
     });
@@ -514,7 +464,7 @@ describe("the run sheet", () => {
       const two = s().answer(second.id, "No");
       await s().answer(first.id, "Yes again");
       await Promise.all([one, two]);
-      expect(send.mock.calls).toEqual([[first.id, "Yes"], [second.id, "No"]]);
+      expect(send.mock.calls).toEqual([[first.id, "Yes", undefined], [second.id, "No", undefined]]);
     });
 
     it("is refused for a permission prompt", async () => {
@@ -524,17 +474,5 @@ describe("the run sheet", () => {
       expect(useToasts.getState().toasts[0].text).toMatch(/asking permission, which is answered in Terminal/);
       expect(s().runs.find((r) => r.id === run.id)?.state).toBe("needsPermission");
     });
-  });
-});
-
-describe("adopting a session", () => {
-  it("says so on success, and only the error on failure", async () => {
-    vi.spyOn(backend, "runsAdoptSession").mockResolvedValueOnce(undefined as never);
-    await s().adoptSession("r1", "abcdef1234567890");
-    expect(useToasts.getState().toasts.map((t) => [t.text, t.tone])).toEqual([["Adopted session abcdef12. Gossamr follows that session from here.", "info"]]);
-    useToasts.getState().clear();
-    vi.spyOn(backend, "runsAdoptSession").mockRejectedValueOnce(new Error("nope"));
-    await s().adoptSession("r1", "abcdef1234567890");
-    expect(useToasts.getState().toasts.map((t) => t.tone)).toEqual(["error"]);
   });
 });

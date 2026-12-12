@@ -45,6 +45,11 @@ describe("what a run runs on", () => {
     const failed = run("failed", { shortId: null, failure: { type: "notSignedIn" } as Run["failure"] });
     expect(rowText(failed, 0, [], work)).toBe("Claude work isn't signed in.");
   });
+
+  it("names the login in the line of a run that needs a sign-in, and no provider when it isn't known", () => {
+    expect(rowText(run("systemBlocked"), 0, [], { name: "Codex", driver: "codex", signIn: null })).toBe("Codex needs you to sign in");
+    expect(rowText(run("systemBlocked"), 0)).toBe("The agent needs you to sign in");
+  });
 });
 
 describe("the signed-out login banner", () => {

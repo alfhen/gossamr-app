@@ -107,6 +107,7 @@ describe("the line says what was posted to Jira and where the next need is (G5)"
   });
   it("names the next need's ticket", () => {
     expect(advancedText({ title: "Reply" }, { title: "Next", ticketKey: "SUP-9" }, true)).toBe("Posted to Jira: Reply. Now: SUP-9 · Next");
+    expect(advancedText({ title: "Reply", ticketKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" }, { title: "Next", ticketKey: "PVTI_lADOBx9kQs4AxYz7zgRm1def456" })).toBe("Done: Reply on …abc123. Now: …def456 · Next");
   });
 });
 

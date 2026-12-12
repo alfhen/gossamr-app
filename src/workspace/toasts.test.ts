@@ -32,6 +32,19 @@ describe("stacked Undo offers (G3)", () => {
   });
 });
 
+describe("the same toast twice", () => {
+  it("drops one with the same words, but not one whose own key differs: two items whose short ids end alike", () => {
+    useToasts.getState().push("Saved.", "info");
+    useToasts.getState().push("Saved.", "info");
+    const created = (id: string) => useToasts.getState().push("Created …abc123.", "info", { label: "Open", run: () => undefined }, { same: `created:${id}` });
+    expect(created("ghproject:acme/7:ada:PVTI_one_abc123")).not.toBeNull();
+    expect(created("ghproject:acme/7:ada:PVTI_two_abc123")).not.toBeNull();
+    expect(created("ghproject:acme/7:ada:PVTI_two_abc123")).toBeNull();
+    expect(texts()).toEqual(["Saved.", "Created …abc123.", "Created …abc123."]);
+    expect(useToasts.getState().toasts.filter((t) => t.action?.label === "Open")).toHaveLength(2);
+  });
+});
+
 describe("a toast already said elsewhere (G6)", () => {
   it("keeps spoken: false only when it was given, so the live region can stay quiet", () => {
     useToasts.getState().push("Skipped the draft.", "info", undefined, { spoken: false });

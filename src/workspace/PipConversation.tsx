@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { useAutoHeight } from "../components/autoHeight";
 import { Markdown } from "../components/Markdown";
 import { draftsForTurn, targetOf } from "../lib/proposals";
 import { REMOVED_TURN } from "../backend/claude";
@@ -8,14 +9,14 @@ import { runRef } from "../lib/runNames";
 import { labelsByRun } from "../lib/workstreamStage";
 import { workstreamOfConversation } from "../lib/conversations";
 import { MAX_IMAGES, defaultQuestion } from "../lib/pipImages";
-import type { ItemRef, Proposal, Workstream } from "../types";
+import type { ConnectionInfo, ItemRef, PipQuestion, Proposal, Workstream, WorkstreamView } from "../types";
 import { LiveDraftPreview } from "./DraftPreview";
 import { PIP_INPUT_ID, PIP_ROOT, stepDraftCards, upToNewestDraft } from "./draftKeys";
 import { PipRunStrip } from "./PipRunCard";
 import { upToTimeline } from "./timelineKeys";
 import { AttachButton, AttachedThumbs, TurnImages, type useAttachments } from "./PipImages";
 import { currentContext } from "./pipHooks";
-import { appliedState, usePip, type AppliedState } from "./pipStore";
+import { appliedState, usePip, type AppliedState, type PipAnswering } from "./pipStore";
 import { useRuns } from "./runsStore";
 import { useTabs, type Route } from "./tabsStore";
 import { contextFor, useWorkstreams } from "./workstreamsStore";
@@ -23,6 +24,9 @@ import { maskSecrets } from "../lib/riskyText";
 import { Button } from "../components/Button";
 import { PipAvatar } from "./PipAvatar";
 import { PipWorkSlot } from "./PipWork";
+import { useWorkspace } from "../workspaceStore";
+import { primaryConnection } from "./domains";
+import { shownKeyOf } from "../lib/shownKey";
 
 export { PIP_INPUT_ID };
 /** The Pip pane's conversation when no workstream is in focus, and each workstream's own (`ws:<id>`). */
@@ -331,12 +335,19 @@ export function useAnswering(conversation: string): boolean {
 export function workstreamIntro(workstream: Pick<Workstream, "itemKey" | "title"> | null): string {
   const key = workstream?.itemKey ?? null;
   const title = workstream?.title?.trim() || null;
-  const name = title ? (key && !title.startsWith(key) ? `${key} ${title}` : title) : (key ?? "this ticket");
+  const rest = key && (title === key || title?.startsWith(`${key} `)) ? title.slice(key.length).trim() : title;
+  const name = rest ? (key ? `${shownKeyOf(key)} ${rest}` : rest) : key ? shownKeyOf(key) : "this workstream";
   return `Everything for ${name} stays here: its agents, drafts and our conversation.`;
 }
 
-/** What General's empty conversation opens with. */
-export const GENERAL_INTRO = "Ask me about a ticket, or tell me what to show or draft.";
+/** What General's empty conversation opens with: about tickets only when there is a tracker to hold them. */
+export const generalIntro = (tracker: boolean): string =>
+  tracker ? "Ask me about a ticket, or tell me what to show or draft." : "Ask me about your workstreams and repositories, or tell me what to show or draft.";
+
+/** Whether General may talk of tickets. Until the connections load it assumes a tracker, as the workspace does. */
+export const talksOfTickets = (s: { connections: readonly ConnectionInfo[]; connectionsLoaded: boolean }): boolean => !s.connectionsLoaded || primaryConnection(s.connections) !== undefined;
+
+export const useGeneralIntro = (): string => generalIntro(useWorkspace(talksOfTickets));
 
 /**
  * The conversation itself: running agents, drafts left from before, then each question with its answer. Up and down move
@@ -349,6 +360,7 @@ export function PipConversation({ conversation, proposals, bodyRef, ticket = nul
   const firstQueued = turns.find((t) => t.status === "queued")?.requestId;
   const ownRef = useRef<HTMLDivElement>(null);
   const ref = bodyRef ?? ownRef;
+  const intro = useGeneralIntro();
 
   useEffect(() => {
     ref.current?.scrollTo({ top: ref.current.scrollHeight });
@@ -364,7 +376,7 @@ export function PipConversation({ conversation, proposals, bodyRef, ticket = nul
             {workstreamIntro(workstream)}
           </p>
         ) : (
-          <p className="m-0 text-ws-ink2">{GENERAL_INTRO}</p>
+          <p className="m-0 text-ws-ink2">{intro}</p>
         ))}
       {turns.map((t) => (
         <TurnView key={t.requestId} turn={t} proposals={proposals} afterQueued={t.status === "queued" && t.requestId !== firstQueued} />
@@ -389,7 +401,7 @@ export function ComposerFooter({ text }: { text: string }) {
 export function placeholderFor(s: { images: boolean; quote: boolean; itemKey: string | null; route: Route; runOpen: boolean; workstream?: boolean }): string {
   if (s.images) return "Say what to look at, or just ask…";
   if (s.quote) return "Ask about the selected text…";
-  if (s.itemKey) return `Ask about ${s.itemKey}…`;
+  if (s.itemKey) return `Ask about ${shownKeyOf(s.itemKey)}…`;
   if (s.runOpen) return "Ask about this run…";
   if (s.route === "agents") return s.workstream ? "Ask about this workstream…" : "Ask about your workstreams and agents…";
   return "Ask about what you're looking at…";
@@ -421,6 +433,55 @@ export function unsentInputOf(conversation: string): string {
   return unsentInput.get(conversation) ?? "";
 }
 
+/**
+ * Whether a key in the composer sends the question: Enter alone or with Cmd or Ctrl. Shift+Enter and Option+Enter make a new
+ * line, and an Enter that ends an input method's composition (keyCode 229 in Safari's WebView) only commits the characters.
+ */
+export function sendsOnEnter(ev: { key: string; shiftKey: boolean; altKey: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean } }): boolean {
+  return ev.key === "Enter" && !ev.shiftKey && !ev.altKey && !ev.nativeEvent?.isComposing && ev.keyCode !== 229;
+}
+
+/**
+ * Where the composer's next message goes: the workstream's conversation or General, the question Pip asked there that is
+ * still open, and that question's `seq` when the person chose to answer it. Only then does the message answer it; reaching
+ * the workstream by selecting its row never does.
+ */
+export function addressOf(view: WorkstreamView | null, answering: PipAnswering | null): { to: string; question: PipQuestion | null; answers: number | null } {
+  const question = view?.pipAsk ?? null;
+  const chosen = !!question && !!view && !!answering && answering.workstream === view.workstream.id && answering.seq === question.seq;
+  return { to: view ? `Workstream: ${view.workstream.title}` : "General", question, answers: chosen ? question.seq : null };
+}
+
+/** The line over the input that says where the message goes and whether it answers Pip, with the way to change that. */
+function ComposerAddress({ view, to, question, answers, onAnswer }: ReturnType<typeof addressOf> & { view: WorkstreamView | null; onAnswer(): void }) {
+  const said = question ? `“${question.question.length > 140 ? `${question.question.slice(0, 139)}…` : question.question}”` : null;
+  if (answers !== null && said)
+    return (
+      <div data-composer-to="answer" className="mx-3 mb-2 grid gap-0.5 rounded-md border border-ws-pip bg-ws-pip-soft px-2.5 py-1 text-sm text-ws-ink2">
+        <div className="flex items-center gap-2">
+          <p className="m-0 min-w-0 flex-1 truncate font-semibold text-ws-ink">Your answer to Pip in {to}</p>
+          <Button variant="quiet" size="sm" className="shrink-0" title="Send it as a new message instead. The question stays open." onClick={() => usePip.getState().dropAnswer()}>
+            Not an answer
+          </Button>
+        </div>
+        <p data-composer-question className="m-0 line-clamp-2 [overflow-wrap:anywhere]">{said}</p>
+      </div>
+    );
+  return (
+    <div data-composer-to="new" className="mx-3 mb-1 grid gap-0.5 text-xs text-ws-ink2">
+      <p className="m-0 min-w-0 truncate">New message to {to}</p>
+      {view && said && (
+        <div className="flex items-center gap-2">
+          <p data-composer-question className="m-0 min-w-0 flex-1 truncate">Pip's question stays open: {said}</p>
+          <Button size="sm" className="shrink-0" onClick={onAnswer}>
+            Answer it
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Where a question is written: the quoted text, attached images and the input with Ask or Stop. */
 export function Composer({ conversation, attached, looking, scene, footer = null }: ComposerProps) {
   const sessionId = useClaude((s) => s.byTicket[conversation]?.sessionId ?? null);
@@ -428,6 +489,25 @@ export function Composer({ conversation, attached, looking, scene, footer = null
   const quote = usePip((s) => s.quote);
   const prefill = usePip((s) => s.prefill);
   const [input, setInput] = useState(() => unsentInputOf(conversation));
+  const field = useRef<HTMLTextAreaElement>(null);
+  const wsId = workstreamOfConversation(conversation);
+  const view = useWorkstreams((s) => (wsId ? (s.list.find((v) => v.workstream.id === wsId) ?? null) : null));
+  const answering = usePip((s) => s.answering);
+  const address = addressOf(view, answering);
+  // A choice to answer belongs to the workstream it was made in: coming back to it later, by selecting its row, is a new message.
+  useEffect(() => {
+    const chosen = usePip.getState().answering;
+    if (chosen && chosen.workstream !== wsId) usePip.getState().dropAnswer();
+  }, [wsId]);
+  useAutoHeight(field, input);
+  // Where the caret goes once a line break typed by hand is drawn. Set as the render commits, before the next key is
+  // handled: set any later, keys typed after the break would land at the end and the caret would jump back before them.
+  const caretAfterBreak = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (caretAfterBreak.current === null) return;
+    field.current?.setSelectionRange(caretAfterBreak.current, caretAfterBreak.current);
+    caretAfterBreak.current = null;
+  }, [input]);
   // What the input holds as last drawn on screen: set after the render commits, so a render React throws away saves nothing.
   const inputNow = useRef(input);
   useEffect(() => {
@@ -454,7 +534,7 @@ export function Composer({ conversation, attached, looking, scene, footer = null
   }, [prefill]);
 
   // While Pip answers, a new question waits its turn behind the answer instead of being refused.
-  const ask = (prompt: string) => {
+  const ask = (prompt: string, answers: number | null = null) => {
     const count = attached.images.length;
     const text = prompt.trim() || (count ? defaultQuestion(count) : "");
     if (!text) return;
@@ -463,12 +543,13 @@ export function Composer({ conversation, attached, looking, scene, footer = null
     const pip = usePip.getState();
     const about = pip.quote ?? undefined;
     pip.clearQuote();
-    void useClaude.getState().ask(conversation, text, sessionId, contextFor(conversation, pip.pinned ?? currentContext()), { looking: pip.pinned ? "your question" : looking, quote: about, images });
+    if (answers !== null) pip.dropAnswer();
+    void useClaude.getState().ask(conversation, text, sessionId, contextFor(conversation, pip.pinned ?? currentContext()), { looking: pip.pinned ? "your question" : looking, quote: about, images, ...(answers !== null ? { answers } : {}) });
   };
 
   const submit = (ev: FormEvent) => {
     ev.preventDefault();
-    ask(input);
+    ask(input, address.answers);
   };
 
   // A question asked from outside the composer lands here, as if typed and sent.
@@ -490,31 +571,61 @@ export function Composer({ conversation, attached, looking, scene, footer = null
         </div>
       )}
       <AttachedThumbs images={attached.images} onRemove={attached.remove} />
-      <form onSubmit={submit} className="flex items-center gap-2 p-3">
+      <ComposerAddress
+        {...address}
+        view={view}
+        onAnswer={() => {
+          if (view && address.question) usePip.getState().answer(view.workstream.id, address.question.seq);
+          field.current?.focus();
+        }}
+      />
+      <form onSubmit={submit} className="flex items-end gap-2 p-3">
         <AttachButton disabled={attached.images.length >= MAX_IMAGES} onFiles={(files) => void attached.add(files)} />
-        <input
-          id={PIP_INPUT_ID}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => upToNewestDraft(e, input, e.currentTarget.closest(PIP_ROOT) ?? document) || upToTimeline(e, input, e.currentTarget.closest(PIP_ROOT) ?? document)}
-          onPaste={(e) => {
-            const files = filesIn(e.clipboardData).filter((f) => f.type === "" || f.type.startsWith("image/"));
-            if (!files.length) return;
-            e.preventDefault();
-            void attached.add(files);
-          }}
-          aria-label="Ask Pip"
-          placeholder={placeholderFor({ ...scene, images: attached.images.length > 0, quote: !!quote })}
-          autoComplete="off"
-          className="min-w-0 flex-1 rounded-full bg-ws-side px-3 py-1.5 shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-sep)] focus:shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-pip)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ws-pip"
-        />
+        {/* fitHeight measures with flex growth off, so the text box takes its width from this wrapper, not from the row. */}
+        <div className="min-w-0 flex-1">
+          <textarea
+            ref={field}
+            id={PIP_INPUT_ID}
+            rows={1}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (sendsOnEnter(e)) {
+                e.preventDefault();
+                ask(input, address.answers);
+                return;
+              }
+              // Chromium inserts nothing on Option+Enter, so the break goes in by hand, where the caret is.
+              if (e.key === "Enter" && e.altKey && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                const el = e.currentTarget;
+                const at = el.selectionStart;
+                const next = `${input.slice(0, at)}\n${input.slice(el.selectionEnd)}`;
+                caretAfterBreak.current = at + 1;
+                setInput(next);
+                return;
+              }
+              upToNewestDraft(e, input, e.currentTarget.closest(PIP_ROOT) ?? document) || upToTimeline(e, input, e.currentTarget.closest(PIP_ROOT) ?? document);
+            }}
+            onPaste={(e) => {
+              const files = filesIn(e.clipboardData).filter((f) => f.type === "" || f.type.startsWith("image/"));
+              if (!files.length) return;
+              e.preventDefault();
+              void attached.add(files);
+            }}
+            aria-label="Ask Pip"
+            placeholder={placeholderFor({ ...scene, images: attached.images.length > 0, quote: !!quote })}
+            autoComplete="off"
+            className="block max-h-40 w-full resize-none overflow-y-auto rounded-2xl bg-ws-side px-3 py-1.5 leading-normal shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-sep)] focus:shadow-[var(--well-shade),inset_0_0_0_1px_var(--color-ws-pip)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ws-pip"
+          />
+        </div>
         {running && (
           <Button onClick={() => useClaude.getState().cancel(conversation)}>
             Stop
           </Button>
         )}
         <Button variant="pipSolid" type="submit" disabled={!input.trim() && !attached.images.length}>
-          Ask
+          {address.answers !== null ? "Answer" : "Ask"}
         </Button>
       </form>
       {footer && <ComposerFooter text={footer} />}

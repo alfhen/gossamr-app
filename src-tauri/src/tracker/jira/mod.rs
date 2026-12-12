@@ -64,10 +64,10 @@ where
     let mut mentions = true;
     loop {
         let Some(q) = jql::followed_in(window_days, since, &watches, mentions) else {
-            return Ok(Followed { items: Vec::new(), inaccessible });
+            return Ok(Followed { items: Vec::new(), inaccessible, ..Default::default() });
         };
         match run(q).await {
-            Ok(items) => return Ok(Followed { items, inaccessible }),
+            Ok(items) => return Ok(Followed { items, inaccessible, ..Default::default() }),
             Err(Error::Api { status: 400, message }) => {
                 let keys: Vec<&str> = watches.iter().map(|w| w.container.external_id.as_str()).collect();
                 if let Some(bad) = jql::bad_project(&message, &keys) {
@@ -165,7 +165,7 @@ impl WorkTracker for JiraTracker {
     async fn followed(&self, window_days: u32, scope: &ContainerScope, opts: &SearchOptions) -> Result<Followed> {
         match scope {
             ContainerScope::Everything => {
-                Ok(Followed { items: self.query(&jql::followed(window_days, opts.updated_since_minutes), opts).await?, inaccessible: Vec::new() })
+                Ok(Followed { items: self.query(&jql::followed(window_days, opts.updated_since_minutes), opts).await?, ..Default::default() })
             }
             ContainerScope::Only(watches) => self.followed_in(window_days, watches, opts).await,
         }
@@ -358,6 +358,7 @@ impl WorkTracker for JiraTracker {
                 };
                 Ok(Applied { created: vec![created], error })
             }
+            Write::Convert { .. } => Err(Error::Proposal("A Jira ticket has no draft issue to make an issue of.".into())),
         }
     }
 
@@ -408,10 +409,10 @@ mod tests {
     async fn reads_and_writes_need_a_signed_in_account() {
         let t = tracker();
         let opts = SearchOptions { limit: 10, ..Default::default() };
-        assert!(matches!(t.followed(30, &ContainerScope::Everything, &opts).await, Err(Error::NotSignedIn)));
-        assert!(matches!(t.transitions(&item()).await, Err(Error::NotSignedIn)));
+        assert!(matches!(t.followed(30, &ContainerScope::Everything, &opts).await, Err(Error::NoJiraToken)));
+        assert!(matches!(t.transitions(&item()).await, Err(Error::NoJiraToken)));
         let comment = Write::Comment { item: item(), body: Doc::paragraph("hi") };
-        assert!(matches!(t.apply(&comment).await, Err(Error::NotSignedIn)));
+        assert!(matches!(t.apply(&comment).await, Err(Error::NoJiraToken)));
     }
 
     fn watch(key: &str) -> Watch {

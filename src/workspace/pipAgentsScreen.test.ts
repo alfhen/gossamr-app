@@ -81,6 +81,13 @@ describe("the Agents screen", () => {
     expect(contextLabel(ctx, null, () => null).label).toBe("CA-402");
   });
 
+  it("shows a project item's short key on the chip, and its whole key in the lines that stand for Pip's prompt", () => {
+    const item = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
+    const ctx = { ...buildScreenContext(screen()), item };
+    expect(contextLabel(ctx, null, () => "Import fails").label).toBe("…abc123 · Import fails");
+    expect(contextLines(ctx, null, { titleOf: () => "Import fails", describeFilter: () => "" })).toContain("Open ticket: PVTI_lADOBx9kQs4AxYz7zgRm1abc123 · Import fails");
+  });
+
   it("labels the chip by the run when a run is open, by the ticket when one is, else by the screen", () => {
     const words = { titleOf: () => "Checkout", runOf: () => "Investigate CA-1 · Working" };
     const ctx = buildScreenContext(screen({}, NO_FILTERS, "b"));

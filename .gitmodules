@@ -1,0 +1,3 @@
+[submodule "crates/harness/tests/agent-pr-pipeline"]
+	path = crates/harness/tests/agent-pr-pipeline
+	url = https://github.com/alfhen/agent-pr-pipeline.git

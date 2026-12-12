@@ -1,5 +1,6 @@
 import type { AuthStatus, TokenSignIn } from "./auth";
-import type { ClearFilter, ClearPreview, DeleteResult, WorktreeInfo } from "../types";
+import type { Driver } from "../lib/models";
+import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, Wave, WaveAction, WorktreeInfo } from "../types";
 import type {
   Adoptable,
   AssignedElsewhere,
@@ -17,11 +18,16 @@ import type {
   RunQuery,
   RunOutcome,
   RunsChanged,
+  RunText,
   AgentSettings,
+  HarnessAction,
+  HarnessServer,
+  HarnessStatus,
   WorkFolderGit,
   ModelChoice,
   ModelDefaults,
   ModelOption,
+  ProviderKind,
   CleanupResult,
   PullDiff,
   CodeRef,
@@ -91,7 +97,7 @@ export interface Backend {
   /** Shows a provider instance's config folder in Finder. Refused for one on its usual setup. */
   providerRevealFolder(instanceId: string): Promise<void>;
   /** Adds a provider instance after Rust checks the folder, makes the folder when it is missing, and asks the new instance how it stands in the background. Returns its row. */
-  providerAdd(driver: "claude" | "codex", displayName: string, configDir?: string): Promise<ConnectionInfo>;
+  providerAdd(driver: Driver, displayName: string, configDir?: string): Promise<ConnectionInfo>;
   /** Saves the name Settings shows for instance `instanceId`. */
   connectionRename(instanceId: string, displayName: string): Promise<void>;
   /** Turns instance `instanceId` on or off, then probes it. Its cache, token and drafts stay. Turning off refuses while one of its drafts is being posted. */
@@ -100,6 +106,18 @@ export interface Backend {
   connectionRemove(instanceId: string): Promise<void>;
   /** Connects the account `gh` holds for `login`, or its active account with none. Gossamr reads `gh`'s token as it needs it and keeps none. */
   githubConnect(login?: string): Promise<ConnectionInfo>;
+  /** Adds `owner`'s GitHub Project `number`, read as `login` with the token `gh` holds, once a first read works. Resolves to its connection id. Nothing is written to GitHub. */
+  githubProjectAdd(login: string, owner: string, number: number): Promise<string>;
+  /** Picks the single-select field a project's columns come from, from its next sync; null goes back to Status. */
+  githubProjectField(connectionId: string, field: string | null): Promise<void>;
+  /** Each repo's landing settings for a GitHub connection. Repos with none are "I merge". */
+  landingSettings(connectionId: string): Promise<RepoLanding[]>;
+  /** Every account's waves, newest first; re-read when workstreams change. */
+  wavesList(): Promise<Wave[]>;
+  /** You start or decline a wave Pip proposed, or resume one that was cut short. Pip has no way to start one. */
+  wavesAct(id: string, action: WaveAction): Promise<void>;
+  /** Sets who merges in `repo` and the review bot whose approval counts. Writes nothing to GitHub. */
+  setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null): Promise<void>;
   /** The logins `gh` holds on github.com, asked of `gh` each time. */
   githubAccounts(): Promise<GhAccounts>;
   /** Opens Terminal on `gh auth login`. */
@@ -157,19 +175,30 @@ export interface Backend {
   runsStop(id: string): Promise<Run>;
   /** Changes the instance and model a run launches on, while it is still queued; rejects once it has started or for a choice the instance does not list. */
   runsSetModel(id: string, choice: ModelChoice): Promise<Run>;
-  /** Answers a run that is asking a question: hands the answer to the agent waiting in its ask call, or stops its session and wakes it when its turn ended. Also sends again an answer that was stopped on its way. */
-  runsAnswer(id: string, text: string): Promise<Run>;
-  /** Takes a listed session over as the continuation of a stopped or finished run. */
-  runsAdoptSession(id: string, session: string): Promise<Run>;
+  /**
+   * Answers a run that is asking a question: hands the answer to the agent waiting in its ask call, or stops its session and
+   * wakes it when its turn ended. Also sends again an answer that was stopped on its way. `tookBack`: for a run handed over
+   * to Terminal, you say you took it back there, so Gossamr may resume it. Without it such a run is refused with
+   * `HANDED_OVER_ASK`.
+   */
+  runsAnswer(id: string, text: string, options?: { tookBack?: boolean }): Promise<Run>;
+  /**
+   * Allows or denies one open permission request of a run on the harness, once, and for that request alone. Rejects, in
+   * the app's words, an answer to a request that is not open on the run (answered, withdrawn, or another run's), to a run
+   * that is stopped or handed over, and an allow of a request that is `denyOnly`.
+   */
+  runsAnswerPermission(id: string, request: string, decision: "allow" | "deny"): Promise<Run>;
   /** Stops every active run, across accounts, and the runs waiting for a slot (`waiting`); nothing starts in the slots it frees. */
   runsStopAll(): Promise<{ stopped: number; failed: number; waiting: number }>;
-  /** Opens Terminal attached to the run's session. */
+  /** Opens Terminal on the run's session, handed over to it. */
   runsAttach(id: string): Promise<void>;
-  /** Opens Terminal in the run's clone running `claude`, so the person can accept Claude's trust question. Rejects unless the run failed because its folder isn't trusted. */
-  runsTrustFolder(id: string): Promise<void>;
-  /** Opens Terminal in the run's clone running claude in the refused permission mode, so the person can accept it once. Rejects unless the run failed because `--bg` refused that mode. */
-  runsAcceptMode(id: string, mode: "auto" | "bypass"): Promise<void>;
-  /** Opens Terminal in the run's clone running `claude`, so the person can sign in. Rejects unless the run failed because Claude isn't signed in. */
+  /** Take over in Terminal, from a permission request Gossamr can only deny: hands the run over, cutting the turn that waits on it. */
+  runsTakeOver(id: string): Promise<void>;
+  /** The provider's own resume of a run handed over to Terminal, as one line to type there. Rejects with `NOT_HANDED_OVER` for any other run. */
+  runsResumeCommand(id: string): Promise<string>;
+  /** Resume here: you took a run handed over to Terminal back, so the harness takes its session back and starts it again. */
+  runsTakeBack(id: string): Promise<Run>;
+  /** Opens Terminal in the run's clone running its CLI, so the person can sign in. Rejects unless the run failed because its login isn't signed in. */
   runsSignIn(id: string): Promise<void>;
   runsEvents(id: string): Promise<RunEvent[]>;
   /** The part of the result meant for Jira, the tickets it names, and the pull request or branch the run produced. */
@@ -184,6 +213,8 @@ export interface Backend {
   runsSettings(): Promise<AgentSettings>;
   /** Who git commits as in `~/Gossamr/agents`; null when git can't be asked. Apart from the settings because it runs git. */
   runsWorkFolderGit(): Promise<WorkFolderGit | null>;
+  /** The harness's provider table: each CLI's name, sign-in, install page, built-in models and whether Pip runs on it. */
+  providerKinds(): Promise<ProviderKind[]>;
   /** The models provider instance `instanceId` offers: the driver's own, then the ones added to it. */
   providerModels(instanceId: string): Promise<ModelOption[]>;
   /** Adds a model id to the instance's list and returns the list. An id that breaks the id rule is refused. */
@@ -201,7 +232,7 @@ export interface Backend {
   onConnectionsChanged(listener: () => void): () => void;
   /** Saves the limits, clamped by the backend, and returns what was saved. */
   runsSetSettings(settings: AgentSettings): Promise<AgentSettings>;
-  /** Removes a finished run's worktree with `claude rm`. Never forces: Claude refuses unpushed work and says so. */
+  /** Removes a finished run's worktree. Never forces: unpushed work is refused, in the harness's or git's words. */
   runsCleanup(id: string): Promise<CleanupResult>;
   /** Archives runs that are over; returns the ids archived. A run still going is refused. */
   runsArchive(ids: string[]): Promise<string[]>;
@@ -214,16 +245,12 @@ export interface Backend {
   runsWorktreeInfo(id: string): Promise<WorktreeInfo>;
   /** Deletes an archived run's records, and its worktree inside ~/Gossamr/agents when asked. */
   runsDelete(id: string, removeWorktree: boolean): Promise<DeleteResult>;
-  /** Bytes the run's session files take up. */
-  runsDisk(id: string): Promise<number>;
-  /**
-   * Launches a run whose launch failed, after checking that no session for it exists. With `trust`, first writes Claude's
-   * trust entry for the run's own clone in the work folder, for the login the run uses, and rejects with the reason when
-   * it won't.
-   */
-  runsRetryLaunch(id: string, options?: { trust?: boolean }): Promise<Run>;
+  /** Launches again a run whose launch failed before it got a session. */
+  runsRetryLaunch(id: string): Promise<Run>;
   /** Called when a run was created or changed. Returns an unsubscribe function. */
   onRunsChanged(listener: (change: RunsChanged) => void): () => void;
+  /** Called with a working run's streamed text as it arrives, and with an empty text when its block ended. Returns an unsubscribe function. */
+  onRunText(listener: (live: RunText) => void): () => void;
   /** Called with a run id when a notification should open that run. Returns an unsubscribe function. */
   onOpenRun(listener: (runId: string) => void): () => void;
   /** Opens a workstream on a cached ticket, or with no ticket and a title. A ticket that has an open one gets that one back. */
@@ -283,4 +310,13 @@ export interface Backend {
    */
   jiraConnect(input: TokenSignIn, instanceId?: string): Promise<AuthStatus>;
   openUrl(url: string): Promise<void>;
+  /** Starts or adopts the harness unless it was stopped here, and says how it stands; or starts, restarts or stops it. */
+  harnessStatus(action?: HarnessAction): Promise<HarnessStatus>;
+  /**
+   * Moves agents to the harness on `server`, with its client token when it is new, or back to this Mac with null. A
+   * server is chosen only once its harness proved the token; otherwise it rejects with why, and agents stay where they ran.
+   */
+  harnessHome(server: HarnessServer | null, token?: string): Promise<HarnessStatus>;
+  /** Called when how the harness stands changed by itself, as when the app's start of it finished. */
+  onHarnessChanged(listener: () => void): () => void;
 }

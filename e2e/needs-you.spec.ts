@@ -119,7 +119,6 @@ test("a run set up in the person's own clone says so and offers only Ask Pip to 
   await expect(needsPane(page)).toContainText("This agent was set up before Gossamr kept its own clones.");
   await expect(needsPane(page).getByRole("button", { name: "Ask Pip to start it again" })).toBeVisible();
   await expect(needsPane(page).getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
-  await expect(needsPane(page).getByRole("button", { name: /Trust this clone/ })).toHaveCount(0);
 
   await needRow(page, /SUP-14.*failed/).click();
   await expect(needsPane(page)).toContainText("Move it away, then retry.");
@@ -130,12 +129,11 @@ test("a failed run waits in the list under General, opens its decision, and stay
   await openApp(page, "prSurface=manual");
   await openAgents(page);
   await expandNeedsYou(page);
-  // The sample's failed run failed on a folder it may not use yet, so it waits as a failure with a step to take.
-  const failed = needRow(page, /SUP-9.*needs its clone trusted/);
+  const failed = needRow(page, /SUP-9.*failed/);
   await expect(failed).toHaveCount(1);
   await expect(failed).toHaveAttribute("data-kind", "failure");
   await failed.click();
-  await expect(needsPane(page)).toContainText("Trust in Terminal instead");
+  await expect(needsPane(page).getByRole("button", { name: "Retry launch" })).toBeVisible();
   // The run's own card opens its sheet over Agents.
   await openRunOf(page, "SUP-9");
   const sheet = page.getByRole("dialog", { name: "Agent run" });
@@ -147,35 +145,20 @@ test("a failed run waits in the list under General, opens its decision, and stay
   // Agents shows the failure, and showing it clears nothing: back on Pip home it still waits.
   await openAgents(page);
   await expandNeedsYou(page);
-  await expect(needRow(page, /SUP-9.*needs its clone trusted/)).toHaveCount(1);
+  await expect(needRow(page, /SUP-9.*failed/)).toHaveCount(1);
 });
 
-test("one click trusts Gossamr's clone for a run that failed untrusted, and the run starts again", async ({ page }) => {
+test("a run an earlier release left untrusted is a plain failure, and Retry launch starts it again", async ({ page }) => {
   await openApp(page, "prSurface=manual");
   await openAgents(page);
   await expandNeedsYou(page);
-  await needRow(page, /SUP-9.*needs its clone trusted/).click();
-  await expect(needsPane(page)).toContainText("Claude hasn't trusted Gossamr's clone of acme/storefront yet.");
-  await expect(needsPane(page)).toContainText("Gossamr trusts this one folder, for Claude only");
-  const buttons = needsPane(page).getByRole("button", { name: /^Trust/ });
-  await expect(buttons).toHaveText(["Trust this clone for Claude", "Trust in Terminal instead"]);
+  await needRow(page, /SUP-9.*failed/).click();
+  await expect(needsPane(page)).toContainText("Claude doesn't trust /Users/sample/Gossamr/agents/acme/storefront yet.");
+  await expect(needsPane(page).getByRole("button", { name: /Trust/ })).toHaveCount(0);
 
-  await buttons.first().click();
-  await expect(needRow(page, /SUP-9.*needs its clone trusted/)).toHaveCount(0);
+  await needsPane(page).getByRole("button", { name: "Retry launch" }).click();
+  await expect(needRow(page, /SUP-9.*failed/)).toHaveCount(0);
   await expect.poll(async () => (await runOn(page, "SUP-9")).state).not.toBe("failed");
-});
-
-test("a refusal to trust says why and puts Terminal first", async ({ page }) => {
-  await openApp(page, "prSurface=manual&mockTrust=refused");
-  await openAgents(page);
-  await expandNeedsYou(page);
-  await needRow(page, /SUP-9.*needs its clone trusted/).click();
-  await needsPane(page).getByRole("button", { name: "Trust this clone for Claude" }).click();
-
-  await expect(needsPane(page)).toContainText("Claude hasn't made its settings for Claude yet. Trust it in Terminal.");
-  await expect(needsPane(page).getByRole("button", { name: /^Trust/ })).toHaveText(["Trust in Terminal", "Trust this clone for Claude"]);
-  expect((await runOn(page, "SUP-9")).state).toBe("failed");
-  await expect(needRow(page, /SUP-9.*needs its clone trusted/)).toHaveCount(1);
 });
 
 test("Needs you: Pip's question waits in the list and on its row, opens its decision, and leaves once dismissed", async ({ page }) => {
@@ -204,6 +187,48 @@ test("Needs you: Pip's question waits in the list and on its row, opens its deci
   await expect(row.locator('[data-status="needs-you"]')).toHaveCount(0);
   await expect(needsPane(page)).toHaveCount(0);
   await expect(needsYouTray(page)).toContainText("Nothing needs you.");
+});
+
+test("Needs you: a message sent after selecting the workstream's row leaves Pip's question open, and only an answer chosen as one clears it", async ({ page }) => {
+  await openApp(page, MANUAL_PRS);
+  await workstreamOnHome(page);
+  await askPip(page, "ask me which database to use");
+  await homeSettled(page);
+  const item = needOfKind(page, "pipAsk");
+  await expect(item).toHaveCount(1);
+  const to = pipPane(page).locator("[data-composer-to]");
+
+  // Away and back by selecting its row: the pane follows, says where a message goes, and that the question stays open.
+  await closeWorkstreamSheet(page);
+  await expect(to).toHaveText("New message to General");
+  await selectWorkstream(page, "CA-401");
+  await expect(to).toHaveAttribute("data-composer-to", "new");
+  await expect(to).toContainText(/^New message to Workstream: CA-401 /);
+  await expect(to).toContainText("Pip's question stays open: “Which database to use?”");
+  await askPip(page, "what's the status of this?");
+  await homeSettled(page);
+  await expect(item).toHaveCount(1);
+  await expect(item).toContainText("Which database to use?");
+
+  // Answer in Pip sets the composer to answer; going to General and selecting the row again takes that back.
+  await openNeedOfKind(page, "pipAsk");
+  await needsPane(page).getByRole("button", { name: "Answer in Pip" }).click();
+  await expect(to).toHaveAttribute("data-composer-to", "answer");
+  await expect(to).toContainText("Your answer to Pip in Workstream: CA-401");
+  await expect(pipPane(page).getByRole("button", { name: "Answer", exact: true })).toBeVisible();
+  await closeWorkstreamSheet(page);
+  await selectWorkstream(page, "CA-401");
+  await expect(to).toHaveAttribute("data-composer-to", "new");
+
+  // Answered from the answer box under the question, with its Answer button: the question leaves Needs you, and the next
+  // message is a new one.
+  await to.getByRole("button", { name: "Answer it" }).click();
+  await expect(to).toHaveAttribute("data-composer-to", "answer");
+  await pipPane(page).getByRole("textbox", { name: "Ask Pip" }).fill("Postgres");
+  await pipPane(page).getByRole("button", { name: "Answer", exact: true }).click();
+  await homeSettled(page);
+  await expect(item).toHaveCount(0);
+  await expect(to).toHaveText(/^New message to Workstream: CA-401 [^“]*$/);
 });
 
 test("Needs you: a pause is a need with Resume as its decision, whether the person made it or the daily ceiling did", async ({ page }) => {
@@ -306,7 +331,7 @@ test("the rail's batch button approves Pip's two comments and never the descript
   expect((await jiraWrites(page)).map((w) => w.type)).toEqual(["comment", "comment"]);
 });
 
-test("a question from Pip waits in Needs you and clears when it is answered in the conversation", async ({ page }) => {
+test("a question from Pip waits in Needs you and clears when it is answered from the answer box in the conversation", async ({ page }) => {
   await openApp(page, MANUAL_PRS);
   await startWorkstream(page, "CA-401");
   await openAgents(page);
@@ -320,6 +345,7 @@ test("a question from Pip waits in Needs you and clears when it is answered in t
   await expect(needsStack(page).locator("[data-needs-you-need-title]")).toHaveText(["Pip asks you"]);
   await expect(needsStack(page)).toContainText("Which database to use?");
 
+  await pipPane(page).locator("[data-composer-to]").getByRole("button", { name: "Answer it" }).click();
   await askPip(page, "Postgres");
   await homeSettled(page);
   await expect(needsYouCount(page)).toHaveText("0");
@@ -376,13 +402,13 @@ test.describe("answering a question and retrying a run", () => {
 
   test("copying the own-terminal command by hand, selected, enables Retry as the Copy button does", async ({ page, context }) => {
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-    await openApp(page);
+    await openApp(page, "runs=failures");
     await openAgents(page);
     // The sheet is where a failed run's command is shown to copy; the decision's link opens it.
     await expandNeedsYou(page);
-    await openNeedRow(page, /SUP-9.*needs its clone trusted/);
+    await openNeedRow(page, /WEB-120.*failed/);
     await closeWorkstreamSheet(page);
-    await openRunOf(page, "SUP-9");
+    await openRunOf(page, "WEB-120");
     const retry = runSheet(page).getByRole("button", { name: "Retry", exact: true });
     await expect(retry).toBeDisabled();
     // Select the command's text and copy it with the keyboard; the Copy button is never pressed.
@@ -449,6 +475,30 @@ test.describe("a typed answer to an agent's question", () => {
     await expect(needsPane(page)).toContainText("Which currency should refunds use?");
     await expect(box).toHaveValue("");
   });
+
+  test("a long question is all there to read: folded with Show all, whole once opened, and the answer still goes", async ({ page }) => {
+    await openApp(page);
+    await openAgents(page);
+    await expandNeedsYou(page);
+    await openNeedRow(page, /CA-409.*asks a question/);
+    const run = (await mockRuns(page)).find((r) => r.key === "CA-409" && r.state === "needsAnswer");
+    expect(run).toBeTruthy();
+    const question = `${"Should the merge-safe check stay read-only while the wave runs? ".repeat(31)}Note: the release branch is protected, so answer for main only.`;
+    expect(question.length).toBeGreaterThan(2_000);
+    await askRun(page, run!.id, question);
+    const shown = needsPane(page).locator("[data-agent-question]");
+    await expect(shown).toHaveText(question);
+    await expect(shown).toHaveAttribute("data-folded", "true");
+    await needsPane(page).getByRole("button", { name: "Show all of the agent's question" }).click();
+    await expect(shown).not.toHaveAttribute("data-folded");
+    expect(await shown.evaluate((el) => el.scrollHeight - el.clientHeight)).toBe(0);
+    await needsPane(page).getByRole("button", { name: "Show less of the agent's question" }).click();
+    await expect(shown).toHaveAttribute("data-folded", "true");
+    const box = needsPane(page).getByRole("textbox", { name: "Your answer" });
+    await box.fill("Main only.");
+    await box.press("ControlOrMeta+Enter");
+    await expectToast(page, "Answer sent. The agent is picking it back up.");
+  });
 });
 
 test.describe("Needs you rows", () => {
@@ -465,7 +515,7 @@ test.describe("Needs you rows", () => {
   });
 });
 
-test.describe("a folder to trust keeps waiting on the person", () => {
+test.describe("a failure keeps waiting on the person", () => {
   test("opening Agents leaves it in Needs you and in the one count, on the rail and in the Agents header alike", async ({ page }) => {
     await openApp(page);
     await openAgents(page);
@@ -474,11 +524,11 @@ test.describe("a folder to trust keeps waiting on the person", () => {
     await expect(needsYouCount(page)).toHaveText(count);
     // The rail's Work badge is the one count.
     await expect(railButton(page, /^Work/)).toHaveAccessibleName(`Work, ${count} things need you`);
-    // Back on Pip home, the folder to trust is still a need, and the count has not moved.
+    // Back on Pip home, the failure is still a need, and the count has not moved.
     await openAgents(page);
     await expect(needsYouCount(page)).toHaveText(count);
     await expandNeedsYou(page);
-    await expect(needRow(page, /needs its clone trusted/)).toHaveCount(1);
+    await expect(needRow(page, /SUP-9.*failed/)).toHaveCount(1);
   });
 });
 
@@ -794,7 +844,7 @@ test("a failure stays in Needs you after Agents is opened, and only a Dismiss (o
   await onHome(page);
   await expandGeneral(page);
   const count = Number(await needsYouCount(page).innerText());
-  const failure = need(page, /SUP-9.*needs its clone trusted/);
+  const failure = need(page, /SUP-9.*failed/);
   await expect(failure).toHaveCount(1);
 
   // Opening Agents (the failed run is on screen there, as it always was) clears nothing.
@@ -808,7 +858,7 @@ test("a failure stays in Needs you after Agents is opened, and only a Dismiss (o
   await card.first().locator("[data-in-needs-you]").click();
   await expect(agentsHome(page)).toBeVisible();
   await expect(needsPane(page)).toContainText("SUP-9");
-  await expect(needsPane(page)).toContainText("Claude hasn't trusted Gossamr's clone of acme/storefront yet.");
+  await expect(needsPane(page)).toContainText("Claude doesn't trust /Users/sample/Gossamr/agents/acme/storefront yet.");
   await expect(needsYouCount(page)).toHaveText(String(count));
 
   // Dismissed, it goes; the run stays in Agents.
@@ -826,7 +876,7 @@ test("a failure stays in Needs you after Agents is opened, and only a Dismiss (o
   await expect(needsYouCount(page)).toHaveText(String(count - 1));
 });
 
-test("a sign-in reads 'needs you to sign in to Claude'; an unclear run, a quiet one and a possible continuation are not in the list", async ({ page }) => {
+test("a sign-in reads 'needs you to sign in to Claude'; an unclear run, a quiet one and a stopped one are not in the list", async ({ page }) => {
   await onHome(page, "runs=stuck");
   await expandGeneral(page);
   const signed = await runOn(page, "SUP-12");
@@ -836,7 +886,7 @@ test("a sign-in reads 'needs you to sign in to Claude'; an unclear run, a quiet 
 
   await expect(need(page, /SUP-12.*needs you to sign in to Claude/)).toHaveCount(1);
   await expect(need(page, /SUP-12/)).not.toContainText(/permission/i);
-  // The sample's stuck runs: the run Gossamr lost track of, the two that may have carried on elsewhere and the run quiet for 40 minutes are states, not needs.
+  // The sample's stuck runs: the run Gossamr lost track of, the two that stopped before they finished and the run quiet for 40 minutes are states, not needs.
   await expect(need(page, /WEB-108.*can't read/)).toHaveCount(0);
   await expect(need(page, /CA-278/)).toHaveCount(0);
   await expect(need(page, /CA-279/)).toHaveCount(0);

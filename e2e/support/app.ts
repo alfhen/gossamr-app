@@ -11,6 +11,12 @@ export async function showWorkspace(page: Page) {
   await expect(page).toHaveTitle("Tickets — Gossamr");
 }
 
+/** Chooses what to watch on the first-run picker: the suggested ones, which it never ticks by itself. */
+export async function watchSuggested(page: Page) {
+  await page.getByRole("button", { name: "Select suggested" }).click();
+  await page.getByRole("button", { name: "Start watching" }).click();
+}
+
 /**
  * Opens the workspace in mock mode and waits for the sample tickets. `query` goes through as the page's search string, so mock
  * flags such as `runs=empty` reach mockOptionsFromUrl. The app lands on Work; the specs here start on the workspace
@@ -125,6 +131,9 @@ interface Handle {
   blockRun(id: string): void;
   loseRun(id: string): void;
   attached(): string[];
+  answerTries(): string[];
+  withdrawPermission(id: string, request: string): void;
+  permissionAnswers(): { run: string; request: string; decision: string }[];
   jiraWrites(): { proposalId: string; type: string; key: string | null; text?: string }[];
   reviewDrafts(): ReviewDraftRow[];
   seedWorkstreamEvent(key: string, event: { actor: string; action: string; at: string; runId?: string | null; proposalId?: string | null; detail?: string | null }): void;
@@ -250,6 +259,33 @@ export const loseRun = (page: Page, id: string) =>
     },
     { id, missing: NO_MOCK },
   );
+
+/** The run of every answer the sample backend was given, refused or not, oldest first. */
+export const mockAnswerTries = (page: Page) =>
+  page.evaluate((missing) => {
+    const mock = (globalThis as Mocked).__gossamrMock;
+    if (!mock) throw new Error(missing);
+    return mock.answerTries();
+  }, NO_MOCK);
+
+/** Has run `id`'s agent withdraw its open permission request `request`. */
+export const mockWithdrawPermission = (page: Page, id: string, request: string) =>
+  page.evaluate(
+    ({ id, request, missing }) => {
+      const mock = (globalThis as Mocked).__gossamrMock;
+      if (!mock) throw new Error(missing);
+      mock.withdrawPermission(id, request);
+    },
+    { id, request, missing: NO_MOCK },
+  );
+
+/** Every permission answer the sample backend took, oldest first. */
+export const mockPermissionAnswers = (page: Page) =>
+  page.evaluate((missing) => {
+    const mock = (globalThis as Mocked).__gossamrMock;
+    if (!mock) throw new Error(missing);
+    return mock.permissionAnswers();
+  }, NO_MOCK);
 
 /** The run ids Terminal was opened on, oldest first. */
 export const mockAttached = (page: Page) =>
@@ -610,7 +646,7 @@ export async function expectVisibleFocus(page: Page) {
  */
 export async function reviewedDraft(page: Page, query = "") {
   await page.goto(`/?mockRepos=14${query}`);
-  await page.getByRole("button", { name: "Start watching" }).click();
+  await watchSuggested(page);
   await showWorkspace(page);
   await expect(page.getByText("CA-401", { exact: true }).first()).toBeVisible();
   const id = await startAgent(page, "CA-402", "reviewer", { repo: "acme/webshop", pr: 218 });

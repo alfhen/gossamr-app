@@ -108,7 +108,7 @@ export function ToastCard({ toast: t, waiting, onDismiss }: { toast: Toast; wait
         </span>
       )}
       {/* A floor of 14rem to grow from: the badge, Undo and the x wrap under the text rather than squeezing it into a column. */}
-      <span data-toast-text className="min-w-0 flex-1 basis-56 [overflow-wrap:anywhere]">
+      <span data-toast-text className="selectable min-w-0 flex-1 basis-56 [overflow-wrap:anywhere]">
         {t.text}
       </span>
       {waiting > 0 && (

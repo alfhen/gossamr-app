@@ -6,7 +6,9 @@ import type { Proposal } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { setLiveDraft } from "./draftLive";
 import { keepEditsOfDraft, keepEditsOnLeave, keptEditsOfDraft } from "./DraftCard";
-import { OPENED_NOT_POSTED, keyPlan, openNeed, sayOpenNote, setPaneIntent, takePaneIntent } from "./needsActions";
+import { OPENED_NOT_POSTED, keyPlan, openNeed, openPipAsk, sayOpenNote, setPaneIntent, takePaneIntent } from "./needsActions";
+import { usePip } from "./pipStore";
+import { usePrefs } from "./prefs";
 import { useToasts } from "./toasts";
 import { useWorkView } from "./workViewStore";
 import { useTabs } from "./tabsStore";
@@ -42,6 +44,22 @@ describe("opening a need with an intent", () => {
     openNeed(need("a"), { edit: true });
     openNeed(need("b"));
     expect(takePaneIntent()).toBe("card");
+  });
+});
+
+describe("Answer in Pip", () => {
+  it("sets the composer to answer the question that is open in the need's workstream, by its audit line", () => {
+    const asked = { workstream: { id: "ws-1", closedAt: null, pausedReason: null, createdAt: "2026-01-01T00:00:00Z" }, stage: "intake", runs: [], labels: [], pipAsk: { question: "Which clone?", at: "2026-06-01T10:00:00Z", seq: 4 } };
+    useWorkstreams.setState({ list: [asked] as never });
+    usePip.getState().dropAnswer();
+    openPipAsk({ key: "pip-ask:ws-1", workstreamId: "ws-1" } as unknown as Need);
+    expect(usePip.getState().answering).toEqual({ workstream: "ws-1", seq: 4 });
+    usePrefs.getState().setPipOpen(false);
+    expect(usePip.getState().answering, "closing the pane takes the choice back").toBeNull();
+    useWorkstreams.setState({ list: [{ ...asked, pipAsk: null }] as never });
+    openPipAsk({ key: "pip-ask:ws-1", workstreamId: "ws-1" } as unknown as Need);
+    expect(usePip.getState().answering, "nothing open, nothing to answer").toBeNull();
+    useWorkstreams.setState({ list: [] });
   });
 });
 

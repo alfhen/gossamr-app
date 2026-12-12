@@ -68,6 +68,15 @@ pub struct Pulled {
     pub containers: Option<Vec<Container>>,
     /// Watched containers the tracker refused while reading the followed items.
     pub inaccessible: Vec<ContainerRef>,
+    /// The tracker read every item it has, so a cached item this pull didn't bring is gone.
+    pub complete: bool,
+    /// Items the tracker saw but couldn't answer in full, which stay as cached.
+    pub kept: Vec<String>,
+    /// The tracker stopped before it read every item, so no cached item may go for being old either.
+    pub cut_short: bool,
+    pub slow_until: Option<DateTime<Utc>>,
+    pub notice: Option<String>,
+    pub held: Option<String>,
 }
 
 /// Fetches what `plan` calls for, within what `watch` follows. `known_epics` are epics already cached, whose children may have
@@ -90,7 +99,10 @@ pub async fn pull(
     };
     let opts = SearchOptions { limit: TRACKED_LIMIT, history_since: Some(history_since.into()), updated_since_minutes };
     let followed = tracker.followed(TRACKED_WINDOW_DAYS, scope, &opts).await?;
+    let read = followed.items.len();
     let tracked: Vec<WorkItem> = followed.items.into_iter().filter(|i| scope.allows(&i.container.external_id)).collect();
+    // A read the watch scope narrowed no longer holds every item, so it can't say what has left.
+    let complete = followed.complete && tracked.len() == read;
 
     let mut epics: Vec<ItemRef> = Vec::new();
     let known = known_epics.iter().map(String::as_str);
@@ -114,33 +126,67 @@ pub async fn pull(
     // again is noticed.
     let watched: Vec<ContainerRef> = watch.watches.iter().map(|w| w.container.clone()).collect();
     let containers = match (containers_due, scope) {
+        _ if followed.containers.is_some() => followed.containers,
         (false, _) => None,
         (true, ContainerScope::Everything) => tracker.containers().await.ok(),
         (true, ContainerScope::Only(_)) if watched.is_empty() => Some(Vec::new()),
         (true, ContainerScope::Only(_)) => tracker.containers_of(&watched).await.ok(),
     };
-    Ok(Pulled { tracked, context, containers, inaccessible: followed.inaccessible })
+    Ok(Pulled {
+        tracked,
+        context,
+        containers,
+        inaccessible: followed.inaccessible,
+        complete,
+        kept: followed.kept,
+        cut_short: followed.cut_short,
+        slow_until: followed.slow_until,
+        notice: followed.notice,
+        held: followed.held,
+    })
 }
 
 pub struct Stored {
     pub upserted: Upserted,
 }
 
-/// Writes a pull to the cache and advances the connection's cursor.
+/// Writes a pull to the cache and advances the connection's cursor. `settling` are the items the tracker wrote too
+/// recently for its reads to be sure of (`WorkTracker::settling`), asked for as this is stored: the cache keeps its own
+/// copy of each, since a pull read before the write, or a list that lags, would drop it or overwrite it. One with no
+/// copy yet, because its own read failed, is taken from the pull.
+#[allow(clippy::too_many_arguments)]
 pub fn store(
     db: &Db,
     connection_id: &str,
     me: &str,
     pulled: &Pulled,
+    settling: &[String],
     plan: Plan,
     started: DateTime<Utc>,
     unread_after: &str,
 ) -> Result<Stored> {
     let at = stamp(started);
-    let tickets = tickets_of(&pulled.tracked)?;
-    let extra_context = pulled.context.iter().filter(|c| !pulled.tracked.iter().any(|t| t.item == c.item));
-    let items: Vec<WorkItem> = pulled.tracked.iter().chain(extra_context).cloned().collect();
+    let mut own = Vec::new();
+    for id in settling {
+        let item = ItemRef { connection_id: connection_id.into(), external_id: id.clone(), key: id.clone() };
+        if db.item(&item)?.is_some() {
+            own.push(id.clone());
+        }
+    }
+    let settling = own.as_slice();
+    let fresh = |i: &&WorkItem| !settling.contains(&i.item.external_id);
+    let tracked: Vec<WorkItem> = pulled.tracked.iter().filter(fresh).cloned().collect();
+    let tickets = tickets_of(&tracked)?;
+    let extra_context = pulled.context.iter().filter(fresh).filter(|c| !tracked.iter().any(|t| t.item == c.item));
+    let items: Vec<WorkItem> = tracked.iter().chain(extra_context).cloned().collect();
     let upserted = db.upsert_items(&items, &at)?;
+    let kept: Vec<String> = pulled.kept.iter().chain(settling).cloned().collect();
+    db.touch_items(connection_id, &kept, &at)?;
+    // Only a read that reached every page may say what has left; a read cut short keeps what it didn't reach.
+    if pulled.complete {
+        let seen = items.iter().map(|i| i.item.external_id.as_str()).chain(kept.iter().map(String::as_str));
+        db.retain_items(connection_id, &seen.collect::<Vec<_>>())?;
+    }
 
     let derived: Vec<NewEvent> = tickets.iter().flat_map(|t| derive(t, me)).collect();
     db.insert_events(&derived, unread_after)?;
@@ -152,7 +198,9 @@ pub fn store(
     state.cursor = Some(at.clone());
     if plan == Plan::Full {
         state.full_at = Some(at.clone());
-        db.prune_items(connection_id, &stamp(started - Duration::days(KEEP_DAYS)))?;
+        if !pulled.cut_short {
+            db.prune_items(connection_id, &stamp(started - Duration::days(KEEP_DAYS)))?;
+        }
         db.prune_pip_turns(&stamp(started - Duration::days(KEEP_DAYS)))?;
         if watch.mode == WatchMode::Selected {
             db.prune_unwatched(connection_id, &stamp(started - Duration::days(UNWATCH_GRACE_DAYS)))?;
@@ -343,7 +391,7 @@ mod tests {
             self.calls.lock().unwrap().push("followed".into());
             self.scopes.lock().unwrap().push(scope.clone());
             self.opts.lock().unwrap().push(opts.clone());
-            Ok(Followed { items: self.followed.clone(), inaccessible: self.refuse.clone() })
+            Ok(Followed { items: self.followed.clone(), inaccessible: self.refuse.clone(), ..Default::default() })
         }
         async fn children(&self, parents: &[ItemRef], opts: &SearchOptions) -> Result<Vec<WorkItem>> {
             let ids: Vec<&str> = parents.iter().map(|p| p.external_id.as_str()).collect();
@@ -453,7 +501,7 @@ mod tests {
             let db = &db;
             async move {
                 let pulled = pull(fake, CONNECTION, plan, &state, &[], "2000-01-01T00:00:00Z", started, &WatchSet::default()).await.unwrap();
-                store(db, CONNECTION, "me", &pulled, plan, started, "2000-01-01T00:00:00Z").unwrap()
+                store(db, CONNECTION, "me", &pulled, &[], plan, started, "2000-01-01T00:00:00Z").unwrap()
             }
         };
 
@@ -478,7 +526,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let fake = Fake { followed: vec![item("CA-1", false)], ..Default::default() };
         let pulled = pull(&fake, CONNECTION, Plan::Full, &SyncState::default(), &[], "h", at(NOW), &WatchSet::default()).await.unwrap();
-        store(&db, CONNECTION, "me", &pulled, Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+        store(&db, CONNECTION, "me", &pulled, &[], Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         assert_eq!(db.events("2000-01-01T00:00:00Z").unwrap().len(), 2, "events are stored for the inbox");
     }
 
@@ -488,7 +536,7 @@ mod tests {
         db.upsert_items(&[item("CA-9", false)], "2026-01-01T00:00:00Z").unwrap();
         let fake = Fake { followed: vec![item("CA-1", false)], ..Default::default() };
         let pulled = pull(&fake, CONNECTION, Plan::Full, &SyncState::default(), &[], "h", at(NOW), &WatchSet::default()).await.unwrap();
-        store(&db, CONNECTION, "me", &pulled, Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+        store(&db, CONNECTION, "me", &pulled, &[], Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         let left = db.items_synced_since(CONNECTION, "", &Visible::All).unwrap();
         assert_eq!(left.iter().map(|i| i.item.key.as_str()).collect::<Vec<_>>(), ["CA-1"]);
     }
@@ -501,10 +549,10 @@ mod tests {
         db.begin_pip_turn("workspace", "recent", "p", &meta, "done", "2026-09-01T00:00:00.000Z").unwrap();
         let fake = Fake::default();
         let pulled = pull(&fake, CONNECTION, Plan::Since { minutes: 30 }, &SyncState::default(), &[], "h", at(NOW), &WatchSet::default()).await.unwrap();
-        store(&db, CONNECTION, "me", &pulled, Plan::Since { minutes: 30 }, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+        store(&db, CONNECTION, "me", &pulled, &[], Plan::Since { minutes: 30 }, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         assert_eq!(db.pip_turns("workspace").unwrap().len(), 2);
         let pulled = pull(&fake, CONNECTION, Plan::Full, &SyncState::default(), &[], "h", at(NOW), &WatchSet::default()).await.unwrap();
-        store(&db, CONNECTION, "me", &pulled, Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+        store(&db, CONNECTION, "me", &pulled, &[], Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         let left: Vec<String> = db.pip_turns("workspace").unwrap().into_iter().map(|t| t.request_id).collect();
         assert_eq!(left, ["recent"]);
     }
@@ -558,7 +606,7 @@ mod tests {
         let scope = db.watch_set(CONNECTION).unwrap();
         let fake = Fake { refuse: vec![ContainerRef { connection_id: CONNECTION.into(), external_id: "OLD".into() }], ..Default::default() };
         let pulled = pull(&fake, CONNECTION, Plan::Full, &SyncState::default(), &[], "h", at(NOW), &scope).await.unwrap();
-        store(&db, CONNECTION, "me", &pulled, Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+        store(&db, CONNECTION, "me", &pulled, &[], Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         let set = db.watch_set(CONNECTION).unwrap();
         let flag = |id: &str| set.watch(id).unwrap().inaccessible;
         assert_eq!((flag("CA"), flag("GONE"), flag("OLD")), (false, true, true));
@@ -585,7 +633,7 @@ mod tests {
         let scope = db.watch_set(CONNECTION).unwrap();
         let fake = Fake { followed: vec![in_container(item("CA-1", false), "CA")], ..Default::default() };
         let pulled = pull(&fake, CONNECTION, Plan::Full, &SyncState::default(), &[], "h", at(NOW), &scope).await.unwrap();
-        store(&db, CONNECTION, "me", &pulled, Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+        store(&db, CONNECTION, "me", &pulled, &[], Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         let mut left: Vec<String> = db.items_synced_since(CONNECTION, "", &Visible::All).unwrap().into_iter().map(|i| i.item.key).collect();
         left.sort();
         assert_eq!(left, ["CA-1", "RECENT-1"], "unrefreshed for longer than the grace period goes; refreshed this week stays");
@@ -597,7 +645,7 @@ mod tests {
         db.upsert_items(&[in_container(item("X-1", false), "X")], "2026-09-10T00:00:00Z").unwrap();
         let fake = Fake::default();
         let pulled = pull(&fake, CONNECTION, Plan::Full, &SyncState::default(), &[], "h", at(NOW), &WatchSet::default()).await.unwrap();
-        store(&db, CONNECTION, "me", &pulled, Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+        store(&db, CONNECTION, "me", &pulled, &[], Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         assert_eq!(db.items_synced_since(CONNECTION, "", &Visible::All).unwrap().len(), 1);
     }
 
@@ -637,7 +685,7 @@ mod tests {
         let fake = Fake { followed: vec![crate::tracker::item_from_ticket(&crate::auth::SiteScope { cloud_id: "site".into(), account_id: "me".into() }.connection("Site"), &t).unwrap()], ..Default::default() };
         let run = async {
             let pulled = pull(&fake, CONNECTION, Plan::Full, &SyncState::default(), &[], "h", at(NOW), &WatchSet::default()).await.unwrap();
-            store(&db, CONNECTION, "me", &pulled, Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
+            store(&db, CONNECTION, "me", &pulled, &[], Plan::Full, at(NOW), "2000-01-01T00:00:00Z").unwrap();
         };
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(run);
         let item = ItemRef { connection_id: CONNECTION.into(), external_id: "CA-1".into(), key: "CA-1".into() };

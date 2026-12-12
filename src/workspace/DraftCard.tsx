@@ -1,3 +1,4 @@
+import { isProjectRef, shownKey, wholeKey } from "../lib/shownKey";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MentionTextarea } from "../components/MentionTextarea";
 import { PipGlyph } from "../components/PipGlyph";
@@ -27,6 +28,7 @@ import { newRiskQuote, newRisks, type Risk, type RiskQuotes } from "../lib/risky
 import { PostingPause } from "./PostingPause";
 import { liveDraft, setLiveDraft, touchDrafts, useDraftsRev } from "./draftLive";
 import { focusWhenDrawn } from "./focusDrawn";
+import { projectPlace } from "./draftTicket";
 import { DraftAccount, useDraftSite, useHeldNote } from "./draftHold";
 import { SiteChip } from "./CanvasBits";
 
@@ -46,32 +48,34 @@ const BADGE: Record<Proposal["state"]["type"], string> = {
 const LINK_VERB: Record<Extract<Proposal["intent"], { type: "link" }>["kind"], string> = { blocks: "blocks", relates: "relates to", duplicates: "duplicates", implementedBy: "is implemented by" };
 
 /** What a link draft says, such as `CA-2 blocks CA-1`. */
-export const linkSentence = (i: Extract<Proposal["intent"], { type: "link" }>) => `${i.from.key} ${LINK_VERB[i.kind]} ${i.to.key}`;
+export const linkSentence = (i: Extract<Proposal["intent"], { type: "link" }>) => `${shownKey(i.from)} ${LINK_VERB[i.kind]} ${shownKey(i.to)}`;
 
 /** A draft's title. Drafts that started or messaged an agent are history: Pip does that directly now. */
 export function draftTitle(p: Proposal): string {
   const i = p.intent;
   switch (i.type) {
     case "comment":
-      return `Comment on ${i.item.key}`;
+      return `Comment on ${shownKey(i.item)}`;
     case "transition":
-      return `Move ${i.item.key}`;
+      return `Move ${shownKey(i.item)}`;
     case "subtasks":
-      return `Subtasks under ${i.parent.key}`;
+      return `Subtasks under ${shownKey(i.parent)}`;
     case "create":
-      return `New ${i.fields.kind}`;
+      return !isProjectRef(i.container) ? `New ${i.fields.kind}` : i.fields.repo ? "New issue" : "New draft issue";
     case "update":
-      return `Update ${i.item.key}`;
+      return `Update ${shownKey(i.item)}`;
+    case "convert":
+      return `Make ${shownKey(i.item)} an issue`;
     case "rewrite":
-      return `Update the ${rewriteWhat(i)} of ${i.item.key}`;
+      return `Update the ${rewriteWhat(i)} of ${shownKey(i.item)}`;
     case "link":
-      return `Link ${i.from.key}`;
+      return `Link ${shownKey(i.from)}`;
     case "startRun":
-      return `Agent run: ${i.item?.key ?? `${i.spec.repo}, no ticket`}`;
+      return `Agent run: ${i.item ? shownKey(i.item) : `${i.spec.repo}, no ticket`}`;
     case "followUp":
-      return i.item ? `Follow-up for the ${i.item.key} run` : "Follow-up for a run";
+      return i.item ? `Follow-up for the ${shownKey(i.item)} run` : "Follow-up for a run";
     case "runAnswer":
-      return i.item ? `Answer for the ${i.item.key} run` : "Answer for a run";
+      return i.item ? `Answer for the ${shownKey(i.item)} run` : "Answer for a run";
     case "githubReview":
       return `GitHub review of ${i.repo}#${i.number}`;
     default:
@@ -93,6 +97,8 @@ export function draftSummary(p: Proposal, statusName: string | null): string {
       return i.fields.title;
     case "update":
       return "Change fields";
+    case "convert":
+      return `in ${i.repo}`;
     case "rewrite": {
       const size = i.body ? bodyChangeSize(i.body.fromText, i.body.toText) : null;
       return [i.title ? `Title: ${i.title.from} → ${i.title.to}` : null, size ? `Description: ${size.added} ${size.added === 1 ? "line" : "lines"} added, ${size.removed} removed` : null].filter(Boolean).join("; ");
@@ -210,7 +216,8 @@ export function useEditedDraft(id: string): { edited: boolean; text?: string } {
 
 function DraftCardBody({ proposal: p, statusName, people, working, error, onApprove, onSkip, onShow, onOpenRun, onDiscuss, headingLevel }: DraftCardProps) {
   const intent = p.intent;
-  const key = targetOf(intent)?.key ?? "";
+  const target = targetOf(intent);
+  const key = target ? shownKey(target) : "";
   const stored = intent.type === "comment" ? docText(intent.body) : "";
   const linked = useMemo(() => autoLink(stored, people), [stored, people]);
   // A card that comes back after Skip (Undo) starts from what was typed in it, shown as a preview with Edit beside it.
@@ -473,12 +480,18 @@ function DraftCardBody({ proposal: p, statusName, people, working, error, onAppr
         )}
         {intent.type === "transition" && (
           <p className="m-0">
-            Move <b className="font-mono">{key}</b> to <b>{statusName ?? p.label ?? intent.to}</b>
+            Move <b title={target ? wholeKey(target) : undefined} className="font-mono">{key}</b> to <b>{statusName ?? p.label ?? intent.to}</b>
+          </p>
+        )}
+        {intent.type === "convert" && (
+          <p className="m-0">
+            Make <b title={wholeKey(intent.item)} className="font-mono">{shownKey(intent.item)}</b> an issue in <b>{intent.repo}</b>
           </p>
         )}
         {intent.type === "create" && (
           <div className="grid gap-1">
             <b>{intent.fields.title}</b>
+            {projectPlace(intent) && <div data-place>{projectPlace(intent)}</div>}
             {docText(intent.fields.body) && <div className="whitespace-pre-wrap text-ws-ink2">{docText(intent.fields.body)}</div>}
           </div>
         )}
@@ -502,12 +515,12 @@ function DraftCardBody({ proposal: p, statusName, people, working, error, onAppr
         )}
         {intent.type === "subtasks" && open && remaining > 0 && (
           <p data-subtasks-note className="m-0 text-sm text-ws-ink3">
-            {subtasksNote(remaining, intent.parent.key)}
+            {subtasksNote(remaining, shownKey(intent.parent))}
           </p>
         )}
         {intent.type === "link" && (
           <p className="m-0">
-            <b className="font-mono">{intent.from.key}</b> {LINK_VERB[intent.kind]} <b className="font-mono">{intent.to.key}</b>
+            <b title={wholeKey(intent.from)} className="font-mono">{shownKey(intent.from)}</b> {LINK_VERB[intent.kind]} <b title={wholeKey(intent.to)} className="font-mono">{shownKey(intent.to)}</b>
           </p>
         )}
         {intent.type === "subtasks" &&
@@ -521,7 +534,7 @@ function DraftCardBody({ proposal: p, statusName, people, working, error, onAppr
                 className="mt-1"
               />
               {s}
-              {i < made && <span className="ml-auto font-mono text-ws-ink3">{p.created[i].key}</span>}
+              {i < made && <span title={wholeKey(p.created[i])} className="ml-auto font-mono text-ws-ink3">{shownKey(p.created[i])}</span>}
             </label>
           ))}
         {p.origin.type === "run" && (

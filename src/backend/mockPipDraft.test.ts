@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { docFromText, docText } from "../lib/docs";
+import { needs } from "../lib/needs";
 import { MockBackend } from "./mock";
 import { watchEveryRepo } from "./testWatch";
 import { mockAsk, mockPipEvents, openQuestions, scriptPip } from "./mockPip";
@@ -192,6 +193,74 @@ describe("mock Pip woken by an agent that asks a question, as ask_person does", 
     // Nothing started, stopped or answered: the runs are as they were, and no draft was made.
     expect(b.runs.list().map((r) => [r.id, r.state])).toEqual(runsBefore);
     expect(b.proposals.list({ states: ["pending"] })).toEqual([]);
+  });
+
+  it("is one entry in Needs you, and answering the run answers Pip's question too", async () => {
+    const b = new MockBackend({ runs: { seed: "empty" } });
+    const ws = b.workstreams.open(CA401).id;
+    const run = b.runs.start({ role: "investigator", repo: "acme/storefront", clonePath: "/Users/sample/Gossamr/agents/acme/storefront", base: "main", name: "ca-401-asks", brief: "", ticketBlock: null, workstream: ws }, CA401);
+    b.runs.advance(run.id);
+    b.runs.advance(run.id);
+    b.runs.ask(run.id, "Should the refund path keep the old rounding?");
+    const prompt = eventLine([{ run: run.id, role: "investigate", state: "needsAnswer" }]);
+    await mockAsk({ requestId: "wake-asks-2", prompt, context: { screen: "board", item: CA401, selection: [] } as unknown as ScreenContext, conversation: `ws:${ws}`, kind: "wake" } as AskRequest, b, 0);
+    const listed = async () => needs({ workstreams: await b.workstreams.list(), runs: b.runs.list(), proposals: [], dismissed: new Set() }).map((n) => n.key);
+    expect((await b.workstreams.get(ws))?.pipAsk?.run, "Pip names the run whose question it passes on").toBe(run.id);
+    expect(await listed()).toEqual([`run:${run.id}`]);
+
+    b.runs.answer(run.id, "Keep it.");
+    expect((await b.workstreams.get(ws))?.pipAsk).toBeUndefined();
+    expect(await listed()).toEqual([]);
+  });
+
+  it("leaves a question that names no run listed beside the run's, and your answer to the run leaves it open", async () => {
+    const b = new MockBackend({ runs: { seed: "empty" } });
+    const ws = b.workstreams.open(CA401).id;
+    const run = b.runs.start({ role: "investigator", repo: "acme/storefront", clonePath: "/Users/sample/Gossamr/agents/acme/storefront", base: "main", name: "ca-401-asks", brief: "", ticketBlock: null, workstream: ws }, CA401);
+    b.runs.advance(run.id);
+    b.runs.advance(run.id);
+    b.runs.ask(run.id, "Should the refund path keep the old rounding?");
+    b.pipAskPerson(ws, "Shall I open the pull request after?");
+    const listed = async () => needs({ workstreams: await b.workstreams.list(), runs: b.runs.list(), proposals: [], dismissed: new Set() }).map((n) => n.key);
+    expect(await listed()).toEqual([`pip-ask:${ws}`, `run:${run.id}`]);
+
+    b.runs.answer(run.id, "Keep it.");
+    expect((await b.workstreams.get(ws))?.pipAsk?.question).toBe("Shall I open the pull request after?");
+    expect(await listed()).toEqual([`pip-ask:${ws}`]);
+  });
+
+  it("names only a run in the workstream that waits, and Pip's own answer to it leaves the question open", async () => {
+    const b = new MockBackend({ runs: { seed: "empty" } });
+    const ws = b.workstreams.open(CA401).id;
+    const run = b.runs.start({ role: "investigator", repo: "acme/storefront", clonePath: "/Users/sample/Gossamr/agents/acme/storefront", base: "main", name: "ca-401-asks", brief: "", ticketBlock: null, workstream: ws }, CA401);
+    expect(() => b.pipAskPerson(ws, "What should I tell it?", run.id)).toThrow("not waiting for an answer");
+    expect(() => b.pipAskPerson(ws, "What should I tell it?", "r-none")).toThrow("no run r-none in this workstream");
+    b.runs.advance(run.id);
+    b.runs.advance(run.id);
+    b.runs.ask(run.id, "Which rounding?");
+    b.pipAskPerson(ws, "R1 asks which rounding. What should I tell it?", run.id);
+    b.runs.messageAgent(run.id, "Keep the old rounding.");
+    expect((await b.workstreams.get(ws))?.pipAsk?.run).toBe(run.id);
+  });
+
+  it("keeps the question open through a new message in its workstream, and clears it only for a message sent as its answer", async () => {
+    const b = new MockBackend({ runs: { seed: "empty" } });
+    const ws = b.workstreams.open(CA401).id;
+    const asked = b.pipAskPerson(ws, "Unlock the signing key and reply here.");
+    const send = (requestId: string, prompt: string, answers?: number, shown?: string) =>
+      mockAsk({ requestId, prompt, sessionId: null, context: { screen: "board", item: CA401, selection: [] } as unknown as ScreenContext, conversation: `ws:${ws}`, ...(answers !== undefined ? { answers } : {}), ...(shown ? { meta: { imageCount: 0, shown } } : {}) } as AskRequest, b, 0);
+
+    await send("status", "what's the status of this?");
+    expect((await b.workstreams.get(ws))?.pipAsk?.question, "a message after selecting the row is no answer").toBe("Unlock the signing key and reply here.");
+    expect((await b.workstreamsEvents(ws)).some((e) => e.action === "pip_ask_cleared")).toBe(false);
+
+    await send("written", "Let's talk about the run's last step.", asked.seq, "Discuss this run");
+    expect((await b.workstreams.get(ws))?.pipAsk?.question, "a line the page wrote is no answer, even naming the question").toBe("Unlock the signing key and reply here.");
+
+    await send("answer", "done, it's unlocked", asked.seq);
+    expect((await b.workstreams.get(ws))?.pipAsk).toBeUndefined();
+    expect((await b.workstreamsEvents(ws)).filter((e) => e.action === "pip_ask_cleared").map((e) => e.detail)).toEqual(["answered"]);
+    mockPipTurns.clear();
   });
 });
 

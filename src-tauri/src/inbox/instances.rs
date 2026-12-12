@@ -68,10 +68,15 @@ pub(super) fn not_a_provider() -> Error {
 const UNREADABLE_PROVIDERS_ID: &str = "providers";
 
 fn unreadable_providers_row(problem: String) -> ConnectionInfo {
+    ConnectionInfo { error: Some(problem), ..provider_row(UNREADABLE_PROVIDERS_ID.into(), "Models".into()) }
+}
+
+/// A provider row that is off, with no driver, folder or answer yet.
+fn provider_row(id: String, display_name: String) -> ConnectionInfo {
     ConnectionInfo {
-        id: UNREADABLE_PROVIDERS_ID.into(),
-        instance_id: UNREADABLE_PROVIDERS_ID.into(),
-        display_name: "Models".into(),
+        instance_id: id.clone(),
+        id,
+        display_name,
         enabled: false,
         kind: RowKind::Provider,
         driver: None,
@@ -81,11 +86,14 @@ fn unreadable_providers_row(problem: String) -> ConnectionInfo {
         account: String::new(),
         last_sync_at: None,
         syncing: false,
-        error: Some(problem),
+        error: None,
         transient: false,
         reauth: false,
         status: None,
         rechecking: false,
+        held: None,
+        field: None,
+        repos: Vec::new(),
     }
 }
 
@@ -255,13 +263,14 @@ impl Core {
         let _gate = self.draft_gate.lock().await;
         let target = self.removal_target(instance_id).await?;
         self.refuse_while_posting(&target.connection_id, &target.name).await?;
-        if target.kind == ConnectionKind::Jira {
+        if target.kind != ConnectionKind::Github {
             self.refuse_while_review_listed_under_is_posting(&target.connection_id, &target.name).await?;
             self.refuse_while_running(&target.connection_id).await?;
         }
         match target.kind {
             ConnectionKind::Github => self.forget_github(&target).await?,
             ConnectionKind::Jira => self.forget_jira(&target.connection_id).await?,
+            ConnectionKind::GithubProject => self.forget_project(&target.connection_id),
         }
         let workstreams = match self.close_drafts_for(&target).await {
             Ok(workstreams) => workstreams,
@@ -332,6 +341,9 @@ impl Core {
         if self.is_rechecking(connection_id) {
             let name = AppConfig::load(&self.data_dir).connections.iter().find(|i| i.bound_to.as_deref().unwrap_or(&i.id) == connection_id).map(|i| i.display_name.clone());
             return Err(Error::Proposal(format!("Checking this draft against {}.", name.as_deref().unwrap_or("the connection"))));
+        }
+        if let Some(held) = self.sync_state(connection_id).held {
+            return Err(Error::Proposal(format!("{held} This draft waits until then.")));
         }
         Ok(())
     }
@@ -424,7 +436,7 @@ impl Core {
     /// Forgets any GitHub token an earlier build saved and deletes the account's cache, whether or not its session loaded at launch.
     async fn forget_github(&self, target: &RemovalTarget) -> Result<()> {
         match self.github_disconnect(&target.connection_id).await {
-            Err(Error::NotSignedIn) => {}
+            Err(Error::GithubNotConnected(_)) => {}
             done => return done,
         }
         let Some(login) = target.login.as_deref() else { return Ok(()) };
@@ -449,7 +461,8 @@ impl Core {
     }
 
     pub fn is_provider(&self, instance_id: &str) -> bool {
-        AppConfig::load(&self.data_dir).providers.iter().any(|p| p.id == instance_id)
+        let config = AppConfig::load(&self.data_dir);
+        config.providers.iter().map(|p| &p.id).chain(config.foreign_providers.iter().map(|p| &p.id)).any(|id| id == instance_id)
     }
 
     /// Refuses an id that isn't a Jira instance, so a provider's or GitHub's row can't be signed in as Jira.
@@ -469,6 +482,9 @@ impl Core {
     }
 
     pub fn provider_set_enabled(&self, instance_id: &str, enabled: bool) -> Result<String> {
+        if let Some(foreign) = AppConfig::load(&self.data_dir).foreign_providers.iter().find(|p| p.id == instance_id) {
+            return Err(Error::Input(foreign.problem()));
+        }
         let id = self.change_provider(instance_id, |provider| provider.enabled = enabled)?;
         if enabled {
             self.provider_answer_forget(instance_id);
@@ -513,32 +529,19 @@ impl Core {
             eprintln!("{problem}");
             return Vec::new();
         }
-        config
+        let mut rows: Vec<ConnectionInfo> = config
             .providers
             .into_iter()
             .map(|p| {
                 let status = self.provider_snapshot(&p.id);
-                ConnectionInfo {
-                    instance_id: p.id.clone(),
-                    id: p.id,
-                    display_name: p.display_name,
-                    enabled: p.enabled,
-                    kind: RowKind::Provider,
-                    driver: Some(p.driver),
-                    config_dir: p.config.config_dir,
-                    workspace: String::new(),
-                    url: String::new(),
-                    account: String::new(),
-                    last_sync_at: None,
-                    syncing: false,
-                    error: None,
-                    transient: false,
-                    reauth: false,
-                    status,
-                    rechecking: false,
-                }
+                ConnectionInfo { status, driver: Some(p.driver.name().into()), config_dir: p.config.config_dir, enabled: p.enabled, ..provider_row(p.id, p.display_name) }
             })
-            .collect()
+            .collect();
+        for foreign in config.foreign_providers {
+            let row = ConnectionInfo { driver: Some(foreign.driver.clone()), error: Some(foreign.problem()), ..provider_row(foreign.id, foreign.display_name) };
+            rows.insert(foreign.at.min(rows.len()), row);
+        }
+        rows
     }
 
     fn try_change_instances_checked(&self, change: impl FnOnce(&mut AppConfig) -> std::result::Result<(), connections::AlreadyBound>) -> Result<()> {
@@ -1036,6 +1039,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_provider_this_build_doesnt_know_shows_off_in_its_place_says_why_and_cant_be_turned_on_but_can_be_removed() {
+        let fx = adopted().await;
+        let file = fx.core.data_dir().join("config.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        saved["providers"] = serde_json::json!([
+            { "id": "llama", "driver": "llama", "displayName": "Llama", "enabled": true, "config": {} },
+            { "id": "claude", "driver": "claude", "displayName": "Claude", "enabled": true, "config": {} },
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let rows = fx.core.provider_rows();
+        let shown: Vec<_> = rows.iter().map(|c| (c.instance_id.as_str(), c.driver.as_deref(), c.enabled, c.error.is_some())).collect();
+        assert_eq!(shown, [("llama", Some("llama"), false, true), ("claude", Some("claude"), true, false)]);
+        assert!(rows[0].error.as_deref().is_some_and(|why| why.contains("doesn't know the provider \u{201c}llama\u{201d}")), "{:?}", rows[0].error);
+        let refused = fx.core.provider_set_enabled("llama", true).unwrap_err().to_string();
+        assert!(refused.contains("stays off"), "{refused}");
+        assert!(fx.core.provider_set_enabled("claude", false).is_ok(), "the others change as before");
+        assert!(fx.core.is_provider("llama"));
+        fx.core.provider_remove("llama").await.unwrap();
+        assert_eq!(fx.core.provider_rows().iter().map(|c| c.instance_id.as_str()).collect::<Vec<_>>(), ["claude"]);
+    }
+
+    #[tokio::test]
     async fn the_list_ends_with_the_provider_rows_which_carry_the_driver_and_the_folder() {
         let fx = adopted().await;
         add_provider(&fx, "claude_2", Some(std::path::Path::new("/tmp/claude-two")));
@@ -1043,7 +1068,7 @@ mod tests {
         let shown: Vec<_> = rows.iter().map(|c| (c.instance_id.as_str(), c.kind)).collect();
         assert_eq!(shown, [("jira", RowKind::Jira), ("claude", RowKind::Provider), ("claude_2", RowKind::Provider)]);
         let second = rows.last().unwrap();
-        assert_eq!((second.driver, second.config_dir.as_deref(), second.status.is_none(), second.display_name.as_str()), (Some(connections::Driver::Claude), Some("/tmp/claude-two"), true, "Claude personal"));
+        assert_eq!((second.driver.as_deref(), second.config_dir.as_deref(), second.status.is_none(), second.display_name.as_str()), (Some("claude"), Some("/tmp/claude-two"), true, "Claude personal"));
         let json = serde_json::to_value(&rows[0]).unwrap();
         assert!(json.get("driver").is_none() && json.get("configDir").is_none());
         assert_eq!(serde_json::to_value(second).unwrap()["driver"], "claude");
@@ -1230,6 +1255,7 @@ mod tests {
         assert!(core.auth.accounts().await.iter().any(|s| s.connection.id == second.connection_id), "the account is still signed in");
 
         rig.svc.stop(&run.id).await.unwrap();
+        rig.until(&run, "stopped", |r| r.state == crate::domain::RunState::Stopped).await;
         let removed = core.remove_instance("jira_2").await.unwrap();
         assert_eq!(removed.connection_id, second.connection_id);
     }

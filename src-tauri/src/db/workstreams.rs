@@ -111,6 +111,12 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Forgets the session of every workstream, as one started on another machine can't be gone on from here.
+    pub fn forget_workstream_sessions(&self) -> Result<()> {
+        self.conn.execute("UPDATE workstreams SET data = json_remove(data, '$.pipSession') WHERE json_extract(data, '$.pipSession') IS NOT NULL", [])?;
+        Ok(())
+    }
+
     /// Appends one line to a workstream's audit after its last, numbering it itself, and returns it as stored. `detail`
     /// is cut to 2 KB. There is no way to change or remove a line once written.
     pub fn append_workstream_event(&self, event: &WorkstreamEvent) -> Result<WorkstreamEvent> {
@@ -143,7 +149,7 @@ impl Db {
     pub fn pip_asks(&self, connection_id: &str) -> Result<std::collections::HashMap<String, crate::domain::workstream::PipAsk>> {
         use crate::domain::workstream::{open_pip_ask, PIP_ASKED, PIP_ASK_CLEARED};
         let mut stmt = self.conn.prepare(
-            "SELECT e.workstream_id, e.seq, e.at, e.actor, e.action, e.detail FROM workstream_events e
+            "SELECT e.workstream_id, e.seq, e.at, e.actor, e.action, e.detail, e.run_id FROM workstream_events e
              JOIN workstreams w ON w.id = e.workstream_id
              WHERE w.connection_id = ?1 AND w.closed_at IS NULL AND e.action IN (?2, ?3) ORDER BY e.workstream_id, e.seq",
         )?;
@@ -154,7 +160,7 @@ impl Db {
                 at: parse_at(&r.get::<_, String>(2)?),
                 actor: Actor::parse(&r.get::<_, String>(3)?).unwrap_or(Actor::Run),
                 action: r.get(4)?,
-                run_id: None,
+                run_id: r.get(6)?,
                 proposal_id: None,
                 digest: None,
                 detail: r.get(5)?,
@@ -230,6 +236,9 @@ mod tests {
         assert!(!db.is_open_workstream_session("s-1", "claude", "c").unwrap());
         assert!(!db.is_open_workstream_session("s-2", "claude", "c").unwrap(), "no folder is known to hold it");
         assert!(!db.is_open_workstream_session("s-1", "claude_2", "other").unwrap(), "another connection never resumes it");
+        db.forget_workstream_sessions().unwrap();
+        assert!(!db.is_open_workstream_session("s-1", "claude_2", "c").unwrap(), "forgotten when agents move");
+        assert_eq!(db.workstream("a").unwrap().unwrap(), Workstream { pip_session: None, ..on_work }, "and nothing else of it");
     }
 
     #[test]

@@ -45,6 +45,14 @@ describe("a draft whose connection is off", () => {
   });
 });
 
+describe("a draft on a GitHub Project read without the project scope", () => {
+  it("waits for the scope, in the words the backend refuses it with", () => {
+    const held = "ada can read this project but not change it. Run `gh auth switch -u ada`, then `gh auth refresh -s project`, in Terminal.";
+    expect(heldNote(base, [{ ...jira, held }])).toBe(`${held} This draft waits until then.`);
+    expect(heldNote(base, [{ ...jira, held, enabled: false }])).toContain("is off.");
+  });
+});
+
 describe("a draft whose connection was turned back on", () => {
   it("waits for the first sync, and says so in the words the backend refuses it with", () => {
     expect(heldNote(review, [{ ...github, rechecking: true }])).toBe("Checking this draft against GitHub.");

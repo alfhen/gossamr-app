@@ -13,6 +13,7 @@ import { SaveViewInline } from "./SavedViews";
 import { buildTabItems } from "./tabItems";
 import { useTabs } from "./tabsStore";
 import { Button } from "../components/Button";
+import { VERBATIM } from "../components/verbatim";
 
 export function ChipRow({ chips, onRemove }: { chips: { label: string }[]; onRemove(index: number): void }) {
   return (
@@ -145,6 +146,7 @@ export function FilterBar() {
         aria-label="Filter"
         placeholder="Filter: type words, then Enter"
         value={text}
+        {...VERBATIM}
         onChange={(ev) => setText(ev.target.value)}
         onKeyDown={onKeyDown}
         className="min-w-[200px] flex-1 rounded-md bg-transparent px-2 py-1 outline-none placeholder:text-ws-ink3 focus-visible:bg-ws-hover"

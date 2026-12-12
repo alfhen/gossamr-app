@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { sizeText } from "../lib/archiveRuns";
+import { shownKey, wholeKey } from "../lib/shownKey";
 import type { Run, WorktreeInfo } from "../types";
 import { Btn } from "./AgentSheet";
 import { ageText, runTitle } from "./agentsLogic";
-import { refuserOf, removerOf, type Remover } from "./cleanupLogic";
 import { useRuns } from "./runsStore";
 import { useWorkspace } from "../workspaceStore";
 import { itemKey } from "../lib/filter";
@@ -15,11 +15,8 @@ export interface DeleteAsk {
   info: WorktreeInfo | null;
   removeWorktree: boolean;
   busy: boolean;
-  /** The login's own words when it would not remove the worktree. */
+  /** Why the worktree was kept, in git's or the harness's own words. */
   refused: string | null;
-  /** What removes the worktree, and who is named when it refuses. Claude when left out. */
-  remover?: Remover;
-  login?: string | null;
 }
 
 export interface ArchivedSectionViewProps {
@@ -52,11 +49,7 @@ function DeletePanel({ ask, onRemoveWorktree, onCancel, onConfirm }: { ask: Dele
             Also remove its worktree folder{info.bytes !== null ? ` (${sizeText(info.bytes)})` : ""}
             <span className="selectable block font-mono text-xs text-ws-ink3 [overflow-wrap:anywhere]">{info.path}</span>
             <span className="block text-xs text-ws-ink3">
-              {ask.remover === undefined || ask.remover === "claude"
-                ? "Removed with claude rm, which refuses work that was never pushed."
-                : ask.remover === "git"
-                  ? "Removed with git, which refuses changes and branches that aren't merged."
-                  : "Removes the folder only if the work in it is pushed or merged."}{" "}
+              Removed with git, never forced. Changes that aren't committed, and commits that aren't pushed or merged, keep it.
               Only folders in ~/Gossamr/agents are ever removed.
             </span>
           </span>
@@ -66,7 +59,7 @@ function DeletePanel({ ask, onRemoveWorktree, onCancel, onConfirm }: { ask: Dele
       )}
       {ask.refused && (
         <p role="alert" data-tone="error" className="selectable m-0 text-ws-danger [overflow-wrap:anywhere] whitespace-pre-wrap">
-          {refuserOf(ask.remover ?? "claude", ask.login ?? null)} kept it: {ask.refused}. Nothing was deleted.
+          It was kept: {ask.refused}. Nothing was deleted.
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2">
@@ -100,7 +93,7 @@ export function ArchivedSectionView({ runs, open, now, ticketTitle, asking, onTo
             <div key={run.id} data-archived-run={run.id} className="border-b border-ws-sep bg-ws-win last:border-b-0">
               <div className="flex items-center gap-3 px-3.5 py-2">
                 <span className="min-w-0 flex-1 truncate">
-                  <span className="font-mono text-sm font-semibold text-ws-ink2">{run.item?.key ?? "none"}</span> <span className="font-semibold">{runTitle(run, ticketTitle(run))}</span>
+                  <span title={run.item ? wholeKey(run.item) : undefined} className="font-mono text-sm font-semibold text-ws-ink2">{run.item ? shownKey(run.item) : "none"}</span> <span className="font-semibold">{runTitle(run, ticketTitle(run))}</span>
                 </span>
                 <time dateTime={run.archivedAt ?? undefined} className="shrink-0 text-sm text-ws-ink3 tabular-nums" title="Archived">
                   {ageText({ endedAt: run.archivedAt ?? null, queuedAt: run.queuedAt }, now)}
@@ -124,11 +117,8 @@ export function ArchivedSectionView({ runs, open, now, ticketTitle, asking, onTo
 export function ArchivedSection({ runs, now }: { runs: readonly Run[]; now: number }) {
   const open = useRuns((s) => s.archivedOpen);
   const items = useWorkspace((s) => s.items);
-  const connections = useWorkspace((s) => s.connections);
-  const loaded = useWorkspace((s) => s.connectionsLoaded);
-  const [asked, setAsking] = useState<DeleteAsk | null>(null);
+  const [asking, setAsking] = useState<DeleteAsk | null>(null);
   if (runs.length === 0) return null;
-  const asking = asked && { ...asked, ...removerOf(runs.find((r) => r.id === asked.id) ?? {}, connections, loaded) };
 
   const ask = async (id: string) => {
     setAsking({ id, info: null, removeWorktree: false, busy: false, refused: null });

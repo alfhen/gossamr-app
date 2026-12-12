@@ -125,3 +125,29 @@ test.describe("a command word outranks the tickets it also matches", () => {
     await expect(list.first()).toContainText("DEVOPS-471");
   });
 });
+
+test("an open palette does not play its entrance again when the hidden window shows again", async ({ page }) => {
+  await openApp(page);
+  const setHidden = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  const entrance = () => dialog.evaluate((el) => ({ opacity: getComputedStyle(el).opacity, running: el.getAnimations().filter((a) => a.playState === "running").length }));
+
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect.poll(entrance).toEqual({ opacity: "1", running: 0 });
+  await setHidden(true);
+  await expect(page.locator(":root")).toHaveAttribute("data-page-hidden", "");
+  await setHidden(false);
+  await expect(page.locator(":root")).not.toHaveAttribute("data-page-hidden");
+  expect(await entrance()).toEqual({ opacity: "1", running: 0 });
+
+  // Opened while hidden, it shows at once rather than held at its first, invisible frame.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await setHidden(true);
+  await page.keyboard.press("ControlOrMeta+k");
+  expect(await entrance()).toEqual({ opacity: "1", running: 0 });
+});

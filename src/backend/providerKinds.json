@@ -1,0 +1,109 @@
+[
+  {
+    "agents": "with its own Claude Code settings, so they can push branches and use your own tools. Gossamr sets their permission mode from Agent settings, not from your Claude Code settings.",
+    "beta": false,
+    "binary": "claude",
+    "folder": {
+      "name": "config folder",
+      "variable": "CLAUDE_CONFIG_DIR"
+    },
+    "id": "claude",
+    "installHint": "Install Claude Code, which gives the claude command.",
+    "installUrl": "https://code.claude.com/docs/en/setup",
+    "label": "Claude",
+    "models": [
+      {
+        "id": "default",
+        "label": "Default"
+      },
+      {
+        "id": "claude-fable-5-1",
+        "label": "Fable"
+      },
+      {
+        "id": "opus",
+        "label": "Opus"
+      },
+      {
+        "id": "sonnet",
+        "label": "Sonnet"
+      },
+      {
+        "id": "haiku",
+        "label": "Haiku"
+      }
+    ],
+    "runsPip": true,
+    "signIn": "claude auth login",
+    "signOut": "claude auth logout",
+    "denyEndsTurn": false,
+    "resumesInTerminal": true,
+    "signInInSession": "/login",
+    "checksSignIn": true
+  },
+  {
+    "agents": "with its own Codex settings. Only danger-full-access lets them commit and push.",
+    "beta": true,
+    "binary": "codex",
+    "folder": {
+      "name": "Codex home",
+      "variable": "CODEX_HOME"
+    },
+    "id": "codex",
+    "installHint": "Install Codex, or the ChatGPT app, which gives the codex command.",
+    "installUrl": "https://developers.openai.com/codex/cli",
+    "label": "Codex",
+    "models": [
+      {
+        "id": "default",
+        "label": "Default"
+      },
+      {
+        "id": "gpt-6.1-sol",
+        "label": "GPT-6.1-Sol"
+      },
+      {
+        "id": "gpt-6-sol",
+        "label": "GPT-6-Sol"
+      },
+      {
+        "id": "gpt-6-luna",
+        "label": "GPT-6-Luna"
+      },
+      {
+        "id": "gpt-5.5",
+        "label": "GPT-5.5"
+      }
+    ],
+    "runsPip": false,
+    "signIn": "codex login",
+    "signOut": "codex logout",
+    "denyEndsTurn": false,
+    "resumesInTerminal": true,
+    "signInInSession": null,
+    "checksSignIn": true
+  },
+  {
+    "agents": "with its own agy settings. agy asks you in Needs you before the edits and commands its settings don't allow.",
+    "beta": true,
+    "binary": "agy",
+    "folder": null,
+    "id": "gemini",
+    "installHint": "Install the Antigravity CLI, which gives the agy command.",
+    "installUrl": "https://antigravity.google/docs/cli/install",
+    "label": "Gemini",
+    "models": [
+      {
+        "id": "default",
+        "label": "Default"
+      }
+    ],
+    "runsPip": false,
+    "signIn": "agy",
+    "signOut": null,
+    "denyEndsTurn": true,
+    "resumesInTerminal": false,
+    "signInInSession": null,
+    "checksSignIn": false
+  }
+]

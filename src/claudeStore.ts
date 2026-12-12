@@ -50,7 +50,7 @@ interface ClaudeState {
   choose(ticketKey: string, choice: ModelChoice): void;
   /** Sets the choice a question takes when the conversation has none. */
   setFallback(choice: ModelChoice | null): void;
-  ask(ticketKey: string, prompt: string, sessionId: string | null, context: ScreenContext, extra?: { looking?: string; quote?: string; images?: PipImage[]; shown?: string }): Promise<void>;
+  ask(ticketKey: string, prompt: string, sessionId: string | null, context: ScreenContext, extra?: { looking?: string; quote?: string; images?: PipImage[]; shown?: string; answers?: number }): Promise<void>;
   /** Stops the turn being answered in the conversation. Turns queued behind it stay queued. */
   cancel(ticketKey: string): void;
   /** Takes a queued turn out of the queue before it runs. */
@@ -170,7 +170,7 @@ export const useClaude = create<ClaudeState>()((set, get) => ({
   async ask(ticketKey, prompt, sessionId, context, extra = {}) {
     const requestId = newRequestId();
     const conv = get().byTicket[ticketKey] ?? empty;
-    const { images = [], ...shown } = extra;
+    const { images = [], answers, ...shown } = extra;
     const model = get().choices[ticketKey] ?? get().fallback ?? undefined;
     const turn: Turn = {
       requestId,
@@ -193,6 +193,7 @@ export const useClaude = create<ClaudeState>()((set, get) => ({
         ...(images.length ? { images: images.map(({ mediaType, data }) => ({ mediaType, data })) } : {}),
         conversation: ticketKey,
         ...(model ? { model } : {}),
+        ...(answers !== undefined ? { answers } : {}),
         meta: {
           ...(shown.quote ? { quote: shown.quote } : {}),
           ...(shown.looking ? { looking: shown.looking } : {}),

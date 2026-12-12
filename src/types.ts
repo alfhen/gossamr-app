@@ -211,6 +211,23 @@ export interface WorkItem {
   extra: null;
   /** Set on an item read live from a container that isn't watched. It isn't stored, so it is read-only. */
   unwatched?: boolean;
+  /** Set on an item of a GitHub Project. */
+  project?: ProjectItem;
+}
+
+/** A GitHub Project item's content. A redacted one is in a repository the login can't see. */
+export type ProjectContent = "draftIssue" | "issue" | "pullRequest" | "redacted";
+
+export interface ProjectItem {
+  content: ProjectContent;
+  /** `owner/repo#number` once the item is an issue or a pull request: shown beside the key, never the key. */
+  reference: string | null;
+  url: string | null;
+  /** The issue's or pull request's own state on GitHub: open, closed, merged or draft. */
+  state: string | null;
+  archived: boolean;
+  /** The item's other field values, as the project names them. */
+  fields: [string, string][];
 }
 
 /** The query language for views and search. The backend narrows in SQL and then applies it exactly. */
@@ -330,6 +347,8 @@ export type Intent =
   | { type: "update"; item: ItemRef; patch: WorkPatch }
   | { type: "link"; from: ItemRef; to: ItemRef; kind: WorkLink["kind"] }
   | { type: "subtasks"; parent: ItemRef; summaries: string[] }
+  /** Turns a GitHub Project's draft issue into an issue in `repo` (`owner/name`); the item keeps its key. */
+  | { type: "convert"; item: ItemRef; repo: string }
   /** A new title and/or description, each with the text it was drafted against; an approval refuses when the ticket no longer reads that way. */
   | { type: "rewrite"; item: ItemRef; title: TitleChange | null; body: BodyChange | null; /** What the old description holds that this turns into plain text, such as `tables`. */ flattened: string[] }
   /** History only: Pip starts agents directly now. Stored drafts of it still read; none can be made or applied. */
@@ -399,6 +418,8 @@ export interface NewWorkItem {
   parent: ItemRef | null;
   priority: WorkPriority | null;
   labels: string[];
+  /** The repository (`owner/name`) a GitHub Project's new item is an issue in; absent makes a draft issue. */
+  repo?: string | null;
 }
 
 /** Triage fields; null leaves a field alone. */
@@ -484,7 +505,7 @@ export type ProposalEdit =
   /** A rewrite's new title and description as Markdown; the ones left out stay as they are. */
   | { type: "rewrite"; title?: string; body?: string }
   /** A new item's fields; the ones left out stay as they are. */
-  | { type: "create"; title?: string; body?: string; mentions?: { accountId: string; name: string }[]; kind?: WorkItemKind; container?: ContainerRef }
+  | { type: "create"; title?: string; body?: string; mentions?: { accountId: string; name: string }[]; kind?: WorkItemKind; container?: ContainerRef; /** A project's new item's repository; "" makes it a draft issue. */ repo?: string }
   /** A review draft's summary and comments, as the person rewords and drops them; the ones left out stay as they are. A person's edit never moves a comment or adds one. */
   | { type: "githubReview"; summary?: string; comments?: ReviewComment[] };
 
@@ -521,9 +542,37 @@ export interface RunSpec {
   workstream?: string | null;
 }
 
+/** What a permission request asks for, as the harness names it. `other`: a kind this build can't read. */
+export type PermissionKind = "command" | "file_change" | "permissions" | "tool" | "other";
+
+/** A permission request of a run on the harness, as the harness sent it: masked there, never cut. An allow allows all of `input`, so offer Allow only where every field of `input` is on screen. */
+export interface PermissionRequest {
+  /** The harness's id, which an answer names. */
+  id: string;
+  kind: PermissionKind;
+  /** The tool's name: `Bash`, `Edit`, an MCP tool. */
+  tool: string;
+  /** A heading for it: the whole command, path, pattern, address or query it asks for, else its whole input as JSON. It is not the request: an allow allows all of `input`. */
+  subject: string;
+  /** The whole request, masked as the harness sent it; text where the harness cut it. The page must show all of it. */
+  input: unknown;
+  /** The harness masked part of it as a secret (`<redacted>` in place of each), so you can't see all of what an allow runs. */
+  masked?: boolean;
+  /** It can only be denied: the harness cut it, it is masked, its kind is one Gossamr can't read, Gossamr no longer has it whole, or it holds an integer JavaScript can't hold exactly (beyond ±(2^53 − 1)). */
+  denyOnly?: boolean;
+  /** Why the harness takes only a deny of it, in its words after "It ": a Codex file change that asks for a folder for the rest of the session, or names changes it never showed. */
+  why?: string;
+}
+
 export type RunState = "queued" | "launching" | "working" | "needsAnswer" | "needsPermission" | "systemBlocked" | "done" | "failed" | "stopped" | "unknown";
 
-/** Why a launch failed, for the failures the person can fix. `Run.error` has the full text. */
+/**
+ * Why a run failed, for the failures the person can fix. `Run.error` has the full text. `signingNeedsYou`: a commit the
+ * person's signing agent refused ended the run. `interrupted`: an agent an earlier release started was stopped when
+ * Gossamr moved its runs to the harness; its worktree stays, and Clean up removes it. `untrustedFolder` and `modeRefused`
+ * are only on runs an earlier release stored: they get no help, and a retry starts them on the harness. `usageLimit`: the
+ * login's usage limit refused a turn; `resetsAt` is when the provider said it resets (ISO 8601), null when it didn't say.
+ */
 export type RunFailure =
   | { type: "untrustedFolder"; path: string }
   | { type: "notSignedIn" }
@@ -533,7 +582,21 @@ export type RunFailure =
   | { type: "outsideWorkFolder"; path: string }
   | { type: "cloneOccupied"; path: string }
   | { type: "capReached" }
+  | { type: "signingNeedsYou" }
+  | { type: "usageLimit"; resetsAt: string | null }
+  | { type: "versionNotSupported"; version: string | null }
+  | { type: "interrupted" }
   | { type: "other" };
+
+/** What a run's turn left undone when it ended as done, from its report and its worktree. */
+export interface LooseEnds {
+  /** Its last report said blocked. */
+  blocked?: boolean;
+  /** It has given no report. */
+  unreported?: boolean;
+  /** Commits in its worktree that no remote branch has. */
+  unpushed?: number;
+}
 
 export interface Run {
   id: string;
@@ -547,6 +610,26 @@ export interface Run {
   expectedWorktree: string;
   /** Whether its clone is in Gossamr's work folder, `~/Gossamr/agents`. False for a run an earlier release set up in the person's own clone. Read as true when absent. */
   inWorkFolder?: boolean;
+  /** The harness session the run is, once it opened one. */
+  harnessSession?: string;
+  /** Who settles its agent's permission prompts, as Gossamr last asked the harness: at the start and with each message, answer and resume since. */
+  agentPermissions?: AgentPermissions;
+  /** The mode its timeline last said while it worked or waited on you. */
+  announcedPermissions?: AgentPermissions;
+  /** The harness took your answer to its open question, and it has not reached the agent yet; `lastDetail` says so in words. */
+  answerWaits?: boolean;
+  /** It asks a question while a commit your signing app refused is not yet made: unlocking that app, not the answer's words, unblocks it. */
+  waitsOnSigning?: boolean;
+  /** Its session was handed over to Terminal: a message to it needs you to say you took it back (`runsAnswer`'s `tookBack`). */
+  handedOver?: boolean;
+  /** Resume here took it back from Terminal, and it waits at rest for your message (`runsAnswer` sends it). */
+  resumedHere?: boolean;
+  /** Its agent's permission requests that are still open, oldest first. Each is answered once, with `runsAnswerPermission`. */
+  permissions?: PermissionRequest[];
+  /** What its last turn left undone though it ended as done: absent while it works, or when it left nothing. */
+  looseEnds?: LooseEnds;
+  /** Since when its finish's wake waits for work it started in the background. */
+  backgroundHeld?: string;
   /** The address and signing key git commits with in the run's clone, read when the run was last made ready. */
   commitEmail?: string | null;
   signingKey?: string | null;
@@ -571,15 +654,15 @@ export interface Run {
   /** Whether `result` is the whole final answer. Absent in sample data, which is always complete. */
   resultComplete?: boolean;
   error: string | null;
-  /** Set with `error` when a launch fails; absent for a run that stopped after it started. */
+  /** Set with `error` when a launch fails, and for a run on the harness whose session ended in one of these. */
   failure?: RunFailure | null;
   queuedAt: string;
   launchedAt: string | null;
   lastProgressAt: string;
   endedAt: string | null;
-  /** Set once `claude rm` has taken the worktree away; the run stays for its result. */
+  /** Set once a clean-up removed the worktree; the run stays for its result. */
   worktreeRemovedAt?: string | null;
-  /** The worktree was removed with git because the run's instance was removed: its sessions stay in that login's folder. */
+  /** The clean-up left the run's sessions in its login's folder, as it does for a run an earlier release started. */
   sessionsLeft?: boolean;
   /** Set when the person archived the run: it is out of Agents and Needs you, and kept until deleted. */
   archivedAt?: string | null;
@@ -588,8 +671,6 @@ export interface Run {
   passes?: number;
   /** Sessions this run left behind when it carried on under a new id. */
   earlierSessions?: { shortId: string; sessionId?: string | null; removed?: boolean }[];
-  /** Listed sessions that may be this run carried on, offered when Gossamr can't be sure which one. */
-  possibleContinuations?: { shortId: string; sessionId?: string | null; startedAt?: string | null }[];
   /** The ticket made from this run's draft once the person approved it. */
   createdItem?: ItemRef | null;
   /** Set while an approved run stays queued only because the most agents allowed are running; it starts by itself once a slot frees. */
@@ -598,11 +679,28 @@ export interface Run {
   runsOn?: ModelChoice | null;
   /** Why a queued run isn't launching though a slot is free: its instance or model can't run it yet. */
   waitReason?: string | null;
+  /** Why a queued run waits: the agents running against Agents running at once, runs approved before it, its clone being made, or another agent's start. */
+  queueReason?: string | null;
   /** Who started it; absent in sample data and in runs stored before Pip started agents, which are the person's. */
   createdBy?: ProposalMaker;
   /** The Pip turn that started it, when Pip did. */
   origin?: ProposalOrigin | null;
 }
+
+/** Why a message to a run handed over to Terminal waits on you, as `HANDED_OVER_ASK` in `runs/message.rs`. */
+export const HANDED_OVER_ASK = "It was handed over to Terminal. Say whether you took it back there before Gossamr resumes it.";
+
+/** A run Resume here took back from Terminal, as `RESUMED_HERE` in `runs/consumer.rs`. */
+export const RESUMED_HERE = "Resumed here. Message the agent to go on.";
+
+/** Why the resume command waits while the harness's agent goes, as `AGENT_STOPPING` in `runs/on_harness.rs`. */
+export const AGENT_STOPPING = "Its agent is still stopping.";
+
+/** Why Resume here and the resume command refuse a run, as `NOT_HANDED_OVER` in `runs/on_harness.rs`. */
+export const NOT_HANDED_OVER = "It isn't handed over to Terminal.";
+
+/** Why Clean up leaves a run handed over to Terminal while its worktree is there, as `HANDED_OVER_CLEANUP` in `runs/cleanup.rs`. */
+export const HANDED_OVER_CLEANUP = "Handed over to Terminal, which works in its worktree. Quit it there and press Resume here, or remove the worktree yourself once you are done there, then Clean up.";
 
 /** Said wherever a result is only the one-line summary Claude keeps, so nobody takes it for the whole answer. */
 export const SUMMARY_ONLY = "Gossamr could only read a one-line summary of the run, not its full answer. Open the session to see the rest.";
@@ -772,7 +870,7 @@ export interface WorkstreamView {
   waitingForPr?: string | null;
   /** Runs and pending drafts on the ticket that are in no workstream, while the workstream is open: the view offers to bring them here (`workstreamsAdopt`), never moves them on its own. As `adoptable` in src-tauri/src/inbox/workstreams.rs. */
   adoptable?: Adoptable | null;
-  /** The question Pip asked the person (`ask_person`), while neither answered in the conversation nor dismissed. */
+  /** The question Pip asked the person (`ask_person`), while neither answered (a message sent as its answer) nor dismissed. */
   pipAsk?: PipQuestion | null;
 }
 
@@ -780,6 +878,10 @@ export interface WorkstreamView {
 export interface PipQuestion {
   question: string;
   at: string;
+  /** The `seq` of its `pip_asked` audit line: what an answer names, since `at` is kept to the second. */
+  seq: number;
+  /** The run whose question Pip passed on with it (`ask_person`'s `run`); absent for any other question. */
+  run?: string | null;
 }
 
 /** Who did something recorded in a workstream's audit. */
@@ -809,13 +911,54 @@ export interface RunsChanged {
   connectionId: string;
 }
 
+/**
+ * The `liveText` topic of the `changed` event: what a working run's agent has written of its current block so far,
+ * masked. It is never stored. An empty `text` says the block ended: its row, read next, replaces it.
+ */
+export interface RunText {
+  runId: string;
+  text: string;
+}
+
+/** How the harness beside the app stands (`harness_status`). */
+export interface HarnessStatus {
+  state: "starting" | "running" | "stopped" | "failed";
+  /** The running harness's build. */
+  build: string | null;
+  /** The build that came with Gossamr. */
+  bundledBuild: string | null;
+  /** The running harness is another build of the same protocol, so a restart updates it. */
+  update: boolean;
+  /** What the person should know, already worded for them. */
+  message: string | null;
+  /** A debug build started with `GOSSAMR_MOCK_SCRIPT`: agents run on that mock script, not on Claude. */
+  mock?: boolean;
+  /** Agents run on the harness on this server, reached over SSH, not on this Mac. */
+  server?: HarnessServer;
+}
+
+/** Your own server's harness, as `harness_home` takes it. Mirrors `sidecar::server::Server`. */
+export interface HarnessServer {
+  /** What `ssh` connects to: a host, user@host, or a name from your SSH config. */
+  host: string;
+  /** The harness's socket on the server, as `harness serve` prints it. */
+  socket: string;
+}
+
+export type HarnessAction = "start" | "restart" | "stop";
+
 /** What the person controls about runs. */
 export interface AgentSettings {
   maxRuns: number;
   terminal: "terminal" | "iTerm";
   /** Which system notifications about runs to show; a backend that sent none has "workstream". */
   notifications?: NoticeMode;
+  /** Who settles a Claude agent's permission prompts first; a backend that sent none has "auto". */
+  permissions?: AgentPermissions;
 }
+
+/** "auto": Claude Code's auto mode decides which steps are safe and runs them, a push or a reset among them. "ask": you're asked about each step. */
+export type AgentPermissions = "auto" | "ask";
 
 /** Who git commits as in `~/Gossamr/agents`, and whether the person's git settings choose that by folder. */
 export interface WorkFolderGit {
@@ -840,6 +983,33 @@ export interface ModelOption {
   label: string;
 }
 
+/** A row of the harness's provider table, as `provider_kinds` sends it. Mirrors `ProviderKind` in inbox/providers.rs. */
+export interface ProviderKind {
+  id: string;
+  label: string;
+  binary: string;
+  beta: boolean;
+  runsPip: boolean;
+  /** A deny ends the agent's turn, so Deny says so. */
+  denyEndsTurn: boolean;
+  /** Its CLI can resume a session in Terminal, so a run on it can be handed over. */
+  resumesInTerminal: boolean;
+  signIn: string;
+  signOut: string | null;
+  /** Claude's `/login`: signed in from inside a session, in the run's own folder. */
+  signInInSession: string | null;
+  /** Its CLI can say whether a login is signed in. agy can't, so a run is what finds it signed out. */
+  checksSignIn: boolean;
+  installUrl: string;
+  installHint: string;
+  /** Null where the CLI has one login and no folder of its own. */
+  folder: { variable: string; name: string } | null;
+  /** The built-in list, "Default" first. */
+  models: ModelOption[];
+  /** The end of "Agents run on <instance> …". */
+  agents: string;
+}
+
 /** What Pip and new agents use when nothing narrower says. A default is `null` after its instance was removed. */
 export interface ModelDefaults {
   pip: ModelChoice | null;
@@ -849,7 +1019,7 @@ export interface ModelDefaults {
 /** System notices for each new thing in Needs you ("workstream", the stored name), or none. */
 export type NoticeMode = "workstream" | "off";
 
-/** What `claude rm` said: it removed the worktree, or refused and explained in its own words. */
+/** What a clean-up did: the worktree was removed, or kept for a reason in git's or the harness's own words. */
 export type CleanupResult = { type: "removed" } | { type: "refused"; message: string };
 
 /** Which finished runs "Clear finished" archives. `keep` is the runs the page lists in Needs you. */
@@ -916,6 +1086,8 @@ export interface ProbeSnapshot {
   fix: string | null;
   /** Login variables the shell sets that this provider's own folder overrides. Names only. */
   ignored?: string[];
+  /** A word of warning beside the state, as for a Codex version Gossamr was not tested on. */
+  warning?: string;
   checkedAt: string;
 }
 
@@ -926,9 +1098,9 @@ export interface ConnectionInfo {
   instanceId: string;
   displayName: string;
   enabled: boolean;
-  kind: "jira" | "github" | "mock" | "provider";
-  /** Which CLI a provider row runs. Absent on the others. */
-  driver?: "claude" | "codex";
+  kind: "jira" | "github" | "githubProject" | "mock" | "provider";
+  /** Which CLI a provider row runs, by its id in the provider table. Absent on the others. An id the table doesn't have is an entry of config.json this build can't run; its row is off and its `error` says so. */
+  driver?: string;
   /** The folder a provider's login is kept in, as typed. Absent when it uses its CLI's own default. */
   configDir?: string;
   /** The site or organisation; for GitHub, the account's login. */
@@ -947,6 +1119,12 @@ export interface ConnectionInfo {
   status: ProbeSnapshot | null;
   /** It was turned back on and its first sync hasn't finished, so its waiting drafts can't be approved yet. */
   rechecking: boolean;
+  /** Why its drafts can't be approved yet, as for a GitHub Project read without the `project` scope. */
+  held?: string;
+  /** The field a GitHub Project's columns come from, when you picked one instead of Status. */
+  field?: string;
+  /** The repositories a GitHub Project's new issue can go in: those its login's GitHub connection watches. */
+  repos?: string[];
 }
 
 /**
@@ -1174,4 +1352,36 @@ export interface CodeRef {
 /** The `devLinks` topic of the `changed` event, when a sync or a live search changed which work items are linked to code. */
 export interface DevLinksChanged {
   connectionId: string;
+}
+
+/** Who merges a wave's pull requests in a repo: you ("person"), or Gossamr when all five landing conditions hold. */
+export type LandingMode = "person" | "allFive";
+
+/** A wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Pip proposes; only you start one. */
+export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "stopped" | "blocked" | "done" | "failed";
+export type WaveAction = "start" | "decline" | "resume";
+
+export interface Wave {
+  id: string;
+  connectionId: string;
+  workstream: string;
+  repo: string;
+  plan: string;
+  entries: string[];
+  /** The branch the wave builds on and opens its pull requests against; null for the repo's default branch. */
+  base: string | null;
+  /** Why Pip proposed it, in Pip's words. */
+  why: string;
+  state: WaveState;
+  runId: string | null;
+  proposedAt: string;
+  decidedAt: string | null;
+}
+
+/** A repo's landing settings. Waves wait for you there until `personLandedAt` is set. */
+export interface RepoLanding {
+  repo: string;
+  mode: LandingMode;
+  reviewBot: string | null;
+  personLandedAt: string | null;
 }

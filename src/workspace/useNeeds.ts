@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { atTicket, needs as buildNeeds, type Need, type TicketRef } from "../lib/needs";
 import { useWorkspace } from "../workspaceStore";
 import { lastPausedAt } from "./workViewLogic";
 import { useRuns } from "./runsStore";
 import { useWorkstreams } from "./workstreamsStore";
+import { nextLimitReset } from "./failureHelp";
+import { whenPassed } from "./useNow";
 
 /**
  * When each paused open workstream was last paused, read from its audit once per pause, so a pause ranks in the list by when
@@ -42,6 +44,45 @@ function usePausedTimes(): Record<string, string> {
 }
 
 /**
+ * How many usage-limit resets have passed while the page watched, kept by one timer to the soonest reset still to come
+ * among the runs, so every list of needs that says "It resets at" reads again then.
+ */
+const resets = (() => {
+  let passed = 0;
+  let cancel: (() => void) | undefined;
+  let unwatch: (() => void) | undefined;
+  const listeners = new Set<() => void>();
+  const schedule = () => {
+    cancel?.();
+    const { runs, archived } = useRuns.getState();
+    const next = nextLimitReset([...runs, ...archived]);
+    if (next === null) return;
+    // A step past the reset, so the needs read then find it passed.
+    cancel = whenPassed(next + 1, () => {
+      passed++;
+      listeners.forEach((l) => l());
+      schedule();
+    });
+  };
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      if (listeners.size === 1) {
+        unwatch = useRuns.subscribe((s, before) => (s.runs !== before.runs || s.archived !== before.archived) && schedule());
+        schedule();
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size) return;
+        unwatch?.();
+        cancel?.();
+      };
+    },
+    passed: () => passed,
+  };
+})();
+
+/**
  * Everything waiting on the person across the workstreams and General, highest rank first, kept current from the live
  * stores: `needs` (src/lib/needs.ts) over what they hold. Its length is the one count every screen gives.
  */
@@ -55,8 +96,14 @@ export function useNeedsYou(): Need[] {
   const items = useWorkspace((s) => s.items);
   const peeked = useWorkspace((s) => s.peeked);
   const connections = useWorkspace((s) => s.connections);
+  const waves = useWorkstreams((s) => s.waves);
   const pausedAt = usePausedTimes();
-  return useMemo(() => buildNeeds({ workstreams, runs, proposals: Object.values(proposals), dismissed, pausedAt, titleOf: titlesOf(items, peeked), connections }), [workstreams, runs, proposals, dismissed, pausedAt, items, peeked, connections]);
+  const reset = useSyncExternalStore(resets.subscribe, resets.passed, resets.passed);
+  return useMemo(
+    () => buildNeeds({ workstreams, runs, proposals: Object.values(proposals), dismissed, pausedAt, titleOf: titlesOf(items, peeked), connections, waves }),
+    // `reset` is read by buildNeeds through the clock: a need whose limit just reset words itself again.
+    [workstreams, runs, proposals, dismissed, pausedAt, items, peeked, connections, waves, reset],
+  );
 }
 
 /** A ticket's title by its connection and key; one peeked from outside the watched projects has its title in the peek. */
@@ -69,7 +116,8 @@ export function titlesOf(items: ReturnType<typeof useWorkspace.getState>["items"
 export function currentNeeds(): Need[] {
   const ws = useWorkspace.getState();
   const runs = useRuns.getState();
-  return buildNeeds({ workstreams: useWorkstreams.getState().list, runs: [...runs.runs, ...runs.archived], proposals: Object.values(ws.proposals), dismissed: runs.dismissed, pausedAt: lastRead, titleOf: titlesOf(ws.items, ws.peeked), connections: ws.connections });
+  const { list, waves } = useWorkstreams.getState();
+  return buildNeeds({ workstreams: list, runs: [...runs.runs, ...runs.archived], proposals: Object.values(ws.proposals), dismissed: runs.dismissed, pausedAt: lastRead, titleOf: titlesOf(ws.items, ws.peeked), connections: ws.connections, waves });
 }
 
 /** "1 thing needs you", "3 things need you": the one count, in the words the rail badge and the launcher say it. */

@@ -259,6 +259,7 @@ export class MockProposals {
         ...(edit.title !== undefined ? { title: edit.title.trim() } : {}),
         ...(edit.body !== undefined ? { body: docFromText(edit.body) } : {}),
         ...(edit.kind ? { kind: edit.kind } : {}),
+        ...(edit.repo !== undefined ? { repo: edit.repo.trim() || null } : {}),
       };
       return this.edited(p, { ...intent, container: edit.container ?? intent.container, fields });
     }

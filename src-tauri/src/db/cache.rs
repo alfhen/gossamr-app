@@ -251,6 +251,32 @@ impl Db {
         Ok(self.conn.execute("DELETE FROM items WHERE connection_id = ?1 AND synced_at < ?2", params![connection_id, before])?)
     }
 
+    /// Marks the connection's items `ids` as synced at `at` without changing them, so an item a read saw but couldn't
+    /// answer doesn't age out.
+    pub fn touch_items(&self, connection_id: &str, ids: &[String], at: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare("UPDATE items SET synced_at = ?3 WHERE connection_id = ?1 AND external_id = ?2")?;
+        for id in ids {
+            stmt.execute(params![connection_id, id, at])?;
+        }
+        Ok(())
+    }
+
+    /// Drops the connection's items other than `keep`, and their events, after a read that saw every item it has.
+    pub fn retain_items(&self, connection_id: &str, keep: &[&str]) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let gone: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT external_id FROM items WHERE connection_id = ?1")?;
+            let ids = stmt.query_map(params![connection_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.into_iter().filter(|id| !keep.contains(&id.as_str())).collect()
+        };
+        for id in &gone {
+            tx.execute("DELETE FROM cache_events WHERE connection_id = ?1 AND item_id = ?2", params![connection_id, id])?;
+            tx.execute("DELETE FROM items WHERE connection_id = ?1 AND external_id = ?2", params![connection_id, id])?;
+        }
+        tx.commit()?;
+        Ok(gone.len())
+    }
+
     /// Drops one item and its events, for an issue the tracker says is gone. A 404 can also mean access was revoked, so
     /// nothing about the item may stay readable.
     pub fn forget_item(&self, item: &ItemRef) -> Result<bool> {

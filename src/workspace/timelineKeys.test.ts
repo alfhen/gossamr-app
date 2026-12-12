@@ -5,7 +5,7 @@ import { MockBackend } from "../backend/mock";
 import type { Proposal, Run, WorkstreamView } from "../types";
 import { HINTS, keyHint } from "./keyMap";
 import { entryLabel, timelineDrafts, timelineRuns, withTicket } from "./Timeline";
-import { ENTRY_FOCUS, anchoredScrollTop, followsEnd, nearBottom, firstShowing, readingAnchor, revealEntry, stepIndex, timelineKeyAction, timelineStop, upToTimeline } from "./timelineKeys";
+import { ENTRY_FOCUS, TYPED_MS, anchoredScrollTop, followsEnd, holdsPlace, nearBottom, firstShowing, ownTurnEnded, takesText, typingIn, readingAnchor, revealEntry, stepIndex, timelineKeyAction, timelineStop, upToTimeline } from "./timelineKeys";
 import { TimelineFilterBar } from "./TimelineFilterBar";
 
 const press = (key: string, mods: { shiftKey?: boolean; metaKey?: boolean } = {}) => ({ key, ...mods });
@@ -146,6 +146,51 @@ describe("following the timeline's end", () => {
     expect(followsEnd(false, 2, [user, user, {}])).toBe(true);
     expect(followsEnd(false, 0, [user])).toBe(true);
   });
+  it("holds its place at the end while the person types, unless Pip is answering a turn of theirs, one just ended, or they just sent one", () => {
+    const done = { requestId: "a", kind: "user" as const, status: "done" as const };
+    const waking = { requestId: "w", kind: "wake" as const, status: "running" as const };
+    const running = { requestId: "b", kind: "user" as const, status: "running" as const };
+    expect(holdsPlace(true, [done, waking])).toBe(true);
+    expect(holdsPlace(false, [done, waking])).toBe(false);
+    expect(holdsPlace(true, [done, running])).toBe(false);
+    expect(holdsPlace(true, [done, { ...running, status: "queued" }])).toBe(false);
+    expect(holdsPlace(true, [done, { ...running, status: "failed" }], true)).toBe(false);
+    expect(followsEnd(true, 1, [done], true)).toBe(false);
+    expect(followsEnd(true, 1, [done], false)).toBe(true);
+    expect(followsEnd(true, 1, [done, waking], true)).toBe(false);
+    expect(followsEnd(false, 1, [done, running], true)).toBe(true);
+  });
+  it("counts a turn of the person's as ended whether it was done or failed, and never a wake", () => {
+    const running = { requestId: "b", kind: "user" as const, status: "running" as const };
+    expect(ownTurnEnded([running], [{ ...running, status: "failed" }])).toBe(true);
+    expect(ownTurnEnded([{ ...running, status: "queued" }], [{ ...running, status: "done" }])).toBe(true);
+    expect(ownTurnEnded([running], [running])).toBe(false);
+    expect(ownTurnEnded([{ ...running, kind: "wake" }], [{ ...running, kind: "wake", status: "done" }])).toBe(false);
+    expect(ownTurnEnded([], [{ ...running, status: "done" }])).toBe(false);
+  });
+});
+
+describe("what counts as typing", () => {
+  const field = (tagName: string, value = "", type?: string) => ({ tagName, value, type });
+  it("is a text field only: not a checkbox, radio, select or button", () => {
+    expect(takesText(field("TEXTAREA", "", "textarea"))).toBe(true);
+    expect(takesText(field("INPUT", "", "text"))).toBe(true);
+    expect(takesText(field("INPUT"))).toBe(true);
+    expect(takesText(field("INPUT", "", "search"))).toBe(true);
+    expect(takesText({ tagName: "DIV", isContentEditable: true })).toBe(true);
+    for (const type of ["checkbox", "radio", "button", "file"]) expect(takesText(field("INPUT", "on", type))).toBe(false);
+    expect(takesText(field("SELECT", "a", "select-one"))).toBe(false);
+    expect(takesText(null)).toBe(false);
+  });
+  it("is a field holding text, or an empty one a key was pressed in a moment ago", () => {
+    const box = field("TEXTAREA", "", "textarea");
+    expect(typingIn(field("TEXTAREA", "half", "textarea"), null, 0)).toBe(true);
+    expect(typingIn(box, null, 0)).toBe(false);
+    expect(typingIn(box, { el: box, at: 1_000 }, 1_000 + TYPED_MS - 1)).toBe(true);
+    expect(typingIn(box, { el: box, at: 1_000 }, 1_000 + TYPED_MS)).toBe(false);
+    expect(typingIn(box, { el: field("INPUT"), at: 1_000 }, 1_001)).toBe(false);
+    expect(typingIn(field("INPUT", "on", "checkbox"), null, 0)).toBe(false);
+  });
 });
 
 describe("an entry's focus ring and reveal", () => {
@@ -211,5 +256,12 @@ describe("entryLabel", () => {
     expect(entryLabel({ ...base, text: "You paused the workstream", ticketKey: "CA-1" })).toBe("CA-1: You paused the workstream");
     expect(entryLabel({ ...base, text: "You paused the workstream", ticketKey: null })).toBe("You paused the workstream");
     expect(withTicket("Agent R1 started on CA-1", "CA-1")).toBe("Agent R1 started on CA-1");
+  });
+
+  it("names a project item by its key's end, and not again where the sentence names it either way", () => {
+    const id = "PVTI_lADOBx9kQs4AxYz7zgRm1abc123";
+    expect(withTicket("You paused the workstream", id)).toBe("…abc123: You paused the workstream");
+    expect(withTicket("Pip drafted a comment on …abc123", id)).toBe("Pip drafted a comment on …abc123");
+    expect(withTicket(`Agent R1 started on ${id}`, id)).toBe(`Agent R1 started on ${id}`);
   });
 });

@@ -26,6 +26,8 @@ export interface Toast {
   keep?: boolean;
   /** As `ToastOptions.spoken`. */
   spoken?: false;
+  /** As `ToastOptions.same`. */
+  same?: string;
 }
 
 export interface ToastOptions {
@@ -37,6 +39,9 @@ export interface ToastOptions {
   keep?: boolean;
   /** `false` when a line beside the toast already says it to a screen reader (the pane's "Skipped: …"): its live region stays empty, so it is not announced twice. */
   spoken?: false;
+  /** What makes two toasts the same, where their words may match by chance ("Created …abc123." for two items whose ids end
+   * alike): a toast with one is dropped only when one waiting has the same, never for its words. */
+  same?: string;
 }
 
 export interface ToastAction {
@@ -109,10 +114,11 @@ export const useToasts = create<ToastState>((set, get) => {
 
     push(text, tone = "error", action, options) {
       const keep = !!options?.keep;
-      if (!keep && get().toasts.some((t) => t.text === text)) return null;
+      const same = options?.same;
+      if (!keep && get().toasts.some((t) => (same === undefined ? t.same === undefined && t.text === text : t.same === same))) return null;
       const id = ++seq;
       set((s) => {
-        const toast: Toast = { id, text, tone, action, at: Date.now(), current: options?.current, lifetime: options?.lifetime, keep, ...(options?.spoken === false ? { spoken: false as const } : {}) };
+        const toast: Toast = { id, text, tone, action, at: Date.now(), current: options?.current, lifetime: options?.lifetime, keep, ...(options?.spoken === false ? { spoken: false as const } : {}), ...(same === undefined ? {} : { same }) };
         // The same offer again (the same offer made twice) replaces the one before it, on screen or waiting (an error on screen stays).
         const queue = keep ? s.toasts.filter((t, i) => (i === 0 && t.tone === "error") || t.text !== text) : s.toasts;
         // An error goes ahead of the notes waiting, behind the one on screen and any errors before it. An offer to undo goes

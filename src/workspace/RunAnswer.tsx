@@ -1,38 +1,43 @@
-import { useEffect, useState } from "react";
-import type { Run } from "../types";
+import { useState } from "react";
+import { HANDED_OVER_ASK, type Run } from "../types";
 import { Box, BoxTitle, Btn, Details } from "./AgentSheet";
-import { answerKey, dropKeptAnswer, forgetKeptAnswers, keptAnswer, setKeptAnswer } from "./keptAnswers";
+import { Icon } from "./AgentIcons";
+import { AgentQuestion } from "./AgentQuestion";
+import { answerFor, answerKey, dropKeptAnswer, setKeptAnswer } from "./keptAnswers";
 import { ANSWER_REMINDER, answerDraft, canSendAnswer, suggestedAnswer } from "./runSheetLogic";
+import { useRuns } from "./runsStore";
+import { useOpensInTerminal } from "./runInstance";
 
 export interface AnswerActions {
-  /** Sends the answer; resolves `true` once it got through, so the kept text is dropped only then. */
-  answer(text: string): Promise<boolean> | void;
+  /** Sends the answer; resolves `true` once it got through, so the kept text is dropped only then. `tookBack`: you said you took a run handed over to Terminal back. */
+  answer(text: string, options?: { tookBack?: boolean }): Promise<boolean> | void;
   attach(): void;
 }
 
 export { forgetKeptAnswers, keepAnswer } from "./keptAnswers";
 
-/** The agent's question with a box to answer it in; for a run stopped with an answer that didn't get through, that answer to send again. */
+/**
+ * The agent's question with a box to answer it in; for a run stopped with an answer that didn't get through, that answer to
+ * send again. A run handed over to Terminal takes the answer only once you say you took it back there.
+ */
 export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean; on: AnswerActions }) {
   const key = answerKey(run);
-  const [text, setTextState] = useState(() => keptAnswer(key) ?? answerDraft(run));
+  const [text, setTextState] = useState(() => answerFor(key) ?? answerDraft(run));
   // A new question on the same card starts from its own kept text or draft, not the last question's answer.
   const [shownKey, setShownKey] = useState(key);
   if (shownKey !== key) {
     setShownKey(key);
-    setTextState(keptAnswer(key) ?? answerDraft(run));
+    setTextState(answerFor(key) ?? answerDraft(run));
   }
   const setText = (v: string) => (setKeptAnswer(key, v), setTextState(v));
-  const waiting = run.state === "needsAnswer" || run.state === "stopped";
-  useEffect(() => {
-    if (!waiting) forgetKeptAnswers(run.id);
-  }, [waiting, run.id]);
   const suggestion = suggestedAnswer(run);
   const again = run.state === "stopped";
+  const handedOver = useRuns((s) => s.handedOverAsked.has(run.id)) || !!run.handedOver;
+  const opens = useOpensInTerminal(run);
   const ready = canSendAnswer(text) && !answering;
-  const send = () => {
-    if (!ready) return;
-    void Promise.resolve(on.answer(text)).then((ok) => {
+  const send = (tookBack = false) => {
+    if (!ready || (handedOver && !tookBack)) return;
+    void Promise.resolve(on.answer(text, tookBack ? { tookBack } : undefined)).then((ok) => {
       if (ok) dropKeptAnswer(key);
     });
   };
@@ -44,7 +49,7 @@ export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean
       {again ? (
         <p className="selectable m-0 text-ws-ink2 [overflow-wrap:anywhere]">{run.error?.trim() || "The agent was stopped before it could be woken."}</p>
       ) : (
-        <q className="selectable block border-l-[3px] border-ws-sep2 py-0.5 pl-3 whitespace-pre-wrap text-ws-ink [quotes:none]">{run.needs?.trim() || "It is waiting for you"}</q>
+        <AgentQuestion text={run.needs?.trim() || "It is waiting for you"} lines={8} className="selectable border-l-[3px] border-ws-sep2 py-0.5 pl-3 text-ws-ink" />
       )}
       <textarea
         aria-label="Your answer"
@@ -71,20 +76,30 @@ export function RunAnswer({ run, answering, on }: { run: Run; answering: boolean
       <Details summary="What Gossamr adds">
         <p className="m-0 text-xs text-ws-ink3">This goes in front of your answer: {ANSWER_REMINDER}</p>
       </Details>
+      {handedOver && (
+        <p role="status" data-handed-over className="m-0 flex items-start gap-1.5 text-ws-ink">
+          <Icon name="term" className="mt-0.5 size-3.5 shrink-0" />
+          {HANDED_OVER_ASK}
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
-        <Btn tone="primary" icon="play" disabled={!ready} title={canSendAnswer(text) ? undefined : "Write an answer first"} onClick={send}>
-          {answering ? "Sending…" : again ? "Start it again with your answer" : "Send answer"}
+        <Btn tone="primary" icon="play" disabled={!ready} title={canSendAnswer(text) ? undefined : "Write an answer first"} onClick={() => send(handedOver)}>
+          {answering ? "Sending…" : handedOver ? "I took it back" : again ? "Start it again with your answer" : "Send answer"}
         </Btn>
-        {!again && (
+        {!again && opens && (
           <Btn icon="term" disabled={answering} onClick={on.attach}>
             Open in Terminal
           </Btn>
         )}
       </div>
       <p className="m-0 text-xs text-ws-ink3">
-        {run.asking
-          ? "Your answer goes straight to the agent, which is waiting for it. Only the agent sees it; nothing goes to Jira."
-          : "Gossamr stops the agent and wakes it with your answer, which takes a few seconds. Its conversation is kept. Only the agent sees your answer; nothing goes to Jira."}
+        {handedOver
+          ? "If the session is still open in Terminal, answer it there instead. Only the agent sees your answer."
+          : run.harnessSession
+            ? "Your answer reaches the agent when its current turn ends. Its conversation is kept. Only the agent sees your answer."
+            : run.asking
+              ? "Your answer goes straight to the agent, which is waiting for it. Only the agent sees it."
+              : "Gossamr stops the agent and wakes it with your answer, which takes a few seconds. Its conversation is kept. Only the agent sees your answer."}
       </p>
     </Box>
   );

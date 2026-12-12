@@ -4,14 +4,13 @@ use super::*;
 use crate::domain::{fixtures::run_spec, Run};
 
 #[test]
-fn the_report_tool_accepts_only_a_status_prose_note_and_revision_flag() {
-    let definition = definition();
-    let schema = &definition["inputSchema"];
+fn a_result_has_only_a_status_and_a_prose_note() {
+    let schema = result_schema();
     assert_eq!(schema["required"], json!(["status", "note"]));
     assert_eq!(schema["additionalProperties"], false);
     let mut fields: Vec<_> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["note", "revise", "status"]);
+    assert_eq!(fields, ["note", "status"]);
     let prose = "## Findings\nThe change is ready.\n\nFor Jira:\nPublish after approval.";
     let checked = check(&json!({ "status": "done", "note": prose })).unwrap();
     assert_eq!(checked.report.note.as_deref(), Some(prose));
@@ -70,15 +69,4 @@ fn current_reports_win_and_stale_or_empty_legacy_reports_fall_back_to_the_whole_
     assert_eq!(summary.source, Some(ResultSource::SummaryOnly));
     assert!(!summary.complete());
     assert_eq!(resolve(&fixture_run(None, true), None).source, None);
-}
-
-#[test]
-fn report_tokens_are_random_recognizable_and_stored_only_as_hashes() {
-    let first = new_token().unwrap();
-    let second = new_token().unwrap();
-    assert!(well_formed(&first) && well_formed(&second));
-    assert_ne!(first, second);
-    assert_eq!(token_hash(&first).len(), 64);
-    assert!(!well_formed("gsr_bad"));
-    assert!(!crate::runs::redact::redact(&first).contains(&first));
 }

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { followTransparency } from "./prefs";
+import { followPageHidden, followTransparency } from "./prefs";
 
 function fakeRoot() {
   const dataset: DOMStringMap = {};
-  return { dataset, removeAttribute: (name: string) => name === "data-transparency" && delete dataset.transparency } as unknown as HTMLElement;
+  const named: Record<string, keyof DOMStringMap> = { "data-transparency": "transparency", "data-page-hidden": "pageHidden" };
+  return { dataset, removeAttribute: (name: string) => delete dataset[named[name]] } as unknown as HTMLElement;
 }
 
 function fakeSystem(reduce: boolean) {
@@ -66,5 +67,41 @@ describe("following Reduce transparency", () => {
     stop();
     expect(root.dataset.transparency).toBeUndefined();
     expect(system.listeners).toEqual([]);
+  });
+});
+
+function fakePage(hidden: boolean) {
+  const page = {
+    hidden,
+    listeners: [] as (() => void)[],
+    addEventListener: (_: string, listener: () => void) => void page.listeners.push(listener),
+    removeEventListener: (_: string, listener: () => void) => void page.listeners.splice(page.listeners.indexOf(listener), 1),
+  };
+  return page;
+}
+
+describe("following whether the page is hidden", () => {
+  it("marks the page while the window is hidden and unmarks it once it shows again", () => {
+    const root = fakeRoot();
+    const page = fakePage(true);
+    followPageHidden(page as unknown as Document, root);
+    expect(root.dataset.pageHidden).toBe("");
+
+    page.hidden = false;
+    page.listeners.forEach((l) => l());
+    expect(root.dataset.pageHidden).toBeUndefined();
+
+    page.hidden = true;
+    page.listeners.forEach((l) => l());
+    expect(root.dataset.pageHidden).toBe("");
+  });
+
+  it("stops listening and clears the mark when stopped", () => {
+    const root = fakeRoot();
+    const page = fakePage(true);
+    const stop = followPageHidden(page as unknown as Document, root);
+    stop();
+    expect(page.listeners).toHaveLength(0);
+    expect(root.dataset.pageHidden).toBeUndefined();
   });
 });

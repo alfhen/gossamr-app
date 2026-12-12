@@ -15,12 +15,13 @@ fn pick(instance: &str, model: &str) -> ModelChoice {
     ModelChoice { instance_id: instance.into(), model: model.into(), effort: None }
 }
 
-fn add_second_claude(rig: &Rig) {
-    AppConfig::update(&rig.fx.core.data_dir(), |config| config.providers.push(ProviderInstance { id: "claude_2".into(), display_name: "Claude personal".into(), ..connections::default_claude() })).unwrap();
+/// Whether a run left the queue for its harness session: launching, or working once the session started.
+fn opened(state: RunState) -> bool {
+    matches!(state, RunState::Launching | RunState::Working)
 }
 
-async fn launch_request(rig: &Rig) -> crate::runs::cli::LaunchRequest {
-    rig.cli.0.lock().unwrap().launches.last().cloned().expect("a launch")
+fn add_second_claude(rig: &Rig) {
+    AppConfig::update(&rig.fx.core.data_dir(), |config| config.providers.push(ProviderInstance { id: "claude_2".into(), display_name: "Claude personal".into(), ..connections::default_claude() })).unwrap();
 }
 
 /// Each instance gets its own scripted `claude`; `get()` is counted because a run on an instance must never use it.
@@ -90,9 +91,9 @@ async fn a_run_launches_with_the_model_it_was_given_and_with_none_for_default() 
     let (named, plain) = (rig.queued(1).await, rig.queued(2).await);
     rig.svc.set_model(&named.id, pick("claude", "sonnet")).await.unwrap();
     rig.svc.start_now(&named.id).await.unwrap();
-    assert_eq!(launch_request(&rig).await.model.as_deref(), Some("sonnet"));
+    assert_eq!(rig.last_model().await.as_deref(), Some("sonnet"));
     rig.svc.start_now(&plain.id).await.unwrap();
-    assert_eq!(launch_request(&rig).await.model, None);
+    assert_eq!(rig.last_model().await, None);
 }
 
 #[tokio::test]
@@ -128,17 +129,17 @@ async fn a_run_stored_on_a_second_instance_that_is_off_waits_with_its_reason_and
     let run = on_second_claude(&rig, 1).await;
     let off = ToolchainError::Unusable { reason: Reason::Off, name: "Claude personal".into() };
     let tools = Instances { default: Toolchain::new(rig.cli.clone(), rig_env(&rig)), by_id: HashMap::from([("claude_2".to_owned(), Err(off)), ("claude".to_owned(), Ok(Toolchain::new(rig.cli.clone(), rig_env(&rig))))]), gets: AtomicUsize::new(0) };
-    let svc = Arc::new(RunService::new(rig.fx.core.clone(), Arc::new(tools), RunIndex::load(&rig.fx.dir.join("index2")), Arc::new(|_| {})).with_home(rig.fx.home.canonicalize().unwrap()));
+    let svc = Arc::new(RunService::new(rig.fx.core.clone(), Arc::new(tools), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &rig.served)).with_home(rig.fx.home.canonicalize().unwrap()));
 
     let waiting = svc.start_now(&run.id).await.unwrap();
     assert_eq!(waiting.state, RunState::Queued);
     assert_eq!(waiting.wait_reason.as_deref(), Some("Waits for Claude personal, which is off."));
     assert_eq!(waiting.slot_wait_since, None, "it waits for its choice, not for a slot");
-    assert_eq!(rig.cli.launches(), 0);
+    assert_eq!(rig.launches().await, 0);
 
     let started = svc.set_model(&run.id, pick("claude", "haiku")).await.unwrap();
-    assert_eq!((started.state, started.wait_reason, started.slot_wait_since), (RunState::Launching, None, None), "a new choice is tried at once");
-    assert_eq!(rig.cli.launches(), 1);
+    assert_eq!((opened(started.state), started.wait_reason, started.slot_wait_since), (true, None, None), "a new choice is tried at once");
+    assert_eq!(rig.launches().await, 1);
 }
 
 #[tokio::test]
@@ -147,7 +148,7 @@ async fn a_run_in_no_workstream_that_waits_for_its_choice_starts_by_itself_when_
     let off = ToolchainError::Unusable { reason: Reason::Off, name: "Claude".into() };
     let run = rig.queued(1).await;
     let blocked = Instances { default: Toolchain::new(rig.cli.clone(), rig_env(&rig)), by_id: HashMap::from([("claude".to_owned(), Err(off))]), gets: AtomicUsize::new(0) };
-    let before = RunService::new(rig.fx.core.clone(), Arc::new(blocked), RunIndex::load(&rig.fx.dir.join("index2")), Arc::new(|_| {})).with_home(rig.fx.home.canonicalize().unwrap());
+    let before = RunService::new(rig.fx.core.clone(), Arc::new(blocked), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &rig.served)).with_home(rig.fx.home.canonicalize().unwrap());
     let waiting = before.start_now(&run.id).await.unwrap();
     assert_eq!(waiting.wait_reason.as_deref(), Some("Waits for Claude, which is off."));
 
@@ -156,7 +157,7 @@ async fn a_run_in_no_workstream_that_waits_for_its_choice_starts_by_itself_when_
     let kept = rig.get(&run).await;
     assert_eq!((kept.state, kept.wait_reason), (RunState::Queued, waiting.wait_reason));
     assert_eq!(rig.svc.launch_waiting().await.unwrap(), vec![run.id.clone()]);
-    assert_eq!(rig.get(&run).await.state, RunState::Launching);
+    assert!(opened(rig.get(&run).await.state));
 }
 
 #[tokio::test]
@@ -170,7 +171,7 @@ async fn a_run_waiting_for_its_choice_is_not_in_the_slot_line_and_holds_no_one_b
     let noted = rig.svc.note_slot_wait(&next.id).await.unwrap();
     assert_eq!(noted.slot_wait_since, None, "free slots, so nothing for it to wait behind");
     let started = rig.svc.start_now(&next.id).await.unwrap();
-    assert_eq!(started.state, RunState::Launching);
+    assert!(opened(started.state));
     assert_eq!(rig.get(&blocked).await.slot_wait_since, None);
 }
 
@@ -185,7 +186,7 @@ async fn a_run_whose_instance_was_removed_waits_and_says_to_pick_another() {
     .unwrap();
     let waiting = rig.svc.start_now(&run.id).await.unwrap();
     assert_eq!((waiting.state, waiting.wait_reason.as_deref()), (RunState::Queued, Some("That instance was removed. Pick another.")));
-    assert_eq!(rig.cli.launches(), 0);
+    assert_eq!(rig.launches().await, 0);
 }
 
 #[tokio::test]
@@ -206,7 +207,7 @@ async fn a_run_waits_for_an_instance_that_is_off_and_one_that_cannot_start_fails
         let rig = ready().await;
         let run = rig.queued(1).await;
         let tools = Instances { default: Toolchain::new(rig.cli.clone(), rig_env(&rig)), by_id: HashMap::from([("claude".to_owned(), Err(error))]), gets: AtomicUsize::new(0) };
-        let svc = RunService::new(rig.fx.core.clone(), Arc::new(tools), RunIndex::load(&rig.fx.dir.join("index2")), Arc::new(|_| {})).with_home(rig.fx.home.canonicalize().unwrap());
+        let svc = RunService::new(rig.fx.core.clone(), Arc::new(tools), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &rig.served)).with_home(rig.fx.home.canonicalize().unwrap());
         let after = svc.start_now(&run.id).await.unwrap();
         assert_eq!((after.state, after.wait_reason.as_deref()), (state, reason));
     }
@@ -227,7 +228,7 @@ async fn a_runs_toolchain_comes_from_its_instance_and_never_from_get() {
             self.0.for_instance(id).await
         }
     }
-    let svc = RunService::new(rig.fx.core.clone(), Arc::new(Shared(tools.clone())), RunIndex::load(&rig.fx.dir.join("index2")), Arc::new(|_| {}));
+    let svc = RunService::new(rig.fx.core.clone(), Arc::new(Shared(tools.clone())), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &rig.served));
     let run = rig.queued(1).await;
 
     for instance in ["claude", "claude_2"] {
@@ -242,15 +243,16 @@ async fn a_runs_toolchain_comes_from_its_instance_and_never_from_get() {
 }
 
 #[tokio::test]
-async fn a_launch_goes_to_the_claude_of_the_runs_instance_and_not_to_the_one_get_finds() {
+async fn a_launch_is_checked_against_the_claude_of_the_runs_instance_and_not_the_one_get_finds() {
     let rig = ready().await;
     let decoy = Arc::new(FakeCli::new());
+    decoy.with(|s| s.logged_in = false);
     let own = Toolchain::new(rig.cli.clone(), rig_env(&rig));
     let tools = Instances { default: Toolchain::new(decoy.clone(), rig_env(&rig)), by_id: HashMap::from([("claude".to_owned(), Ok(own))]), gets: AtomicUsize::new(0) };
-    let svc = RunService::new(rig.fx.core.clone(), Arc::new(tools), RunIndex::load(&rig.fx.dir.join("index2")), Arc::new(|_| {})).with_home(rig.fx.home.canonicalize().unwrap());
+    let svc = RunService::new(rig.fx.core.clone(), Arc::new(tools), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &rig.served)).with_home(rig.fx.home.canonicalize().unwrap());
     let run = rig.queued(1).await;
-    assert_eq!(svc.start_now(&run.id).await.unwrap().state, RunState::Launching);
-    assert_eq!((rig.cli.launches(), decoy.launches()), (1, 0));
+    assert!(opened(svc.start_now(&run.id).await.unwrap().state));
+    assert_eq!(rig.launches().await, 1, "the signed-out Claude `get` finds was never asked");
 }
 
 #[tokio::test]
@@ -295,7 +297,7 @@ async fn retrying_a_failed_run_whose_instance_is_off_queues_it_to_wait_and_count
     .await;
     let off = ToolchainError::Unusable { reason: Reason::Off, name: "Claude".into() };
     let tools = Instances { default: Toolchain::new(rig.cli.clone(), rig_env(&rig)), by_id: HashMap::from([("claude".to_owned(), Err(off))]), gets: AtomicUsize::new(0) };
-    let svc = RunService::new(rig.fx.core.clone(), Arc::new(tools), RunIndex::load(&rig.fx.dir.join("index2")), Arc::new(|_| {})).with_home(rig.fx.home.canonicalize().unwrap());
+    let svc = RunService::new(rig.fx.core.clone(), Arc::new(tools), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &rig.served)).with_home(rig.fx.home.canonicalize().unwrap());
     let retried = svc.retry_launch(&failed.id).await.unwrap();
     assert_eq!((retried.state, retried.wait_reason.as_deref()), (RunState::Queued, Some("Waits for Claude, which is off.")));
 }
@@ -314,7 +316,7 @@ async fn a_new_choice_for_a_run_the_launcher_does_not_reach_replaces_the_old_rea
         .await;
     let after = rig.svc.set_model(&run.id, pick("claude", "haiku")).await.unwrap();
     assert_eq!((after.state, after.wait_reason), (RunState::Queued, None));
-    assert_eq!(rig.cli.launches(), 0);
+    assert_eq!(rig.launches().await, 0);
 }
 
 #[tokio::test]
@@ -323,7 +325,7 @@ async fn a_new_choice_whose_instance_is_off_keeps_the_reason_the_launcher_set() 
     let off = ToolchainError::Unusable { reason: Reason::Off, name: "Claude".into() };
     let run = rig.queued(1).await;
     let blocked = Instances { default: Toolchain::new(rig.cli.clone(), rig_env(&rig)), by_id: HashMap::from([("claude".to_owned(), Err(off))]), gets: AtomicUsize::new(0) };
-    let svc = RunService::new(rig.fx.core.clone(), Arc::new(blocked), RunIndex::load(&rig.fx.dir.join("index2")), Arc::new(|_| {})).with_home(rig.fx.home.canonicalize().unwrap());
+    let svc = RunService::new(rig.fx.core.clone(), Arc::new(blocked), Arc::new(|_| {})).with_harness(crate::runs::rig::mock_harness(&rig.fx.core, &rig.served)).with_home(rig.fx.home.canonicalize().unwrap());
     svc.start_now(&run.id).await.unwrap();
     let after = svc.set_model(&run.id, pick("claude", "haiku")).await.unwrap();
     assert_eq!((after.state, after.wait_reason.as_deref()), (RunState::Queued, Some("Waits for Claude, which is off.")));
@@ -353,14 +355,14 @@ async fn a_run_waits_until_its_instance_is_signed_in_and_starts_by_itself_once_t
     let waiting = rig.svc.start_now(&run.id).await.unwrap();
     assert_eq!((waiting.state, waiting.wait_reason.as_deref()), (RunState::Queued, Some("Waits until Claude personal is signed in.")));
     assert_eq!((waiting.failure, waiting.error, waiting.slot_wait_since), (None, None, None), "a login is not a failure");
-    assert_eq!(rig.cli.launches(), 0);
+    assert_eq!(rig.launches().await, 0);
     assert!(rig.svc.launch_waiting().await.unwrap().is_empty(), "still signed out");
 
     say(&rig, crate::probe::State::Ready);
     assert_eq!(rig.svc.launch_waiting().await.unwrap(), vec![run.id.clone()]);
     let started = rig.get(&run).await;
-    assert_eq!((started.state, started.wait_reason), (RunState::Launching, None));
-    assert_eq!(rig.cli.launches(), 1);
+    assert_eq!((opened(started.state), started.wait_reason), (true, None));
+    assert_eq!(rig.launches().await, 1);
 }
 
 #[tokio::test]
@@ -379,5 +381,39 @@ async fn a_signed_out_answer_taken_for_another_folder_does_not_hold_a_run() {
     say(&rig, crate::probe::State::NotSignedIn);
     set_folder("~/.claude-second");
     let run = rig.queued(1).await;
-    assert_eq!(rig.svc.start_now(&run.id).await.unwrap().state, RunState::Launching);
+    assert!(opened(rig.svc.start_now(&run.id).await.unwrap().state));
+}
+
+#[tokio::test]
+async fn a_queued_wave_put_on_codex_waits_for_a_claude_login_and_starts_once_it_has_one() {
+    let rig = ready().await;
+    AppConfig::update(&rig.fx.core.data_dir(), |config| config.providers.push(ProviderInstance { id: "codex".into(), driver: Driver::Codex, display_name: "Codex".into(), ..connections::default_claude() })).unwrap();
+    let run = rig.queued(1).await;
+    rig.set(&run, |r| r.spec.role = crate::domain::Role::parse(crate::runs::consumer::WAVE_ROLE).unwrap()).await;
+    rig.svc.set_model(&run.id, pick("codex", "default")).await.unwrap();
+    let waiting = rig.svc.start_now(&run.id).await.unwrap();
+    assert_eq!((waiting.state, waiting.wait_reason.as_deref()), (RunState::Queued, Some(crate::domain::wave::WAITS_FOR_CLAUDE)));
+    assert_eq!(rig.launches().await, 0);
+    let started = rig.svc.set_model(&run.id, pick("claude", "default")).await.unwrap();
+    assert!(opened(started.state) && started.wait_reason.is_none(), "a Claude login is tried at once");
+}
+
+#[tokio::test]
+async fn a_wave_the_launcher_does_not_reach_still_waits_for_claude_when_it_is_put_on_another_provider() {
+    let rig = ready().await;
+    AppConfig::update(&rig.fx.core.data_dir(), |config| config.providers.push(ProviderInstance { id: "codex".into(), driver: Driver::Codex, display_name: "Codex".into(), ..connections::default_claude() })).unwrap();
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, Some(rig.fx.item("CA-1")), None).await.unwrap().id;
+    let run = rig.queued(1).await;
+    rig.set(&run, |r| {
+        r.spec.role = crate::domain::Role::parse(crate::runs::consumer::WAVE_ROLE).unwrap();
+        r.spec.workstream = Some(ws.clone());
+        r.unapproved_auto_start = Some(serde_json::json!({ "rule": "investigate_triage", "afterRun": "r0" }));
+        r.wait_reason = Some("Waits for Claude, which is off.".into());
+    })
+    .await;
+    let after = rig.svc.set_model(&run.id, pick("codex", "default")).await.unwrap();
+    assert_eq!((after.state, after.wait_reason.as_deref()), (RunState::Queued, Some(crate::domain::wave::WAITS_FOR_CLAUDE)));
+    let after = rig.svc.set_model(&run.id, pick("claude", "default")).await.unwrap();
+    assert_eq!((after.state, after.wait_reason), (RunState::Queued, None), "a Claude login clears it");
+    assert_eq!(rig.launches().await, 0);
 }

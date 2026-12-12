@@ -8,8 +8,11 @@ import {
   QUIET_MINUTES,
   agentGroups,
   applyFilters,
+  filterOutlived,
   needsScope,
   needsAttention,
+  unfinishedKey,
+  leftUnfinished,
   yourAgents,
   formatTokens,
   groupRunsByWorkstream,
@@ -21,6 +24,7 @@ import {
   stoppedText,
   permissionRequest,
   progressText,
+  BEHIND_A_CLONE,
   quietMinutes,
   quietText,
   resultHeadline,
@@ -102,6 +106,19 @@ describe("how a state looks", () => {
     expect(runApproved(run("working", { id: "r1" }), [draft("rewrite", "applied", 5)])).toBe(false);
   });
 
+  it("reads a done run that left loose ends in the warning tone, the worst first, only when it is left unfinished, and one whose background work runs on as working there", () => {
+    const left = run("done", { looseEnds: { blocked: true, unpushed: 1 } });
+    expect(stateView(left, NOW, true, true)).toMatchObject({ label: "Finished, blocked", tone: "warn" });
+    expect(stateView(left, NOW, false, false)).toMatchObject({ label: "Ready to review", tone: "done" });
+    expect(stateView(run("done", { looseEnds: { unpushed: 2, unreported: true } }), NOW, false, true).label).toBe("Finished, unpushed");
+    const held = run("done", { looseEnds: { unreported: true }, backgroundHeld: new Date(NOW - 29 * 60_000).toISOString() });
+    expect(leftUnfinished(held, new Set(), NOW), "the turn after its background work may still report").toBe(false);
+    expect(stateView(held, NOW, false, false)).toMatchObject({ label: "Working in the background", tone: "accent" });
+    const pastCap = { ...held, backgroundHeld: new Date(NOW - 31 * 60_000).toISOString() };
+    expect(leftUnfinished(pastCap, new Set(), NOW), "past the cap Pip has heard of it, and so do you").toBe(true);
+    expect(stateView(pastCap, NOW, false, true)).toMatchObject({ label: "Finished, no report", tone: "warn" });
+  });
+
   it("swaps the working colour for the quiet one and stops pulsing", () => {
     expect(stateView(run("working", { lastProgressAt: iso(45) }), NOW)).toMatchObject({ label: "Working", tone: "warn", live: false });
   });
@@ -116,6 +133,13 @@ describe("the runs that wait on the person", () => {
     expect(runs.filter((r) => needsAttention(r, new Set(["d"]))).map((r) => r.id)).toEqual(["a", "b", "c"]);
     expect(yourAgents(runs, none).map((r) => r.id)).toEqual(["a", "b", "c", "d", "e"]);
     expect(yourAgents(runs, new Set(["d"])).map((r) => r.id)).toEqual(["a", "b", "c", "e"]);
+  });
+
+  it("count a finish that left loose ends until that finish is dismissed, so Pip's list and Your agents show it", () => {
+    const blocked = run("done", { id: "u", endedAt: iso(5), looseEnds: { blocked: true } });
+    expect(needsAttention(blocked, none)).toBe(true);
+    expect(yourAgents([blocked], none).map((r) => r.id)).toEqual(["u"]);
+    expect(needsAttention(blocked, new Set([unfinishedKey(blocked)]))).toBe(false);
   });
 
   it("leave out queued, done and stopped runs", () => {
@@ -168,6 +192,19 @@ describe("the Needs you filter", () => {
     expect(applyFilters(runs, { needs: true }, scope).map((r) => r.id)).toEqual([runs[1].id]);
   });
 
+  it("has outlived its use once nothing waits on you, and only while it is on", () => {
+    expect(filterOutlived({ needs: true }, 0)).toBe(true);
+    expect(filterOutlived({ needs: true }, 1)).toBe(false);
+    expect(filterOutlived(NO_FILTERS, 0)).toBe(false);
+  });
+
+  it("with nothing waiting hides every run, which is why it turns itself off then", () => {
+    const runs = sample();
+    const groups = agentGroups(runs, [], { needs: true }, needsScope([])).workstreams;
+    expect(groups.flatMap((g) => g.runs)).toHaveLength(0);
+    expect(agentGroups(runs, [], NO_FILTERS, needsScope([])).workstreams.flatMap((g) => g.runs)).toHaveLength(runs.length);
+  });
+
   it("moves with j and k, stays at the ends, and starts at either end from nothing", () => {
     const order = ["a", "b", "c"];
     expect(stepRun(order, "a", 1)).toBe("b");
@@ -195,6 +232,7 @@ describe("words on a card", () => {
     expect(runTitle(r, "  ")).toBe(`Investigator ${r.item!.key}`);
     expect(runTitle({ ...r, item: null, spec: { ...r.spec, brief: "Why is checkout\n slow?" } }, null)).toBe("Why is checkout slow?");
     expect(runTitle({ ...r, item: null, spec: { ...r.spec, brief: "  " } }, null)).toBe("Investigator payments");
+    expect(runTitle({ ...r, item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } }, null)).toBe("Investigator …abc123");
   });
 
   it("shows the first sentence of a result", () => {
@@ -394,6 +432,17 @@ describe("a run waiting for a slot", () => {
     expect(stateView(first, NOW).label).toBe("Waiting for a slot");
     expect(stateView(run("queued"), NOW).label).toBe("Queued");
     expect(progressText(run("queued"))).toBe("Waiting to start");
+  });
+
+  it("says why a queued run waits, with its place in line when it waits for a slot", () => {
+    const full = { ...waiting("a", 1), queueReason: "Waits for a slot: 5 agents are running, as many as Settings allows" };
+    expect(progressText(full, [full, waiting("b", 2)])).toBe("Waits for a slot: 5 agents are running, as many as Settings allows · 1st in line");
+    expect(progressText(full)).toBe("Waits for a slot: 5 agents are running, as many as Settings allows");
+    const clone = { ...waiting("c", 3), queueReason: BEHIND_A_CLONE };
+    expect(stateView(clone, NOW).label).toBe("Waiting for its clone");
+    expect(stateView(full, NOW).label).toBe("Waiting for a slot");
+    expect(progressText(run("queued", { queueReason: "Waits while another agent starts" }))).toBe("Waits while another agent starts");
+    expect(progressText(run("launching", { queueReason: "Waits while another agent starts" }))).toBe("Starting up");
   });
 
   it("counts in ordinals", () => {

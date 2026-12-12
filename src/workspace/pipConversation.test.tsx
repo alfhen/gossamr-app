@@ -3,15 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { itemRef } from "../backend/mockConnector";
 import { useClaude, type Turn } from "../claudeStore";
 import { docFromText } from "../lib/docs";
-import type { Intent, Proposal, RunSpec, WorkstreamView, Run, WorkContainer, WorkItem } from "../types";
+import type { ConnectionInfo, Intent, Proposal, RunSpec, WorkstreamView, Run, WorkContainer, WorkItem } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { draftDecisions } from "./DraftPreview";
 import { DRAFT_CARD, onDraftCardKey, stepDraftCards, upToNewestDraft } from "./draftKeys";
-import { Composer, ComposerFooter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro } from "./PipConversation";
+import { Composer, ComposerFooter, addressOf, sendsOnEnter, GENERAL_CONVERSATION, PipConversation, draftsForTicket, otherTicketsRow, openWakeRun, keepUnsentInput, unsentInputOf, wakeHeader, overflows, WAKE_FADE, wakeIsLong, wakeParts, workstreamConversation, workstreamIntro, generalIntro, talksOfTickets } from "./PipConversation";
 import { useWorkView } from "./workViewStore";
 import { useTabs } from "./tabsStore";
 import { useRuns } from "./runsStore";
 import { useWorkstreams } from "./workstreamsStore";
+import { usePip } from "./pipStore";
 import { MockBackend } from "../backend/mock";
 import { GENERAL_CONVERSATION as FROM_PANE, PIP_INPUT_ID } from "./PipPane";
 import { Markdown } from "../components/Markdown";
@@ -256,7 +257,7 @@ describe("PipConversation", () => {
     const ws = renderToStaticMarkup(<PipConversation conversation={workstreamConversation("ws-404")} proposals={[]} />);
     expect(ws).toContain("data-empty-workstream");
     const intro = /<p data-empty-workstream="true"[^>]*>([^<]*)<\/p>/.exec(ws)?.[1] ?? "";
-    expect(intro).toBe("Everything for this ticket stays here: its agents, drafts and our conversation.");
+    expect(intro).toBe("Everything for this workstream stays here: its agents, drafts and our conversation.");
     expect(ws).not.toContain("/stop");
     expect(ws).not.toContain("Ask me about a ticket");
     const general = renderToStaticMarkup(<PipConversation conversation={GENERAL_CONVERSATION} proposals={[]} />);
@@ -264,11 +265,29 @@ describe("PipConversation", () => {
     expect(general).not.toContain("data-empty-workstream");
   });
 
+  it("opens General on workstreams and repositories with GitHub alone, and on tickets once a tracker is there", () => {
+    const github = { id: "github:ada", kind: "github", enabled: true } as ConnectionInfo;
+    const project = { id: "githubProject:acme-7", kind: "githubProject", enabled: true } as ConnectionInfo;
+    const jira = { id: "jira:acme", kind: "jira", enabled: true } as ConnectionInfo;
+    const sample = { id: "mock", kind: "mock", enabled: true } as ConnectionInfo;
+    const loaded = (connections: ConnectionInfo[]) => talksOfTickets({ connections, connectionsLoaded: true });
+    expect(loaded([github])).toBe(false);
+    expect(loaded([])).toBe(false);
+    expect(loaded([github, project])).toBe(true);
+    expect(loaded([jira])).toBe(true);
+    expect(loaded([sample])).toBe(true);
+    expect(talksOfTickets({ connections: [], connectionsLoaded: false })).toBe(true);
+    expect(generalIntro(false)).toBe("Ask me about your workstreams and repositories, or tell me what to show or draft.");
+    expect(generalIntro(true)).toBe("Ask me about a ticket, or tell me what to show or draft.");
+  });
+
   it("names the workstream's ticket in its intro,", () => {
     setTurns({});
     expect(workstreamIntro({ itemKey: "CA-401", title: "CA-401 Welcome flow refresh" })).toBe("Everything for CA-401 Welcome flow refresh stays here: its agents, drafts and our conversation.");
     expect(workstreamIntro({ itemKey: "CA-401", title: "Welcome flow refresh" })).toBe("Everything for CA-401 Welcome flow refresh stays here: its agents, drafts and our conversation.");
     expect(workstreamIntro({ itemKey: null, title: "Tidy the docs" })).toBe("Everything for Tidy the docs stays here: its agents, drafts and our conversation.");
+    expect(workstreamIntro({ itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123 Import fails" })).toBe("Everything for …abc123 Import fails stays here: its agents, drafts and our conversation.");
+    expect(workstreamIntro({ itemKey: "CA-1", title: "CA-10 Other" })).toBe("Everything for CA-1 CA-10 Other stays here: its agents, drafts and our conversation.");
     const before = useWorkstreams.getInitialState().list;
     const ws: WorkstreamView = {
       workstream: { id: "ws-405", connectionId: "mock", itemKey: "CA-405", repo: null, title: "CA-405 Export fix", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-10-01T10:00:00Z", closedAt: null, basis: null },
@@ -297,7 +316,7 @@ describe("PipConversation", () => {
     const render = (conversation: string) => renderToStaticMarkup(<Composer conversation={conversation} attached={attached} looking="the board" scene={{ itemKey: null, route: "agents", runOpen: false, workstream: true }} />);
     try {
       keepUnsentInput(a, "half a thought about A");
-      expect(render(a)).toContain('value="half a thought about A"');
+      expect(render(a)).toContain(">half a thought about A</textarea>");
       expect(render(b)).not.toContain("half a thought");
       expect(unsentInputOf(b)).toBe("");
       keepUnsentInput(b, "B's own");
@@ -309,6 +328,81 @@ describe("PipConversation", () => {
       keepUnsentInput(a, "");
       keepUnsentInput(b, "");
     }
+  });
+
+  describe("where a message goes", () => {
+    const asked = { question: "Unlock the signing key and reply here.", at: "2026-06-01T10:00:00Z", seq: 4 };
+    const view = (pipAsk: WorkstreamView["pipAsk"] = null) => ({ workstream: { id: "ws-1", title: "CA-401 Retry the refund" }, pipAsk }) as unknown as WorkstreamView;
+
+    it("answers Pip's question only when the person chose to answer that very question in that workstream", () => {
+      expect(addressOf(null, null)).toEqual({ to: "General", question: null, answers: null });
+      expect(addressOf(view(asked), null)).toEqual({ to: "Workstream: CA-401 Retry the refund", question: asked, answers: null });
+      expect(addressOf(view(asked), { workstream: "ws-1", seq: 4 }).answers).toBe(4);
+      expect(addressOf(view(asked), { workstream: "ws-2", seq: 4 }).answers, "chosen in another workstream").toBeNull();
+      expect(addressOf(view({ ...asked, seq: 6 }), { workstream: "ws-1", seq: 4 }).answers, "a newer question since, in the same second").toBeNull();
+      expect(addressOf(view(null), { workstream: "ws-1", seq: 4 }).answers, "answered or dismissed since").toBeNull();
+    });
+
+    it("says over the input which conversation a message goes to, and whether it answers Pip", () => {
+      const attached = { images: [], add: async () => {}, remove: () => {}, take: () => [] } as unknown as Parameters<typeof Composer>[0]["attached"];
+      const before = useWorkstreams.getInitialState().list;
+      const render = () => renderToStaticMarkup(<Composer conversation={workstreamConversation("ws-1")} attached={attached} looking="the board" scene={{ itemKey: null, route: "agents", runOpen: false, workstream: true }} />);
+      try {
+        useWorkstreams.getInitialState().list = [view(asked)];
+        const fresh = render();
+        expect(fresh).toContain('data-composer-to="new"');
+        expect(fresh).toContain("New message to Workstream: CA-401 Retry the refund");
+        expect(fresh).toContain("Pip&#x27;s question stays open: “Unlock the signing key and reply here.”");
+        expect(fresh).toMatch(/>Answer it<\/button>/);
+        expect(fresh).toMatch(/type="submit"[^>]*>Ask<\/button>/);
+
+        usePip.getInitialState().answering = { workstream: "ws-1", seq: 4 };
+        const answering = render();
+        expect(answering).toContain('data-composer-to="answer"');
+        expect(answering).toContain("Your answer to Pip in Workstream: CA-401 Retry the refund");
+        expect(answering).toMatch(/type="submit"[^>]*>Answer<\/button>/);
+
+        const general = renderToStaticMarkup(<Composer conversation={GENERAL_CONVERSATION} attached={attached} looking="the board" scene={{ itemKey: null, route: "agents", runOpen: false }} />);
+        expect(general).toContain(">New message to General</p>");
+        expect(general).not.toContain("Answer it");
+      } finally {
+        useWorkstreams.getInitialState().list = before;
+        usePip.getInitialState().answering = null;
+      }
+    });
+  });
+
+  it("writes a question in a text box that starts one line high, so a long one can grow to several", () => {
+    const attached = { images: [], add: async () => {}, remove: () => {}, take: () => [] } as unknown as Parameters<typeof Composer>[0]["attached"];
+    const html = renderToStaticMarkup(<Composer conversation={GENERAL_CONVERSATION} attached={attached} looking="the board" scene={{ itemKey: null, route: "workspace", runOpen: false }} />);
+    expect(html).toMatch(/<textarea[^>]*id="pip-input"/);
+    expect(html).toMatch(/<textarea[^>]*rows="1"/);
+    expect(html).toMatch(/<textarea[^>]*class="[^"]*max-h-40[^"]*resize-none/);
+    expect(html).not.toMatch(/<input[^>]*id="pip-input"/);
+  });
+
+  describe("Enter in the composer", () => {
+    const key = (over: Partial<Parameters<typeof sendsOnEnter>[0]> = {}) => ({ key: "Enter", shiftKey: false, altKey: false, keyCode: 13, nativeEvent: { isComposing: false }, ...over });
+
+    it("sends on Enter alone, or with Cmd or Ctrl", () => {
+      expect(sendsOnEnter(key())).toBe(true);
+      expect(sendsOnEnter({ ...key(), metaKey: true } as Parameters<typeof sendsOnEnter>[0])).toBe(true);
+    });
+
+    it("makes a new line on Shift+Enter or Option+Enter", () => {
+      expect(sendsOnEnter(key({ shiftKey: true }))).toBe(false);
+      expect(sendsOnEnter(key({ altKey: true }))).toBe(false);
+    });
+
+    it("leaves an Enter that ends an input method's composition to commit the characters", () => {
+      expect(sendsOnEnter(key({ nativeEvent: { isComposing: true } }))).toBe(false);
+      expect(sendsOnEnter(key({ keyCode: 229 }))).toBe(false);
+    });
+
+    it("ignores every other key", () => {
+      expect(sendsOnEnter(key({ key: "a", keyCode: 65 }))).toBe(false);
+      expect(sendsOnEnter(key({ key: "ArrowUp", keyCode: 38 }))).toBe(false);
+    });
   });
 
   it("has no commands: the composer takes only questions for Pip", () => {

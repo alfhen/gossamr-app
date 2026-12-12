@@ -1,4 +1,5 @@
 import type { KeyboardEvent } from "react";
+import { HoldCardHeight } from "./PermissionRequests";
 import { archiveControl } from "../lib/archiveRuns";
 import { roleLabel } from "../lib/roles";
 import type { ReviewView, Run } from "../types";
@@ -8,6 +9,7 @@ import { ownKey } from "./agentKeys";
 import { ageSince, ageText, branchOf, formatTokens, repoName, runTitle } from "./agentsLogic";
 import { useStateView } from "./useStateView";
 import { runRef } from "../lib/runNames";
+import { shownKey, wholeKey } from "../lib/shownKey";
 import { verdictChip, verdictText } from "./runSheetLogic";
 import { Button } from "../components/Button";
 
@@ -87,7 +89,7 @@ export function VerdictChip({ review }: { review: ReviewView }) {
   );
 }
 
-export const ticketLabel = (run: Run) => run.item?.key ?? null;
+export const ticketLabel = (run: Run) => (run.item ? shownKey(run.item) : null);
 
 export function onActivate(open: () => void) {
   return (ev: KeyboardEvent) => {
@@ -137,7 +139,7 @@ export function AgentCard({ run, now, selected, position, total, ticketTitle, la
       data-run-id={run.id}
       data-state={run.state}
       tabIndex={0}
-      aria-label={`${title}, ${view.label}`}
+      aria-label={`${title}${run.item && !ticketTitle?.trim() && wholeKey(run.item) ? ` (${wholeKey(run.item)})` : ""}, ${view.label}`}
       aria-posinset={position}
       aria-setsize={total}
       aria-current={selected ? "true" : undefined}
@@ -146,13 +148,14 @@ export function AgentCard({ run, now, selected, position, total, ticketTitle, la
       onKeyDown={asking ? undefined : onActivate(onOpen)}
       className={`ws-agent-card relative grid cursor-pointer content-start gap-1.5 border-b border-ws-sep py-3 pr-2 pl-6 outline-offset-[-2px] ${selected ? "bg-ws-accent-soft" : "hover:bg-ws-hover"}`}
     >
+      <HoldCardHeight run={run} />
       <span className="absolute top-[17px] left-2 flex">
         <Dot tone={view.tone} live={view.live} />
       </span>
       <div className="flex min-w-0 items-center gap-2">
         <RunLabel label={label} />
         <RoleChip role={run.spec.role} />
-        {ticketLabel(run) && <span className="font-mono text-sm font-semibold text-ws-ink2">{ticketLabel(run)}</span>}
+        {run.item && <span title={wholeKey(run.item)} className="font-mono text-sm font-semibold text-ws-ink2">{ticketLabel(run)}</span>}
         <span className="ml-auto flex shrink-0 items-center gap-1">
           {review && <VerdictChip review={review} />}
           {onOpenNeed && <InNeedsYou onOpen={onOpenNeed} />}

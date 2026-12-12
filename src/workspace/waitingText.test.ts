@@ -14,4 +14,9 @@ describe("why a queued agent waits", () => {
     const waiting = run({ slotWaitSince: "2026-01-01T00:00:00Z", waitReason: "Waits for Claude personal, which is off." });
     expect(waitingText(waiting)).toBe("Waits for Claude personal, which is off. It starts on its own once that changes.");
   });
+
+  it("says a run waits for its repository's clone, not for a slot, when that is what holds it", () => {
+    const cloning = run({ slotWaitSince: "2026-01-01T00:00:00Z", queueReason: "Waits while its repository's clone is made" }, null);
+    expect(waitingText(cloning)).toBe("It is approved and starts on its own once its repository's clone is ready. Stop it if you no longer want it.");
+  });
 });

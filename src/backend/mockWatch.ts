@@ -24,9 +24,15 @@ export interface MockOptions {
   pipPace?: number;
   /** "none" is a GitHub token that can't write to pull requests anywhere, so no review draft can be posted. */
   reviewAccess?: "none";
+  /** "read" is a gh token with `read:project` alone, so a project's drafts wait for the `project` scope (`?mockProjectScope=read`). */
+  projectScope?: "read";
   /** 2 adds a second Jira account with its own site, which shares the project key CA and the ticket key CA-402 with the first (`?jira=2`). */
   jira?: 2;
-  runs?: { seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones"; epoch?: number; cap?: number; planDescription?: boolean; untrusted?: boolean; trustRefused?: boolean; gitRules?: boolean; prSurfaceMs?: number | null };
+  /** No Jira and no sample data: GitHub alone, as a person who starts without Jira (`?mockJira=none`). */
+  githubOnly?: boolean;
+  /** How the harness stands from the start: another build of the same protocol, one that can't start, one the backend can't ask, or one whose every action fails (`?mockHarness=older`, `failed`, `unreachable` or `refuses`). */
+  harness?: "older" | "failed" | "unreachable" | "refuses";
+  runs?: { seed?: "busy" | "kinds" | "empty" | "many" | "failures" | "stuck" | "reports" | "clones" | "harness" | "permissions" | "codex" | "gemini"; epoch?: number; cap?: number; planDescription?: boolean; gitRules?: boolean; prSurfaceMs?: number | null };
 }
 
 interface Stored {
@@ -115,6 +121,10 @@ export interface MockHandle {
   startAgent(key: string, role: string, over?: { brief?: string; pr?: number; repo?: string }): string;
   /** Has working run `id` ask the person `question`, as `MockRuns.ask` does. */
   askRun(id: string, question: string): void;
+  /** Has working run `id` stream `piece` of its current block, as `MockRuns.stream` does. */
+  streamText(id: string, piece: string): void;
+  /** Ends run `id`'s block with its whole `text`, which becomes a row of its timeline, as `MockRuns.say` does. */
+  sayText(id: string, text: string): void;
   /** Has working run `id` ask permission for `needs` (`approve Bash: git push`), as `MockRuns.askPermission` does. */
   askPermission(id: string, needs: string): void;
   /** Has working run `id` be blocked on Claude's sign-in, as `MockRuns.block` does. */
@@ -123,8 +133,16 @@ export interface MockHandle {
   loseRun(id: string): void;
   /** The run ids Terminal was opened on (`runsAttach`), oldest first. */
   attached(): string[];
+  /** The run of every answer tried, refused or not. */
+  answerTries(): string[];
+  /** Has run `id`'s agent withdraw its open permission request `request`, as `MockRuns.withdrawPermission` does. */
+  withdrawPermission(id: string, request: string): void;
+  /** Every permission answer that went through, oldest first. */
+  permissionAnswers(): { run: string; request: string; decision: "allow" | "deny" }[];
   /** The command Terminal was opened on for each run in `attached`. */
   attachCommands(): string[];
+  /** Pip's message to run `id`, as `message_agent`: how it went, or the sentence it was refused with. */
+  messageAgent(id: string, text: string): string;
   /** How many times Reveal in Finder was pressed for the work folder. */
   workFolderReveals(): number;
   /** The commands Terminal was opened on from a connection's detail, oldest first. */
@@ -149,6 +167,8 @@ export interface MockHandle {
   editTicket(item: string | ItemRef, change: TicketEdit): void;
   /** Has the sync of a Jira account after the first fail (`refused` is a token Jira turned down, `offline` a network failure), or recover with null. */
   failJira(instanceId: string, problem: "refused" | "offline" | null): void;
+  /** Lets the harness answer again after `?mockHarness=unreachable`. */
+  reachHarness(): void;
   /** Marks pending draft `id` as edited by the person, so a newer draft of the same kind stays beside it. */
   noteEdited(id: string): void;
   /** Every review the sample GitHub was sent, oldest first: the only writes it takes, each from a draft the person approved. */
@@ -187,13 +207,14 @@ export interface TicketEdit {
 
 /** The parts of the sample backend the handle reaches. */
 export interface MockClockParts {
-  runs: { advance(id?: string): void; list(): { id: string; spec: { role: string; prSha?: string | null; name: string }; state: string; passes?: number; item?: { key: string } | null; shortId?: string | null; digest: string; runsOn?: ModelChoice | null }[]; surfacePullRequests(): boolean; launches(): MockLaunch[]; scriptNext(kind: Step, script: ScriptedFinish): void; pipStart(a: { workstream: string | null; role: string; brief: string | null; repo: string | null; pr?: number | null; item: ItemRef | null }, requestId: string): { id: string }; ask(id: string, question: string): unknown; askPermission(id: string, needs: string): unknown; block(id: string): unknown; lose(id: string): unknown; readonly attached: readonly string[]; readonly attachCommands: readonly string[]; readonly workFolderReveals: number };
+  runs: { advance(id?: string): void; list(): { id: string; spec: { role: string; prSha?: string | null; name: string }; state: string; passes?: number; item?: { key: string } | null; shortId?: string | null; digest: string; runsOn?: ModelChoice | null }[]; surfacePullRequests(): boolean; launches(): MockLaunch[]; scriptNext(kind: Step, script: ScriptedFinish): void; pipStart(a: { workstream: string | null; role: string; brief: string | null; repo: string | null; pr?: number | null; item: ItemRef | null }, requestId: string): { id: string }; ask(id: string, question: string): unknown; stream(id: string, piece: string): void; say(id: string, text: string): void; askPermission(id: string, needs: string): unknown; block(id: string): unknown; lose(id: string): unknown; readonly attached: readonly string[]; readonly answerTries: readonly string[]; withdrawPermission(id: string, request: string): unknown; readonly permissionAnswers: readonly { run: string; request: string; decision: "allow" | "deny" }[]; readonly attachCommands: readonly string[]; readonly workFolderReveals: number; messageAgent(id: string, text: string): string };
   workstreams?: { list(includeClosed?: boolean): { workstream: { id: string; itemKey: string | null; closedAt: string | null } }[]; events(id: string): MockHandleEvent[]; pause(id: string, reason: "person" | "ceiling", actor: "supervisor"): unknown; seedEvent(id: string, actor: WorkstreamActor, action: string, at: string, extra?: { runId?: string | null; proposalId?: string | null; detail?: string | null }): unknown };
   draftReview: MockHandle["draftReview"];
   proposals?: { writes: readonly { proposalId: string; intent: Intent }[]; list(): Proposal[]; noteEdited(id: string): void };
   pip?: { hold(on: boolean): void; idle(): boolean };
   tickets?: { edit(item: string | ItemRef, change: TicketEdit): void };
   jira?: { fail(instanceId: string, problem: "refused" | "offline" | null): void };
+  harness?: { reach(): void };
   terminals?: readonly string[];
   providers?: { addClaude(name: string, folder: string, state: GithubProbeState): void };
   revealedFolders?: readonly string[];
@@ -208,13 +229,13 @@ declare global {
 /**
  * The scripted runs never move by themselves, so in a dev browser (never a build, never a test outside a browser) the sample
  * backend puts its clock on `globalThis.__gossamrMock`: `__gossamrMock.advanceRuns()` steps every unfinished run along and
- * `advanceRuns(id)` one run; `workstreamEvents()` reads the workstreams' audit, `runs()` lists the runs, `askPermission(id, needs)` has a run ask permission, `attached()` lists the runs Terminal was opened on, `workFolderReveals()` counts the times the work folder was shown in Finder, `providerReveals()` lists the provider folders shown there, `reviewDrafts()` lists the GitHub review drafts, `launches()` lists every
+ * `advanceRuns(id)` one run; `workstreamEvents()` reads the workstreams' audit, `runs()` lists the runs, `askPermission(id, needs)` has a run ask permission, `streamText(id, piece)` has a working run stream a piece of its block and `sayText(id, text)` end the block with its whole text, `attached()` lists the runs Terminal was opened on, `workFolderReveals()` counts the times the work folder was shown in Finder, `providerReveals()` lists the provider folders shown there, `reviewDrafts()` lists the GitHub review drafts, `launches()` lists every
  * launch with the guard the mock launcher passed Claude Code, and `surfacePullRequests()` shows the
  * draft pull requests finished builds opened without waiting, `githubWrites()` lists the reviews posted to the sample GitHub,
  * `movePullHead(repo, number)` force-pushes a pull request, `githubPostsTried()` counts the posts asked for and
  * `loseNextReviewAnswer(kept)` loses the next post's answer, and `probeGithub(state)` has the GitHub probe find `ready`, `notSignedIn`, `notFound`, `error` or `off`, and `refuseGithubToken()` has GitHub turn down the stored token. The last sample backend made wins.
  */
-export function exposeMockClock({ runs, workstreams, proposals, pip, tickets, jira, github, providers, terminals, revealedFolders, draftReview }: MockClockParts) {
+export function exposeMockClock({ runs, workstreams, proposals, pip, tickets, jira, harness, github, providers, terminals, revealedFolders, draftReview }: MockClockParts) {
   if (!import.meta.env.DEV || typeof window === "undefined") return;
   globalThis.__gossamrMock = {
     advanceRuns: (id) => runs.advance(id),
@@ -228,11 +249,23 @@ export function exposeMockClock({ runs, workstreams, proposals, pip, tickets, ji
       return runs.pipStart({ workstream: ws, role, brief: over.brief ?? "Look into this work and report what you found.", repo: over.repo ?? null, pr: over.pr ?? null, item: { connectionId: "mock", externalId: key, key } }, `handle-${Date.now()}-${Math.random()}`).id;
     },
     askRun: (id, question) => void runs.ask(id, question),
+    streamText: (id, piece) => runs.stream(id, piece),
+    sayText: (id, text) => runs.say(id, text),
     askPermission: (id, needs) => void runs.askPermission(id, needs),
     blockRun: (id) => void runs.block(id),
     loseRun: (id) => void runs.lose(id),
     attached: () => [...runs.attached],
+    answerTries: () => [...runs.answerTries],
+    withdrawPermission: (id, request) => void runs.withdrawPermission(id, request),
+    permissionAnswers: () => [...runs.permissionAnswers],
     attachCommands: () => [...runs.attachCommands],
+    messageAgent: (id, text) => {
+      try {
+        return runs.messageAgent(id, text);
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    },
     workFolderReveals: () => runs.workFolderReveals,
     connectionTerminals: () => [...(terminals ?? [])],
     providerReveals: () => [...(revealedFolders ?? [])],
@@ -258,6 +291,7 @@ export function exposeMockClock({ runs, workstreams, proposals, pip, tickets, ji
     pipIdle: () => pip?.idle() ?? true,
     editTicket: (item, change) => tickets?.edit(item, change),
     failJira: (instanceId, problem) => jira?.fail(instanceId, problem),
+    reachHarness: () => harness?.reach(),
     noteEdited: (id) => {
       if (!proposals) throw new Error("the sample clock has no drafts");
       proposals.noteEdited(id);
@@ -289,7 +323,7 @@ function writtenKey(intent: Intent): string | null {
 
 type MockHandleEvent = ReturnType<MockHandle["workstreamEvents"]>[number];
 
-/** In a dev browser, `?mockProjects=60` sets how many projects the sample catalog lists, and `?mockRepos=30` signs in a GitHub connection with that many repositories. `?runs=busy` (without the other kinds), `empty`, `many`, `failures` or `reports` (a finished run for each way a result can have been read) changes the scripted agent runs, `?runsCap=3` sets how many agents may run at once `?runsUntrusted=1` makes Claude refuse every clone until Trust this clone is used (or trusted in Terminal), and `?mockTrust=refused` makes Trust this clone refuse, so Terminal comes first. `?runsGitRules=1` gives the sample git folder rules, so Settings warns they don't reach the work folder. `?prSurface=manual` keeps a finished build's draft pull request off the code host until `__gossamrMock.surfacePullRequests()` (or Sync now) shows it, rather than after a moment. `?pipPace=200` slows the scripted Pip to 200ms a word, so a question can be queued behind one it is still answering. `?mockGithubProbe=notSignedIn` (or another state) sets what the GitHub probe finds from the start, and `?mockClaudeProbe=` does the same for the Claude provider. The mock always lists the default Claude provider; `?mockGithubRecheck=hold` keeps the sample GitHub checking its drafts after it is turned back on until `__gossamrMock.finishGithubRecheck()`. `?mockJiraToken=expiring` or `refused` gives the sample connection a token close to its expiry, or one Jira turned down (the banner asks for a new one). `?jira=2` adds a second Jira account (see `MockOptions.jira`), and `__gossamrMock.failJira("jira_2", "refused" | "offline" | null)` makes its sync fail or recover. `?mockReviewAccess=none` makes the GitHub token unable to write to any pull request, so a review draft can't be posted and its card offers GitHub instead (repositories the sample can only read never take a review either). The runs move only when told to: see `exposeMockClock` above for `__gossamrMock.advanceRuns()`. */
+/** In a dev browser, `?mockProjects=60` sets how many projects the sample catalog lists, and `?mockRepos=30` signs in a GitHub connection with that many repositories. `?runs=busy` (without the other kinds), `empty`, `many`, `failures`, `reports` (a finished run for each way a result can have been read) or `harness` (runs on the harness in each state the page shows for them) changes the scripted agent runs, `?runsCap=3` sets how many agents may run at once. `?runsGitRules=1` gives the sample git folder rules, so Settings warns they don't reach the work folder. `?prSurface=manual` keeps a finished build's draft pull request off the code host until `__gossamrMock.surfacePullRequests()` (or Sync now) shows it, rather than after a moment. `?pipPace=200` slows the scripted Pip to 200ms a word, so a question can be queued behind one it is still answering. `?mockGithubProbe=notSignedIn` (or another state) sets what the GitHub probe finds from the start, and `?mockClaudeProbe=` does the same for the Claude provider. The mock always lists the default Claude provider; `?mockGithubRecheck=hold` keeps the sample GitHub checking its drafts after it is turned back on until `__gossamrMock.finishGithubRecheck()`. `?mockJiraToken=expiring` or `refused` gives the sample connection a token close to its expiry, or one Jira turned down (the banner asks for a new one). `?jira=2` adds a second Jira account (see `MockOptions.jira`), and `__gossamrMock.failJira("jira_2", "refused" | "offline" | null)` makes its sync fail or recover. `?mockReviewAccess=none` makes the GitHub token unable to write to any pull request, so a review draft can't be posted and its card offers GitHub instead (repositories the sample can only read never take a review either). The runs move only when told to: see `exposeMockClock` above for `__gossamrMock.advanceRuns()`. */
 export function mockOptionsFromUrl(): MockOptions {
   if (!import.meta.env.DEV || typeof location === "undefined") return {};
   const params = new URLSearchParams(location.search);
@@ -310,18 +344,20 @@ export function mockOptionsFromUrl(): MockOptions {
   const jiraToken = params.get("mockJiraToken");
   if (jiraToken === "expiring" || jiraToken === "refused") options.jiraToken = jiraToken;
   if (params.get("jira") === "2") options.jira = 2;
+  if (params.get("mockJira") === "none") options.githubOnly = true;
   const pace = count("pipPace");
   if (pace) options.pipPace = pace;
   if (params.get("mockReviewAccess") === "none") options.reviewAccess = "none";
+  if (params.get("mockProjectScope") === "read") options.projectScope = "read";
+  const harness = params.get("mockHarness");
+  if (harness === "older" || harness === "failed" || harness === "unreachable" || harness === "refuses") options.harness = harness;
   const seed = params.get("runs");
   options.runs = {
     // The scripted ages count back from now, so the runs look recent whenever the page is opened.
     epoch: Date.now(),
-    seed: seed === "empty" || seed === "many" || seed === "failures" || seed === "busy" || seed === "stuck" || seed === "reports" || seed === "clones" ? seed : "kinds",
+    seed: seed === "empty" || seed === "many" || seed === "failures" || seed === "busy" || seed === "stuck" || seed === "reports" || seed === "clones" || seed === "harness" || seed === "permissions" || seed === "codex" || seed === "gemini" ? seed : "kinds",
     cap: count("runsCap"),
     planDescription: true,
-    untrusted: params.get("runsUntrusted") === "1",
-    trustRefused: params.get("mockTrust") === "refused",
     gitRules: params.get("runsGitRules") === "1",
     prSurfaceMs: params.get("prSurface") === "manual" ? null : undefined,
   };

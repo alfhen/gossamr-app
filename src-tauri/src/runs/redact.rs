@@ -5,12 +5,32 @@
 
 use std::ops::Range;
 
-pub(crate) const MASK: &str = "[redacted]";
+pub const MASK: &str = "[redacted]";
 const SECRET_NAMES: [&str; 8] = ["secret", "token", "password", "passwd", "api_key", "api-key", "apikey", "private"];
 const HEADERS: [&str; 4] = ["authorization:", "cookie:", "x-api-key:", "x-auth-token:"];
 
 pub fn redact(text: &str) -> String {
     text.split_inclusive('\n').map(redact_line).collect()
+}
+
+/// `redact`, and the value of a spaced `name = value` too. For words a person or Pip wrote: in an agent's report
+/// `let token = next()` is code, so `redact` leaves it.
+pub fn redact_spaced(text: &str) -> String {
+    let masked = text.split_inclusive('\n').map(|line| {
+        let mut spans = Vec::new();
+        for word in words(line) {
+            let name = line[word.clone()].split('=').next().unwrap_or_default();
+            let (after, spaced) = (&line[word.start + name.len()..], line[word.start + name.len()..].trim_start_matches([' ', '\t']));
+            let Some(value) = spaced.strip_prefix('=').filter(|value| is_secret_name(name) && !value.starts_with('=')) else { continue };
+            let from = word.start + name.len() + after.len() - value.trim_start_matches([' ', '\t']).len();
+            match line[from..].starts_with(['"', '\'']) {
+                true => quoted_value(line, from, &mut spans),
+                false => spans.extend(words(&line[from..]).first().filter(|next| next.start == 0).map(|next| from..from + next.end)),
+            }
+        }
+        apply(line, spans)
+    });
+    redact(&masked.collect::<String>())
 }
 
 fn redact_line(line: &str) -> String {
@@ -62,6 +82,13 @@ fn words(s: &str) -> Vec<Range<usize>> {
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SECRET_NAMES.iter().any(|n| lower.contains(n))
+}
+
+/// Whether a JSON key names a secret: a secret-looking name, or a header that carries one (`Authorization`, `Cookie`).
+/// The text rules see a header only with its colon, so a key holding the header's name alone needs this.
+pub(super) fn is_secret_key(key: &str) -> bool {
+    let header = key.trim().trim_end_matches(':');
+    is_secret_name(key) || HEADERS.iter().map(|h| h.trim_end_matches(':')).chain(["set-cookie", "proxy-authorization"]).any(|h| h.eq_ignore_ascii_case(header))
 }
 
 fn word_spans(body: &str, spans: &mut Vec<Range<usize>>) {
@@ -229,6 +256,16 @@ mod tests {
         assert_eq!(redact("curl 'https://x.test/a?id=1&access_token=s3cr3t&b=2'"), "curl 'https://x.test/a?id=1&access_token=[redacted]&b=2'");
         assert_eq!(redact("MY-API-KEY=k MYAPIKEY=k"), "MY-API-KEY=[redacted] MYAPIKEY=[redacted]");
         assert_eq!(redact("SECRET_SAUCE=ketchup"), "SECRET_SAUCE=[redacted]");
+    }
+
+    #[test]
+    fn a_spaced_assignment_loses_its_value_in_words_a_person_or_pip_wrote() {
+        assert_eq!(redact_spaced("Start a wave. client_secret = hunter2 now"), "Start a wave. client_secret = [redacted] now");
+        assert_eq!(redact_spaced("token =abc and PASSWORD= x9\nAPI_KEY = \"two words\" ok"), "token =[redacted] and PASSWORD= [redacted]\nAPI_KEY = \"[redacted]\" ok");
+        assert_eq!(redact_spaced("TOKEN=abc Bearer abc123def456"), "TOKEN=[redacted] Bearer [redacted]");
+        for text in ["a = b", "if token == next", "the token budget", "token =", "h\u{e5}rd = \u{e9}"] {
+            assert_eq!(redact_spaced(text), text);
+        }
     }
 
     #[test]

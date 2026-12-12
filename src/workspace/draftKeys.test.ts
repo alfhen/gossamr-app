@@ -15,6 +15,7 @@ const INTENTS: Record<Intent["type"], Intent> = {
   create: { type: "create", container: { connectionId: "mock", externalId: "CA" }, fields: { title: "New", body: docFromText("") } as never, link: null },
   link: { type: "link", from: ref, to: itemRef("CA-401"), kind: "relates" as never },
   update: { type: "update", item: ref, patch: {} as never },
+  convert: { type: "convert", item: ref, repo: "acme/shop" },
   rewrite: { type: "rewrite", item: ref, title: { from: "Old", to: "New" }, body: null, flattened: [] },
   startRun: { type: "startRun", connectionId: "mock", item: ref, spec },
   followUp: { type: "followUp", connectionId: "mock", runId: "run-1", item: ref, message: "Again.", reason: "open questions" },
@@ -50,7 +51,7 @@ const draft = (intent: Intent, state: ProposalState = { type: "pending" }): Prop
   run: null,
 });
 
-const INLINE = new Set(["comment", "transition", "subtasks", "create", "link", "update"]);
+const INLINE = new Set(["comment", "transition", "subtasks", "create", "link", "update", "convert"]);
 const EDITABLE = new Set(["comment", "rewrite", "subtasks", "create", "githubReview"]);
 const KEYS = ["a", "e", "d", "s", "Enter", "o", "x", "A", "ArrowUp", " "];
 

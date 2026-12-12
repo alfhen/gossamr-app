@@ -1,5 +1,6 @@
 import { docText } from "./docs";
 import { maskSecrets } from "./riskyText";
+import { shownKey } from "./shownKey";
 import { relativeTime } from "./views";
 import type { BasisField, ConnectionInfo, Intent, ItemRef, Proposal, ReviewComment } from "../types";
 
@@ -15,6 +16,7 @@ export function targetOf(intent: Intent): ItemRef | null {
     case "transition":
     case "update":
     case "rewrite":
+    case "convert":
       return intent.item;
     case "link":
       return intent.from;
@@ -45,12 +47,13 @@ export function connectionOf(p: Proposal, connections: readonly ConnectionInfo[]
   return connections.find((c) => c.id === id) ?? null;
 }
 
-/** What a pending draft says while its connection is off or being checked again, as `Core::refuse_while_held` words the refusal. Null when it can be approved. */
+/** What a pending draft says while its connection is off, being checked again or can only read, as `Core::refuse_while_held` words the refusal. Null when it can be approved. */
 export function heldNote(p: Proposal, connections: readonly ConnectionInfo[]): string | null {
   const c = p.state.type === "pending" ? connectionOf(p, connections) : null;
   if (!c) return null;
   if (!c.enabled) return `${c.displayName} is off. This draft waits until you turn it on.`;
-  return c.rechecking ? `Checking this draft against ${c.displayName}.` : null;
+  if (c.rechecking) return `Checking this draft against ${c.displayName}.`;
+  return c.held ? `${c.held} This draft waits until then.` : null;
 }
 
 const UNIT = { m: "minute", h: "hour", d: "day" } as const;
@@ -83,15 +86,15 @@ export function draftSaid(intent: Intent, edited?: { body?: { text: string } }):
   if (said) return said;
   switch (intent.type) {
     case "rewrite":
-      return `Update the ${intent.title && intent.body ? "title and description" : intent.body ? "description" : "title"} of ${intent.item.key}`;
+      return `Update the ${intent.title && intent.body ? "title and description" : intent.body ? "description" : "title"} of ${shownKey(intent.item)}`;
     case "transition":
-      return `Move ${intent.item.key}`;
+      return `Move ${shownKey(intent.item)}`;
     case "subtasks":
-      return `Subtasks under ${intent.parent.key}`;
+      return `Subtasks under ${shownKey(intent.parent)}`;
     case "update":
-      return `Update ${intent.item.key}`;
+      return `Update ${shownKey(intent.item)}`;
     case "link":
-      return `Link ${intent.from.key}`;
+      return `Link ${shownKey(intent.from)}`;
     default:
       return null;
   }
@@ -203,6 +206,7 @@ export function supersessionKey(intent: Intent): string | null {
     case "transition":
     case "rewrite":
     case "update":
+    case "convert":
       return intent.type + ":" + itemTarget(intent.item);
     case "subtasks":
       return "subtasks:" + itemTarget(intent.parent);
@@ -223,8 +227,14 @@ export function supersessionKey(intent: Intent): string | null {
 
 export type Supersession = { type: "unrelated" } | { type: "supersede" } | { type: "alongside"; reason: typeof KEPT_EDITED | typeof KEPT_MAYBE_POSTED | typeof KEPT_PARTIAL | typeof KEPT_UNCONFIRMED };
 
+/** Said after a refusal that wrote nothing when an earlier attempt may have written. Mirrors `EARLIER_MAY_HAVE_WRITTEN` in `proposals.rs`. */
+export const EARLIER_MAY_HAVE_WRITTEN = "An earlier approval may have written it already.";
+
 /** A refusal that says the write never started. The next draft of the same kind replaces it. Mirrors `attempt_unconfirmed` in `proposals.rs`. */
-const wroteNothing = (error: string) => error.includes("nothing was written") || error.includes("can't change a ticket's title or description");
+const wroteNothing = (error: string) => !error.includes(EARLIER_MAY_HAVE_WRITTEN) && (error.includes("nothing was written") || error.includes("can't change a ticket's title or description"));
+
+/** The last attempt to apply `p` may have written something. */
+export const attemptUnconfirmed = (p: Proposal): boolean => !!p.error && !wroteNothing(p.error);
 
 export function supersession(older: Proposal, newer: Proposal): Supersession {
   const key = supersessionKey(newer.intent);
@@ -232,7 +242,7 @@ export function supersession(older: Proposal, newer: Proposal): Supersession {
   if ((older.createdBy === "user" && older.origin.type !== "run") || older.revisions.some((revision) => revision.note === "Edited")) return { type: "alongside", reason: KEPT_EDITED };
   if (older.maybePosted) return { type: "alongside", reason: KEPT_MAYBE_POSTED };
   if (older.created.length > 0) return { type: "alongside", reason: KEPT_PARTIAL };
-  if (older.error && !wroteNothing(older.error)) return { type: "alongside", reason: KEPT_UNCONFIRMED };
+  if (attemptUnconfirmed(older)) return { type: "alongside", reason: KEPT_UNCONFIRMED };
   return { type: "supersede" };
 }
 

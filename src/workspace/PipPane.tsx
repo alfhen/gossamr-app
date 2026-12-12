@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { SwitchRow } from "../components/Switch";
 import { developmentLine } from "../lib/devLinks";
 import { describeFilter, itemKey } from "../lib/filter";
+import { wholeKeyOf } from "../lib/shownKey";
 import type { ItemRef, Proposal, ScreenContext, WorkstreamView } from "../types";
 import { useDev } from "./devStore";
 import { useLookup, useSiteOf } from "./hooks";
@@ -178,6 +179,12 @@ export function DrawerConnection() {
   );
 }
 
+/** The head's tooltip for a workstream's conversation, with the whole key where the head cut it. */
+export const conversationTip = (workstream: WorkstreamView) => {
+  const whole = workstream.workstream.itemKey ? wholeKeyOf(workstream.workstream.itemKey) : undefined;
+  return `This workstream's own conversation with Pip. ${conversationTitle(workstream)}${whole ? ` · ${whole}` : ""}`;
+};
+
 /** The line naming the conversation: "General", or "Workstream: <title>" with the title cut short. */
 export function ConversationLine({ conversation, workstream }: { conversation: string; workstream: WorkstreamView | null }) {
   return (
@@ -185,14 +192,10 @@ export function ConversationLine({ conversation, workstream }: { conversation: s
     <div className="flex min-w-0 items-baseline gap-2">
       <h2
         data-pip-conversation={conversation}
-        title={workstream ? `This workstream's own conversation with Pip. ${conversationTitle(workstream)}` : "Pip's conversation for everything that isn't in a workstream"}
+        title={workstream ? conversationTip(workstream) : "Pip's conversation for everything that isn't in a workstream"}
         className="m-0 flex min-w-0 text-sm font-semibold text-ws-ink2"
       >
-        {workstream ? (
-          <span className="min-w-0 truncate">Workstream: {workstream.workstream.title}</span>
-        ) : (
-          <span className="truncate">{conversationTitle(null)}</span>
-        )}
+        <span className="min-w-0 truncate">{conversationTitle(workstream)}</span>
       </h2>
       {workstream && <HeaderStatus view={workstream} />}
     </div>

@@ -149,6 +149,7 @@ fn body_of(p: &Proposal) -> String {
         Intent::RunAnswer { run_id, message, .. } => format!("An earlier draft answer for run {run_id}. It is history now: send messages with message_agent.\n\nAnswer:\n{message}"),
         Intent::Update { item, patch } => format!("Triage update on {}: {}", item.key, serde_json::to_string(patch).unwrap_or_default()),
         Intent::Link { from, to, kind } => format!("Link {} to {} ({kind:?})", from.key, to.key),
+        Intent::Convert { item, repo } => format!("Make draft issue {} an issue in {repo}", item.key),
         Intent::GithubReview { repo, number, commit_sha, summary, comments, .. } => {
             let mut out = vec![
                 format!("GitHub review of {repo}#{number} at commit {commit_sha}. Approving posts it as a plain comment review."),

@@ -242,7 +242,7 @@ describe("timeline: a run is one entry, updated in place", () => {
     expect(runSentence(run("r1", "plan", "queued", 5), "R1", undefined)).toBe("Plan R1 queued");
     expect(runSentence(run("r1", "plan", "needsAnswer", 5), "R1", undefined)).toBe("Plan R1 is waiting on you: it asks a question");
     expect(runSentence(run("r1", "build", "needsPermission", 5), "R1", undefined)).toBe("Build R1 is waiting on you: it needs permission");
-    expect(runSentence(run("r1", "build", "systemBlocked", 5), "R1", undefined)).toBe("Build R1 is waiting on you: sign in to Claude");
+    expect(runSentence(run("r1", "build", "systemBlocked", 5), "R1", undefined)).toBe("Build R1 is waiting on you: it needs you to sign in");
     expect(runSentence(run("r3", "review", "done", 5), "R3", "pass")).toBe("Review R3 finished: the review passes");
     expect(runSentence(run("r3", "review", "done", 5), "R3", "blocking")).toBe("Review R3 finished: changes needed");
     expect(runSentence(run("r3", "review", "done", 5), "R3", null)).toBe("Review R3 finished");
@@ -426,6 +426,12 @@ describe("timeline: the audit", () => {
     expect(list.map((e) => e.text)).toEqual(["You stopped R1 (3 times)", "You paused the workstream", "You stopped R1"]);
     expect(list[0].count).toBe(3);
     expect(list[0].at).toBe(iso(10));
+    const twin = timeline({
+      drafts: [draft("d1", comment("CA-401"), 30, { state: { type: "pending" } }), draft("d2", comment("CA-401"), 29, { state: { type: "pending" } })],
+      events: [line("draft_skipped", 20, { proposalId: "d1" }), line("draft_skipped", 19, { proposalId: "d2" })],
+      labels,
+    }).filter((e) => e.kind === "audit");
+    expect(twin.map((e) => e.text), "two drafts whose lines read alike stay two entries").toEqual(["You skipped a comment on CA-401", "You skipped a comment on CA-401"]);
     expect(list[0].updatedAt).toBe(iso(8));
   });
 

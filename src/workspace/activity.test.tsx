@@ -53,6 +53,12 @@ describe("FeedRow", () => {
     expect(out).toContain('aria-setsize="4"');
   });
 
+  it("shows a project item's id by its end, with the whole id in a tooltip", () => {
+    const out = row({}, { item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } });
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain(">…abc123</span>");
+  });
+
   it("emphasises unread entries and offers to mark them read", () => {
     const unread = row();
     expect(unread).toContain('data-unread="true"');

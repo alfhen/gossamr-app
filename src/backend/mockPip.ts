@@ -11,6 +11,7 @@ import { mockPipTurns, mockUsage } from "./mockPipTurns";
 import { GENERAL_CONVERSATION, workstreamOfConversation } from "../lib/conversations";
 import { labelsByRun } from "../lib/workstreamStage";
 import { draftPhrase, runPhrase } from "../lib/runNames";
+import { isProjectRef } from "../lib/shownKey";
 import { MOCK_CONNECTION, statusId } from "./mockConnector";
 import type { LastDrift } from "./mockWorkstreams";
 
@@ -32,6 +33,8 @@ export interface PipScript {
   stop?: { runId: string } | null;
   /** A question for the person, as `ask_person` asks it. */
   ask?: string | null;
+  /** The run whose question `ask` passes on, as `ask_person`'s `run`. */
+  askRun?: string | null;
   /** A change to the text of a comment, new-ticket or breakdown draft that came from a run; for a review draft its summary (`body`) and its complete new list of comments. */
   revise?: { id: string; body?: string; title?: string; description?: string; summaries?: string[]; comments?: ReviewComment[] } | null;
   /** A new description or title to draft for a ticket, shown to the person as a diff. */
@@ -188,15 +191,15 @@ export interface PipWorkstream {
 }
 
 /**
- * The one line a wake adds after the workstream's ticket changed in Jira, e.g. "The ticket's description changed in Jira; I'll
- * work from it as it reads now." Null when it didn't.
+ * The one line a wake adds after the workstream's ticket changed in its tracker, e.g. "The ticket's description changed in
+ * Jira; I'll work from it as it reads now." A project item's tracker is GitHub, as the real Pip is told. Null when it didn't.
  */
-export function driftLine(drift: LastDrift | null | undefined): string | null {
+export function driftLine(drift: LastDrift | null | undefined, item: ItemRef | null = null): string | null {
   if (!drift) return null;
   const changed = (["summary", "description"] as const).filter((f) => drift.fields.includes(f));
   const done = drift.fields.includes("status");
   const what = changed.length ? `The ticket's ${changed.join(" and ")} changed${done ? " and it was moved to Done" : ""}` : done ? "The ticket was moved to Done" : "The ticket changed";
-  return `${what} in Jira; I'll work from it as it reads now.`;
+  return `${what} in ${item && isProjectRef(item) ? "GitHub" : "Jira"}; I'll work from it as it reads now.`;
 }
 
 /** A key the person named ("plan CA-401"), upper case, when it isn't the workstream's own: then it isn't this workstream's next step. */
@@ -334,6 +337,7 @@ const EVENT_LINE = /^\[Event\] (?:run (\S+)|a run) \((\w+)\) ([^;]+)(.*)$/;
  */
 function wakeScript(prompt: string, runs: readonly Run[], workstream: PipWorkstream | null = null): PipScript {
   let ask: string | null = null;
+  let askRun: string | null = null;
   const labels = labelsByRun(runs);
   // A run by its workstream label (R1), else by ticket and step; never by its id.
   const name = (id: string | undefined) => (id ? (labels.get(id) ?? capital(runPhrase(runs.find((r) => r.id === id)))) : "A run");
@@ -360,15 +364,18 @@ function wakeScript(prompt: string, runs: readonly Run[], workstream: PipWorkstr
       }
       const asking = state.trim() === "Needs an answer" ? runs.find((r) => r.id === id && r.state === "needsAnswer") : undefined;
       if (asking) {
-        ask ??= `${name(id)} asks${asking.needs ? `: “${asking.needs.trim()}”` : " a question."} What should I tell it?`;
+        if (!ask) {
+          ask = `${name(id)} asks${asking.needs ? `: “${asking.needs.trim()}”` : " a question."} What should I tell it?`;
+          askRun = asking.id;
+        }
         return `${name(id)} asks${asking.needs ? `: “${asking.needs.trim()}”` : " a question."} I asked you what to tell it.`;
       }
       if (/^Needs|^Blocked/.test(state.trim())) return `${who} ${state.trim().toLowerCase()}. Open it to see what it asks.`;
       return `${who} ${state.trim().toLowerCase()}. Nothing starts after it; tell me what you want to do.`;
     });
-  const drift = driftLine(workstream?.lastDrift);
+  const drift = driftLine(workstream?.lastDrift, workstream?.item ?? null);
   const said = lines.join("\n\n") || "Something changed in this workstream; nothing needs you yet.";
-  return { steps: ask ? ["Read the agent", "Asked you"] : [], text: drift ? `${drift}\n\n${said}` : said, filter: null, draft: null, ask };
+  return { steps: ask ? ["Read the agent", "Asked you"] : [], text: drift ? `${drift}\n\n${said}` : said, filter: null, draft: null, ask, askRun };
 }
 
 /** The pending draft a question is about: the one discussed, else the only one on the open ticket. */
@@ -795,10 +802,10 @@ export interface PipDrafter {
   pipMessageAgent(runId: string, text: string): unknown;
   /** Stops an agent the way `stop_agent` does. */
   pipStopAgent(runId: string): unknown;
-  /** The person wrote in workstream `workstream`'s conversation, which answers the question Pip had open there. */
-  pipAskAnswered(workstream: string): unknown;
+  /** The person sent their message as the answer to the question Pip asked in workstream `workstream` on audit line `asked`. */
+  pipAskAnswered(workstream: string, asked: number): unknown;
   /** Asks the person a question in workstream `workstream` the way `ask_person` does. */
-  pipAskPerson(workstream: string, question: string): unknown;
+  pipAskPerson(workstream: string, question: string, run?: string | null): unknown;
   /** Whether a draft from the question `requestId` is kept already. */
   pipDrafted(requestId: string): boolean;
 }
@@ -860,7 +867,7 @@ export async function mockAsk(req: AskRequest, drafter: Partial<PipDrafter> | nu
   mockPipTurns.begin(req.conversation ?? GENERAL_CONVERSATION, req.requestId, req.prompt, req.meta ?? { imageCount: req.images?.length ?? 0 }, "running", new Date(), undefined, req.kind ?? "user");
   const item = wsId ? (drafter?.pipWorkstreamItem?.(wsId) ?? null) : null;
   const workstream = wsId ? { id: wsId, item, lastDrift: drafter?.pipWorkstreamDrift?.(wsId) ?? null } : null;
-  if (wsId && req.kind !== "wake" && !req.meta?.shown) await drafter?.pipAskAnswered?.(wsId);
+  if (wsId && req.kind !== "wake" && !req.meta?.shown && req.answers !== undefined) await drafter?.pipAskAnswered?.(wsId, req.answers);
   const script = scriptPip(req.prompt, req.context, req.images, drafter?.pipRuns?.() ?? [], Date.now(), drafter?.pipDrafts?.() ?? [], discussing.get(session) ?? null, workstream, req.connectionId ?? null);
   if (script.discussed) discussing.set(session, script.discussed);
   const ranOn = mockPipTurns.turns(req.conversation ?? GENERAL_CONVERSATION).find((t) => t.requestId === req.requestId)?.model;
@@ -929,7 +936,10 @@ export async function mockAsk(req: AskRequest, drafter: Partial<PipDrafter> | nu
       const refused = await tried(() => drafter?.pipStopAgent?.(script.stop!.runId));
       if (refused) script.text = `I couldn't stop it: ${refused}`;
     }
-    if (!stopped && script.ask && wsId) await drafter?.pipAskPerson?.(wsId, script.ask);
+    if (!stopped && script.ask && wsId) {
+      const refused = await tried(() => drafter?.pipAskPerson?.(wsId, script.ask!, script.askRun ?? null));
+      if (refused) script.text = `I couldn't ask you: ${refused}`;
+    }
     if (!stopped && script.filter) viewListeners.forEach((l) => l(req.requestId, script.filter!.filter, script.filter!.note));
     for (const word of script.text.match(/\S+\s*/g) ?? []) {
       if (stopped) break;

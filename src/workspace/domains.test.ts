@@ -79,7 +79,13 @@ describe("the primary connection", () => {
     expect(primaryConnectionInfo([conn("jira:a", "jira", false), conn("jira:b", "jira")])?.id).toBe("jira:b");
   });
 
-  it("is none without a Jira connection", () => {
+  it("is a GitHub Project when there is no Jira connection, and the Jira one when there are both", () => {
+    expect(primaryConnection([conn("github:ada", "github"), conn("ghproject:acme/7:ada", "githubProject")])).toBe("ghproject:acme/7:ada");
+    expect(primaryConnection([conn("ghproject:acme/7:ada", "githubProject"), conn("jira:a", "jira")])).toBe("jira:a");
+    expect(primaryConnection([conn("jira:a", "jira", false), conn("ghproject:acme/7:ada", "githubProject")])).toBe("ghproject:acme/7:ada");
+  });
+
+  it("is none without a tracker", () => {
     expect(primaryConnection([conn("github:ada", "github"), conn("claude", "provider")])).toBeUndefined();
   });
 });

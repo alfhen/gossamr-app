@@ -1,16 +1,17 @@
 //! What Pip's agent tools ask of the run service: where a run would go, and to start, message and stop one.
 
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::backend::BackendError;
 use super::failure::Failure;
 use super::fresh::{remote_default_branch, work_path};
 use super::launcher::RunLauncher;
 use super::message::Delivery;
 use super::service::waiting_words;
-use super::repo::{existing_names, new_name, origin_matches};
+use super::repo::{existing_names, new_name, origin_matches, Git};
 use super::service::RunService;
 use crate::agent::AgentDriver;
 use crate::domain::{Actor, ClonePlan, Run};
@@ -25,9 +26,11 @@ impl AgentDriver for RunService {
         let path = work_path(&home, repo).map_err(|e| e.to_string())?;
         let git = self.git().await.map_err(|e| e.to_string())?;
         let cloned = path.join(".git").exists() && git.origin(&path).await.is_some_and(|url| origin_matches(&url, repo));
-        let (base, taken) = match cloned.then_some(&path) {
-            Some(clone) => (git.default_branch(clone).await, existing_names(&git, clone).await),
-            None => (None, Default::default()),
+        let clone = cloned.then_some(path.as_path());
+        let taken = self.taken_names(&git, clone).await?;
+        let base = match clone {
+            Some(clone) => git.default_branch(clone).await,
+            None => None,
         };
         let base = match base {
             Some(base) => base,
@@ -43,9 +46,8 @@ impl AgentDriver for RunService {
             Err(e) if waiting_words(&e, &instance.display_name).is_some() => return None,
             Err(e) => return Some(Failure::from(e).to_string()),
         };
-        match tc.backend.signed_in().await {
-            Ok(false) => Some(Failure::NotSignedIn { instance: tc.instance_name.clone(), own_folder: tc.has_own_folder() }.to_string()),
-            Err(BackendError::Spawn { source: e, .. }) if e.kind() == std::io::ErrorKind::NotFound => Some(Failure::ClaudeMissing { instance: tc.instance_name.clone(), driver: tc.driver }.to_string()),
+        match tc.preflight().await {
+            Err(why @ (Failure::NotSignedIn { .. } | Failure::ClaudeMissing { .. })) => Some(why.to_string()),
             _ => None,
         }
     }
@@ -84,6 +86,19 @@ impl AgentDriver for RunService {
     }
 }
 
+impl RunService {
+    /// The names a new run's worktree and branch must not take: the clone's, and every stored run's. A run's branch is
+    /// in git only once its session opens, and a run stays stored after its worktree is gone.
+    async fn taken_names(&self, git: &Git, clone: Option<&Path>) -> std::result::Result<HashSet<String>, String> {
+        let mut taken = match clone {
+            Some(clone) => existing_names(git, clone).await,
+            None => HashSet::new(),
+        };
+        taken.extend(self.core.run_names().await.map_err(|e| e.to_string())?);
+        Ok(taken)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +114,61 @@ mod tests {
         assert_eq!(plan.path, rig.clone);
         assert!(plan.name.starts_with("ca-1-fix-the-cart-") && plan.name != "ca-1-fix-the-cart-0001", "{}", plan.name);
         assert_eq!(plan.base, "main");
+    }
+
+    async fn stored(rig: &crate::runs::rig::Rig, name: &str) -> Run {
+        let spec = crate::domain::RunSpec { name: name.into(), ..rig.spec(1) };
+        rig.fx.core.queue_test_run(spec, Some(rig.fx.item("CA-1"))).await.unwrap()
+    }
+
+    async fn taken(rig: &crate::runs::rig::Rig) -> HashSet<String> {
+        rig.svc.taken_names(&rig.svc.git().await.unwrap(), Some(&rig.clone)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_second_run_on_a_ticket_whose_first_is_stored_but_gone_from_git_gets_another_name() {
+        let rig = ready().await;
+        let first = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
+        stored(&rig, &first.name).await;
+        assert!(taken(&rig).await.contains(&first.name), "git has no branch or worktree for it, but the run is stored");
+        let second = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
+        assert!(second.name.starts_with("ca-1-fix-the-cart-") && second.name != first.name, "{} {}", first.name, second.name);
+    }
+
+    #[tokio::test]
+    async fn names_a_ticket_already_has_in_git_and_in_its_stored_runs_are_all_avoided() {
+        let rig = ready().await;
+        let clone = rig.clone.display();
+        let worktrees = format!("worktree {clone}\nHEAD abc\n\nworktree {clone}/.claude/worktrees/ca-1-fix-the-cart-0001\nHEAD def\n");
+        std::fs::write(rig.clone.join(".fake-worktrees"), worktrees).unwrap();
+        // A harness run's branch is its bare name, as a deleted run's unmerged branch is left.
+        std::fs::write(rig.clone.join(".fake-branches"), "worktree-ca-1-fix-the-cart-0001\nworktree-ca-1-fix-the-cart-0002\nca-1-fix-the-cart-0005\n").unwrap();
+        stored(&rig, "ca-1-fix-the-cart-0001").await;
+        let moved = stored(&rig, "ca-1-fix-the-cart-0002").await;
+        rig.set(&moved, |r| (r.branch, r.expected_worktree) = (Some("ca-1-fix-the-cart-0003".into()), rig.clone.join("ca-1-fix-the-cart-0004"))).await;
+        let taken = taken(&rig).await;
+        for n in 1..=5 {
+            assert!(taken.contains(&format!("ca-1-fix-the-cart-{n:04}")), "{n}: {taken:?}");
+        }
+        let plan = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
+        assert!(!taken.contains(&plan.name), "{}", plan.name);
+    }
+
+    #[tokio::test]
+    async fn two_runs_planned_before_either_is_stored_onto_one_name_are_both_stored_and_only_the_second_is_renamed() {
+        let rig = ready().await;
+        let first = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
+        let second = rig.svc.plan("acme/webshop", "CA-1", "Fix the cart").await.unwrap();
+        // Both planned on an empty taken set; force the draw that clashes.
+        let second = crate::domain::ClonePlan { name: first.name.clone(), ..second };
+        let one = stored(&rig, &first.name).await;
+        let one = rig.set(&one, |r| r.branch = Some(first.name.clone())).await;
+        let two = stored(&rig, &second.name).await;
+        assert!(two.spec.name.starts_with("ca-1-fix-the-cart-") && two.spec.name != first.name, "{}", two.spec.name);
+        assert_eq!((two.expected_worktree.clone(), two.digest.clone()), (two.spec.worktree(), two.spec.digest()), "the worktree and digest follow the new name");
+        let kept = rig.get(&one).await;
+        assert_eq!((kept.spec.name.as_str(), kept.branch.as_deref(), &kept.expected_worktree), (first.name.as_str(), Some(first.name.as_str()), &one.expected_worktree));
+        assert_eq!(rig.get(&two).await.spec.name, two.spec.name);
     }
 
     #[tokio::test]

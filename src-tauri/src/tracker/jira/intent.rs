@@ -224,6 +224,7 @@ mod tests {
             parent: None,
             priority: Some(Priority::Low),
             labels: vec!["web".into()],
+            repo: None,
         };
         let fields = create_fields("CA", &ty("10004", "Bug", false), &new);
         assert_eq!(fields["project"], json!({ "key": "CA" }));

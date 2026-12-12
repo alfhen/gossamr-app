@@ -37,6 +37,11 @@ export function mockFirstRun(initial: GithubProbeState): FirstRunApi {
   globalThis.__gossamrFirstRun = { setGithub: (next) => void (state = next), terminals: () => terminals };
   return {
     github,
+    githubConnect: async () => {
+      if (state !== "ready") throw new Error("gh has no token. Run `gh auth login -h github.com` in a terminal.");
+      jira.useGithubOnly();
+      return { site: null, me: null, email: null, expiresOn: null, github: "ada" };
+    },
     openTerminal: async () => {
       const fix = (await github()).fix;
       if (fix) terminals.push(fix);

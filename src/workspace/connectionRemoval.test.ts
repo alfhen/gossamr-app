@@ -8,8 +8,8 @@ import { useToasts } from "./toasts";
 vi.mock("@tauri-apps/api/core", async (orig) => ({ ...(await orig<object>()), isTauri: vi.fn(() => true) }));
 
 const original = useWorkspace.getState();
-const github = { instanceId: "github", kind: "github" as const, displayName: "GitHub" };
-const jira = { instanceId: "jira", kind: "jira" as const, displayName: "Acme Jira" };
+const github = { instanceId: "github", kind: "github" as const, displayName: "GitHub", enabled: true };
+const jira = { instanceId: "jira", kind: "jira" as const, displayName: "Acme Jira", enabled: true };
 
 afterEach(() => {
   useWorkspace.setState(original, true);
@@ -22,6 +22,8 @@ describe("removing a connection", () => {
     const report = vi.fn();
     useWorkspace.setState({
       backend: { connectionRemove } as never,
+      // Jira stays, so removing GitHub doesn't start the app over.
+      connections: [jira, github] as never,
       refreshConnections: vi.fn().mockResolvedValue(undefined),
       refreshWatch: vi.fn().mockResolvedValue(undefined),
       refresh: vi.fn().mockRejectedValue(new Error("Jira is unreachable")),
@@ -41,6 +43,16 @@ describe("removing a connection", () => {
     off();
     expect(heard).toHaveBeenCalledOnce();
     expect(useToasts.getState().toasts).toEqual([]);
+  });
+
+  it("sends the app back to the first-run screen when GitHub was the last sign-in that is on", async () => {
+    const project = { instanceId: "project", kind: "githubProject" as const, displayName: "Roadmap", enabled: false };
+    useWorkspace.setState({ backend: { connectionRemove: vi.fn().mockResolvedValue(undefined) } as never, connections: [github, project] as never });
+    const heard = vi.fn();
+    const off = onSignedOut(heard);
+    await expect(removeConnection(github)).resolves.toBe(true);
+    off();
+    expect(heard).toHaveBeenCalledOnce();
   });
 
   it("keeps the mock workspace in a browser when Jira was removed, and re-reads the connections", async () => {

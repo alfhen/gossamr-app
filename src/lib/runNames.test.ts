@@ -19,6 +19,11 @@ describe("runPhrase", () => {
     for (const [kind, phrase] of named) expect(runPhrase(run(kind, "CA-401"))).toBe(phrase);
   });
 
+  it("names a run on a project item by the end of its key that the screen shows", () => {
+    const item = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
+    expect(runPhrase({ ...run("build", null), item } as Pick<Run, "spec" | "item">)).toBe("the …abc123 build");
+  });
+
   it("names a run with no ticket by its repository, and an unknown one plainly, never by an id", () => {
     expect(runPhrase(run("investigate", null))).toBe("the investigation on acme/webshop");
     expect(runPhrase(run("review", null))).toBe("the review on acme/webshop");

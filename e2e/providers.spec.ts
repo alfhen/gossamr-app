@@ -134,7 +134,7 @@ test.describe("adding Claude and Codex", () => {
     await sheet.getByRole("button", { name: "I've run it, check again" }).click();
     await sheet.getByRole("button", { name: "Done" }).click();
     await expect(rowOf(page, "Codex side")).toContainText("Beta");
-    await expect(page.getByRole("region", { name: "Codex side details" })).toContainText("Agents run on Codex side with its own Codex settings: only danger-full-access lets them commit and push. Pip runs on Claude.");
+    await expect(page.getByRole("region", { name: "Codex side details" })).toContainText("Agents run on Codex side with its own Codex settings. Only danger-full-access lets them commit and push. Pip runs on Claude.");
   });
 });
 

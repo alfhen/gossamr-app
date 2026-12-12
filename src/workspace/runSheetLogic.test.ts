@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunState } from "../types";
-import { canStartNow, sheetKey, flagCounts, formatBytes, highlights, stopControl, timelineTone } from "./runSheetLogic";
+import { canStartNow, sheetKey, flagCounts, highlights, stopControl, timelineTone } from "./runSheetLogic";
 
 describe("weak marks on ticket text", () => {
   it("marks links, commands and words aimed at the model, and nothing in plain text", () => {
@@ -40,13 +40,6 @@ describe("Stop", () => {
 });
 
 describe("small helpers", () => {
-  it("writes sizes in the unit a person reads", () => {
-    expect(formatBytes(512)).toBe("512 B");
-    expect(formatBytes(1536)).toBe("1.5 KB");
-    expect(formatBytes(12 * 1024 ** 3)).toBe("12 GB");
-    expect(formatBytes(-1)).toBe("");
-  });
-
   it("tones the timeline by what the line is", () => {
     expect(timelineTone("done")).toBe("find");
     expect(timelineTone("ask")).toBe("ask");

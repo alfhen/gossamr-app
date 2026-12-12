@@ -1,3 +1,4 @@
+import { shownKey, wholeKey } from "../lib/shownKey";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { itemKey } from "../lib/filter";
 import { pressed, stepOf } from "../lib/keys";
@@ -57,7 +58,7 @@ export function FeedRow({ entry: e, actor, title, now, selected, openable, posit
         <button type="button" disabled={!openable} onClick={onOpen} className="block w-full text-left disabled:cursor-default">
           <span className={e.unread ? "font-semibold" : ""}>
             {actor} <span className="font-normal text-ws-ink2">{verb(e)}</span>{" "}
-            <span className="font-mono text-sm font-semibold text-ws-ink2">{e.item.key}</span>
+            <span title={wholeKey(e.item)} className="font-mono text-sm font-semibold text-ws-ink2">{shownKey(e.item)}</span>
             <span className="font-normal text-ws-ink2"> {title}</span>
           </span>
           {e.text && <span className="mt-0.5 line-clamp-2 block text-ws-ink2 [overflow-wrap:anywhere]">{e.text}</span>}
