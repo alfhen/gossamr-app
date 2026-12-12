@@ -113,6 +113,9 @@ pub struct AuthStatus {
     pub me: Option<Account>,
     pub email: Option<String>,
     pub expires_on: Option<String>,
+    /// The GitHub login of a person with no Jira site or GitHub Project yet, so the page opens the workspace, where one
+    /// can be added.
+    pub github: Option<String>,
 }
 
 /// The signed-in connection and account a piece of work belongs to. Work started for one scope is refused once the
@@ -280,6 +283,7 @@ impl Auth {
             me: primary.map(|s| s.me.clone()),
             email: primary.map(|s| s.email.clone()),
             expires_on: primary.map(|s| s.expires_on.clone()),
+            github: None,
         })
     }
 
@@ -415,14 +419,14 @@ impl Auth {
     pub async fn credentials_for(&self, scope: &SiteScope) -> Result<AccessToken> {
         let sessions = self.sessions.lock().await;
         if sessions.is_empty() {
-            return Err(Error::NotSignedIn);
+            return Err(Error::NoJiraToken);
         }
         sessions.iter().find(|s| &s.site_scope() == scope).map(Credentials::access_token).ok_or(Error::SiteChanged)
     }
 
     async fn credentials_for_connection(&self, connection_id: &str) -> Result<AccessToken> {
         let sessions = self.sessions.lock().await;
-        sessions.iter().find(|s| s.connection_id() == connection_id).map(Credentials::access_token).ok_or(Error::NotSignedIn)
+        sessions.iter().find(|s| s.connection_id() == connection_id).map(Credentials::access_token).ok_or(Error::NoJiraToken)
     }
 }
 
@@ -599,7 +603,7 @@ mod tests {
         secrets::save(&token_key("jira:c1:u1"), &credentials()).unwrap();
         let auth = Auth::with_authenticator(Arc::new(Refusing), credentials());
         auth.disconnect("jira:c1:u1").await.unwrap();
-        assert!(matches!(auth.credentials_for(&credentials().site_scope()).await, Err(Error::NotSignedIn)));
+        assert!(matches!(auth.credentials_for(&credentials().site_scope()).await, Err(Error::NoJiraToken)));
         assert!(secrets::load::<Credentials>(&token_key("jira:c1:u1")).unwrap().is_none());
     }
 
@@ -717,7 +721,7 @@ mod tests {
         let within = Duration::from_secs(5);
         assert_eq!(auth.whoami("jira:acme:bob", within).await.unwrap().unwrap().account_id, "bob");
         assert_eq!(auth.whoami("jira:acme:ann", within).await.unwrap().unwrap().account_id, "ann");
-        assert!(matches!(auth.whoami("jira:acme:cy", within).await, Some(Err(Error::NotSignedIn))));
+        assert!(matches!(auth.whoami("jira:acme:cy", within).await, Some(Err(Error::NoJiraToken))));
         assert_eq!(auth.expires_on("jira:acme:ann").await, NaiveDate::parse_from_str(&ann.expires_on, "%Y-%m-%d").ok());
         assert_eq!(auth.expires_on("jira:acme:bob").await, NaiveDate::parse_from_str(&bob.expires_on, "%Y-%m-%d").ok());
         assert_eq!(auth.expires_on("jira:acme:cy").await, None);

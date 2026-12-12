@@ -194,7 +194,12 @@ export function WatchPickerView(p: WatchPickerViewProps) {
   const searching = p.query.trim() !== "";
   const fp = new Map(p.suggested.list.map((f) => [f.container.externalId, f]));
   const suggested = searching ? [] : p.suggested.list;
-  const rows: CatalogEntry[] = searching ? catalog.entries : catalog.entries.filter((e) => !fp.has(e.ref.externalId));
+  // While a search loads, the entries are the previous query's, so none are listed until its own arrive.
+  const loading = catalog.status === "loading";
+  // A failed search leaves the previous query's entries and next page behind, so the error replaces the whole list.
+  const failed = catalog.status === "error";
+  const listed = loading ? [] : catalog.entries;
+  const rows: CatalogEntry[] = searching ? listed : listed.filter((e) => !fp.has(e.ref.externalId));
   const n = selected.size;
   const code = noun.domain === "code";
   const row = (id: string, k: string, name: string, itemHint: number | null, entry?: CatalogEntry) => (
@@ -223,13 +228,14 @@ export function WatchPickerView(p: WatchPickerViewProps) {
         <Button size="sm" onClick={p.onSelectNone} disabled={n === 0}>
           Select none
         </Button>
-        <Button size="sm" onClick={p.onSelectSuggested} disabled={!p.suggested.list.length}>
+        {/* A search hides the suggestions, so selecting them would tick what you can't see. */}
+        <Button size="sm" onClick={p.onSelectSuggested} disabled={searching || !p.suggested.list.length} title={searching ? "Clear the search to select the suggested ones" : undefined}>
           Select suggested
         </Button>
-        {catalog.offline && <OfflineNote />}
+        {catalog.offline && !failed && <OfflineNote />}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto rounded-[10px] border border-ws-sep">
-        {catalog.status === "error" && catalog.entries.length === 0 ? (
+        {failed ? (
           <CatalogError error={catalog.error} onRetry={p.onRetry} />
         ) : (
           <ul aria-label={`Available ${noun.many}`} className="m-0 list-none p-0">
@@ -238,7 +244,7 @@ export function WatchPickerView(p: WatchPickerViewProps) {
             {suggested.length > 0 && <GroupHeading right="your last 90 days">Suggested for you</GroupHeading>}
             {suggested.map((f) => row(f.container.externalId, f.key, f.name, null, catalog.entries.find((e) => e.ref.externalId === f.container.externalId)))}
             {(suggested.length > 0 || searching) && rows.length > 0 && <GroupHeading>{searching ? `Matching “${p.query.trim()}”` : `All ${noun.many}`}</GroupHeading>}
-            {catalog.status === "loading" && catalog.entries.length === 0 && (
+            {loading && (
               <li role="status" className="px-3 py-6 text-center text-ws-ink3">
                 Loading {noun.many}…
               </li>
@@ -249,7 +255,7 @@ export function WatchPickerView(p: WatchPickerViewProps) {
                 {searching ? `No ${noun.many} match “${p.query.trim()}”.` : `There are no ${noun.many} to watch.`}
               </li>
             )}
-            {catalog.hasMore && <ScrollSentinel busy={catalog.loadingMore} onVisible={p.onLoadMore} />}
+            {catalog.hasMore && !loading && <ScrollSentinel busy={catalog.loadingMore} onVisible={p.onLoadMore} />}
           </ul>
         )}
       </div>
@@ -291,7 +297,6 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
   const catalog = useCatalog(backend, state.connectionId, query);
   const [suggested, setSuggested] = useState<WatchStateSuggested>({ status: "loading", list: [] });
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const touched = useRef(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -301,9 +306,7 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
     setSuggested((s) => ({ ...s, status: "loading" }));
     backend.watchSuggestions(state.connectionId, attempt > 0).then(
       (list) => {
-        if (!current) return;
-        setSuggested({ status: "ready", list });
-        if (!touched.current) setSelected(suggestedIds(list));
+        if (current) setSuggested({ status: "ready", list });
       },
       () => current && setSuggested({ status: "error", list: [] }),
     );
@@ -311,11 +314,6 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
       current = false;
     };
   }, [backend, state.connectionId, attempt]);
-
-  const change = (next: ReadonlySet<string>) => {
-    touched.current = true;
-    setSelected(next);
-  };
 
   const run = async (job: () => Promise<void>, done: string) => {
     setSaving(true);
@@ -341,9 +339,9 @@ export function ChooseWatch({ backend, state, connection, onCancel, onDone }: Ch
       saving={saving}
       saveError={saveError}
       onQuery={setQuery}
-      onToggle={(id) => change(toggled(selected, id))}
-      onSelectNone={() => change(new Set())}
-      onSelectSuggested={() => change(suggestedIds(suggested.list))}
+      onToggle={(id) => setSelected(toggled(selected, id))}
+      onSelectNone={() => setSelected(new Set())}
+      onSelectSuggested={() => setSelected(suggestedIds(suggested.list))}
       onLoadMore={catalog.loadMore}
       onRetry={() => (catalog.retry(), setAttempt((n) => n + 1))}
       onSave={() =>

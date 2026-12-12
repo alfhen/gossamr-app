@@ -191,7 +191,8 @@ impl Actor {
 }
 
 /// The audit lines that open and close a question Pip asked the person (`ask_person`): Pip's `pip_asked` carries the
-/// question, and the person's next message in the workstream's conversation, or dismissing it, is a `pip_ask_cleared`.
+/// question, and the person's answer to it (a message the page sent as that question's answer, `AskRequest::answers`), or
+/// dismissing it, is a `pip_ask_cleared`.
 pub const PIP_ASKED: &str = "pip_asked";
 pub const PIP_ASK_CLEARED: &str = "pip_ask_cleared";
 
@@ -204,6 +205,23 @@ pub const PIP_ASK_LIMIT: usize = 500;
 pub struct PipAsk {
     pub question: String,
     pub at: DateTime<Utc>,
+    /// The `seq` of its `pip_asked` line: what an answer names, since `at` is kept to the second.
+    pub seq: u32,
+    /// The run whose question Pip passed on with it (`ask_person`'s `run`), kept as the line's `run_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
+impl PipAsk {
+    pub(crate) fn of(e: &WorkstreamEvent) -> Self {
+        PipAsk { question: e.detail.clone().unwrap_or_default(), at: e.at, seq: e.seq, run: e.run_id.clone() }
+    }
+}
+
+/// Whether `ask` passes on run `run_id`'s question, as Pip said when it asked: while that run waits, Needs you and the
+/// notices show the run's alone, and your answer to the run answers it. A question that names no run is never one.
+pub fn passes_on(ask: &PipAsk, run_id: &str) -> bool {
+    ask.run.as_deref() == Some(run_id)
 }
 
 /// The question still open in `events` (oldest first): the newest `pip_asked` line, unless a `pip_ask_cleared` follows it.
@@ -211,12 +229,17 @@ pub fn open_pip_ask(events: &[WorkstreamEvent]) -> Option<PipAsk> {
     let mut open = None;
     for e in events {
         match e.action.as_str() {
-            PIP_ASKED => open = Some(PipAsk { question: e.detail.clone().unwrap_or_default(), at: e.at }),
+            PIP_ASKED => open = Some(PipAsk::of(e)),
             PIP_ASK_CLEARED => open = None,
             _ => {}
         }
     }
     open
+}
+
+/// The question of the `pip_asked` line `seq` in `events`, open or not.
+pub fn pip_ask_at(events: &[WorkstreamEvent], seq: u32) -> Option<PipAsk> {
+    events.iter().find(|e| e.seq == seq && e.action == PIP_ASKED).map(PipAsk::of)
 }
 
 /// One line of a workstream's append-only audit. `seq` is given when it is stored. Text a person or Pip wrote is never

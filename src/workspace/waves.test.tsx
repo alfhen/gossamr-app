@@ -1,0 +1,229 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { MockBackend } from "../backend/mock";
+import { needs, wavesWaitingSaid } from "../lib/needs";
+import { WAVE_BASE_NOT_YET } from "../lib/waveBase";
+import type { Run, Wave, WaveState, WorkstreamView } from "../types";
+import { needsScope, unfinishedKey } from "./agentsLogic";
+import { AgentsScreen, type AgentsActions } from "./AgentsView";
+import { keyPlan } from "./needsActions";
+import { useRuns } from "./runsStore";
+import { blockedText, WaveRows } from "./WaveList";
+import { useWorkstreams } from "./workstreamsStore";
+
+const base = new MockBackend().runs.list()[0];
+const VIEW = { workstream: { id: "ws-1", connectionId: "mock", itemKey: null, repo: null, title: "Release 2", pipSession: null, pausedReason: null, notes: null, createdAt: "2026-12-01T08:00:00Z", closedAt: null, basis: null }, stage: "intake", runs: [], labels: [], waitingForPr: null } as unknown as WorkstreamView;
+const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
+  id: `w-${state}`,
+  connectionId: "mock",
+  workstream: "ws-1",
+  repo: "acme/webshop",
+  plan: "docs/plan.md",
+  entries: ["H1. Cart", "H2. Pay"],
+  base: null,
+  why: "Both entries are planned.",
+  state,
+  runId: state === "proposed" || state === "declined" ? null : "r-wave",
+  proposedAt: "2026-12-01T09:00:00Z",
+  decidedAt: state === "proposed" ? null : "2026-12-01T09:05:00Z",
+  ...over,
+});
+const of = (waves: Wave[], runs: Run[] = []) => needs({ workstreams: [VIEW], runs, proposals: [], dismissed: new Set(), waves });
+
+describe("waves in Needs you", () => {
+  it("ask you to start or decline a proposed wave, and to resume one cut short, and nothing else", () => {
+    const [proposed] = of([wave("proposed")]);
+    expect(proposed).toMatchObject({ key: "wave:w-proposed", group: "decide", kind: "wave", workstreamId: "ws-1", primary: { id: "approve", label: "Start wave" }, secondary: [{ id: "dismiss", label: "Decline" }] });
+    expect(proposed.ifYouWait).toContain("Nothing runs until you start it");
+    expect(proposed.ifYouWait).toContain("only branch protection makes that certain");
+    expect(proposed.ifYouWait).not.toContain("nothing merges by itself");
+    const [cut] = of([wave("interrupted")]);
+    expect(cut).toMatchObject({ group: "unblock", kind: "waveCut", primary: { id: "resume", label: "Resume wave" } });
+    expect(cut.ifYouWait).toBe("Nothing is sent to it until you resume it.");
+    expect(of(["running", "stopped", "done", "failed", "declined"].map((s) => wave(s as WaveState)))).toEqual([]);
+  });
+
+  it("ask you to resume a wave whose agent finished blocked, as the pipeline resumes it", () => {
+    const [blocked] = of([wave("blocked")]);
+    expect(blocked).toMatchObject({ key: "wave:w-blocked", group: "unblock", title: "A wave is blocked", primary: { id: "resume", label: "Resume wave" } });
+    expect(blocked.why).toContain("stopped on a blocker or without a report");
+    const finished = { ...base, id: "r-wave", state: "done", endedAt: "2026-12-01T10:00:00Z", looseEnds: { blocked: true }, item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null } as Run;
+    expect(of([wave("blocked")], [finished]).map((n) => n.key), "listed once, as the wave").toEqual(["wave:w-blocked"]);
+  });
+
+  it("say whether a blocked wave's agent reported a blocker or gave no report, and let you dismiss that finish", () => {
+    const finished = (looseEnds: Run["looseEnds"]) => ({ ...base, id: "r-wave", state: "done", endedAt: "2026-12-01T10:00:00Z", looseEnds, item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null }) as Run;
+    const [reported] = of([wave("blocked")], [finished({ blocked: true })]);
+    expect(reported.why).toContain("stopped on a blocker its agent reported");
+    expect(reported).toMatchObject({ runId: "r-wave", secondary: [{ id: "dismiss", label: "Dismiss" }] });
+    const [silent] = of([wave("blocked")], [finished({ unreported: true })]);
+    expect(silent.why).toContain("ended without its agent's report. Resume to have it finish.");
+    expect(silent.why).not.toContain("Clear");
+    const run = finished({ unreported: true });
+    expect(needs({ workstreams: [VIEW], runs: [run], proposals: [], dismissed: new Set([unfinishedKey(run)]), waves: [wave("blocked")] }), "dismissed for that finish").toEqual([]);
+    const later = { ...run, endedAt: "2026-12-01T12:00:00Z" };
+    expect(needs({ workstreams: [VIEW], runs: [later], proposals: [], dismissed: new Set([unfinishedKey(run)]), waves: [wave("blocked")] }), "its next blocked finish shows again").toHaveLength(1);
+    useRuns.setState({ runs: [run], dismissed: new Set() });
+    (keyPlan(silent, "dismiss") as { run(): void }).run();
+    expect(useRuns.getState().dismissed.has(unfinishedKey(run))).toBe(true);
+  });
+
+  it("show a running wave's escalation as its agent's question, answered like any other", () => {
+    const asking = { ...base, id: "r-wave", state: "needsAnswer", needs: "Build H2 before H1? I recommend yes.", item: null, spec: { ...base.spec, role: "wave", workstream: "ws-1" }, archivedAt: null } as Run;
+    const listed = of([wave("running")], [asking]);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ kind: "question", runId: "r-wave", workstreamId: "ws-1", primary: { id: "answer" } });
+    expect(listed[0].why).toContain("Build H2 before H1? I recommend yes.");
+  });
+
+  it("start, decline and resume only through your own keys, each asking for Enter but the decline", () => {
+    const act = vi.spyOn(useWorkstreams.getState(), "actOnWave").mockResolvedValue(true);
+    useWorkstreams.setState({ actOnWave: act });
+    const [proposed] = of([wave("proposed")]);
+    const start = keyPlan(proposed, "approve");
+    expect(start).toMatchObject({ type: "ask", text: "start this wave" });
+    expect(act).not.toHaveBeenCalled();
+    (start as { run(): void }).run();
+    (keyPlan(proposed, "dismiss") as { run(): void }).run();
+    const [cut] = of([wave("interrupted")]);
+    const resume = keyPlan(cut, "approve");
+    expect(resume).toMatchObject({ type: "ask", text: "resume this wave" });
+    (resume as { run(): void }).run();
+    expect(act.mock.calls).toEqual([
+      ["w-proposed", "start"],
+      ["w-proposed", "decline"],
+      ["w-interrupted", "resume"],
+    ]);
+  });
+});
+
+describe("the wave list", () => {
+  it("offers Start and Decline on a proposed wave, Resume on a cut one, and no button on the rest", () => {
+    const html = renderToStaticMarkup(<WaveRows waves={["proposed", "interrupted", "running", "stopped", "done"].map((s) => wave(s as WaveState))} onAct={vi.fn()} />);
+    expect(html.match(/<button/g)).toHaveLength(3);
+    for (const said of ["Start wave", "Decline", "Resume wave", "H1. Cart, H2. Pay in acme/webshop", "you merge", "only while the app runs and only for what it can see", "only branch protection on the default branch, with a required review and no direct pushes, makes that certain", "Stopped", "Nothing is sent to its agent until you resume it."]) expect(html).toContain(said);
+  });
+
+  it("names a wave's base branch on its card and in Needs you before Start, and nothing when it has none", () => {
+    const html = renderToStaticMarkup(<WaveRows waves={[wave("proposed", { base: "harness" })]} onAct={vi.fn()} />);
+    expect(html).toContain('in acme/webshop on <code data-wave-base="harness"');
+    expect(of([wave("proposed", { base: "harness" })])[0].why).toContain("Build H1. Cart, H2. Pay in acme/webshop on harness, up to open pull requests");
+    expect(renderToStaticMarkup(<WaveRows waves={[wave("proposed")]} onAct={vi.fn()} />)).not.toContain("data-wave-base");
+    expect(of([wave("proposed")])[0].why).toContain("Build H1. Cart, H2. Pay in acme/webshop, up to open pull requests");
+  });
+
+  it("names a wave's base beside the default branch in the guard and branch protection texts, and says Start turns it down", () => {
+    const html = renderToStaticMarkup(<WaveRows waves={[wave("proposed", { base: "harness" })]} onAct={vi.fn()} />);
+    for (const said of ["a merge or a push to the default branch or harness", "only branch protection on the default branch or harness", "build on another branch yet, so a wave with a base"]) expect(html).toContain(said);
+    const [need] = of([wave("proposed", { base: "harness" })]);
+    expect(need.ifYouWait).toContain(WAVE_BASE_NOT_YET);
+    expect(need.ifYouWait).toContain("a push to the default branch or harness it sees");
+    const [plain] = of([wave("proposed")]);
+    expect(plain.ifYouWait).toBe("Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to the default branch it sees, and only branch protection makes that certain.");
+    expect(renderToStaticMarkup(<WaveRows waves={[wave("proposed")]} onAct={vi.fn()} />)).not.toContain("build on another branch yet");
+  });
+
+  it("is turned down by the mock's Start when it has a base, which it keeps", async () => {
+    const b = new MockBackend();
+    b.waves = [wave("proposed", { base: "harness" })];
+    await expect(b.wavesAct("w-proposed", "start")).rejects.toThrow("The pipeline can't build on another branch yet");
+    expect(await b.wavesList()).toMatchObject([{ state: "proposed", base: "harness" }]);
+    await b.wavesAct("w-proposed", "decline");
+    expect((await b.wavesList())[0].state).toBe("declined");
+  });
+
+  it("is turned down by the mock's Start while its agents would run on Codex, and starts on a Claude login or one that was removed", async () => {
+    const b = new MockBackend();
+    const ws = await b.workstreamsOpen({ connectionId: "mock", externalId: "CA-401", key: "CA-401" });
+    const on = (instanceId: string) => b.workstreamsSetModel(ws.id, { instanceId, model: "default" });
+    const codex = (await b.providerAdd("codex", "Codex work")).instanceId;
+    const claude = (await b.providerAdd("claude", "Claude work", "~/.claude-work")).instanceId;
+    b.waves = ["a", "b", "c"].map((id) => wave("proposed", { id, workstream: ws.id }));
+    await on(codex);
+    await expect(b.wavesAct("a", "start")).rejects.toThrow("Waves run on Claude, and this workstream's agents run on Codex work. Pick a Claude login for this workstream's agents, then start the wave.");
+    expect((await b.wavesList())[0]).toMatchObject({ state: "proposed", decidedAt: null });
+    await on(claude);
+    await b.wavesAct("a", "start");
+    await b.workstreamsSetModel(ws.id, null);
+    await b.wavesAct("b", "start");
+    await on(codex);
+    (b as unknown as { providers: { remove(id: string): void } }).providers.remove(codex);
+    await b.wavesAct("c", "start");
+    expect((await b.wavesList()).map((w) => w.state)).toEqual(["running", "running", "running"]);
+  });
+
+  it("links a wave waiting in Needs you to its need there, without its buttons or its text, and keeps the rest as they were", () => {
+    const waves = [wave("proposed"), wave("blocked"), wave("interrupted"), wave("running")];
+    const html = renderToStaticMarkup(<WaveRows waves={waves} needs={of(waves)} onAct={vi.fn()} />);
+    expect(html.match(/<button/g)).toHaveLength(3);
+    expect(html.match(/Decide in Needs you/g)).toHaveLength(3);
+    for (const key of ["wave:w-proposed", "wave:w-blocked", "wave:w-interrupted"]) expect(html).toContain(`data-wave-need="${key}"`);
+    for (const gone of ["Start wave", "Decline", "Resume wave", "Both entries are planned.", "only branch protection", "Nothing is sent to its agent"]) expect(html).not.toContain(gone);
+    for (const said of ["H1. Cart, H2. Pay in acme/webshop", "Pip proposes it", "Blocked", "Cut short", "Running"]) expect(html).toContain(said);
+  });
+
+  it("is kept by the mock, which starts or declines a wave once and resumes only one cut short", async () => {
+    const b = new MockBackend();
+    b.waves = [wave("proposed"), wave("interrupted")];
+    await expect(b.wavesAct("w-interrupted", "start")).rejects.toThrow("already started or declined");
+    await b.wavesAct("w-proposed", "decline");
+    await expect(b.wavesAct("w-proposed", "start")).rejects.toThrow("already started or declined");
+    await b.wavesAct("w-interrupted", "resume");
+    expect((await b.wavesList()).map((w) => w.state)).toEqual(["declined", "running"]);
+  });
+
+  it("offers Resume wave on a blocked wave, says why it is blocked, and the mock resumes it", async () => {
+    const html = renderToStaticMarkup(<WaveRows waves={[wave("blocked")]} onAct={vi.fn()} />);
+    expect(html).toContain("Blocked");
+    expect(html).toContain("Resume wave");
+    expect(blockedText({ unreported: true })).toBe("Its agent gave no report. Resume to have it finish.");
+    expect(blockedText({ blocked: true, unreported: false })).toContain("Its agent reported a blocker. Clear it, then resume");
+    const b = new MockBackend();
+    b.waves = [wave("blocked"), wave("done")];
+    await b.wavesAct("w-blocked", "resume");
+    await expect(b.wavesAct("w-done", "resume")).rejects.toThrow("cut short or is blocked");
+    expect((await b.wavesList()).map((w) => w.state)).toEqual(["running", "done"]);
+  });
+});
+
+describe("a waiting wave in the Work list", () => {
+  it("names each wave waiting in a workstream by what it needs and its plan", () => {
+    const waves = [wave("proposed"), wave("blocked", { plan: "docs/plan-2.md" }), wave("interrupted", { plan: "docs/plan-3.md" }), wave("running"), wave("proposed", { id: "w-gone", workstream: "ws-gone" })];
+    expect(wavesWaitingSaid(of(waves), waves, "ws-1")).toEqual(["Wave proposed: docs/plan.md", "Wave blocked: docs/plan-2.md", "Wave cut short: docs/plan-3.md"]);
+    expect(wavesWaitingSaid(of(waves), waves, "ws-gone")).toEqual([]);
+    expect(wavesWaitingSaid(of(waves), waves, null)).toEqual(["Wave proposed: docs/plan.md"]);
+  });
+
+  it("says something else waits too, after the waves, and nothing when no wave waits", () => {
+    const waves = [wave("proposed")];
+    const paused = { workstreamId: "ws-1", target: { type: "workstream" } } as const;
+    expect(wavesWaitingSaid([...of(waves), paused], waves, "ws-1")).toEqual(["Wave proposed: docs/plan.md", "Open it to see what else needs you."]);
+    expect(wavesWaitingSaid([paused], waves, "ws-1")).toEqual([]);
+  });
+
+  it("says a proposed wave's plan in a workstream with no agent, in place of telling you to open it", () => {
+    const waves = [wave("proposed", { plan: "docs/plans/release-2-checkout-and-payments.md" })];
+    const list = of(waves);
+    const noop = () => undefined;
+    const html = renderToStaticMarkup(
+      <AgentsScreen
+        runs={[]}
+        status="ready"
+        error={null}
+        filters={{ needs: true }}
+        needed={needsScope(list)}
+        needsYou={list.length}
+        wavesWaiting={(id) => wavesWaitingSaid(list, waves, id)}
+        selectedId={null}
+        stopping={false}
+        opened={new Set()}
+        now={Date.parse("2026-12-01T10:00:00Z")}
+        ticketTitle={() => null}
+        on={{ openWorkstream: noop } as unknown as AgentsActions}
+        workstreams={[VIEW]}
+      />,
+    );
+    expect(html).toContain("Wave proposed: docs/plans/release-2-checkout-and-payments.md");
+    expect(html).not.toContain("Open it to see what needs you.");
+  });
+});

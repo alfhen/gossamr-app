@@ -21,13 +21,15 @@ import { focusPeekOf } from "./PeekSheet";
 import { useSiteOf } from "./hooks";
 import { useGithubUi } from "./githubUi";
 import { useJiraUi } from "./jiraUi";
-import { addEntries } from "./connectionsLogic";
+import { addEntries, projectLogin } from "./connectionsLogic";
+import { useConnectionsUi } from "./connectionsUi";
 import { useProviderUi } from "./providerUi";
 import { openPull } from "./openPull";
 import { openOnAgents, togglePip, useWorkstreams } from "./workstreamsStore";
 import { contextEntries, focusedSubject } from "./contextActions";
 import { undoLog } from "./undo";
 import { showAllRuns } from "./TimelineFilterBar";
+import { VERBATIM } from "../components/verbatim";
 
 /** Where focus lands when the palette closes and the element that opened it is gone. */
 export const MAIN_ID = "workspace-main";
@@ -116,6 +118,7 @@ export function PaletteView({
           aria-label={inputName(placeholder)}
           placeholder={placeholder}
           value={query}
+          {...VERBATIM}
           onChange={(ev) => onQuery(ev.target.value)}
           className="w-full border-b border-ws-sep bg-ws-win px-4 py-3.5 text-[15px] outline-none placeholder:text-ws-ink2"
         />
@@ -209,6 +212,11 @@ export function appActions(): CommandActions {
     },
     addGithub: () => useGithubUi.getState().openConnect(),
     addJira: () => useJiraUi.getState().openConnect(),
+    addGithubProject: () => {
+      useConnectionsUi.getState().openAddProject(projectLogin(useWorkspace.getState().connections));
+      // No section: its scroll would run after the form's own focus and could push the form out of view.
+      tabs.openSettings();
+    },
     addProvider: (driver) => useProviderUi.getState().openAdd(driver),
     manageRepositories: () => tabs.openSettings("watching"),
     openPull: (ref) => void openPull(ref),
@@ -354,7 +362,7 @@ export function Palette() {
       unreadActivity: unread,
       github,
       addJira: addable.some((e) => e.id === "jira"),
-      providers: addable.flatMap((e) => (e.id === "claude" || e.id === "codex" ? [e.id] : [])),
+      providers: addable.flatMap((e) => (e.group === "Models" ? [e.id] : [])),
       needsYou: needingMe,
       ticket: ticket ? { key: ticket.item.key, workstream: !!useWorkstreams.getState().forItem(ticket.item.key, ticket.item.connectionId) } : null,
       onAgents: useTabs.getState().route === "agents",

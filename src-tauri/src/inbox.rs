@@ -1,23 +1,25 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, SecondsFormat, Utc};
 use tokio::sync::Notify;
 
 use crate::config::AppConfig;
-use crate::connections::{self, Binding, Driver, RowKind};
+use crate::connections::{self, Binding, RowKind};
 use crate::auth::{Account, Auth, AuthStatus, Scope, Site, SignedIn, TokenSignIn};
 use crate::db::{stamp, Db};
 use crate::error::{Error, Result};
 use crate::events::{derive, my_actions, NewEvent};
 use crate::domain::{
-    Comment, Container, ContainerRef, Event, FeedPage, FeedQuery, Filter, FilterContext, Identity, ItemRef, PersonRef, Visible, WorkItem, Workflow,
+    Comment, Container, ContainerRef, Event, FeedPage, FeedQuery, Filter, FilterContext, Identity, ItemRef, PersonRef, Run, RunQuery, RunState, Visible, WorkItem, Workflow,
 };
 use crate::model::{CachedTicket, Person, Status, Transition};
 use crate::proposals;
 use crate::runs::ask::Asks;
+use crate::runs::binary::CliPlaces;
 use crate::runs::env::ShellCapture;
 use crate::sync::{self, Schedule, Trigger, CLOCK_SKEW_MINUTES};
 use crate::tracker::{self, Connection, Move, Registry, WorkTracker};
@@ -27,10 +29,15 @@ mod drafts;
 #[cfg(test)]
 mod fan_out;
 mod instances;
+pub(crate) mod landing;
 mod models;
 mod probes;
+mod projects;
+#[cfg(test)]
+pub(crate) use projects::tests as project_testing;
 mod provider_probes;
 mod providers;
+pub use providers::{provider_kinds, ProviderKind};
 mod run_outcome;
 mod pip_model;
 mod pip_scope;
@@ -47,6 +54,9 @@ pub use ticket_context::TicketRead;
 pub use workstreams::{Adoptable, WorkstreamUndo, WorkstreamView, NOTES_CLOSE, NOTES_LIMIT, NOTES_OPEN};
 pub use rewrites::TextSeen;
 mod watch;
+mod waves;
+#[cfg(test)]
+pub(crate) use waves::testing as waves_testing;
 
 pub use code::{CodeRef, CodeService};
 pub use drafts::Edit;
@@ -91,7 +101,8 @@ const APP_DB: &str = "app.sqlite";
 /// and runs share `APP_DB`; `Db::for_connection` keeps each account's out of the other's view.
 fn db_file(connection: &Connection) -> String {
     let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>();
-    format!("inbox-{}-{}.sqlite", safe(&connection.workspace), safe(&connection.account))
+    let kind = if connection.kind == tracker::ConnectionKind::GithubProject { "ghproject-" } else { "" };
+    format!("inbox-{kind}{}-{}.sqlite", safe(&connection.workspace), safe(&connection.account))
 }
 
 /// The ticket a tracker left in `extra` for the inbox.
@@ -152,9 +163,10 @@ pub struct ConnectionInfo {
     pub display_name: String,
     pub enabled: bool,
     pub kind: RowKind,
-    /// Which CLI a provider row runs.
+    /// Which CLI a provider row runs, by its name in the harness's provider table. An entry of `config.json` may name
+    /// one this build doesn't know; its row is off and says so.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub driver: Option<Driver>,
+    pub driver: Option<String>,
     /// A provider's config folder as typed; none for its CLI's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
@@ -174,6 +186,15 @@ pub struct ConnectionInfo {
     pub status: Option<crate::probe::Snapshot>,
     /// It was turned back on and its first sync hasn't finished, so its waiting drafts are still being checked.
     pub rechecking: bool,
+    /// Why its drafts can't be approved yet, as for a GitHub Project read without the `project` scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// The field a GitHub Project's columns come from, when you picked one instead of Status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// The repositories a GitHub Project's new issue can go in: those its login's GitHub connection watches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
 }
 
 #[derive(Default)]
@@ -191,6 +212,59 @@ struct JiraSync {
     error: Option<String>,
     reauth: bool,
     syncing: bool,
+    /// Why the connection's drafts can't be approved yet, from its last sync.
+    held: Option<String>,
+    /// The last sync asked the next one to wait until then.
+    slow_until: Option<chrono::DateTime<Utc>>,
+    /// Which `SyncClaim` set `syncing`, so a claim only ever lets go of its own.
+    claim: u64,
+}
+
+/// A tracker connection's sync in progress. Taken under one hold of the lock, so the sync loop and
+/// `sync_connection_now` never pull the same connection at once; let go when dropped, so a sync that panics or is
+/// cancelled doesn't keep the connection from syncing again.
+struct SyncClaim<'a> {
+    core: &'a Core,
+    connection_id: &'a str,
+    claim: u64,
+}
+
+/// Never reused, so a claim from before a connection was removed and added again can't let go of a newer one.
+static NEXT_CLAIM: AtomicU64 = AtomicU64::new(1);
+
+impl<'a> SyncClaim<'a> {
+    fn take(core: &'a Core, connection_id: &'a str) -> Option<Self> {
+        let mut syncs = core.jira_sync.lock().expect("sync lock poisoned");
+        let state = syncs.entry(connection_id.into()).or_default();
+        if state.syncing {
+            return None;
+        }
+        state.syncing = true;
+        state.claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+        Some(Self { core, connection_id, claim: state.claim })
+    }
+}
+
+impl Drop for SyncClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut syncs) = self.core.jira_sync.lock() {
+            if let Some(state) = syncs.get_mut(self.connection_id).filter(|s| s.claim == self.claim) {
+                state.syncing = false;
+            }
+        }
+    }
+}
+
+/// The person's login shell in the app. A test build gets a fixed environment instead, so a test that gives no shell
+/// of its own (`with_shell`) reads no PATH of the machine's.
+#[cfg(not(test))]
+fn shell_for_this_build() -> ShellCapture {
+    ShellCapture::default()
+}
+
+#[cfg(test)]
+fn shell_for_this_build() -> ShellCapture {
+    ShellCapture::with_env(crate::runs::env::RunEnv::from_pairs([("PATH", "/usr/bin:/bin")]))
 }
 
 pub struct Core {
@@ -200,6 +274,8 @@ pub struct Core {
     data_dir: PathBuf,
     /// Clones a run may use have to be under this folder.
     home: Option<PathBuf>,
+    /// Where the CLIs of provider instances are looked for.
+    places: CliPlaces,
     /// The databases, behind one lock so the app database is never written from two handles at once.
     db: Mutex<Open>,
     jira_sync: Mutex<HashMap<String, JiraSync>>,
@@ -225,6 +301,46 @@ pub struct Core {
     pub(crate) launching: Arc<tokio::sync::Mutex<()>>,
     /// The window gained focus: sync if it has been a while and no failure is being waited out.
     pub focus: Notify,
+    /// The harness's own copy of each open permission request, by run and request: what the page shows and an allow is
+    /// judged on. `app.sqlite` keeps only the copy the app's redactor masked, so this one lives in memory, and a restart
+    /// reads it again from the harness's events.
+    shown: Mutex<HashMap<(String, String), crate::domain::PermissionRequest>>,
+    /// The queued runs whose start waits for the launch lock, with how many starts of each wait. In memory, since
+    /// nothing may write a run's row without that lock.
+    held_back: Mutex<HashMap<String, usize>>,
+    /// Set while a run's start holds the launch lock, so a run held back by it can say so; anything else that holds
+    /// the lock (an answer, a message, a stop) leaves it unset.
+    start_holds: AtomicBool,
+}
+
+/// A queued run's mark that its start waits for the launch lock, dropped once it has it.
+pub struct HeldBack {
+    core: Arc<Core>,
+    run_id: String,
+}
+
+impl Drop for HeldBack {
+    fn drop(&mut self) {
+        let mut held = self.core.held_back.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = held.get_mut(&self.run_id) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.run_id);
+            }
+        }
+    }
+}
+
+/// The launch lock as a start holds it: the lock's holder reads as a start until it is dropped.
+pub struct StartTurn<'a> {
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+    core: &'a Core,
+}
+
+impl Drop for StartTurn<'_> {
+    fn drop(&mut self) {
+        self.core.start_holds.store(false, Ordering::SeqCst);
+    }
 }
 
 /// What a sync left behind.
@@ -236,6 +352,71 @@ pub struct Synced {
     pub proposals_changed: bool,
     /// Whether the watch settings changed, as when a small catalog was watched whole.
     pub watch_changed: bool,
+    /// Something the person must fix that didn't stop the sync, shown as the connection's error.
+    pub notice: Option<String>,
+}
+
+impl Core {
+    /// Keeps the harness's own copy of an open request of `run_id`, to show and to judge an allow on.
+    pub fn keep_shown(&self, run_id: &str, copy: crate::domain::PermissionRequest) {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).insert((run_id.to_owned(), copy.id.clone()), copy);
+    }
+
+    /// Whether the harness's own copy of a request is held.
+    pub fn holds_shown(&self, run_id: &str, request: &str) -> bool {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(run_id.to_owned(), request.to_owned()))
+    }
+
+    /// Forgets the copies of `run`'s requests that are no longer open.
+    pub fn prune_shown(&self, run: &Run) {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).retain(|(of, id), _| of != &run.id || run.permissions.iter().any(|open| open.id == *id));
+    }
+
+    /// `run` as the page sees it: each open request the harness's own copy where one is held. Without one it is the copy
+    /// `app.sqlite` keeps, which is masked, so deny-only, wherever the app's redactor masked anything. Never saved.
+    pub fn shown(&self, mut run: Run) -> Run {
+        let held = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        for open in &mut run.permissions {
+            if let Some(copy) = held.get(&(run.id.clone(), open.id.clone())) {
+                *open = copy.clone();
+            }
+        }
+        if run.state == RunState::Queued && self.held_back.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&run.id) {
+            run.queue_reason = Some(self.lock_holder_words().into());
+        }
+        run
+    }
+
+    /// Why a run whose start waits for the launch lock waits: another run's start, or another action on an agent.
+    pub fn lock_holder_words(&self) -> &'static str {
+        match self.start_holds.load(Ordering::SeqCst) {
+            true => crate::runs::service::BEHIND_A_START,
+            false => crate::runs::service::BEHIND_AN_ACTION,
+        }
+    }
+
+    /// Marks `run_id` as waiting for the launch lock, until the mark is dropped.
+    pub fn hold_back(self: &Arc<Self>, run_id: &str) -> HeldBack {
+        *self.held_back.lock().unwrap_or_else(|e| e.into_inner()).entry(run_id.to_owned()).or_default() += 1;
+        HeldBack { core: self.clone(), run_id: run_id.to_owned() }
+    }
+
+    /// Marks the launch lock, which `turn` holds, as held by a start until the result is dropped.
+    pub fn as_start<'a>(&'a self, turn: tokio::sync::MutexGuard<'a, ()>) -> StartTurn<'a> {
+        self.start_holds.store(true, Ordering::SeqCst);
+        StartTurn { _turn: turn, core: self }
+    }
+
+    /// The runs as the page sees them (`shown`).
+    pub async fn runs_shown(&self, query: &RunQuery) -> Result<Vec<Run>> {
+        Ok(self.runs_list(query).await?.into_iter().map(|run| self.shown(run)).collect())
+    }
+
+    /// Forgets every copy, as a restart of the app does.
+    #[cfg(test)]
+    pub fn forget_shown(&self) {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 impl Core {
@@ -246,14 +427,18 @@ impl Core {
             code: CodeService::new(crate::net::client()),
             data_dir,
             home: dirs::home_dir().and_then(|h| h.canonicalize().ok()),
+            places: crate::runs::toolchain::cli_places(dirs::home_dir().and_then(|h| h.canonicalize().ok())),
             db: Mutex::new(Open::default()),
             jira_sync: Mutex::new(HashMap::new()),
             probes: probes::Probes::default(),
             provider_probes: Default::default(),
-            shell: Arc::default(),
+            shell: Arc::new(shell_for_this_build()),
             codex_models: Default::default(),
             schedules: Mutex::new(HashMap::new()),
             radar: Mutex::new(HashMap::new()),
+            shown: Mutex::new(HashMap::new()),
+            held_back: Mutex::new(HashMap::new()),
+            start_holds: AtomicBool::new(false),
             asks: Asks::default(),
             wake: Notify::new(),
             sign_in: tokio::sync::Mutex::new(()),
@@ -273,9 +458,11 @@ impl Core {
         &self.asks
     }
 
+    /// A core whose home is `home`, which looks for CLIs only under it.
     #[cfg(test)]
     pub fn with_home(mut self, home: PathBuf) -> Self {
         self.home = home.canonicalize().ok();
+        self.places = CliPlaces::only_under(self.home.as_deref().unwrap_or(&home));
         self
     }
 
@@ -298,6 +485,9 @@ impl Core {
     }
 
     fn tracker(&self, scope: &Scope) -> Result<Arc<dyn WorkTracker>> {
+        if code::is_code_connection(&scope.connection_id) {
+            return Err(Error::NoTracker);
+        }
         Ok(self.registry.tracker(&self.connection(scope)?))
     }
 
@@ -362,11 +552,13 @@ impl Core {
     }
 
     /// The site and account of the primary connection, so the page labels the session with the account it shows. A
-    /// token no connection is registered for is not shown: every Jira call would refuse it.
+    /// token no connection is registered for is not shown: every Jira call would refuse it. A GitHub Project is its
+    /// project and login; with neither, the GitHub login, if any.
     pub async fn jira_status(&self) -> Result<AuthStatus> {
         match self.primary().await {
+            Ok(primary) if primary.connection.kind == tracker::ConnectionKind::GithubProject => Ok(AuthStatus { site: Some(primary.site), me: Some(primary.me), ..AuthStatus::default() }),
             Ok(primary) => self.auth.status(Some(&primary.connection.id)).await,
-            Err(_) => Ok(AuthStatus::default()),
+            Err(_) => Ok(AuthStatus { github: self.usable_code_login().await, ..AuthStatus::default() }),
         }
     }
 
@@ -376,8 +568,8 @@ impl Core {
     /// one is refused and would leave its turn open until the next launch.
     pub(super) async fn unregister_jira(&self, connection_id: &str) {
         self.registry.remove(connection_id);
-        self.jira_sync.lock().expect("sync lock poisoned").remove(connection_id);
-        if !self.auth.accounts().await.iter().any(|s| self.registry.connection(&s.connection.id).is_some()) {
+        self.forget_sync(connection_id);
+        if !self.accounts().await.iter().any(|s| self.registry.connection(&s.connection.id).is_some()) {
             self.settle_pip_turns(crate::db::DISCONNECTED).await;
         }
     }
@@ -397,6 +589,7 @@ impl Core {
         for session in registered {
             self.registry.register(session.connection);
         }
+        self.restore_projects();
         self.restore_code().await;
     }
 
@@ -412,7 +605,7 @@ impl Core {
     /// The primary connection: the first signed-in account that is on, or the first one when all are off. Work that
     /// isn't about a particular connection starts here.
     pub async fn primary(&self) -> Result<SignedIn> {
-        let registered: Vec<SignedIn> = self.auth.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
+        let registered: Vec<SignedIn> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
         if registered.len() > 1 {
             let off = self.off_names();
             if let Some(on) = registered.iter().find(|s| off.name(&s.connection.id).is_none()) {
@@ -429,19 +622,23 @@ impl Core {
     /// The registered connection of `scope` and the site and account it is signed in as. A scope that is no longer
     /// registered, or whose account has changed, is refused: work started for it must not run as another account.
     async fn identity_for(&self, scope: &Scope) -> Result<(Connection, Site, Account)> {
+        if let Some(found) = self.code_identity(scope) {
+            return Ok(found);
+        }
         let Some(connection) = self.registry.connection(&scope.connection_id) else {
-            return Err(if self.auth.accounts().await.is_empty() { Error::NotSignedIn } else { Error::SiteChanged });
+            let signed_out = self.accounts().await.is_empty() && self.code_login().is_none();
+            return Err(if signed_out { Error::NotSignedIn } else { Error::SiteChanged });
         };
-        let signed_in = self.auth.accounts().await.into_iter().find(|s| s.connection.id == connection.id && &s.scope == scope);
+        let signed_in = self.accounts().await.into_iter().find(|s| s.connection.id == connection.id && &s.scope == scope);
         signed_in.map(|s| (connection, s.site, s.me)).ok_or(Error::SiteChanged)
     }
 
-    /// The Jira accounts whose items are shown: registered and on, in the order they were added. Signed out is an
-    /// error; every account off is none.
+    /// The tracker accounts whose items are shown: registered and on, in the order they were added. Signed out of
+    /// everything is an error; every account off, or GitHub with no tracker yet, is none.
     async fn on_accounts(&self) -> Result<Vec<SignedIn>> {
-        let registered: Vec<SignedIn> = self.auth.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
+        let registered: Vec<SignedIn> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).collect();
         if registered.is_empty() {
-            return Err(Error::NotSignedIn);
+            return if self.code_login().is_some() { Ok(Vec::new()) } else { Err(Error::NotSignedIn) };
         }
         let off = self.off_names();
         Ok(registered.into_iter().filter(|s| off.name(&s.connection.id).is_none()).collect())
@@ -449,8 +646,11 @@ impl Core {
 
     /// The scope of the registered connection `connection_id`, on or off: what a read that names its connection runs as.
     pub(super) async fn scope_of(&self, connection_id: &str) -> Result<Scope> {
-        let accounts = self.auth.accounts().await;
-        if accounts.is_empty() {
+        if let Some(scope) = self.code_scope_of(connection_id) {
+            return Ok(scope);
+        }
+        let accounts = self.accounts().await;
+        if accounts.is_empty() && self.code_login().is_none() {
             return Err(Error::NotSignedIn);
         }
         let found = accounts.into_iter().find(|s| s.connection.id == connection_id);
@@ -466,6 +666,10 @@ impl Core {
     /// Runs `f` against `scope`'s database, but only if that connection is still registered and signed in as that
     /// account. Work that fetched data before the connection was removed or replaced must not land in a reopened file.
     async fn with_db_for<T>(&self, scope: &Scope, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        if self.code_scope_of(&scope.connection_id).as_ref() == Some(scope) {
+            // GitHub has no tracker cache: the work of a person with no tracker lives in the app tables alone.
+            return self.with_app_db_for(scope, f).await;
+        }
         let (connection, _, _) = self.identity_for(scope).await?;
         let mut open = self.db.lock().expect("db lock poisoned");
         // Removal unregisters before `delete_cache` takes this lock, so a caller that waited on it must look again.
@@ -539,6 +743,21 @@ impl Core {
         self.jira_sync.lock().expect("sync lock poisoned").get(connection_id).cloned().unwrap_or_default()
     }
 
+    /// Forgets how a removed connection's sync went, but keeps the claim of a sync still running, so the connection
+    /// added again doesn't sync beside it on the same cache.
+    fn forget_sync(&self, connection_id: &str) {
+        let mut syncs = self.jira_sync.lock().expect("sync lock poisoned");
+        match syncs.get(connection_id) {
+            Some(state) if state.syncing => {
+                let claim = state.claim;
+                syncs.insert(connection_id.into(), JiraSync { syncing: true, claim, ..JiraSync::default() });
+            }
+            _ => {
+                syncs.remove(connection_id);
+            }
+        }
+    }
+
     fn update_sync(&self, connection_id: &str, f: impl FnOnce(&mut JiraSync)) {
         f(self.jira_sync.lock().expect("sync lock poisoned").entry(connection_id.into()).or_default());
     }
@@ -555,29 +774,47 @@ impl Core {
     /// Syncs each Jira connection that is on and due. Each has its own schedule, so one that is rate limited waits alone.
     pub async fn sync_if_due(&self, trigger: Trigger) -> Vec<(String, Result<Synced>)> {
         let mut out = Vec::new();
-        for session in self.auth.accounts().await {
-            let id = session.connection.id.clone();
-            if self.registry.connection(&id).is_none() || self.off_name(&id).is_some() {
-                continue;
+        for session in self.accounts().await {
+            if let Some(synced) = self.sync_one_if_due(&session, trigger).await {
+                out.push(synced);
             }
-            let due = self.schedules.lock().expect("schedule lock poisoned").entry(id.clone()).or_default().due(Utc::now(), trigger);
-            if !due {
-                continue;
-            }
-            self.update_sync(&id, |state| state.syncing = true);
-            let result = self.sync(&session.scope).await;
-            self.update_sync(&id, |state| state.syncing = false);
-            {
-                let mut schedules = self.schedules.lock().expect("schedule lock poisoned");
-                let schedule = schedules.entry(id.clone()).or_default();
-                schedule.finished(Utc::now(), result.is_ok());
-                if let Err(Error::RateLimited { retry_after_secs, .. }) = &result {
-                    schedule.defer(Utc::now() + Duration::seconds(i64::try_from(*retry_after_secs).unwrap_or(i64::MAX / 1000)));
-                }
-            }
-            out.push((id, result));
         }
         out
+    }
+
+    /// Syncs `connection_id` straight away, on the caller's task, so a new connection doesn't wait for the sync
+    /// loop to finish what it is doing (a first code sync can take minutes). `None` when it isn't a registered tracker
+    /// connection that is on, or it is syncing already.
+    pub async fn sync_connection_now(&self, connection_id: &str) -> Option<(String, Result<Synced>)> {
+        let session = self.accounts().await.into_iter().find(|s| s.connection.id == connection_id)?;
+        self.sync_one_if_due(&session, Trigger::Now).await
+    }
+
+    async fn sync_one_if_due(&self, session: &SignedIn, trigger: Trigger) -> Option<(String, Result<Synced>)> {
+        let id = session.connection.id.clone();
+        if self.registry.connection(&id).is_none() || self.off_name(&id).is_some() {
+            return None;
+        }
+        let due = self.schedules.lock().expect("schedule lock poisoned").entry(id.clone()).or_default().due(Utc::now(), trigger);
+        if !due {
+            return None;
+        }
+        let claim = SyncClaim::take(self, &id)?;
+        let result = self.sync(&session.scope).await;
+        {
+            let mut schedules = self.schedules.lock().expect("schedule lock poisoned");
+            let schedule = schedules.entry(id.clone()).or_default();
+            schedule.finished(Utc::now(), result.is_ok());
+            if let Some(until) = self.sync_state(&id).slow_until {
+                schedule.defer(until);
+            }
+            if let Err(Error::RateLimited { retry_after_secs, .. }) = &result {
+                schedule.defer(Utc::now() + Duration::seconds(i64::try_from(*retry_after_secs).unwrap_or(i64::MAX / 1000)));
+            }
+        }
+        // Let go only once the schedule says it ran, or another sync could start in between as if it were still due.
+        drop(claim);
+        Some((id, result))
     }
 
     /// Fetches what changed since the last sync (or everything, when due) and stores it in the cache.
@@ -597,9 +834,10 @@ impl Core {
         let (watch, watch_changed) = self.settle_watch_mode(scope, tracker.as_ref(), watch).await?;
         let plan = sync::plan(&state, started);
         let pulled = sync::pull(tracker.as_ref(), &connection_id, plan, &state, &known_epics, &unread_after, started, &watch).await?;
+        self.update_sync(&connection_id, |state| (state.held, state.slow_until) = (pulled.held.clone(), pulled.slow_until));
 
         self.with_db_for(scope, |db| {
-            let stored = sync::store(db, &connection_id, &me.account_id, &pulled, plan, started, &unread_after)?;
+            let stored = sync::store(db, &connection_id, &me.account_id, &pulled, &tracker.settling(), plan, started, &unread_after)?;
             db.set_meta(LAST_SYNC, &stamp(started))?;
             let containers_changed = pulled.containers.is_some();
             // A draft that can't be re-judged must not stop the items from syncing, but it keeps the connection's drafts held.
@@ -618,6 +856,7 @@ impl Core {
                 changed: stored.upserted.any() || containers_changed,
                 proposals_changed: revised > 0,
                 watch_changed,
+                notice: pulled.notice.clone(),
             })
         })
         .await
@@ -665,15 +904,22 @@ impl Core {
     }
 
     /// The scope of every registered, signed-in connection, in the order they were added. Off ones are included: their
-    /// runs and workstreams stay reachable.
+    /// runs and workstreams stay reachable. Each GitHub account's comes after them: it holds the workstreams opened while
+    /// there was no tracker. Every caller reads a scope's workstreams and runs by its exact connection, so none is read
+    /// twice.
     pub async fn scopes(&self) -> Vec<Scope> {
-        self.auth.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect()
+        let mut scopes: Vec<Scope> = self.accounts().await.into_iter().filter(|s| self.registry.connection(&s.connection.id).is_some()).map(|s| s.scope).collect();
+        scopes.extend(self.code.connection_ids().iter().filter_map(|id| self.code_scope_of(id)));
+        scopes
     }
 
     /// The signed-in scope, for work that starts now.
     pub async fn scope(&self) -> Result<Scope> {
-        let (scope, _, _) = self.identity().await?;
-        Ok(scope)
+        match self.identity().await {
+            Ok((scope, _, _)) => Ok(scope),
+            Err(Error::NotSignedIn) => self.code_scope().ok_or(Error::NotSignedIn),
+            Err(e) => Err(e),
+        }
     }
 
     /// The moves open to a ticket. A move's id is its target status.
@@ -723,8 +969,12 @@ impl Core {
         Ok(found.into_iter().map(without_extra).collect())
     }
 
-    /// Like `cache_search`, for `scope` only, and with each item's tracker payload kept. Only watched containers.
+    /// Like `cache_search`, for `scope` only, and with each item's tracker payload kept. Only watched containers. A
+    /// GitHub account's scope has no tracker cache, so it finds nothing.
     pub async fn search_cached(&self, scope: &Scope, filter: &Filter) -> Result<Vec<WorkItem>> {
+        if code::is_code_connection(&scope.connection_id) {
+            return Ok(Vec::new());
+        }
         self.search_cached_with(scope, filter, false).await
     }
 
@@ -782,8 +1032,12 @@ impl Core {
     pub async fn cache_me(&self) -> Result<Identity> {
         let on = self.on_accounts().await?;
         let Some(first) = on.first() else {
-            let (scope, _, me) = self.identity().await?;
-            return Ok(identity_of(&scope.connection_id, &me));
+            if let Ok((scope, _, me)) = self.identity().await {
+                return Ok(identity_of(&scope.connection_id, &me));
+            }
+            // GitHub alone: no tracker account owns an item yet.
+            let login = self.code_login().ok_or(Error::NotSignedIn)?;
+            return Ok(Identity { display_name: login, accounts: Vec::new() });
         };
         let mut identity = identity_of(&first.scope.connection_id, &first.me);
         identity.accounts = on.iter().flat_map(|s| identity_of(&s.scope.connection_id, &s.me).accounts).collect();
@@ -835,10 +1089,13 @@ impl Core {
     /// Each signed-in Jira connection with how its sync is going, then the GitHub ones.
     pub async fn connections(&self) -> Result<Vec<ConnectionInfo>> {
         let mut out = Vec::new();
-        for SignedIn { scope, site, me, .. } in self.auth.accounts().await {
+        let config = AppConfig::load(&self.data_dir);
+        for SignedIn { scope, site, me, .. } in self.accounts().await {
             let Ok(connection) = self.connection(&scope) else { continue };
             let last_sync_at = self.with_db_for(&scope, |db| db.meta(LAST_SYNC)).await?;
             let sync = self.sync_state(&connection.id);
+            let field = connections::project_field(&config, &connection.id);
+            let repos = self.project_repos(&connection);
             out.push(ConnectionInfo {
                 instance_id: connection.id.clone(),
                 display_name: site.name.clone(),
@@ -857,6 +1114,9 @@ impl Core {
                 reauth: sync.reauth,
                 status: None,
                 rechecking: false,
+                held: sync.held,
+                field,
+                repos,
             });
         }
         out.extend(self.code_connections());
@@ -911,11 +1171,22 @@ impl Core {
 
     /// The Needs you items already announced by a system notice, kept between launches; `None` before any were recorded.
     pub async fn announced_needs(&self, scope: &Scope) -> Result<Option<std::collections::BTreeSet<String>>> {
+        if let Some(key) = self.code_announced_key(scope) {
+            return self.with_app_db_for(scope, |db| Ok(db.app_meta(&key)?.and_then(|s| serde_json::from_str(&s).ok()))).await;
+        }
         self.with_db_for(scope, |db| Ok(db.meta(ANNOUNCED_NEEDS)?.and_then(|s| serde_json::from_str(&s).ok()))).await
     }
 
     pub async fn remember_announced_needs(&self, scope: &Scope, keys: &std::collections::BTreeSet<String>) -> Result<()> {
+        if let Some(key) = self.code_announced_key(scope) {
+            return self.with_app_db_for(scope, |db| db.set_app_meta(&key, &serde_json::to_string(keys)?)).await;
+        }
         self.with_db_for(scope, |db| db.set_meta(ANNOUNCED_NEEDS, &serde_json::to_string(keys)?)).await
+    }
+
+    /// Where a GitHub account's scope keeps what was announced: it has no tracker cache to keep it in.
+    fn code_announced_key(&self, scope: &Scope) -> Option<String> {
+        (self.code_scope_of(&scope.connection_id).as_ref() == Some(scope)).then(|| format!("{ANNOUNCED_NEEDS}:{}", scope.connection_id))
     }
 
     /// Records a session started in Pip's sandbox folder on `instance_id`, and as the one to continue for `key` when there
@@ -930,6 +1201,16 @@ impl Core {
             own.insert(0, OwnSession::On { id: session_id.to_string(), instance: instance_id.to_string(), connection: Some(scope.connection_id.clone()) });
             own.truncate(OWN_SESSIONS_KEPT);
             db.set_app_meta(PIP_SESSIONS, &serde_json::to_string(&own)?)
+        })
+        .await
+    }
+
+    /// Forgets every session Pip started, once Pip runs on another machine: a Claude session is kept on the machine
+    /// that ran it, so each conversation starts afresh there.
+    pub async fn forget_pip_sessions(&self) -> Result<()> {
+        self.with_app_db(|db| {
+            db.set_app_meta(PIP_SESSIONS, "[]")?;
+            db.forget_workstream_sessions()
         })
         .await
     }
@@ -1009,6 +1290,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_default_fixture_never_reaches_atlassian() {
+        let fx = super::testing::fixture().await;
+        let asked = fx.core.auth.whoami(&fx.scope.connection_id, std::time::Duration::from_secs(10)).await;
+        let Some(Err(Error::Http(refused))) = asked else { panic!("the fixture's Jira login was not refused at a closed port") };
+        let url = refused.url().expect("a refused request has its URL");
+        assert_eq!((url.host_str(), url.port(), refused.is_connect()), (Some("127.0.0.1"), Some(1), true));
+    }
+
+    #[tokio::test]
     async fn only_sessions_started_in_the_sandbox_can_be_resumed() {
         let fx = super::testing::fixture().await;
         fx.core
@@ -1057,6 +1347,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_core_built_in_a_test_looks_in_no_folder_of_the_machine_and_reads_no_shell_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("gossamr-core-places-{}", std::process::id()));
+        let core = Core::new(Arc::new(Auth::signed_out(reqwest::Client::new())), Registry::new(|_| unreachable!("no tracker is asked")), dir.clone());
+        let shell = core.shell().get().await.unwrap();
+        assert_eq!(shell.get("PATH"), Some(std::ffi::OsStr::new("/usr/bin:/bin")), "not the person's login shell");
+        core.shell().forget().await;
+        assert_eq!(core.shell().get().await.unwrap().get("PATH"), Some(std::ffi::OsStr::new("/usr/bin:/bin")), "a missing CLI forgets the capture, which keeps the test's");
+        for driver in crate::connections::Driver::ALL {
+            assert_eq!(core.places.find(driver, &shell), None, "{driver:?}");
+        }
+        assert!(core.code.auth.gh_dirs().is_empty(), "{:?}", core.code.auth.gh_dirs());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn the_app_database_opens_with_no_one_signed_in_and_touches_no_cache() {
         let dir = std::env::temp_dir().join(format!("gossamr-app-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1065,6 +1370,8 @@ mod tests {
         core.with_app_db(|db| db.set_app_meta("claude:CA-1", r#"{"id":"s-1"}"#)).await.unwrap();
         core.with_app_db(|db| db.set_app_meta(PIP_SESSIONS, r#"[{"id":"s-1","instance":"claude","connection":"jira:site:me"}]"#)).await.unwrap();
         assert!(core.is_pip_session("s-1", "claude", "jira:site:me").await.unwrap());
+        core.forget_pip_sessions().await.unwrap();
+        assert!(!core.is_pip_session("s-1", "claude", "jira:site:me").await.unwrap(), "forgotten once Pip runs on another machine");
         assert!(core.pip_turns("general").await.unwrap().is_empty());
         assert!(core.with_db(|_| Ok(())).await.is_err(), "a cache still needs the sign-in");
 
@@ -1554,6 +1861,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_every_jira_off_and_a_github_project_on_the_app_reads_as_signed_in_to_the_project() {
+        let fx = super::testing::fixture().await;
+        fx.core.adopt_instances().await;
+        let project = Connection::github_project("acme", 7, "Ann", "Roadmap");
+        AppConfig::update(&fx.core.data_dir, |c| connections::bind(c, Binding::github_project(&project)).unwrap()).unwrap();
+        fx.core.registry.register(project);
+        assert_ne!(fx.core.jira_status().await.unwrap().site.map(|s| s.name).as_deref(), Some("Roadmap"), "Jira comes first while it is on");
+
+        fx.core.set_instance_enabled("jira", false).await.unwrap();
+        let status = fx.core.jira_status().await.unwrap();
+        assert_eq!(status.site.map(|s| s.name).as_deref(), Some("Roadmap"));
+        assert_eq!(status.me.map(|m| m.account_id).as_deref(), Some("ann"));
+    }
+
+    #[tokio::test]
     async fn every_registered_connection_has_its_own_cache_and_a_changed_account_is_refused() {
         use crate::tracker::testing::sample_ticket;
 
@@ -1877,6 +2199,13 @@ pub(crate) mod testing {
             Core::item(&self.scope, key)
         }
 
+        /// Takes every Jira out of the registry, as if none had been added: GitHub is left alone.
+        pub async fn without_trackers(&self) {
+            for account in self.core.auth.accounts().await {
+                self.core.registry.remove(&account.connection.id);
+            }
+        }
+
         /// Replaces the cached containers.
         pub async fn set_containers(&self, containers: &[Container]) {
             let id = self.scope.connection_id.clone();
@@ -1934,11 +2263,6 @@ pub(crate) mod testing {
             self.core.with_db_for(&self.scope, |db| db.insert_run(run)).await.unwrap();
         }
 
-        /// Takes `connection_id` out of the registry while its token stays in the vault, as a launch that registered only the bound sessions leaves it.
-        pub fn unregister(&self, connection_id: &str) {
-            self.core.registry.remove(connection_id);
-        }
-
         /// Stores `ws` as it is, whatever its connection.
         pub async fn insert_workstream(&self, ws: &crate::domain::Workstream) {
             self.core.with_db_for(&self.scope, |db| db.insert_workstream(ws)).await.unwrap();
@@ -1962,14 +2286,19 @@ pub(crate) mod testing {
 
     /// `fixture_watching` with more GitHub routes scripted: replies come in order and the last repeats.
     pub async fn fixture_watching_with(repos: &[&str], extra: Vec<(&str, Vec<crate::codehost::github::testserver::Reply>)>) -> Fixture {
-        watching_signed_in_to(repos, extra, None, vec![credentials("site", "Acme", "me", "Me")]).await
+        watching_signed_in_to(repos, extra, None, vec![credentials("site", "Acme", "me", "Me")], None).await
+    }
+
+    /// `fixture_watching`, with `shell` as the captured shell environment, for a test on the person's real tools.
+    pub async fn fixture_watching_on(repos: &[&str], shell: ShellCapture) -> Fixture {
+        watching_signed_in_to(repos, Vec::new(), None, vec![credentials("site", "Acme", "me", "Me")], Some(shell)).await
     }
 
     /// `fixture_with_two_jira` that also has a GitHub connection watching `repos`.
     pub async fn fixture_watching_two_jira(repos: &[&str], extra: Vec<(&str, Vec<crate::codehost::github::testserver::Reply>)>) -> (Fixture, Scope) {
         let second = credentials("beta", "Beta", "bo", "Bo");
         let scope = second.scope();
-        let fx = watching_signed_in_to(repos, extra, Some(Arc::new(Echo)), vec![credentials("site", "Acme", "me", "Me"), second]).await;
+        let fx = watching_signed_in_to(repos, extra, Some(Arc::new(Echo)), vec![credentials("site", "Acme", "me", "Me"), second], None).await;
         (fx, scope)
     }
 
@@ -1978,6 +2307,7 @@ pub(crate) mod testing {
         extra: Vec<(&str, Vec<crate::codehost::github::testserver::Reply>)>,
         authenticator: Option<Arc<dyn crate::auth::Authenticator>>,
         sessions: Vec<Credentials>,
+        shell: Option<ShellCapture>,
     ) -> Fixture {
         use crate::auth::GithubAuth;
         use crate::codehost::github::testserver::{serve, Reply};
@@ -2003,7 +2333,7 @@ pub(crate) mod testing {
             auth,
             Box::new(move |s, credentials, db| Arc::new(GithubHost::new(factory_http.clone(), &base, credentials, &Connection::github_id(&s.login), &s.login, db))),
         );
-        let mut fx = fixture_signed_in_to(Some(code), authenticator, sessions, None).await;
+        let mut fx = fixture_signed_in_to(Some(code), authenticator, sessions, shell).await;
         fx.github = Some(server.seen.clone());
         fx.github_routes = Some(server.routes.clone());
         fx.core.github_connect(None).await.unwrap();
@@ -2067,7 +2397,6 @@ pub(crate) mod testing {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("gossamr-core-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let scope = sessions[0].scope();
-        let http = reqwest::Client::new();
         let tracker = Arc::new(Recorder::default());
         let shared = tracker.clone();
         let second_tracker = Arc::new(Recorder::default());
@@ -2079,7 +2408,7 @@ pub(crate) mod testing {
         let data_dir = if shell.is_some() { home.join("data") } else { dir.clone() };
         std::fs::create_dir_all(&data_dir).unwrap();
         let connections: Vec<Connection> = sessions.iter().map(Credentials::connection).collect();
-        let authenticator = authenticator.unwrap_or_else(|| Arc::new(crate::auth::Atlassian::new(http)));
+        let authenticator = authenticator.unwrap_or_else(|| Arc::new(crate::auth::Atlassian::nowhere()));
         let mut core = Core::new(Arc::new(Auth::with_sessions(authenticator, sessions)), registry, data_dir).with_home(home.clone());
         core = core.with_shell(shell.unwrap_or_else(|| ShellCapture::with_env(crate::runs::env::RunEnv::from_pairs([("PATH", "/usr/bin:/bin")]))));
         if let Some(code) = code {

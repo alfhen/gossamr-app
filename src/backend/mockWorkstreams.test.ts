@@ -199,21 +199,15 @@ describe("runs and drafts in a mock workstream", () => {
   });
 
   it("records the person retrying a failed launch of a workstream run, and nothing for a retry it refuses", async () => {
-    vi.useFakeTimers();
-    try {
-      const backend = new MockBackend({ runs: { seed: "empty", untrusted: true } });
-      const ws = await backend.workstreamsOpen(CA401);
-      const run = backend.runs.start(spec({ workstream: ws.id }), CA401);
-      await expect(backend.runsRetryLaunch(run.id)).rejects.toThrow("This run is queued and has nothing to retry.");
-      vi.advanceTimersByTime(1_000);
-      expect((await backend.runs.get(run.id))?.state).toBe("failed");
-      expect((await backend.workstreamsEvents(ws.id)).filter((e) => e.action === "run_retried")).toHaveLength(0);
-      await backend.runsTrustFolder(run.id);
-      expect((await backend.runsRetryLaunch(run.id)).state).toBe("queued");
-      expect((await backend.workstreamsEvents(ws.id)).slice(-1)[0]).toMatchObject({ actor: "person", action: "run_retried", runId: run.id });
-    } finally {
-      vi.useRealTimers();
-    }
+    const backend = new MockBackend({ runs: { seed: "empty" } });
+    const ws = await backend.workstreamsOpen(CA401);
+    const run = backend.runs.start(spec({ workstream: ws.id }), CA401);
+    await expect(backend.runsRetryLaunch(run.id)).rejects.toThrow("This run is queued and has nothing to retry.");
+    const inner = backend.runs as unknown as { runs: Run[] };
+    inner.runs = inner.runs.map((r) => (r.id === run.id ? { ...r, state: "failed", error: "boom", failure: { type: "capReached" } } : r));
+    expect((await backend.workstreamsEvents(ws.id)).filter((e) => e.action === "run_retried")).toHaveLength(0);
+    expect((await backend.runsRetryLaunch(run.id)).state).toBe("queued");
+    expect((await backend.workstreamsEvents(ws.id)).slice(-1)[0]).toMatchObject({ actor: "person", action: "run_retried", runId: run.id });
   });
 
   it("refuses to stop or retry a finished run with the backend's words", async () => {
@@ -274,17 +268,19 @@ describe("runs and drafts in a mock workstream", () => {
     mockPipTurns.clear();
   });
 
-  it("holds Pip's question open until the person writes in the conversation or dismisses it", async () => {
+  it("holds Pip's question open until the person answers that very question or dismisses it", async () => {
     const backend = new MockBackend({ runs: { seed: "empty" } });
     const ws = await backend.workstreamsOpen(CA401);
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toBeUndefined();
-    backend.pipAskPerson(ws.id, "Which clone should I use?");
+    const first = backend.pipAskPerson(ws.id, "Which clone should I use?");
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toMatchObject({ question: "Which clone should I use?" });
-    backend.pipAskPerson(ws.id, "And which branch?");
+    const newer = backend.pipAskPerson(ws.id, "And which branch?");
     expect((await backend.workstreams.get(ws.id))?.pipAsk?.question).toBe("And which branch?");
-    expect(backend.pipAskAnswered(ws.id)).toBe(true);
+    expect(backend.pipAskAnswered(ws.id, first.seq)).toBe(false);
+    expect((await backend.workstreams.get(ws.id))?.pipAsk?.question, "an answer to the older question leaves the newer one open").toBe("And which branch?");
+    expect(backend.pipAskAnswered(ws.id, newer.seq)).toBe(true);
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toBeUndefined();
-    expect(backend.pipAskAnswered(ws.id)).toBe(false);
+    expect(backend.pipAskAnswered(ws.id, newer.seq)).toBe(false);
     backend.pipAskPerson(ws.id, "Again?");
     expect(await backend.workstreamsDismissAsk(ws.id)).toBe(true);
     expect((await backend.workstreams.get(ws.id))?.pipAsk).toBeUndefined();
@@ -541,6 +537,8 @@ describe("a mock workstream's ticket drifting from its basis", () => {
     expect(driftLine(drift!)).toBe("The ticket's summary and description changed in Jira; I'll work from it as it reads now.");
     expect(lastDriftOf(backend.workstreams.events(ws))).toEqual(drift);
     expect(driftLine({ fields: ["status"], at: "" })).toBe("The ticket was moved to Done in Jira; I'll work from it as it reads now.");
+    const projectItem = { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" };
+    expect(driftLine({ fields: ["status"], at: "" }, projectItem)).toBe("The ticket was moved to Done in GitHub; I'll work from it as it reads now.");
     const later = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
     backend.workstreams.seedEvent(ws, "supervisor", "wake", later(1), { runId: "r1", detail: "done" });
     expect(backend.pipWorkstreamDrift(ws)).not.toBeNull();

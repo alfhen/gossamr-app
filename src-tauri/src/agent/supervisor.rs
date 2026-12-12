@@ -1,17 +1,20 @@
 //! The supervisor, a waker: it wakes Pip in a workstream when one of the workstream's runs reaches a state that needs
 //! Pip, and starts nothing.
 //!
-//! It hears about runs from the run tracker (`RunNotifier::notify`, called while `RunService.launching` is held, so it
-//! only ever spawns) and from its own periodic sweep, which catches what the tracker never says: a run stopped from
-//! outside Gossamr, a run finishing again after a continuation that drafted nothing, a run that finished while the
-//! workstream was paused. A run the person or Pip stopped wakes nobody.
+//! It hears about runs from their sessions' events (`RunNotifier::notify`, from the harness link's consumer and the
+//! run tracker, called while `RunService.launching` is held, so it only ever spawns). It checks a workstream's runs
+//! itself only when nothing else would tell it: once when Gossamr starts, for what happened while it was closed; once
+//! when a workstream is resumed or reopened, for what happened while it was paused; and on a timer for a wake it gave
+//! back, when the backoff ends, and for a stop it held while a run was settling after a resume. A sync that changed a
+//! connection's cache has its workstreams' tickets checked for drift. A run the person or Pip stopped wakes nobody.
 //!
 //! A wake is Pip's ordinary turn in the workstream's conversation, asked with a prompt Rust writes from ids, roles,
-//! states and counts only (`event_line`), never an agent's words. Each `(workstream, run, state)` wakes
-//! Pip at most once: it is recorded as a `wake` line in the workstream's audit, which is also what a restart rebuilds
-//! from. A paused workstream gets no wakes. Too many wakes pause it (`Core::admit_wake`). A wake the subscription
-//! refused, or that couldn't start, gives its facts back and holds the workstream's wakes off for a backoff; the sweep
-//! then wakes Pip for them again.
+//! states, flags and counts only (`event_line`), never an agent's words. Each `(workstream, run, state)` wakes
+//! Pip at most once, where a finish after the run went back to work is a state of its own: it is recorded as a `wake`
+//! line in the workstream's audit, which is also what a restart rebuilds from. A paused workstream gets no wakes. Too
+//! many wakes pause it (`Core::admit_wake`). A wake the subscription refused, or that couldn't start, gives its facts
+//! back and holds the workstream's wakes off for a backoff; when it ends the workstream is checked again and Pip woken
+//! for them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -22,13 +25,14 @@ use serde::{Deserialize, Serialize};
 
 use super::{AgentEvent, AgentService, Update, WakeSink, REMOVED, WAKE_NOT_STARTED, WAKE_PAUSED};
 use crate::auth::Scope;
-use crate::domain::{Actor, Origin, ProposalQuery, Role, Run, RunState, StateKind, Workstream, WorkstreamEvent};
+use crate::domain::{Actor, LooseEnds, Origin, ProposalQuery, Role, Run, RunState, StateKind, Workstream, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::inbox::Core;
 use crate::runs::tracker::{Attention, RunNotifier};
 
-/// How often the sweep looks over the runs of open workstreams.
-pub const SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// How long a run stopped just after it was resumed is taken as the resume settling, not as a stop that wakes Pip; the
+/// workstream is checked again once it is over.
+pub const SETTLE: Duration = Duration::from_secs(60);
 /// The first wait before Pip is woken again in a workstream where a wake hit the quota or couldn't start; each further
 /// miss doubles it, up to `BACKOFF_MAX`.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(60);
@@ -122,12 +126,15 @@ pub struct WakeFact {
     pub mark: String,
     #[serde(default)]
     pub drafts: u32,
+    /// What a finish left undone, as flags and a count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loose_ends: Option<LooseEnds>,
 }
 
 impl WakeFact {
     /// The fact `state` of `run` with no flags yet; its mark tells a finish after a continuation from the first one.
     pub fn new(run: &Run, state: WakeState) -> Self {
-        WakeFact { run: run.id.clone(), role: run.spec.role.clone(), state, mark: mark(run, state), drafts: 0 }
+        WakeFact { run: run.id.clone(), role: run.spec.role.clone(), state, mark: mark(run, state), drafts: 0, loose_ends: None }
     }
 
     /// The state part of `(workstream, run, state)`.
@@ -141,16 +148,30 @@ impl WakeFact {
 }
 
 /// `done`, or `done@<when it was carried on>` for a run that finished again; a question is keyed by when it was asked.
+/// On the harness the time is in milliseconds, so two turns within a second are two finishes, and a failure is keyed so
+/// too. A run from before the harness keeps its key in seconds, and a plain one for a failure, so a restart wakes no
+/// one for it.
 fn mark(run: &Run, state: WakeState) -> String {
     let base = state.as_str();
+    let again = |at: Option<DateTime<Utc>>| match at {
+        Some(at) if run.harness_session.is_some() => format!("{base}@{}", at.timestamp_millis()),
+        Some(at) => format!("{base}@{}", at.timestamp()),
+        None => base.to_string(),
+    };
     match state {
-        WakeState::Done | WakeState::Stopped => match run.continued_at {
-            Some(at) => format!("{base}@{}", at.timestamp()),
-            None => base.to_string(),
-        },
-        WakeState::Failed | WakeState::PullRequest => base.to_string(),
+        WakeState::Done | WakeState::Stopped => again(run.continued_at),
+        WakeState::Failed => again(run.continued_at.filter(|_| run.harness_session.is_some())),
+        WakeState::PullRequest => base.to_string(),
         WakeState::NeedsAnswer | WakeState::NeedsPermission | WakeState::SystemBlocked => format!("{base}@{}", run.last_progress_at.timestamp()),
     }
+}
+
+/// How much longer the wake for `run`'s finish waits for work it started in the background, which may end in a turn of
+/// its own: none once that work ended, or `BACKGROUND_WAKE_CAP` after the finish, when Pip is woken all the same.
+fn held_for_background(run: &Run, state: WakeState, now: DateTime<Utc>) -> Option<Duration> {
+    let since = run.background_held.filter(|_| state == WakeState::Done)?;
+    let waited = now.signed_duration_since(since).to_std().unwrap_or_default();
+    crate::domain::BACKGROUND_WAKE_CAP.checked_sub(waited).filter(|left| !left.is_zero())
 }
 
 /// What a wake turn is about: the facts for one workstream, merged while it waits.
@@ -182,13 +203,26 @@ fn plural(n: u32, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// `[Event] run abc12345 (triager) Done; 2 drafts`
+/// `[Event] run abc12345 (builder) Done, unfinished: its report says blocked, 2 commits not pushed; 2 drafts`
 fn fact_line(f: &WakeFact) -> String {
     let run = match shown_id(&f.run) {
         Some(id) => format!("run {id}"),
         None => "a run".to_string(),
     };
     let mut line = format!("[Event] {run} ({}) {}", f.role.as_str(), f.state.words());
+    if let Some(ends) = f.loose_ends.as_ref().filter(|ends| ends.any()) {
+        let mut said = Vec::new();
+        if ends.blocked {
+            said.push("its report says blocked".to_string());
+        }
+        if ends.unreported {
+            said.push("it gave no report".to_string());
+        }
+        if ends.unpushed > 0 {
+            said.push(plural(ends.unpushed, "commit not pushed", "commits not pushed"));
+        }
+        line.push_str(&format!(", unfinished: {}", said.join(", ")));
+    }
     if f.drafts > 0 {
         line.push_str(&format!("; {}", plural(f.drafts, "draft", "drafts")));
     }
@@ -269,10 +303,6 @@ fn stopped_on_purpose(events: &[WorkstreamEvent], run: &Run) -> bool {
     events.iter().any(|e| matches!(e.actor, Actor::Person | Actor::Pip) && e.action == "run_stopped" && e.run_id.as_deref() == Some(run.id.as_str()) && run.continued_at.is_none_or(|at| e.at >= at))
 }
 
-fn settling_after_resume(run: &Run, now: DateTime<Utc>) -> bool {
-    run.error.is_none() && run.continued_at.is_some_and(|at| now.signed_duration_since(at).to_std().map_or(true, |age| age < SWEEP_EVERY * 2))
-}
-
 /// Tells every notifier in turn: today's notices and the supervisor.
 pub struct FanoutNotifier(pub Vec<Arc<dyn RunNotifier>>);
 
@@ -294,6 +324,12 @@ impl RunNotifier for FanoutNotifier {
 
     fn watching(&self) -> bool {
         self.0.iter().any(|n| n.watching())
+    }
+
+    fn stopped(&self, run: &Run) {
+        for n in &self.0 {
+            n.stopped(run);
+        }
     }
 }
 
@@ -321,11 +357,20 @@ pub struct Supervisor {
     /// `(workstream, run, state)` woken already; rebuilt from the audit's `wake` lines.
     seen: Mutex<HashSet<(String, String, String)>>,
     quota: Mutex<HashMap<String, Quota>>,
+    /// The first backoff after a wake the quota refused.
+    backoff_first: Duration,
+    /// How long a stop is held while its run settles after a resume.
+    settle: Duration,
 }
 
 impl Supervisor {
     pub fn new(core: Arc<Core>, emit: Emit, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Arc<Self> {
-        Arc::new_cyclic(|me| Supervisor { core, agent: OnceLock::new(), me: me.clone(), emit, changed, work: tokio::sync::Mutex::new(()), seen: Mutex::new(HashSet::new()), quota: Mutex::new(HashMap::new()) })
+        Self::with_waits(core, emit, changed, BACKOFF_FIRST, SETTLE)
+    }
+
+    /// A supervisor whose first backoff and settle window are these.
+    pub fn with_waits(core: Arc<Core>, emit: Emit, changed: Arc<dyn Fn(&str) + Send + Sync>, backoff_first: Duration, settle: Duration) -> Arc<Self> {
+        Arc::new_cyclic(|me| Supervisor { core, agent: OnceLock::new(), me: me.clone(), emit, changed, work: tokio::sync::Mutex::new(()), seen: Mutex::new(HashSet::new()), quota: Mutex::new(HashMap::new()), backoff_first, settle })
     }
 
     /// Lets the supervisor wake Pip. Until this is called every notice and sweep does nothing.
@@ -338,16 +383,49 @@ impl Supervisor {
         self.agent.get().and_then(Weak::upgrade)
     }
 
-    /// Sweeps every `SWEEP_EVERY` for the life of the app.
-    pub async fn run_sweeps(self: Arc<Self>) {
-        loop {
-            tokio::time::sleep(SWEEP_EVERY).await;
-            self.sweep_at(Utc::now()).await;
+    /// Notes the drift of every open workstream's ticket on `connection_id`, after a sync of its cache changed it: a
+    /// ticket edited in the tracker is news with no run event to bring it.
+    pub async fn items_synced(&self, connection_id: &str) {
+        let Ok(scope) = self.core.scope_of(connection_id).await else { return };
+        let Ok(views) = self.core.workstreams(&scope, false).await else { return };
+        let _one = self.work.lock().await;
+        let mut drifted = false;
+        for ws in views.iter().map(|view| &view.workstream).filter(|ws| ws.closed_at.is_none() && ws.paused_reason.is_none() && ws.item_key.is_some()) {
+            match self.core.note_basis_drift(&scope, &ws.id).await {
+                Ok(changed) => drifted |= changed,
+                Err(e) => eprintln!("couldn't check the ticket of workstream {} for changes: {e}", ws.id),
+            }
+        }
+        if drifted {
+            (self.changed)(connection_id);
         }
     }
 
-    /// One sweep at `now`: every open workstream that isn't paused has its ticket checked for drift, and each linked
-    /// run at rest that Pip wasn't woken for yet becomes a fact.
+    /// Checks workstream `ws_id` once, in a task of its own: what a resume or a reopen does, for what its runs did while
+    /// it was paused or closed.
+    pub fn resumed(&self, scope: &Scope, ws_id: &str) {
+        self.check_later(scope, ws_id, Duration::ZERO);
+    }
+
+    /// Checks workstream `ws_id` once after `wait`.
+    fn check_later(&self, scope: &Scope, ws_id: &str, wait: Duration) {
+        let Some(me) = self.me.upgrade() else { return };
+        let (scope, ws) = (scope.clone(), ws_id.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            me.check(&scope, &ws, Utc::now()).await;
+        });
+    }
+
+    /// Checks workstream `ws_id` now, as a sweep would.
+    async fn check(&self, scope: &Scope, ws_id: &str, now: DateTime<Utc>) {
+        if let Ok(Some(view)) = self.core.workstream(scope, ws_id).await {
+            self.sweep_workstream(scope, &view.workstream, now).await;
+        }
+    }
+
+    /// One sweep at `now`, as Gossamr starts: every open workstream that isn't paused has its ticket checked for drift,
+    /// and each linked run at rest that Pip wasn't woken for yet becomes a fact.
     pub async fn sweep_at(&self, now: DateTime<Utc>) {
         if self.agent().is_none() {
             return;
@@ -360,28 +438,54 @@ impl Supervisor {
     async fn sweep_connection(&self, scope: &Scope, now: DateTime<Utc>) {
         let Ok(views) = self.core.workstreams(scope, false).await else { return };
         for view in views {
-            let ws = &view.workstream;
-            if ws.paused_reason.is_some() {
+            self.sweep_workstream(scope, &view.workstream, now).await;
+        }
+    }
+
+    async fn sweep_workstream(&self, scope: &Scope, ws: &Workstream, now: DateTime<Utc>) {
+        if ws.paused_reason.is_some() || ws.closed_at.is_some() {
+            return;
+        }
+        let Ok(mut runs) = self.linked(scope, &ws.id).await else { return };
+        // `runs_in` lists newest first; Pip reads runs oldest first.
+        runs.sort_by(|a, b| a.queued_at.cmp(&b.queued_at).then_with(|| a.id.cmp(&b.id)));
+        let Ok(events) = self.core.workstream_events(scope, &ws.id).await else { return };
+        let woken = woken_in(&events);
+        let is_new = |fact: &WakeFact| !woken.contains(&(fact.run.clone(), fact.key().to_string()));
+        let mut facts = Vec::new();
+        for run in &runs {
+            let Some(state) = WakeState::of_run(run) else { continue };
+            if self.persons_alone(run, state).await {
                 continue;
             }
-            let Ok(mut runs) = self.linked(scope, &ws.id).await else { continue };
-            // `runs_in` lists newest first; Pip reads runs oldest first.
-            runs.sort_by(|a, b| a.queued_at.cmp(&b.queued_at).then_with(|| a.id.cmp(&b.id)));
-            let Ok(events) = self.core.workstream_events(scope, &ws.id).await else { continue };
-            let woken = woken_in(&events);
-            let is_new = |fact: &WakeFact| !woken.contains(&(fact.run.clone(), fact.key().to_string()));
-            let mut facts = Vec::new();
-            for run in &runs {
-                let Some(state) = WakeState::of_run(run) else { continue };
-                if state == WakeState::Stopped && (stopped_on_purpose(&events, run) || settling_after_resume(run, now)) {
-                    continue;
-                }
-                if is_new(&WakeFact::new(run, state)) {
-                    facts.push(self.fact_of(scope, run, state).await);
-                }
+            if let Some(wait) = held_for_background(run, state, now) {
+                self.check_later(scope, &ws.id, wait);
+                continue;
             }
-            self.handle(scope, &ws.id, facts, now).await;
+            if state == WakeState::Stopped && stopped_on_purpose(&events, run) {
+                continue;
+            }
+            if state == WakeState::Stopped && self.settling(run, now) {
+                self.check_later(scope, &ws.id, self.settle);
+                continue;
+            }
+            if is_new(&WakeFact::new(run, state)) {
+                facts.push(self.fact_of(scope, run, state).await);
+            }
         }
+        self.handle(scope, &ws.id, facts, now).await;
+    }
+
+    /// Whether `state` of `run` is the person's alone: a wave's question, permission request, sign-in or stop goes to
+    /// Needs you and never wakes Pip, which has no way to drive a wave. Its end does.
+    async fn persons_alone(&self, run: &Run, state: WakeState) -> bool {
+        !matches!(state, WakeState::Done | WakeState::Failed) && self.core.is_wave_run(&run.id).await
+    }
+
+    /// Whether `run` stopped just after a resume, within this supervisor's settle window. A resume that reads as later
+    /// than now, after the clock was set back, has settled: otherwise it would be held, and checked again, until then.
+    fn settling(&self, run: &Run, now: DateTime<Utc>) -> bool {
+        run.error.is_none() && run.continued_at.is_some_and(|at| now.signed_duration_since(at).to_std().is_ok_and(|age| age < self.settle))
     }
 
     async fn linked(&self, scope: &Scope, ws: &str) -> Result<Vec<Run>> {
@@ -394,6 +498,7 @@ impl Supervisor {
         if state != WakeState::Done {
             return fact;
         }
+        fact.loose_ends = run.loose_ends.clone();
         let open = ProposalQuery { states: Some(vec![StateKind::Pending]), workstream: run.spec.workstream.clone(), ..Default::default() };
         if let Ok(drafts) = self.core.proposals_in(scope, &open).await {
             fact.drafts = drafts.iter().filter(|p| matches!(&p.origin, Origin::Run { run_id, .. } if *run_id == run.id)).count() as u32;
@@ -405,7 +510,24 @@ impl Supervisor {
         let Some(ws) = run.spec.workstream.clone() else { return };
         let Ok(scope) = self.core.scope_of(&run.connection_id).await else { return };
         let state = WakeState::of_attention(&run, why);
+        if self.persons_alone(&run, state).await {
+            return;
+        }
+        if let Some(wait) = held_for_background(&run, state, Utc::now()) {
+            self.check_later(&scope, &ws, wait);
+            return;
+        }
         let fact = self.fact_of(&scope, &run, state).await;
+        self.handle(&scope, &ws, vec![fact], Utc::now()).await;
+    }
+
+    async fn on_stopped(self: Arc<Self>, run: Run) {
+        let Some(ws) = run.spec.workstream.clone() else { return };
+        if self.persons_alone(&run, WakeState::Stopped).await {
+            return;
+        }
+        let Ok(scope) = self.core.scope_of(&run.connection_id).await else { return };
+        let fact = WakeFact::new(&run, WakeState::Stopped);
         self.handle(&scope, &ws, vec![fact], Utc::now()).await;
     }
 
@@ -474,8 +596,13 @@ impl Supervisor {
                 || run.spec.workstream.as_deref() != Some(ws_id)
                 || WakeState::of_run(run) != Some(f.state)
                 || WakeFact::new(run, f.state).key() != f.key()
-                || (f.state == WakeState::Stopped && (stopped_on_purpose(&events, run) || settling_after_resume(run, now)))
+                || (f.state == WakeState::Stopped && stopped_on_purpose(&events, run))
             {
+                continue;
+            }
+            if f.state == WakeState::Stopped && self.settling(run, now) {
+                // Held, not dropped: if the run is still stopped once it has settled, that wakes Pip.
+                self.check_later(scope, ws_id, self.settle);
                 continue;
             }
             let seen = woken.contains(&(f.run.clone(), f.key().to_string()));
@@ -573,7 +700,7 @@ impl Supervisor {
         let ws = facts.workstream.clone();
         let delay = {
             let mut quota = self.quota.lock().expect("lock poisoned");
-            let q = quota.entry(ws.clone()).or_insert(Quota { next: BACKOFF_FIRST, pending: false });
+            let q = quota.entry(ws.clone()).or_insert(Quota { next: self.backoff_first, pending: false });
             if q.pending {
                 None
             } else {
@@ -594,6 +721,10 @@ impl Supervisor {
                 if let Some(q) = me.quota.lock().expect("lock poisoned").get_mut(&ws) {
                     q.pending = false;
                 }
+                // What was given back wakes Pip now, with nothing else needed to happen first.
+                if let Ok(scope) = me.core.workstream_scope(&ws).await {
+                    me.check(&scope, &ws, Utc::now()).await;
+                }
             });
         }
     }
@@ -611,6 +742,13 @@ impl Supervisor {
     }
 }
 
+/// Resumes workstream `id` and checks it once, so a run that finished or asked while it was paused wakes Pip now.
+pub async fn resume(core: &Core, supervisor: &Supervisor, scope: &Scope, id: &str) -> Result<Workstream> {
+    let ws = core.resume_workstream(scope, id).await?;
+    supervisor.resumed(scope, id);
+    Ok(ws)
+}
+
 impl RunNotifier for Supervisor {
     /// Called while the run service holds its launch lock: takes a copy of the run and leaves the work to a task.
     fn notify(&self, run: &Run, why: Attention) {
@@ -620,6 +758,16 @@ impl RunNotifier for Supervisor {
         let Some(me) = self.me.upgrade() else { return };
         let run = run.clone();
         tokio::spawn(async move { me.on_run(run, why).await });
+    }
+
+    /// A stop wakes Pip unless the person or Pip made it, or it is a resume settling (`handle` checks both).
+    fn stopped(&self, run: &Run) {
+        if run.spec.workstream.is_none() || self.agent().is_none() {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else { return };
+        let run = run.clone();
+        tokio::spawn(async move { me.on_stopped(run).await });
     }
 }
 

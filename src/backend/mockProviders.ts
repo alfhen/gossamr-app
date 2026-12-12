@@ -1,15 +1,18 @@
 import type { ConnectionInfo } from "../types";
 import type { Driver } from "../lib/models";
 import { nameProblem } from "../lib/connectionName";
+import { driverLabel, providerKind } from "../lib/providerKinds";
 import { signInCommand } from "../workspace/providerLogic";
 import { claudeSnapshot, type GithubProbeState } from "./mockProbes";
 
 const HOME = "/Users/sample";
 const DATA_DIR = `${HOME}/Library/Application Support/gossamr`;
-const LABEL: Record<Driver, string> = { claude: "Claude", codex: "Codex" };
-const USUAL_FOLDER: Record<Driver, string> = { claude: `${HOME}/.claude`, codex: `${HOME}/.codex` };
+/** Each driver's usual folder, as `usual_folders` in crates/harness/src/provider_folder.rs has it. */
+const USUAL_FOLDER: Record<string, string> = { claude: `${HOME}/.claude`, codex: `${HOME}/.codex`, gemini: `${HOME}/.gemini` };
 /** The login variable the sample shell exports for each driver, which an instance with its own folder ignores. */
-const SHELL_KEY: Record<Driver, string> = { claude: "ANTHROPIC_API_KEY", codex: "OPENAI_API_KEY" };
+const SHELL_KEY: Record<string, string> = { claude: "ANTHROPIC_API_KEY", codex: "OPENAI_API_KEY" };
+/** What the probe says of an installed agy, as `GEMINI_UNCHECKED` in crates/harness/src/provider_probe.rs. */
+export const GEMINI_UNCHECKED = "agy can't say who is signed in. A run tells you if it needs you to sign in.";
 const NOT_A_PROVIDER = "This isn't a provider. Reopen Settings.";
 
 export interface MockProvider {
@@ -23,7 +26,15 @@ export interface MockProvider {
   checkedAt: string;
   /** Terminal was opened on its sign-in, so the next check finds the login. */
   signInOpened?: boolean;
+  /** The version its CLI says, when a check found one. */
+  version?: string;
 }
+
+/** What Settings says of a Codex the harness was not tested on, as `untested` in src-tauri/src/inbox/provider_probes.rs. */
+export const UNTESTED_CODEX = (version: string) => `Codex ${version} has not been tested with Gossamr. Agents still run on it while it passes the harness's protocol check.`;
+
+/** The Codex versions the harness's driver was tested on, as `TESTED` in crates/harness/src/codex/driver.rs. */
+const TESTED_CODEX = ["0.171.0"];
 
 /** `~` and `~/…` start at the home folder; `.` and `..` are folded away. */
 function normalize(typed: string): string | null {
@@ -47,25 +58,29 @@ function folderProblem(driver: Driver, typed: string, others: MockProvider[]): s
   const lower = path.toLowerCase();
   if (!lower.startsWith(`${HOME.toLowerCase()}/`)) return "It must be inside your home folder, and not the home folder itself.";
   if (lower === DATA_DIR.toLowerCase() || lower.startsWith(`${DATA_DIR.toLowerCase()}/`)) return "It is inside Gossamr's own data folder.";
-  const owner = (Object.keys(USUAL_FOLDER) as Driver[]).find((d) => USUAL_FOLDER[d].toLowerCase() === lower);
+  if (!providerKind(driver)?.folder) return `${driverLabel(driver)} has one login, your usual setup, and no folder of its own.`;
+  const owner = Object.keys(USUAL_FOLDER).find((d) => USUAL_FOLDER[d].toLowerCase() === lower);
   if (owner === driver) return "That's your usual setup. Choose My usual setup instead.";
-  if (owner) return `That's the usual folder of ${LABEL[owner]}. Choose another folder.`;
+  if (owner) return `That's the usual folder of ${driverLabel(owner)}. Choose another folder.`;
   const taken = others.find((o) => o.configDir && normalize(o.configDir)?.toLowerCase() === lower);
-  return taken ? `Another ${LABEL[taken.driver]} already uses this folder.` : null;
+  return taken ? `Another ${driverLabel(taken.driver)} already uses this folder.` : null;
 }
 
 function snapshot(p: MockProvider) {
   if (p.enabled && p.probe === null) return null;
   const state = p.enabled ? p.probe! : "off";
   const found = claudeSnapshot(state, p.checkedAt);
-  const own = <T extends object>(snap: T) => (p.configDir && state !== "off" ? { ...snap, ignored: [SHELL_KEY[p.driver]] } : snap);
+  const own = <T extends object>(snap: T) => (p.configDir && state !== "off" && SHELL_KEY[p.driver] ? { ...snap, ignored: [SHELL_KEY[p.driver]] } : snap);
   if (p.driver === "claude") {
     const kept = state === "off" && p.probe === "ready" ? { ...found, account: claudeSnapshot("ready", p.checkedAt).account } : found;
     return state === "notSignedIn" ? { ...own(kept), fix: signInCommand("claude", p.configDir) } : own(kept);
   }
+  if (p.driver === "gemini") return state === "ready" ? { ...found, account: null, message: GEMINI_UNCHECKED, version: "1.5.14" } : found;
   switch (state) {
-    case "ready":
-      return own({ ...found, account: null, message: "Authenticated · ChatGPT" });
+    case "ready": {
+      const untested = p.version && !TESTED_CODEX.includes(p.version) ? { warning: UNTESTED_CODEX(p.version) } : {};
+      return own({ ...found, account: null, message: "Authenticated · ChatGPT", ...(p.version ? { version: p.version } : {}), ...untested });
+    }
     case "notSignedIn":
       return own({ ...found, message: "Not signed in to Codex.", fix: signInCommand("codex", p.configDir) });
     case "notFound":
@@ -107,12 +122,13 @@ export class MockProviders {
     return changed;
   }
 
-  /** The first check of each added instance answers: signed out, the state a fresh folder is in. */
+  /** The first check of each added instance answers: signed out, the state a fresh folder is in, or ready for agy. */
   settle(): boolean {
     let changed = false;
     for (const p of this.items) {
       if (p.probe) continue;
-      p.probe = "notSignedIn";
+      // agy can't say it is signed out, so an installed one reads as ready.
+      p.probe = p.driver === "gemini" ? "ready" : "notSignedIn";
       changed = true;
     }
     return changed;
@@ -155,9 +171,10 @@ export class MockProviders {
     const target = this.items.find((p) => p.id === id);
     if (!target) throw new Error(NOT_A_PROVIDER);
     if (!target.enabled) throw new Error(`${target.displayName} is turned off. Turn it on first.`);
-    if (target.probe !== "notSignedIn") throw new Error("Gossamr opens Terminal to sign in only when the last check found you signed out. Check it again.");
+    // agy can't say it is signed out, so its sign-in opens whatever its last check said.
+    if (target.driver !== "gemini" && target.probe !== "notSignedIn") throw new Error("Gossamr opens Terminal to sign in only when the last check found you signed out. Check it again.");
     target.signInOpened = true;
-    return signInCommand(target.driver, target.configDir);
+    return signInCommand(target.driver, target.configDir) ?? target.driver;
   }
 
   /** The folder Finder shows for `id`. */

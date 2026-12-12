@@ -159,6 +159,13 @@ impl Core {
                 super::workstreams::require_startable(db, &connection_id, ws, item.as_ref())?;
             }
             run.runs_on = workstream.as_deref().map(|ws| db.workstream(ws)).transpose()?.flatten().and_then(|ws| ws.agents_model).or(default_choice);
+            // Two starts can plan before either is stored and draw the same name. This transaction holds the database,
+            // so a name checked here can't be taken before the insert.
+            let taken = db.run_names()?;
+            if taken.contains(&run.spec.name) {
+                run.spec.name = crate::runs::repo::another_name(&run.spec.name, &taken);
+                (run.digest, run.expected_worktree) = (run.spec.digest(), run.spec.worktree());
+            }
             let (run, fresh) = db.insert_started_run(&run, start.key)?;
             if let (true, Some(ws)) = (fresh, workstream.as_deref()) {
                 let how = if start.wake { "wake turn" } else { "conversation" };
@@ -167,36 +174,6 @@ impl Core {
             Ok((run, fresh))
         })
         .await
-    }
-
-    /// Keeps `text`, written by `by`, for the run until its next `ask` call or the end of its turn. A message already waiting is replaced.
-    pub async fn queue_run_message(&self, run_id: &str, text: &str, by: Actor) -> Result<()> {
-        let at = Utc::now();
-        self.with_proposals(|db| db.put_run_message(run_id, text, by, at)).await
-    }
-
-    pub async fn restore_run_message(&self, run_id: &str, text: &str, by: Actor) -> Result<()> {
-        let at = Utc::now();
-        self.with_proposals(|db| db.restore_run_message(run_id, text, by, at)).await
-    }
-
-    /// The message waiting for the run and who wrote it, removed as it is taken.
-    pub async fn take_run_message(&self, run_id: &str) -> Result<Option<(String, Actor)>> {
-        self.with_proposals(|db| db.take_run_message(run_id)).await
-    }
-
-    pub async fn run_message_author(&self, run_id: &str) -> Result<Option<Actor>> {
-        self.with_proposals(|db| db.run_message_author(run_id)).await
-    }
-
-    #[cfg(test)]
-    pub async fn run_message(&self, run_id: &str) -> Result<Option<String>> {
-        self.with_proposals(|db| db.run_message(run_id)).await
-    }
-
-    /// The runs with a message waiting, oldest first.
-    pub async fn runs_with_messages(&self) -> Result<Vec<String>> {
-        self.with_proposals(|db| db.run_messages_waiting()).await
     }
 
     /// The run already started under `key`, if any.

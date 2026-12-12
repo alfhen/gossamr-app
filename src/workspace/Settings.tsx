@@ -3,23 +3,23 @@ import { THEME_LABEL, THEMES, usePrefs } from "./prefs";
 import { useTabs } from "./tabsStore";
 import type { ModelDefaults } from "../types";
 import type { Driver } from "../lib/models";
+import { providerKind } from "../lib/providerKinds";
 import { useWorkspace } from "../workspaceStore";
 import { syncLine } from "./connectionsLogic";
 import { ConnectionsSection } from "./Connections";
 import { WatchingSection } from "./WatchSettings";
+import { HarnessSection } from "./HarnessSettings";
 import { useEscBack } from "./escBack";
 import { Segmented } from "../components/Segmented";
 
 /** The two facts the app states about what it does, and only here. */
-export const PROMISES = ["Gossamr posts nothing to Jira or GitHub until you approve it.", "Agents run with your own Claude Code settings, so they can push branches and use your own tools."] as const;
+export const PROMISES = ["Gossamr posts nothing to Jira or GitHub until you approve a draft. Agents in Auto can push and run gh without asking you.", "Agents run with your own Claude Code settings, so they can push branches and use your own tools. Gossamr sets their permission mode from Agent settings, not from your Claude Code settings."] as const;
 
-/** The agents promise, naming the login new agents run on once it is known. */
-export const agentsPromise = (instanceName: string | null, driver: Driver = "claude") =>
-  !instanceName
-    ? PROMISES[1]
-    : driver === "codex"
-      ? `Agents run on ${instanceName} with its own Codex settings. Only danger-full-access lets them commit and push.`
-      : `Agents run on ${instanceName} with its own Claude Code settings, so they can push branches and use your own tools.`;
+/** The agents promise, naming the login new agents run on once it is known, in the words its provider table row gives. */
+export const agentsPromise = (instanceName: string | null, driver: Driver = "claude") => {
+  const agents = providerKind(driver)?.agents;
+  return instanceName && agents ? `Agents run on ${instanceName} ${agents}` : PROMISES[1];
+};
 
 function useNow() {
   const [now, setNow] = useState(() => new Date());
@@ -75,6 +75,10 @@ export function Settings() {
 
         <Section title="Watching" id="settings-watching">
           <WatchingSection syncLine={syncLine} />
+        </Section>
+
+        <Section title="Harness" id="settings-harness">
+          <HarnessSection />
         </Section>
       </div>
     </div>

@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { type AgentSettings, type Run, type WorkFolderGit } from "../types";
+import { type AgentPermissions, type AgentSettings, type Run, type WorkFolderGit } from "../types";
 import { Box, Btn, Sec, SheetFrame } from "./AgentSheet";
 import { Icon } from "./AgentIcons";
 import { roleLabel } from "../lib/roles";
+import { shownKey, wholeKey } from "../lib/shownKey";
 import { slotWaiters, stopAllLabel, stopAllText, stoppable } from "./agentsLogic";
 
 export interface CleanupOffer {
@@ -90,7 +91,7 @@ export function AgentsSettingsView({ runs, stopping, keepRunning, settings, work
                 {active.map((r) => (
                   <tr key={r.id} className="border-t border-ws-sep align-top">
                     <td className="py-1.5 pr-2 whitespace-nowrap">
-                      <span className="font-mono font-semibold">{r.item?.key ?? "task"}</span> <span className="text-ws-ink3">{roleLabel(r.spec.role)}</span>
+                      <span title={r.item ? wholeKey(r.item) : undefined} className="font-mono font-semibold">{r.item ? shownKey(r.item) : "task"}</span> <span className="text-ws-ink3">{roleLabel(r.spec.role)}</span>
                     </td>
                     <td className="selectable py-1.5 font-mono text-sm break-all text-ws-ink2">{r.expectedWorktree}</td>
                   </tr>
@@ -113,7 +114,7 @@ export function AgentsSettingsView({ runs, stopping, keepRunning, settings, work
 
       <Sec title="Clean up">
         <Box>
-          <p className="m-0 text-ws-ink2">Removes finished runs' worktrees with claude rm or, for Codex runs, git. Both refuse work that was never pushed or merged.</p>
+          <p className="m-0 text-ws-ink2">Removes finished runs' worktrees with git, never forced. One with changes that aren't committed, or commits that aren't pushed or merged, stays.</p>
           {cleanup ? (
             <div className="flex flex-wrap items-center gap-2">
               <Btn icon="folder" disabled={cleanup.busy} onClick={onCleanup}>
@@ -186,8 +187,14 @@ function WorkFolder({ git, onReveal }: { git: WorkFolderGit | null | undefined; 
 
 const FIELD = "w-20 rounded-md border border-ws-sep2 bg-ws-win px-2 py-1 text-sm text-ws-ink";
 
-/** How many agents run at once and the terminal that opens sessions. */
+const PERMISSIONS_HINT: Record<AgentPermissions, string> = {
+  auto: "Claude decides which steps are safe and runs them without asking you. That can include force-pushing, resetting, running scripts from the internet and sending files to other sites.",
+  ask: "You allow or deny each step that needs it.",
+};
+
+/** How many agents run at once, the terminal that opens sessions, and who settles a Claude agent's permission prompts. */
 function AgentsForm({ settings, disabled, onSave }: { settings: AgentSettings; disabled: boolean; onSave(next: AgentSettings): void }) {
+  const permissions = settings.permissions ?? "auto";
   return (
     <div className="grid gap-2">
       <label className="flex flex-wrap items-center gap-2">
@@ -207,6 +214,16 @@ function AgentsForm({ settings, disabled, onSave }: { settings: AgentSettings; d
           <option value="terminal">Terminal</option>
           <option value="iTerm">iTerm</option>
         </select>
+      </label>
+      <label className="flex flex-wrap items-center gap-2">
+        <span className="min-w-[210px]">Claude agents&apos; permissions</span>
+        <select disabled={disabled} aria-label="Claude agents' permissions" value={permissions} onChange={(e) => onSave({ ...settings, permissions: e.target.value as AgentPermissions })} className={FIELD.replace("w-20", "w-44")}>
+          <option value="auto">Auto</option>
+          <option value="ask">Ask for each step</option>
+        </select>
+        <span data-permissions-hint className="text-sm text-ws-ink3">
+          {PERMISSIONS_HINT[permissions]}
+        </span>
       </label>
     </div>
   );

@@ -15,16 +15,20 @@ impl From<rusqlite::Error> for Error {
 
 mod cache;
 mod code;
+mod landing;
 mod pip_turns;
 mod proposals;
 mod reports;
+mod run_sessions;
 mod runs;
 mod schema;
 mod watch;
+mod waves;
 mod workstreams;
 
 pub use cache::{stamp, SyncState, Upserted};
 pub use runs::ARCHIVABLE;
+pub use run_sessions::Applied;
 pub use code::CachedHttp;
 pub use proposals::{connection_of, is_for};
 pub use pip_turns::{PipTurn, DISCONNECTED, NEVER_RAN};
@@ -144,6 +148,7 @@ impl Db {
     fn migrated_app(mut conn: Connection) -> Result<Connection> {
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         schema::migrate_app(&mut conn)?;
+        run_sessions::rebind(&conn)?;
         Ok(conn)
     }
 
@@ -572,13 +577,11 @@ mod tests {
                 ann.append_events(id, &[event(id)]).unwrap();
             }
             ann.archive_runs(&["archived".into()], now()).unwrap();
-            ann.put_run_message("open", "Later.", crate::domain::Actor::Pip, now()).unwrap();
 
             let bob = Db::open_with_app(&dir.join("inbox-site-bob.sqlite"), &app).unwrap().for_connection("jira:site:bob");
             assert!(bob.run("open").unwrap().is_none());
             assert!(bob.run_by_start_key("popen").unwrap().is_none());
             assert!(bob.run_events("open").unwrap().is_empty());
-            assert!(bob.run_messages_waiting().unwrap().is_empty());
             assert!(!bob.save_run(&Run { last_detail: Some("bob's".into()), ..done("open") }).unwrap());
             assert!(bob.archive_runs(&["open".into()], now()).unwrap().is_empty());
             assert_eq!(bob.append_events("open", &[event("open")]).unwrap(), 0);
@@ -591,7 +594,6 @@ mod tests {
             let open = ann.run("open").unwrap().unwrap();
             assert_eq!((open.last_detail, open.archived_at), (None, None), "left as it was");
             assert_eq!(ann.run_events("open").unwrap().len(), 1);
-            assert_eq!(ann.run_messages_waiting().unwrap(), ["open"]);
             assert!(ann.run("archived").unwrap().unwrap().archived_at.is_some());
             assert_eq!(ann.run_events("archived").unwrap().len(), 1);
             let _ = std::fs::remove_dir_all(dir);

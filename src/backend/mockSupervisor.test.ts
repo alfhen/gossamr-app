@@ -6,8 +6,8 @@ import { itemRef } from "./mockConnector";
 import { basisOfItem, driftOf, type BasisTicket } from "./mockWorkstreams";
 import { docFromText } from "../lib/docs";
 import fixtures from "./supervisor.fixtures.json";
-import { MockSupervisor, eventLine, keysIn } from "./mockSupervisor";
-import type { WakeFact } from "./mockSupervisor";
+import { MockSupervisor, eventLine, factKey, keysIn } from "./mockSupervisor";
+import type { WakeFact, WakeState } from "./mockSupervisor";
 
 describe("the supervisor fixtures the Rust side runs too", () => {
   it.each(fixtures.lines.map((c) => [c.name, c] as const))("event line: %s", (_, c) => {
@@ -17,6 +17,14 @@ describe("the supervisor fixtures the Rust side runs too", () => {
   });
 
 
+
+  it.each(fixtures.looseEnds.map((c) => [c.name, c] as const))("loose ends: %s", (_, c) => {
+    expect(eventLine([c.fact as WakeFact])).toBe(c.line);
+  });
+
+  it.each(fixtures.keys.map((c) => [c.name, c] as const))("wake key: %s", (_, c) => {
+    expect(factKey(c.run as Parameters<typeof factKey>[0], c.state as WakeState)).toBe(c.key);
+  });
 
   it.each(fixtures.basisDrift.map((c) => [c.name, c] as const))("basis drift: %s", (_, c) => {
     const { basis: b, now: n } = c as typeof c & { basis: { summary?: string; changing?: string[] } };

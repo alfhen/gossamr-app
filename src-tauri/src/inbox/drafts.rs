@@ -45,6 +45,9 @@ pub enum Edit {
         kind: Option<ItemKind>,
         #[serde(default)]
         container: Option<ContainerRef>,
+        /// A GitHub Project's new item's repository; an empty one makes it a draft issue.
+        #[serde(default)]
+        repo: Option<String>,
     },
     /// A ticket text rewrite's new title and description as Markdown; the ones left out stay as they are.
     Rewrite {
@@ -82,7 +85,7 @@ impl Edit {
                 parent: parent.clone(),
                 summaries: summaries.iter().map(|s| s.trim().to_string()).collect(),
             }),
-            (Edit::Create { title, body, mentions, kind, container }, Intent::Create { container: was, fields, link }) => {
+            (Edit::Create { title, body, mentions, kind, container, repo }, Intent::Create { container: was, fields, link }) => {
                 let container = container.clone().unwrap_or_else(|| was.clone());
                 if container.connection_id != was.connection_id {
                     return Err(Error::Proposal("a new item can't move to another connection".into()));
@@ -100,6 +103,9 @@ impl Edit {
                 }
                 if let Some(kind) = kind {
                     fields.kind = *kind;
+                }
+                if let Some(repo) = repo {
+                    fields.repo = Some(repo.trim().to_string()).filter(|r| !r.is_empty());
                 }
                 Ok(Intent::Create { container, fields, link: link.clone() })
             }
@@ -140,11 +146,14 @@ const FORK_REFUSAL: &str = "That pull request comes from a fork. Reviewing it wo
 impl Core {
     /// Stores a draft for `scope`'s connection, noting how its item looks now so a later sync can tell what changed.
     pub async fn propose(&self, scope: &Scope, mut draft: Draft) -> Result<Proposal> {
+        self.refuse_for_project(&draft.intent)?;
         let at = Utc::now();
         self.with_db_for(scope, |db| {
-            if draft.basis.is_none() {
-                if let Some(target) = draft.intent.target() {
-                    draft.basis = db.item(target)?.as_ref().map(Basis::of);
+            if let Some(target) = draft.intent.target() {
+                let item = db.item(target)?;
+                super::projects::refuse_for_project_item(&draft.intent, item.as_ref())?;
+                if draft.basis.is_none() {
+                    draft.basis = item.as_ref().map(Basis::of);
                 }
             }
             proposals::create(db, draft, at)
@@ -199,6 +208,10 @@ impl Core {
     /// anything already decided, and a draft of another workstream than the conversation's (`workstream`) is refused
     /// here whatever the caller checked.
     pub async fn revise_as_pip(&self, scope: &Scope, workstream: Option<&str>, id: &str, intent: Intent) -> Result<Proposal> {
+        self.refuse_for_project(&intent)?;
+        if let Some(current) = self.with_db_for(scope, |db| db.proposal(id)).await? {
+            self.refuse_unsure_change(&current, None)?;
+        }
         self.with_db_for(scope, |db| {
             let current = db.proposal(id)?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
             proposals::require_pip_may_revise(&current, workstream)?;
@@ -228,6 +241,10 @@ impl Core {
     }
 
     pub async fn edit_proposal(&self, id: &str, edit: &Edit) -> Result<Proposal> {
+        let current = self.with_proposals(|db| db.proposal(id)).await?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
+        let next = edit.apply_to(&current.intent)?;
+        self.refuse_for_project(&next)?;
+        self.refuse_unsure_change(&current, Some(&next))?;
         self.with_proposals(|db| {
             let current = db.proposal(id)?.ok_or_else(|| Error::Proposal("that draft no longer exists".into()))?;
             let intent = edit.apply_to(&current.intent)?;
@@ -329,18 +346,12 @@ impl Core {
         Ok(self.with_proposals(|db| db.runs(query)).await?.into_iter().map(|run| self.in_work_folder(run)).collect())
     }
 
+    pub async fn run_names(&self) -> Result<std::collections::HashSet<String>> {
+        self.with_app_db(|db| db.run_names()).await
+    }
+
     pub async fn run(&self, id: &str) -> Result<Option<Run>> {
         Ok(self.with_proposals(|db| db.run(id)).await?.map(|run| self.in_work_folder(run)))
-    }
-
-    /// `run`, whether or not its connection is registered, so a run that is out of reach is not taken for a missing one.
-    pub async fn run_in_store(&self, id: &str) -> Result<Option<Run>> {
-        self.with_app_db(|db| db.run(id)).await
-    }
-
-    /// Whether a run of any connection has this short id. Reads the whole table on purpose: the id is unique across it.
-    pub async fn short_id_in_use(&self, id: &crate::runs::cli::ShortId) -> Result<bool> {
-        self.with_app_db(|db| db.short_id_in_use(id.as_str())).await
     }
 
     /// Archives the listed runs that are over; returns the ids that were archived.
@@ -365,30 +376,54 @@ impl Core {
         self.with_proposals(|db| db.run_events(run_id)).await
     }
 
+    /// Makes `session` the harness session the run follows from now on.
+    pub async fn bind_run_session(&self, run_id: &str, session: &str) -> Result<()> {
+        self.with_proposals(|db| db.bind_run_session(run_id, session)).await
+    }
+
+    /// The run that follows `session`, and how far.
+    pub async fn session_run(&self, session: &str) -> Result<Option<(String, crate::domain::SessionFollow)>> {
+        self.with_proposals(|db| db.session_run(session)).await
+    }
+
+    /// The sessions of runs that have not closed, with how far each is followed.
+    pub async fn followed_sessions(&self) -> Result<Vec<(String, crate::domain::SessionFollow)>> {
+        self.with_proposals(|db| db.followed_sessions()).await
+    }
+
+    /// Applies `f` to the run that follows `session` and stores the run, the rows `f` returns and how far the session
+    /// is followed, in one transaction. Where the run is filed stays the person's to change meanwhile: `f` sees the stored
+    /// run, read in the same transaction.
+    pub async fn apply_session(
+        &self,
+        session: &str,
+        f: impl FnOnce(&mut Run, &mut crate::domain::SessionFollow) -> Vec<RunEvent>,
+    ) -> Result<Option<crate::db::Applied>> {
+        self.with_proposals(|db| db.apply_session(session, f)).await
+    }
+
+    pub async fn harness_moved(&self, provider: &str) -> Result<bool> {
+        let provider = provider.to_owned();
+        self.with_app_db(move |db| db.harness_moved(&provider)).await
+    }
+
+    pub async fn mark_harness_moved(&self, provider: &str) -> Result<()> {
+        let provider = provider.to_owned();
+        self.with_app_db(move |db| db.mark_harness_moved(&provider)).await
+    }
+
+    /// `apply_session`, keeping the report `f` returns as the run's in the same transaction.
+    pub async fn apply_session_reporting(
+        &self,
+        session: &str,
+        f: impl FnOnce(&mut Run, &mut crate::domain::SessionFollow) -> (Vec<RunEvent>, Option<crate::runs::report::Report>),
+    ) -> Result<Option<crate::db::Applied>> {
+        self.with_proposals(|db| db.apply_session_reporting(session, f)).await
+    }
+
     /// Adds events after the run's last one; at most 500 are kept per run. Returns how many were stored.
     pub async fn append_run_events(&self, run_id: &str, events: &[RunEvent]) -> Result<usize> {
         self.with_proposals(|db| db.append_events(run_id, events)).await
-    }
-
-    /// Saves what the tracker observed of `run` (its state, timings, results), keeping the workstream the stored run has
-    /// now: a run brought into a workstream (or taken back by Undo) while the tracker was looking stays where it was put.
-    /// The read and the write are one database operation.
-    pub async fn save_observed_run(&self, run: &Run) -> Result<()> {
-        let stored = self
-            .with_proposals(|db| {
-                let workstream = db.run(&run.id)?.map(|now| now.spec.workstream);
-                let run = match workstream {
-                    Some(workstream) => Run { spec: crate::domain::RunSpec { workstream, ..run.spec.clone() }, ..run.clone() },
-                    None => run.clone(),
-                };
-                db.save_run(&run)
-            })
-            .await?;
-        if stored {
-            Ok(())
-        } else {
-            Err(Error::Proposal("that run no longer exists".into()))
-        }
     }
 
     /// Stores a run's new state. Only the run service writes runs after approval.
@@ -412,13 +447,28 @@ impl Core {
     pub async fn approve_proposal(&self, id: &str) -> Result<Proposal> {
         let scope = self.scope_of_draft(id).await?;
         let tracker = self.tracker(&scope)?;
+        // The watched repositories may have changed since the draft was made.
+        if let Some(draft) = self.with_proposals(|db| db.proposal(id)).await? {
+            self.refuse_for_project(&draft.intent)?;
+            if self.is_project(&scope.connection_id) {
+                crate::tracker::project_hold_retry(&draft, Utc::now())?;
+            }
+        }
         let claimed = {
             let _gate = self.draft_gate.lock().await;
             self.refuse_while_held(&scope.connection_id)?;
             self.with_db_for(&scope, |db| proposals::begin(db, id, Utc::now())).await?
         };
-        let outcome = proposals::execute(tracker.as_ref(), &claimed).await;
+        // A look for what this draft made after a lost answer must not take an item another draft made.
+        let taken = match self.is_project(&scope.connection_id) {
+            true => self.with_db_for(&scope, |db| proposals::made_by_others(db, id)).await?,
+            false => Vec::new(),
+        };
+        let outcome = proposals::execute(tracker.as_ref(), &claimed, &taken).await;
         let wrote = outcome.error.is_none() || !outcome.created.is_empty();
+        // A project refuses a write the cache was behind on (a move made on GitHub, an item gone), and only a read
+        // ends that: drafting again from the same cache would be refused again.
+        let refused = !wrote && matches!(outcome.error, Some(Error::Proposal(_))) && self.is_project(&scope.connection_id);
         let done = self.with_db_for(&scope, |db| {
             let at = Utc::now();
             let done = proposals::finish(db, id, outcome, at)?;
@@ -428,11 +478,19 @@ impl Core {
             Ok(done)
         })
         .await?;
-        if wrote {
-            match done.target() {
-                Some(item) => self.after_write(&scope, &item.key).await,
-                None => self.wake.notify_one(),
+        // A project's new item is cached from a read of it alone, so the board shows it before the list does.
+        if self.is_project(&scope.connection_id) {
+            for made in &done.created {
+                self.after_write(&scope, &made.key).await;
             }
+        }
+        match done.target() {
+            Some(item) if wrote => self.after_write(&scope, &item.key).await,
+            Some(item) if refused && self.refresh(&scope, &item.key).await.is_err() => self.wake.notify_one(),
+            None if wrote || refused => self.wake.notify_one(),
+            _ => {}
+        }
+        if wrote {
             // What the person just wrote is the workstream's basis now, so the supervisor doesn't take the approved write
             // for drift; the fields it didn't write are still compared.
             if let Some(ws) = done.workstream().filter(|_| done.state == ProposalState::Applied) {
@@ -598,7 +656,7 @@ mod tests {
     async fn a_hand_made_new_item_draft_is_pending_and_stays_in_its_connection() {
         use crate::domain::{ContainerRef, ItemKind, NewItem};
         let fx = crate::inbox::testing::fixture().await;
-        let fields = |title: &str| NewItem { title: title.into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] };
+        let fields = |title: &str| NewItem { title: title.into(), body: Doc::default(), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None };
         let container = |connection: &str| ContainerRef { connection_id: connection.into(), external_id: "10000".into() };
         let here = fx.item("CA-1").connection_id;
 
@@ -763,7 +821,7 @@ mod tests {
     fn a_create_edit_changes_only_the_fields_it_names() {
         use crate::domain::NewItem;
         let at = |id: &str| ContainerRef { connection_id: "c".into(), external_id: id.into() };
-        let fields = NewItem { title: "Old".into(), body: Doc::paragraph("keep"), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec!["x".into()] };
+        let fields = NewItem { title: "Old".into(), body: Doc::paragraph("keep"), kind: ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec!["x".into()], repo: None };
         let current = Intent::Create { container: at("1"), fields, link: None };
 
         let edit: Edit = serde_json::from_str(r#"{"type":"create","title":" New ","kind":"bug","container":{"connectionId":"c","externalId":"2"}}"#).unwrap();
@@ -774,9 +832,9 @@ mod tests {
         let Intent::Create { fields, .. } = body.apply_to(&current).unwrap() else { panic!() };
         assert_eq!(fields.body.plain_text(), "Fresh text");
 
-        let elsewhere = Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: Some(ContainerRef { connection_id: "other".into(), external_id: "1".into() }) };
+        let elsewhere = Edit::Create { title: None, body: None, mentions: vec![], kind: None, repo: None, container: Some(ContainerRef { connection_id: "other".into(), external_id: "1".into() }) };
         assert!(elsewhere.apply_to(&current).is_err());
-        assert!(Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: None }.apply_to(&Intent::Transition { item: item_ref("1"), to: "d".into() }).is_err());
+        assert!(Edit::Create { title: None, body: None, mentions: vec![], kind: None, container: None, repo: None }.apply_to(&Intent::Transition { item: item_ref("1"), to: "d".into() }).is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-import type { Need } from "../lib/needs";
+import { unfinishedKey, type Need } from "../lib/needs";
+import type { WaveAction } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { draftKeyAction } from "./draftKeys";
 import { heldNow } from "./draftHold";
@@ -10,6 +11,7 @@ import { useRuns } from "./runsStore";
 import { currentNeeds } from "./useNeeds";
 import { useTabs } from "./tabsStore";
 import { focusPip, useWorkstreams } from "./workstreamsStore";
+import { usePip } from "./pipStore";
 import { useToasts } from "./toasts";
 
 /**
@@ -56,12 +58,14 @@ export function openInWorkstream(need: Need) {
   showAgents();
   const view = useWorkView.getState();
   view.openWorkstream(groupId(need.workstreamId));
-  if (need.workstreamId) view.focus(need.target);
+  if (need.workstreamId) view.focus(need.target.type === "wave" ? { type: "workstream" } : need.target);
   if (need.target.type === "run") useRuns.getState().openRun(need.target.id, { stay: true });
 }
 
-/** Shows the conversation Pip asked in, where the person's next message answers it. */
+/** Shows the conversation Pip asked in, with the composer set to answer the question: the message sent next answers it. */
 export function openPipAsk(need: Need) {
+  const ask = need.workstreamId ? useWorkstreams.getState().list.find((v) => v.workstream.id === need.workstreamId)?.pipAsk : null;
+  if (need.workstreamId && ask) usePip.getState().answer(need.workstreamId, ask.seq);
   showGroup(need.workstreamId);
   focusPip(need.workstreamId ?? undefined);
 }
@@ -123,6 +127,7 @@ export function keyPlan(need: Need, which: NeedKey): KeyPlan | null {
   if (which === "approve") {
     switch (need.primary.id) {
       case "approve":
+        if (need.target.type === "wave") return { type: "ask", text: "start this wave", run: waveAct(need.target.id, "start") };
         // A draft its card approves in place (unless the card holds an edit or a pause, which only the card's own Post handles); a rewrite, a review the token can't be known to post and the rest open.
         if (p && !heldNow(p) && draftKeyAction(p, "a") === "approve" && !needsCard(p)) {
           const decide = draftDecisions(p.id, p);
@@ -134,6 +139,7 @@ export function keyPlan(need: Need, which: NeedKey): KeyPlan | null {
       case "retry":
         return run ? { type: "ask", text: "retry this run", run: () => void useRuns.getState().retryLaunch(run.id) } : null;
       case "resume":
+        if (need.target.type === "wave") return { type: "ask", text: "resume this wave", run: waveAct(need.target.id, "resume") };
         return need.kind === "paused" && need.workstreamId
           ? { type: "ask", text: "resume this workstream", run: () => void useWorkstreams.getState().resume(need.workstreamId!) }
           : { type: "open", edit: false };
@@ -147,9 +153,13 @@ export function keyPlan(need: Need, which: NeedKey): KeyPlan | null {
   const stop = all.find((a) => a.id === "dismiss");
   if (!stop) return null;
   if (need.kind === "pipAsk" && need.workstreamId) return { type: "do", run: () => void useWorkstreams.getState().dismissAsk(need.workstreamId!) };
+  // A proposed wave's is Decline; a blocked one's takes that finish out of Needs you, as a run's loose ends.
+  if (need.target.type === "wave") return need.primary.id === "approve" ? { type: "do", run: waveAct(need.target.id, "decline") } : run ? { type: "do", run: () => useRuns.getState().dismiss(unfinishedKey(run)) } : null;
   if (p) return { type: "do", run: draftDecisions(p.id, p).skip };
-  return run ? { type: "do", run: () => useRuns.getState().dismiss(run.id) } : null;
+  return run ? { type: "do", run: () => useRuns.getState().dismiss(need.kind === "unfinished" ? unfinishedKey(run) : run.id) } : null;
 }
+
+const waveAct = (id: string, action: WaveAction) => () => void useWorkstreams.getState().actOnWave(id, action);
 
 /** What the next Enter does, once a key asked for it; cleared when it is confirmed or cancelled. */
 let armed: { key: string; run(): void } | null = null;

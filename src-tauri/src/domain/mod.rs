@@ -15,6 +15,7 @@ mod run;
 mod snapshot;
 mod watch;
 mod workflow;
+pub mod wave;
 pub mod workstream;
 
 pub use doc::{Block, Doc, Inline, Mark, PLAN_HEADING, TRIAGE_HEADING};
@@ -25,15 +26,16 @@ pub use event::{Event, EventKind, FeedCursor, FeedEntry, FeedPage, FeedQuery, Su
 pub use filter::{Filter, FilterContext};
 pub use item::{
     Comment, Container, ContainerRef, Identity, ItemKind, ItemRef, Link, LinkKind, Person,
-    PersonRef, Priority, WorkItem,
+    PersonRef, Priority, ProjectContent, ProjectItem, WorkItem,
 };
 pub use proposal::{
     reconcile, Basis, BodyChange, CreatedBy, DiffSide, Intent, MaybePosted, PostedReview, ReviewComment, TitleChange, DESCRIPTION_LIMIT, SUMMARY_LIMIT, NewItem, Origin, Patch, Proposal, ProposalQuery, ProposalState, ReconcileContext,
     Revised, Revision, StateKind, Verdict, Write,
 };
 pub use run::{
-    agent_allow_rules, has_markers, render_prompt, valid_repo, without_markers, ClonePlan, Continuation, EarlierSession, LegacySpec, Role, Run, RunEvent, RefusedMode, RunFailure, RunProcess, RunQuery, RunSpec, RunState, worktree_in,
-    PIP_BRIEF_LIMIT, ROLE_LIMIT, GUARD, GUARD_VERSION, AGENT_CALL_TIMEOUT_MS, AGENT_GUARD, AGENT_SERVER, AGENT_TOOLS, ASK_TOOL, READ_TICKET_TOOL, READ_WORKSTREAM_TOOL, REPORT_TOOL, REPORT_TOOL_VERSION, PLAN_LIMIT, TICKET_BLOCK_LIMIT, TITLE_LIMIT,
+    SessionFollow, BeforeResume, LooseEnds,
+    agent_allow_rules, has_markers, render_prompt, render_prompt_from, valid_repo, without_markers, ClonePlan, Continuation, EarlierSession, LegacySpec, PermissionRequest, Role, Run, RunEvent, RefusedMode, RunFailure, RunProcess, RunQuery, RunSpec, RunState, Start, worktree_in,
+    BACKGROUND_WAKE_CAP, PIP_BRIEF_LIMIT, ROLE_LIMIT, GUARD, GUARD_VERSION, AGENT_CALL_TIMEOUT_MS, AGENT_GUARD, AGENT_SERVER, AGENT_TOOLS, ASK_TOOL, READ_TICKET_TOOL, READ_WORKSTREAM_TOOL, REPORT_TOOL, REPORT_TOOL_VERSION, PLAN_LIMIT, TICKET_BLOCK_LIMIT, TITLE_LIMIT,
 };
 pub use snapshot::{ticket_snapshot, SnapComment, TicketFacts};
 pub use watch::{
@@ -109,6 +111,7 @@ pub(crate) mod fixtures {
             last_commenter: None,
             extra: serde_json::Value::Null,
             unwatched: false,
+            project: None,
         }
     }
 }

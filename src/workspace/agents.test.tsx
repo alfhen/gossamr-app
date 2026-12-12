@@ -4,23 +4,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { Run, RunState, WorkstreamView } from "../types";
 import { AgentCard, RunLabel, onActivate } from "./AgentCard";
-import { FailureNext, OpenInTerminal, type FailureState } from "./AgentParts";
+import { FailureNext, OpenInTerminal } from "./AgentParts";
 import { NeedsBadge } from "./AgentsHome";
 import { AgentsScreen, StopAll, keyAction, type AgentsActions, type AgentsScreenProps } from "./AgentsView";
-import { NO_FILTERS } from "./agentsLogic";
-import { STILL_UNTRUSTED } from "./failureHelp";
+import { NO_FILTERS, unfinishedKey } from "./agentsLogic";
 
-// The cards are called as plain functions in "opening a run", outside a render, so the store hook behind their state label is stood in for by the pure `stateView`.
+// The cards are called as plain functions in "opening a run", outside a render, so the store hook behind their state label is stood in for by the pure `stateView`, reading the runs store as the hook does.
 vi.mock("./useStateView", async () => {
   const logic = await import("./agentsLogic");
-  return { useStateView: (run: Parameters<typeof logic.stateView>[0], now: number) => logic.stateView(run, now) };
+  return { useStateView: (run: Parameters<typeof logic.leftUnfinished>[0] & Parameters<typeof logic.stateView>[0], now: number) => logic.stateView(run, now, false, logic.leftUnfinished(run, useRuns.getState().dismissed, now)) };
 });
 // FailureNext is called as a plain function below, so the hook that names the run's login is stood in for too.
-vi.mock("./runInstance", async (importOriginal) => ({ ...(await importOriginal<typeof import("./runInstance")>()), useRunInstance: () => ({ name: "Claude", signIn: null }) }));
+vi.mock("./runInstance", async (importOriginal) => ({ ...(await importOriginal<typeof import("./runInstance")>()), useRunInstance: () => ({ name: "Claude", driver: "claude", signIn: null }) }));
 import { LAUNCHER_GUTTER } from "./PipExtras";
 import { PERMISSION_NOTE } from "./PermissionAsk";
 import { useActivity } from "./activityStore";
 import { Button } from "../components/Button";
+import { FailureStep, type FailureStepProps } from "./FailureSteps";
 import { Rail, railBadgeText } from "./Rail";
 import { useRuns } from "./runsStore";
 
@@ -77,8 +77,8 @@ const run = (state: RunState, over: Partial<Run> = {}): Run => ({ ...eight()[0],
 
 const buttonsOf = (html: string) => [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map((m) => m[1].replace(/<[^>]+>/g, "").trim());
 
-const card = (r: Run, opened = false, trust?: FailureState["trust"]) =>
-  renderToStaticMarkup(<AgentCard run={r} now={NOW} selected={false} position={1} total={1} ticketTitle={null} onOpen={vi.fn()} onAttach={vi.fn()} failure={{ opened, trust, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
+const card = (r: Run, opened = false) =>
+  renderToStaticMarkup(<AgentCard run={r} now={NOW} selected={false} position={1} total={1} ticketTitle={null} onOpen={vi.fn()} onAttach={vi.fn()} failure={{ opened, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
 
 beforeEach(() => {
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
@@ -88,59 +88,19 @@ const failures = () => new MockBackend({ runs: { seed: "failures" } }).runs.list
 const failed = (type: string) => failures().find((r) => r.failure?.type === type)!;
 
 describe("a failed launch on a card", () => {
-  it("explains an untrusted clone in a line and offers Trust, then Terminal, with Retry waiting until Terminal was used", () => {
+  it("shows a run an earlier release stored as untrusted as a plain failure, in its recorded words and with no step", () => {
     const out = card(failed("untrustedFolder"));
-    expect(out).toContain("Claude hasn&#x27;t trusted Gossamr&#x27;s clone of acme/storefront yet.");
-    expect(buttonsOf(out)).toEqual(["Trust this clone for Claude", "Trust in Terminal instead", "Retry"]);
-    expect(out).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Retry/);
-    expect(out).not.toContain("accept the trust prompt");
-  });
-
-  it("shows what trusting allows beside every Trust button, never one without it", () => {
-    for (const refused of [null, "Claude has no settings file yet."]) {
-      const out = card(failed("untrustedFolder"), false, { trusting: false, refused });
-      expect(buttonsOf(out)).toContain("Trust this clone for Claude");
-      expect(out).toContain("hooks, MCP servers and permission rules");
-      expect(out).toContain("They run on your Mac as you.");
-    }
-    const trusting = card(failed("untrustedFolder"), false, { trusting: true, refused: null });
-    expect(trusting).toContain("They run on your Mac as you.");
-    const outside = card({ ...failed("untrustedFolder"), inWorkFolder: false });
-    expect(outside).not.toContain("They run on your Mac as you.");
-  });
-
-  it("shows Trusting… while the clone is being trusted, and keeps the button from being pressed twice", () => {
-    const out = card(failed("untrustedFolder"), false, { trusting: true, refused: null });
-    expect(buttonsOf(out)).toEqual(["Trusting…", "Trust in Terminal instead", "Retry"]);
-    expect(out).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Trusting…/);
-  });
-
-  it("puts Terminal first and says why after Gossamr refused to trust the clone", () => {
-    const why = "Claude hasn't made its settings for Claude yet. Trust it in Terminal.";
-    const out = card(failed("untrustedFolder"), false, { trusting: false, refused: why });
-    expect(buttonsOf(out)).toEqual(["Trust in Terminal", "Trust this clone for Claude", "Retry"]);
-    expect(out).toContain(why.replace(/'/g, "&#x27;"));
-    expect(out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Trust in Terminal<\/button>/)![0]).toContain("ws-btn--primary");
-  });
-
-  it("drops the one-click button for good once Claude refused after the trust was saved", () => {
-    const out = card(failed("untrustedFolder"), false, { trusting: false, refused: STILL_UNTRUSTED });
-    expect(buttonsOf(out)).toEqual(["Trust in Terminal", "Retry"]);
-    expect(out).toContain("Claude still doesn&#x27;t trust it. Its settings may have changed in a new version.");
-  });
-
-  it("offers a run set up in the person's own clone no trust button", () => {
-    const out = card({ ...failed("untrustedFolder"), inWorkFolder: false });
-    expect(buttonsOf(out)).not.toContain("Trust this clone for Claude");
+    expect(out).toContain("Claude doesn&#x27;t trust /Users/sample/Gossamr/agents/acme/storefront yet.");
+    expect(buttonsOf(out)).toEqual([]);
   });
 
   it("enables Retry once Terminal was opened, and makes it the next step", () => {
-    const out = card(failed("untrustedFolder"), true);
+    const out = card(failed("notSignedIn"), true);
     expect(out).not.toMatch(/<button[^>]*disabled=""/);
     const retry = out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Retry<\/button>/)![0];
-    const trust = out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Trust this clone for Claude<\/button>/)![0];
+    const signIn = out.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Open Terminal to sign in<\/button>/)![0];
     expect(retry).toContain("ws-btn--primary");
-    expect(trust).not.toContain("ws-btn--primary");
+    expect(signIn).not.toContain("ws-btn--primary");
   });
 
   it.each([
@@ -163,13 +123,13 @@ describe("a failed launch on a card", () => {
   });
 
   it("offers nothing for a failure after the session began", () => {
-    const out = card({ ...failed("untrustedFolder"), shortId: "1000a000" });
+    const out = card({ ...failed("notSignedIn"), shortId: "1000a000" });
     expect(buttonsOf(out)).toEqual([]);
   });
 
   it("shows the short line on each failure card", () => {
     const out = screen({ runs: failures() });
-    expect(out).toContain("Claude hasn&#x27;t trusted Gossamr&#x27;s clone of acme/storefront yet.");
+    expect(out).toContain("Claude isn&#x27;t signed in.");
     expect(out).toContain("Too many agents are running at once.");
   });
 });
@@ -211,6 +171,17 @@ describe("the Work screen groups agents by workstream", () => {
     // Every run is reachable; nothing folds.
     expect(articles(out)).toHaveLength(9);
     expect(out).toContain('aria-setsize="9"');
+  });
+
+  it("names a project item's workstream by the end of its key that it shows, never its whole node id", () => {
+    for (const [title, label] of [[`PVTI_lADOBx9kQs4AxYz7zgRm1abc123 Import fails`, "…abc123 Import fails"], ["PVTI_lADOBx9kQs4AxYz7zgRm1abc123", "…abc123"]]) {
+      const project = { ...ws, workstream: { ...ws.workstream, connectionId: "ghproject:acme/7:ada", itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title } };
+      const group = screen({ runs: [...eight(), linked()], workstreams: [project] }).match(/<section[^>]*data-workstream-group="ws-1"[^>]*>/)![0];
+      expect(group).toContain(`aria-label="${label}"`);
+    }
+    const keyOnly = { ...ws, workstream: { ...ws.workstream, connectionId: "ghproject:acme/7:ada", itemKey: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", title: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } };
+    const heading = screen({ runs: [...eight(), linked()], workstreams: [keyOnly] }).match(/<h3[^>]*>.*?<\/h3>/g)!.find((h) => h.includes("abc123"))!;
+    expect(heading.match(/>…abc123</g), "the key once, with no title that repeats it").toHaveLength(1);
   });
 
   it("heads a group with a hairline and no coloured bar down its side", () => {
@@ -345,6 +316,17 @@ describe("cards", () => {
       expect(html).toMatch(/<span aria-hidden="true" class="size-2[^"]*rounded-full[^"]*"><\/span>/);
       expect(html).toMatch(new RegExp(`<span data-state="${s}"[^>]*>${words[i]}</span>`));
     });
+  });
+
+  it("reads a finish that left loose ends as what it left, in the warning tone, until you dismiss it as Needs you does", () => {
+    const blocked = run("done", { id: "r-left", endedAt: iso(5), looseEnds: { blocked: true, unpushed: 1 } });
+    expect(card(blocked)).toMatch(/<span data-state="done"[^>]*>Finished, blocked<\/span>/);
+    expect(card(blocked)).not.toContain(">Ready to review<");
+    expect(card(run("done", { endedAt: iso(5), looseEnds: { unpushed: 2 } }))).toContain(">Finished, unpushed<");
+    expect(card(run("done", { endedAt: iso(5), looseEnds: { unreported: true } }))).toContain(">Finished, no report<");
+    useRuns.setState({ dismissed: new Set([unfinishedKey(blocked)]) });
+    expect(card(blocked)).toContain(">Ready to review<");
+    useRuns.setState({ dismissed: new Set() });
   });
 
   it("writes tokens as a count and never as money", () => {
@@ -560,7 +542,10 @@ describe("controls inside a card", () => {
       if (Array.isArray(n)) return n.forEach(walk);
       const e = n as El | null;
       if (!e || typeof e !== "object" || !("props" in e)) return;
-      if ((e as unknown as { type: unknown }).type === Button) found.push(e);
+      const type = (e as unknown as { type: unknown }).type;
+      if (type === Button) found.push(e);
+      // A failure's step is its own component; a plain one (not Clean up) renders its button without hooks.
+      if (type === FailureStep) return walk(FailureStep(e.props as unknown as FailureStepProps));
       walk(e.props.children);
     };
     walk(el);
@@ -582,23 +567,23 @@ describe("controls inside a card", () => {
 
   it("keeps a click on the failure buttons from also opening the run", () => {
     const failure = { opened: true, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } };
-    const bs = buttons(FailureNext({ run: failed("untrustedFolder"), failure }));
-    expect(bs).toHaveLength(3);
+    const bs = buttons(FailureNext({ run: failed("notSignedIn"), failure }));
+    expect(bs).toHaveLength(2);
     for (const b of bs) expect(click(b)).toHaveBeenCalledOnce();
-    expect(failure.on.act.mock.calls).toEqual([["trust"], ["terminal"]]);
+    expect(failure.on.act.mock.calls).toEqual([["terminal"]]);
     expect(failure.on.retry).toHaveBeenCalledOnce();
   });
 });
 
 describe("a disabled Retry says why in view", () => {
   it("shows the reason as text linked to the button, not only a title, and nothing once Retry is ready", () => {
-    const waiting = renderToStaticMarkup(<FailureNext run={failed("untrustedFolder")} failure={{ opened: false, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
+    const waiting = renderToStaticMarkup(<FailureNext run={failed("notSignedIn")} failure={{ opened: false, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
     const id = /aria-describedby="([^"]+)"/.exec(waiting)?.[1];
     expect(id).toBeTruthy();
     expect(waiting).toContain(`id="${id}"`);
     expect(waiting).toContain("Do the step above first, then retry</span>");
     expect(waiting).not.toContain("title=");
-    const ready = renderToStaticMarkup(<FailureNext run={failed("untrustedFolder")} failure={{ opened: true, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
+    const ready = renderToStaticMarkup(<FailureNext run={failed("notSignedIn")} failure={{ opened: true, on: { act: vi.fn(), retry: vi.fn(), copied: vi.fn() } }} />);
     expect(ready).not.toContain("Do the step above first");
     expect(ready).not.toContain("aria-describedby");
   });
@@ -625,5 +610,15 @@ describe("clearance for the floating Pip launcher", () => {
     expect(LAUNCHER_GUTTER).toBeGreaterThanOrEqual(74 + 20);
     const source = readFileSync(new URL("./Workspace.tsx", import.meta.url), "utf8");
     expect(source).toContain("`${launcherShown ? LAUNCHER_GUTTER : 0}px`");
+  });
+});
+
+describe("an agent card on a project item", () => {
+  it("shows the id's end, with the whole id in a tooltip", () => {
+    const out = card(run("working", { item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } }));
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain(">…abc123<");
+    expect(out).not.toMatch(/>[^<]*PVTI_/);
+    expect(out).toMatch(/<article[^>]*aria-label="[^"]*…abc123 \(PVTI_lADOBx9kQs4AxYz7zgRm1abc123\), /);
   });
 });

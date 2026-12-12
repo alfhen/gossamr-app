@@ -26,6 +26,12 @@ describe("the first-run GitHub line", () => {
     for (const label of ["Copy", "Open Terminal", "I&#x27;ve run it, check again"]) expect(out).toContain(label);
   });
 
+  it("offers to go on with GitHub alone only once gh is signed in", () => {
+    expect(view({ onContinue: vi.fn() })).toContain("Continue with GitHub");
+    expect(view({ onContinue: vi.fn(), snapshot: githubSnapshot("notSignedIn", "ada", CHECKED) })).not.toContain("Continue with GitHub");
+    expect(view({ onContinue: vi.fn(), checking: true })).not.toContain("Continue with GitHub");
+  });
+
   it("shows how to install gh when it is missing", () => {
     const out = view({ snapshot: githubSnapshot("notFound", "ada", CHECKED) });
     expect(out).toContain("Not found · gh");

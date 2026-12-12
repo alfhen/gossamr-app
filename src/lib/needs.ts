@@ -1,13 +1,17 @@
-import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type WorkstreamView } from "../types";
-import { permissionRequest } from "../workspace/agentsLogic";
-import { failureHelp } from "../workspace/failureHelp";
+import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type Wave, type WorkstreamView } from "../types";
+import { leftUnfinished, looseEndsSaid, permissionRequest, unfinishedKey } from "../workspace/agentsLogic";
+import { openPermissions, permissionWants, requestOrdinal, subjectLine } from "../workspace/permissionLogic";
+import { failureHelp, resetSaid } from "../workspace/failureHelp";
 import { DEFAULT_INSTANCE, instanceOf } from "../workspace/providerLogic";
 import { docText } from "./docs";
 import { heldNote, inWorkstreamPane, targetOf, workstreamOf } from "./proposals";
 import { maskSecrets } from "./riskyText";
+import { passesOn } from "./pipAsk";
+import { shownKey, shownKeyOf } from "./shownKey";
 import { pausedText } from "./workstreamPause";
 import { roleLabel, stepOf } from "./roles";
 import { runWorkstream } from "./workstreamStage";
+import { WAVE_BASE_NOT_YET, waveGuarded } from "./waveBase";
 
 /**
  * Needs you: the one place that says what waits on the person, and the only source of its count. It reads what the stores
@@ -25,10 +29,13 @@ export type NeedKind =
   | "question"
   | "signIn"
   | "failure"
+  | "unfinished"
   | "paused"
   | "draft"
   | "review"
-  | "pipAsk";
+  | "pipAsk"
+  | "wave"
+  | "waveCut";
 
 /** What the person can do about a need, as the keys and the pane's buttons name it. */
 export type NeedActionId = "approve" | "dismiss" | "edit" | "retry" | "resume" | "answer" | "reply" | "open";
@@ -41,7 +48,7 @@ export interface ActionSpec {
 /**
  * What a need brings into view in its workstream's detail: a draft's card, a run's card, or the workstream's own controls.
  */
-export type NeedTarget = { type: "draft"; id: string } | { type: "run"; id: string } | { type: "workstream" };
+export type NeedTarget = { type: "draft"; id: string } | { type: "run"; id: string } | { type: "workstream" } | { type: "wave"; id: string };
 
 /** One thing waiting on the person. `workstreamId` null is General. */
 export interface Need {
@@ -52,6 +59,8 @@ export interface Need {
   workstreamId: string | null;
   /** The run it is about, for a need that is a run's. */
   runId?: string;
+  /** The open permission request it is, for a run on the harness: one need per request. */
+  requestId?: string;
   /** The ticket it is about, when it has one. */
   ticketKey?: string;
   /** "KEY · its title" when the title is known, else the key; null when it is about no ticket. */
@@ -90,6 +99,8 @@ export interface NeedsInput {
   titleOf?(ref: TicketRef): string | null | undefined;
   /** The connections, so a draft for one that is off is left out of "Approve N safe drafts". */
   connections?: readonly ConnectionInfo[];
+  /** Waves: one Pip proposed waits for you to start or decline it, and one cut short for you to resume it. */
+  waves?: readonly Wave[];
 }
 
 /** One workstream's needs, or General's: what its row shows, and what expanding it lists. */
@@ -162,8 +173,8 @@ export function leftOutLabel(p: Proposal, title: string): string {
 /** What the batch confirm says of a comment it left out because an earlier one has the same text. */
 export const REPEATED_COMMENT_NOTE = "Same text as the comment above, left out";
 
-/** What a sign-in need reads: the run, then this. */
-export const SIGN_IN_TEXT = "needs you to sign in to Claude";
+/** What a sign-in need reads: the run, then this, with the name of the login the run is on. */
+const signInText = (login: string) => `needs you to sign in to ${login}`;
 
 /** Highest rank first: decide, unblock, approve; within a group oldest first, then by key. */
 export function byRank(a: Pick<Need, "group" | "at" | "key">, b: Pick<Need, "group" | "at" | "key">): number {
@@ -182,6 +193,7 @@ const DRAFT_TEXT: Record<Drafted, string> = {
   create: "Draft ticket",
   link: "Draft link",
   update: "Draft change",
+  convert: "Draft issue",
   rewrite: "Draft rewrite",
   githubReview: "Draft review",
 };
@@ -194,6 +206,7 @@ const DRAFT_WHAT: Record<Drafted, (key: string | undefined) => string> = {
   create: () => "a new ticket",
   link: (k) => (k ? `a link on ${k}` : "a link"),
   update: (k) => (k ? `a change to ${k}` : "a change"),
+  convert: (k) => (k ? `an issue from ${k}` : "an issue"),
   rewrite: (k) => (k ? `a new description for ${k}` : "a new description"),
   githubReview: () => "a GitHub review",
 };
@@ -204,6 +217,8 @@ function draftWorkstream(p: Proposal, open: readonly WorkstreamView[]): string |
   if (made && open.some((v) => v.workstream.id === made)) return made;
   return open.find((v) => inWorkstreamPane(p, v.workstream))?.workstream.id ?? null;
 }
+
+export { leftUnfinished, looseEndsSaid, unfinishedKey } from "../workspace/agentsLogic";
 
 /** "R2" in its workstream, else the run's role. */
 function runName(run: Run, ws: WorkstreamView | null): string {
@@ -301,9 +316,10 @@ export function latestRuns(runs: readonly Pick<Run, "id" | "item" | "spec" | "qu
  *
  * A retired or superseded draft never shows. A failure is a need only
  * while it is the latest run of its role on its ticket (`latestRuns`), and stays until the person deals with it: Retry, a
- * fix, or a Dismiss (`dismissed`); looking at it clears nothing. A finished run is a state, not a need.
+ * fix, or a Dismiss (`dismissed`); looking at it clears nothing. A finished run is a state, not a need, unless it finished
+ * with loose ends (blocked, commits not pushed, no report): that finish is one until the run works again or it is dismissed.
  */
-export function needs({ workstreams, runs, proposals, dismissed, pausedAt, titleOf, connections = [] }: NeedsInput): Need[] {
+export function needs({ workstreams, runs, proposals, dismissed, pausedAt, titleOf, connections = [], waves = [] }: NeedsInput): Need[] {
   const kept = workstreamTitles(workstreams);
   const snapped = snapshotTitles(runs);
   const titleFor = (ref: TicketRef | undefined) => (ref ? titleOf?.(ref)?.trim() || kept.get(atTicket(ref)) || snapped.get(atTicket(ref)) : undefined);
@@ -319,12 +335,14 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     return {
       workstreamId,
       ...(ticketKey ? { ticketKey } : {}),
-      head: ticketKey ? (title ? `${ticketKey} · ${title}` : ticketKey) : null,
+      head: ticket ? (title ? `${shownKey(ticket)} · ${title}` : shownKey(ticket)) : null,
       ...(ws ? { workstreamTitle: own || title || ws.workstream.title } : {}),
     };
   };
   const out: Need[] = [];
   const latest = latestRuns(runs);
+  // A blocked wave's run is listed as the wave, whose Resume wave uses the pipeline's resume.
+  const blockedWaves = new Set(waves.filter((w) => w.state === "blocked" && w.runId).map((w) => w.runId));
 
   const repeated = new Set(repeatedComments([...proposals].filter((p) => !heldNote(p, connections)).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || (a.id < b.id ? -1 : 1))).map((p) => p.id));
   for (const p of proposals) {
@@ -333,7 +351,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     const ws = workstreamId ? byId.get(workstreamId) : undefined;
     const target = { type: "draft", id: p.id } as const;
     const ticket = targetOf(p.intent);
-    const key = ticket?.key;
+    const key = ticket ? shownKey(ticket) : undefined;
     const base = { key: `draft:${p.id}`, at: p.createdAt, target, ...where(workstreamId, ticket) };
     // A draft a run left says which run, so a review's comments can be told apart: "R5 review · comment".
     const from = p.origin.type === "run" ? p.origin.runId : null;
@@ -385,14 +403,38 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     const name = runName(run, ws);
     const at = run.endedAt ?? run.lastProgressAt;
     const base = { key: `run:${run.id}`, runId: run.id, at, target: { type: "run", id: run.id } as const, ...where(ws?.workstream.id ?? null, run.item) };
-    const stays = base.ticketKey ? `nothing else in ${base.ticketKey} moves` : "nothing else it blocks moves";
-    if (run.state === "needsAnswer") {
+    const stays = base.ticketKey ? `nothing else in ${shownKeyOf(base.ticketKey)} moves` : "nothing else it blocks moves";
+    const asks = openPermissions(run);
+    if (asks.length) {
+      for (const ask of asks) {
+        const wants = permissionWants(ask);
+        out.push({
+          ...base,
+          key: `run:${run.id}:permission:${ask.id}`,
+          requestId: ask.id,
+          group: "unblock",
+          kind: "permission",
+          title: `${name} asks to ${wants}`,
+          // Enough of the subject to tell two requests apart; the whole request is in the decision, beside its buttons.
+          why: `${name} wants to ${wants}${ask.tool ? ` with ${ask.tool}` : ""}${ask.subject.trim() ? `: ${subjectLine(ask.subject)}` : "."}${requestOrdinal(run, ask.id) ? ` (${requestOrdinal(run, ask.id)})` : ""}`,
+          ifYouWait: `The agent waits; ${stays}.`,
+          primary: action("open", "Review"),
+          secondary: [],
+          batchable: false,
+        });
+      }
+    } else if (run.state === "needsAnswer") {
       out.push({
         ...base,
         group: "unblock",
         kind: "question",
-        title: `${name} asks a question`,
-        why: `${name} asks: “${clip(run.needs?.trim() || "it is waiting for you", 90)}”`,
+        // A refused signed commit is fixed in the signing app, not by the words of an answer.
+        ...(run.waitsOnSigning
+          ? {
+              title: `${name} waits on your signing app`,
+              why: `Your signing app (for example 1Password) refused ${name}'s commit. Unlock it or allow the request, then answer so the agent commits again.`,
+            }
+          : { title: `${name} asks a question`, why: `${name} asks: “${clip(run.needs?.trim() || "it is waiting for you", 90)}”` }),
         ifYouWait: `The run stays paused until you answer; ${stays}.`,
         primary: action("answer", "Answer"),
         secondary: [],
@@ -414,28 +456,46 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         batchable: false,
       });
     } else if (run.state === "systemBlocked") {
+      const signIn = `${name} ${signInText(instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE).name)}`;
       out.push({
         ...base,
         group: "unblock",
         kind: "signIn",
-        title: `${name} ${SIGN_IN_TEXT}`,
-        why: `${name} ${SIGN_IN_TEXT}.`,
+        title: signIn,
+        why: `${signIn}.`,
         ifYouWait: `The run stays blocked; ${stays}.`,
         primary: action("open", "Open Terminal to sign in"),
         secondary: [],
         batchable: false,
       });
     } else if (run.state === "failed" && !dismissed.has(run.id) && latest.has(run.id)) {
-      const help = failureHelp(run, null, instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE));
-      const trust = help?.kind === "untrustedFolder";
+      const help = failureHelp(run, instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE));
+      const limited = help?.kind === "usageLimit";
       out.push({
         ...base,
         group: "unblock",
         kind: "failure",
-        title: trust ? `${name} needs its clone trusted` : `${name} failed`,
-        why: `${name} ${trust ? "can't start until its clone is trusted" : "failed"}: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
-        ifYouWait: "Nothing retries by itself; it stays here until you retry or dismiss it.",
-        primary: help?.primary ? action("open", help.primary.act === "trust" ? "Review and trust" : help.primary.label) : help?.retry === false ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
+        title: limited ? `${name} hit the usage limit` : `${name} failed`,
+        why: limited ? `${name} hit the usage limit, so it stopped. ${resetSaid(run)}` : `${name} failed: ${sentence(help?.summary ?? (run.error?.trim() || "no reason was recorded"))}`,
+        ifYouWait: limited
+          ? `Nothing carries on by itself; it stays here until you ${help.primary?.act === "carryOn" ? "carry on" : "start it again"} or dismiss it.`
+          : "Nothing retries by itself; it stays here until you retry or dismiss it.",
+        // A step that waits (Carry on before the limit resets) is only in the run, which says when it is ready.
+        primary: help?.primary && !help.primary.waits ? action("open", help.primary.label) : help?.primary ? action("open", "Open the run") : help?.retry === false || run.harnessSession ? action("open", "Open the run") : action("retry", run.shortId ? "Open in Terminal" : "Retry"),
+        secondary: [action("dismiss", "Dismiss")],
+        batchable: false,
+      });
+    } else if (run.looseEnds && leftUnfinished(run, dismissed) && latest.has(run.id) && !blockedWaves.has(run.id)) {
+      const ends = run.looseEnds;
+      const unpushed = ends.unpushed ?? 0;
+      out.push({
+        ...base,
+        group: "unblock",
+        kind: "unfinished",
+        title: ends.blocked ? `${name} finished blocked` : unpushed > 0 ? `${name} finished with ${unpushed === 1 ? "a commit" : `${unpushed} commits`} not pushed` : `${name} finished without its report`,
+        why: `${name} finished, but ${looseEndsSaid(ends).join("; ")}.`,
+        ifYouWait: "Nothing carries on by itself; it stays here until you message the agent or dismiss it.",
+        primary: action("open", "Open the run"),
         secondary: [action("dismiss", "Dismiss")],
         batchable: false,
       });
@@ -445,6 +505,9 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
   for (const v of open) {
     if (!v.pipAsk) continue;
     const id = v.workstream.id;
+    // Pip passing on a run's question: while the run waits, its own need is the one entry, and answering it answers Pip's too.
+    const ask = v.pipAsk;
+    if (runs.some((r) => passesOn(ask, r.id) && !r.archivedAt && r.state === "needsAnswer" && runWorkstream(open, r)?.workstream.id === id)) continue;
     out.push({
       key: `pip-ask:${id}`,
       group: "decide",
@@ -482,8 +545,49 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     });
   }
 
+  for (const w of waves) {
+    if (w.state !== "proposed" && w.state !== "interrupted" && w.state !== "blocked") continue;
+    const run = w.runId ? runs.find((r) => r.id === w.runId) : undefined;
+    // A blocked wave you dismissed leaves Needs you for that finish, as a run's loose ends do; its next one shows again.
+    if (w.state === "blocked" && run && dismissed.has(unfinishedKey(run))) continue;
+    const id = byId.has(w.workstream) ? w.workstream : null;
+    const what = `${w.entries.join(", ")} in ${w.repo}${w.base ? ` on ${w.base}` : ""}`;
+    const base = { key: `wave:${w.id}`, ...where(id, null), target: { type: "wave", id: w.id } as const, secondary: [], batchable: false };
+    out.push(
+      w.state === "proposed"
+        ? { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: `${w.base ? `${WAVE_BASE_NOT_YET} ` : ""}Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to ${waveGuarded(w.base)} it sees, and only branch protection makes that certain.`, at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
+        : w.state === "blocked"
+          ? { ...base, ...(run ? { runId: run.id } : {}), group: "unblock", kind: "waveCut", title: "A wave is blocked", why: `The wave building ${what} ${waveBlockedSaid(run)}`, ifYouWait: "Nothing is sent to it until you resume it; it stays here until you resume or dismiss it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: run ? [action("dismiss", "Dismiss")] : [] }
+          : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.`, ifYouWait: "Nothing is sent to it until you resume it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave") },
+    );
+  }
+
   return out.sort(byRank);
 }
+
+/** Why a blocked wave stopped, by its run's loose ends: a report that says blocked, or none. */
+export function waveBlockedSaid(run: Pick<Run, "looseEnds"> | undefined): string {
+  if (run?.looseEnds?.blocked) return "stopped on a blocker its agent reported. Clear it, then resume: its agent finishes the blocked entries.";
+  if (run?.looseEnds?.unreported) return "ended without its agent's report. Resume to have it finish.";
+  return "stopped on a blocker or without a report. Clear what stopped it, then resume it.";
+}
+
+/**
+ * What the waves waiting in workstream `workstreamId` need, a line each by their plan ("Wave proposed: docs/plan.md"),
+ * and a last line when something else waits there too. Empty when no wave waits.
+ */
+export function wavesWaitingSaid(list: readonly Pick<Need, "workstreamId" | "target">[], waves: readonly Pick<Wave, "id" | "plan" | "state">[], workstreamId: string | null): string[] {
+  const byId = new Map(waves.map((w) => [w.id, w]));
+  const here = list.filter((n) => n.workstreamId === workstreamId);
+  const lines = here.flatMap((n) => {
+    const wave = n.target.type === "wave" ? byId.get(n.target.id) : undefined;
+    const said = wave && WAVE_WAITS[wave.state];
+    return said ? [`${said}: ${wave.plan}`] : [];
+  });
+  return lines.length && here.length > lines.length ? [...lines, "Open it to see what else needs you."] : lines;
+}
+
+const WAVE_WAITS: Partial<Record<Wave["state"], string>> = { proposed: "Wave proposed", blocked: "Wave blocked", interrupted: "Wave cut short" };
 
 /** How many of `list` wait in workstream `workstreamId`; null counts General's. */
 export function needsIn(list: readonly Pick<Need, "workstreamId">[], workstreamId: string | null): number {

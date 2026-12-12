@@ -303,8 +303,8 @@ test.describe("the Connections list", () => {
     await add.click();
     const menu = page.getByRole("menu", { name: "Add a connection" });
     await expect(menu.getByRole("group", { name: "Code" }).getByRole("menuitem")).toHaveText(/GitHub accountPull requests, branches and checks\./);
-    await expect(menu.getByRole("group", { name: "Tickets" }).getByRole("menuitem")).toHaveText(/Jira accountTickets from one Jira site\./);
-    await expect(menu.getByRole("group", { name: "Models" }).getByRole("menuitem")).toHaveCount(2);
+    await expect(menu.getByRole("group", { name: "Tickets" }).getByRole("menuitem")).toHaveText([/Jira accountTickets from one Jira site\./, /GitHub ProjectItems from one project, read through gh\./]);
+    await expect(menu.getByRole("group", { name: "Models" }).getByRole("menuitem")).toHaveCount(3);
     await expect(menu.getByRole("menuitem").first()).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await expect(menu.getByRole("menuitem", { name: /^Jira account/ })).toBeFocused();

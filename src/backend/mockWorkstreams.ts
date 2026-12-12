@@ -1,4 +1,5 @@
 import { docText } from "../lib/docs";
+import { passesOn } from "../lib/pipAsk";
 import { workstreamOf } from "../lib/proposals";
 import { stepOf } from "../lib/roles";
 import { adoptableOf, adoptWords, NOTHING_TO_ADOPT } from "../lib/workstreamAdopt";
@@ -111,7 +112,7 @@ export function waitingForPr(runs: readonly Run[], prOf: (runId: string) => numb
 export function openPipAsk(events: readonly WorkstreamEvent[]): PipQuestion | null {
   let open: PipQuestion | null = null;
   for (const e of events) {
-    if (e.action === "pip_asked") open = { question: e.detail ?? "", at: e.at };
+    if (e.action === "pip_asked") open = { question: e.detail ?? "", at: e.at, seq: e.seq, ...(e.runId ? { run: e.runId } : {}) };
     else if (e.action === "pip_ask_cleared") open = null;
   }
   return open;
@@ -163,6 +164,8 @@ export class MockWorkstreams {
   prOf: (runId: string) => number | null = () => null;
   /** A cached ticket as it is now, by key, which a workstream's basis is taken from; set by the backend that owns the tickets. */
   ticketOf: (key: string) => BasisTicket | null = () => null;
+  /** The connection a workstream with no ticket opens in, as `Core::scope` picks it; set by the backend that owns the connections. */
+  homeConnection: () => string = () => CONNECTION;
   /** The pending drafts there are, which Bring them here counts; set by the backend that owns the drafts. */
   pendingDrafts: () => readonly Proposal[] = () => [];
   /** Puts run `id` in workstream `workstream`, or back in General with null; set by the backend that owns the runs. */
@@ -242,7 +245,7 @@ export class MockWorkstreams {
     const at = this.now().toISOString();
     const ws: Workstream = {
       id: `ws-${++this.seq}`,
-      connectionId: CONNECTION,
+      connectionId: item ? CONNECTION : this.homeConnection(),
       itemKey,
       repo: null,
       title: [...made].slice(0, TITLE_LIMIT).join(""),
@@ -513,17 +516,30 @@ export class MockWorkstreams {
   }
 
   /** Pip asks the person `question` in workstream `id`, as `pip_asks_person` does; a newer question replaces an older open one. */
-  pipAsks(id: string, question: string): PipQuestion {
+  pipAsks(id: string, question: string, run: string | null = null): PipQuestion {
     this.owned(id);
-    const event = this.record(id, "pip", "pip_asked", { detail: flat(question).slice(0, PIP_ASK_LIMIT) })!;
-    return { question: event.detail ?? "", at: event.at };
+    const event = this.record(id, "pip", "pip_asked", { detail: flat(question).slice(0, PIP_ASK_LIMIT), ...(run ? { runId: run } : {}) })!;
+    return { question: event.detail ?? "", at: event.at, seq: event.seq, ...(run ? { run } : {}) };
   }
 
-  /** Ends the open question of workstream `id` (`how`: `answered` or `dismissed`), as `clear_pip_ask`; false when none was open. */
-  clearAsk(id: string, how: "answered" | "dismissed"): boolean {
+  /**
+   * Ends the open question of workstream `id` (`how`: `answered` or `dismissed`), as `clear_pip_ask`; false when none was
+   * open. An answer names the question it answers by its `seq`, as `answer_pip_ask` does, and leaves a newer one open.
+   */
+  clearAsk(id: string, how: "answered" | "dismissed", asked?: number): boolean {
     this.owned(id);
-    if (!openPipAsk(this.events(id))) return false;
+    const open = openPipAsk(this.events(id));
+    if (!open || (asked !== undefined && asked !== open.seq)) return false;
     this.record(id, "person", "pip_ask_cleared", { detail: how });
+    return true;
+  }
+
+  /** You answered run `runId`: the question Pip passed on from it is answered too, as `clear_pip_ask_answered_in_run`. */
+  clearAskPassedOn(id: string | null | undefined, runId: string): boolean {
+    if (!id || !this.all.some((w) => w.id === id)) return false;
+    const ask = openPipAsk(this.events(id));
+    if (!ask || !passesOn(ask, runId)) return false;
+    this.record(id, "person", "pip_ask_cleared", { detail: "answered", runId });
     return true;
   }
 

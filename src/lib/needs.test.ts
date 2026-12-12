@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { ConnectionInfo, Intent, ItemRef, PauseReason, Proposal, ProposalState, Run, RunState, WorkstreamStage, WorkstreamView } from "../types";
 import { docFromText } from "./docs";
-import { BATCHABLE, GROUP_RANK, chipLabel, byRank, higherPriority, needAfter, needGroups, needs, needsIn, leftOutLabel, repeatedComments, safeToBatch, titleFromTicketBlock, type Need, type NeedKind, type NeedsInput } from "./needs";
+import { BATCHABLE, GROUP_RANK, chipLabel, byRank, higherPriority, needAfter, needGroups, needs, needsIn, leftOutLabel, repeatedComments, safeToBatch, titleFromTicketBlock, unfinishedKey, type Need, type NeedKind, type NeedsInput } from "./needs";
 
 const NOW = Date.parse("2026-09-30T12:00:00Z");
 const iso = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -148,6 +148,13 @@ describe("needs: every kind", () => {
     expect(list.find((n) => n.kind === "question")!.why).toBe("R1 asks: “Which cache?”");
   });
 
+  it("shows a question asked after the signing app refused a commit as waiting on that app, with what to do, still answered", () => {
+    const list = needs(input({ workstreams: [view("ws-1", "CA-401", { runs: ["r1"] })], runs: [run("r1", "build", "needsAnswer", { needs: "Signing fails. Can you check 1Password?", waitsOnSigning: true })] }));
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ kind: "question", group: "unblock", title: "R1 waits on your signing app", primary: { id: "answer" } });
+    expect(list[0].why).toBe("Your signing app (for example 1Password) refused R1's commit. Unlock it or allow the request, then answer so the agent commits again.");
+  });
+
   it("names the tool when a permission is for something other than a command", () => {
     const [n] = needs(input({ workstreams: [view("ws-1", "CA-401", { runs: ["r1"] })], runs: [run("r1", "build", "needsPermission", { needs: "approve Edit: src/cart.ts" })] }));
     expect(n.why).toBe("R1 wants to use Edit on `src/cart.ts`.");
@@ -170,6 +177,13 @@ describe("needs: the sign-in label", () => {
     expect(n.title).toBe("R1 needs you to sign in to Claude");
     expect(n.why).toBe("R1 needs you to sign in to Claude.");
     expect(`${n.title} ${n.why}`).not.toMatch(/permission/i);
+  });
+
+  it("names the login the run is on, whichever provider's it is", () => {
+    const ws = view("ws-1", "CA-401", { runs: ["r1"] });
+    const codex = { kind: "provider", id: "codex_2", instanceId: "codex_2", driver: "codex", displayName: "Codex work" } as ConnectionInfo;
+    const [n] = needs(input({ workstreams: [ws], runs: [run("r1", "build", "systemBlocked", { runsOn: { instanceId: "codex_2", model: "default" } })], connections: [codex] }));
+    expect([n.title, n.why]).toEqual(["R1 needs you to sign in to Codex work", "R1 needs you to sign in to Codex work."]);
   });
 });
 
@@ -299,6 +313,36 @@ describe("needs: folding", () => {
   });
 });
 
+describe("needs: a run that finished with loose ends", () => {
+  const ws = view("ws-1", "CA-401", { runs: ["r1"] });
+  const blocked = run("r1", "build", "done", { endedAt: iso(20), looseEnds: { blocked: true, unpushed: 2 } });
+
+  it("waits to be unblocked, saying what it left, until that finish is dismissed", () => {
+    const [n] = needs(input({ workstreams: [ws], runs: [blocked] }));
+    expect(n).toMatchObject({ kind: "unfinished", group: "unblock", title: "R1 finished blocked", primary: { id: "open", label: "Open the run" }, secondary: [{ id: "dismiss", label: "Dismiss" }] });
+    expect(n.why).toBe("R1 finished, but its report says it is blocked; 2 commits are not pushed.");
+    expect(needs(input({ workstreams: [ws], runs: [blocked], dismissed: new Set([unfinishedKey(blocked)]) }))).toEqual([]);
+    expect(needs(input({ workstreams: [ws], runs: [blocked], dismissed: new Set(["r1"]) })).map((x) => x.kind)).toEqual(["unfinished"]);
+  });
+
+  it("is back once the run finishes again with loose ends after it was dismissed", () => {
+    const again = { ...blocked, endedAt: iso(2), looseEnds: { unpushed: 1 } };
+    const [n] = needs(input({ workstreams: [ws], runs: [again], dismissed: new Set([unfinishedKey(blocked)]) }));
+    expect(n.title).toBe("R1 finished with a commit not pushed");
+  });
+
+  it("says nothing of a finish's loose ends once the run is handed over or its worktree is cleaned up", () => {
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, handedOver: true }] }))).toEqual([]);
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, worktreeRemovedAt: iso(1) }] }))).toEqual([]);
+  });
+
+  it("names a finish without a report, and a finish with nothing left is no need", () => {
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, looseEnds: { unreported: true } }] }))[0].title).toBe("R1 finished without its report");
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, looseEnds: undefined }] }))).toEqual([]);
+    expect(needs(input({ workstreams: [ws], runs: [{ ...blocked, state: "working" }] }))).toEqual([]);
+  });
+});
+
 describe("needs: failures persist until they are dealt with", () => {
   const ws = view("ws-1", "CA-401", { runs: ["r1"] });
   const failed = run("r1", "build", "failed", { error: "Launch was interrupted", endedAt: iso(20) });
@@ -322,10 +366,10 @@ describe("needs: failures persist until they are dealt with", () => {
     expect(n.why).not.toContain("Claude");
   });
 
-  it("keeps a clone to trust as a failure, offering to review it and Dismiss", () => {
-    const trust = run("r1", "build", "failed", { shortId: null, failure: { type: "untrustedFolder", path: "/Users/sample/Gossamr/agents/acme/storefront" } });
-    const [n] = needs(input({ workstreams: [ws], runs: [trust] }));
-    expect(n).toMatchObject({ kind: "failure", title: "R1 needs its clone trusted", primary: { id: "open", label: "Review and trust" }, secondary: [{ id: "dismiss", label: "Dismiss" }] });
+  it("shows a run an earlier release stored as untrusted as a plain failure, offering Retry and Dismiss", () => {
+    const old = run("r1", "build", "failed", { shortId: null, failure: { type: "untrustedFolder", path: "/Users/sample/Gossamr/agents/acme/storefront" } });
+    const [n] = needs(input({ workstreams: [ws], runs: [old] }));
+    expect(n).toMatchObject({ kind: "failure", title: "R1 failed", primary: { id: "retry", label: "Retry" }, secondary: [{ id: "dismiss", label: "Dismiss" }] });
   });
 
   it("offers Retry for a launch that failed with no step to take, and Dismiss", () => {
@@ -351,10 +395,9 @@ describe("needs: the runs that are never a need", () => {
     expect(only(run("r1", "build", "launching"))).toEqual([]);
   });
 
-  it("leaves out a run that has been quiet, one whose session is not listed until the backend calls it failed, and one that may have carried on elsewhere", () => {
+  it("leaves out a run that has been quiet, and one whose session is not listed until the backend calls it failed", () => {
     expect(only(run("r1", "build", "working", { lastProgressAt: iso(300) }))).toEqual([]);
     expect(only(run("r1", "build", "unknown", { error: "This session isn't listed any more" }))).toEqual([]);
-    expect(only(run("r1", "build", "stopped", { possibleContinuations: [{ shortId: "abc12345" }] }))).toEqual([]);
   });
 });
 
@@ -362,12 +405,12 @@ describe("needs: a failure is a need only while it is the latest of its kind on 
   const ws = view("ws-1", "CA-401", { runs: ["r1", "r2", "r3"] });
   const only = (runs: Run[], extra: Partial<NeedsInput> = {}) => needs(input({ workstreams: [ws], runs, ...extra }));
   const failedAt = (id: string, minutesAgo: number, over: Partial<Run> = {}) => run(id, "plan", "failed", { queuedAt: iso(minutesAgo), error: "boom", ...over });
-  const trust = { shortId: null, failure: { type: "untrustedFolder", path: "/work/shop" } } as const;
+  const signedOut = { shortId: null, failure: { type: "notSignedIn" } } as const;
 
-  it("collapses several plan runs that failed for the same untrusted folder into one need, on the latest run", () => {
-    const list = only([failedAt("r1", 90, trust), failedAt("r2", 60, trust), failedAt("r3", 30, trust)]);
+  it("collapses several plan runs that failed because Claude isn't signed in into one need, on the latest run", () => {
+    const list = only([failedAt("r1", 90, signedOut), failedAt("r2", 60, signedOut), failedAt("r3", 30, signedOut)]);
     expect(list.map((n) => [n.kind, n.runId])).toEqual([["failure", "r3"]]);
-    expect(list[0].title).toBe("R3 needs its clone trusted");
+    expect(list[0].title).toBe("R3 failed");
   });
 
   it("drops a failure once a newer run of the same kind on the ticket is running or finished", () => {
@@ -394,7 +437,7 @@ describe("needs: a failure is a need only while it is the latest of its kind on 
   });
 
   it("keeps an older run's failure only while no newer run exists, so a retry that succeeds clears it", () => {
-    const failed = failedAt("r1", 60, trust);
+    const failed = failedAt("r1", 60, signedOut);
     expect(only([failed])).toHaveLength(1);
     expect(only([failed, run("r2", "plan", "done", { queuedAt: iso(5) })])).toEqual([]);
   });
@@ -573,7 +616,7 @@ describe("higherPriority", () => {
 });
 
 describe("Pip asks you", () => {
-  const ws = (over: Parameters<typeof view>[2] = {}) => view("ws-1", "CA-401", { pipAsk: { question: "Which clone should I use for the build?", at: iso(7) }, ...over });
+  const ws = (over: Parameters<typeof view>[2] = {}) => view("ws-1", "CA-401", { pipAsk: { question: "Which clone should I use for the build?", at: iso(7), seq: 3 }, ...over });
 
   it("is a Decide need from ask_person, in its workstream, opening the conversation", () => {
     const [n] = needs(input({ workstreams: [ws()] }));
@@ -586,8 +629,24 @@ describe("Pip asks you", () => {
   it("is gone once the question is answered or dismissed, and never for a closed workstream", () => {
     expect(needs(input({ workstreams: [ws({ pipAsk: null })] }))).toEqual([]);
     expect(needs(input({ workstreams: [ws({ pipAsk: undefined })] }))).toEqual([]);
-    const closed = view("ws-1", "CA-401", { closedAt: iso(1), pipAsk: { question: "Still there?", at: iso(7) } });
+    const closed = view("ws-1", "CA-401", { closedAt: iso(1), pipAsk: { question: "Still there?", at: iso(7), seq: 3 } });
     expect(needs(input({ workstreams: [closed] }))).toEqual([]);
+  });
+
+  it("is left out only while the run it names waits, so the run's question is the one entry", () => {
+    const asking = run("r1", "build", "needsAnswer", { needs: "Which clone?" });
+    const asked = (run?: string) => ws({ runs: ["r1"], pipAsk: { question: "R1 asks which clone. What should I tell it?", at: iso(1), seq: 3, ...(run ? { run } : {}) } });
+    const keys = (over: Partial<NeedsInput>) => needs(input(over)).map((n) => n.key);
+    expect(keys({ workstreams: [asked("r1")], runs: [asking] })).toEqual(["run:r1"]);
+    expect(keys({ workstreams: [asked("r2")], runs: [asking] }), "it names another run").toEqual(["pip-ask:ws-1", "run:r1"]);
+    expect(keys({ workstreams: [asked("r1")], runs: [{ ...asking, state: "working" }] }), "once the run no longer waits").toEqual(["pip-ask:ws-1"]);
+    expect(keys({ workstreams: [asked("r1")], runs: [{ ...asking, archivedAt: iso(0) }] }), "an archived run lists nothing").toEqual(["pip-ask:ws-1"]);
+  });
+
+  it("stays listed beside a run that asks when it names no run, however recently it was asked", () => {
+    const asking = run("r1", "build", "needsAnswer", { needs: "Which clone?", lastProgressAt: iso(5) });
+    const unrelated = ws({ runs: ["r1"], pipAsk: { question: "Shall I open the pull request after?", at: iso(1), seq: 3 } });
+    expect(needs(input({ workstreams: [unrelated], runs: [asking] })).map((n) => n.key)).toEqual(["pip-ask:ws-1", "run:r1"]);
   });
 
   it("ranks with the decisions, ahead of what is stuck and what waits for approval", () => {

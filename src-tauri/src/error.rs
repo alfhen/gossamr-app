@@ -12,10 +12,20 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    #[error("Not signed in to Jira")]
+    #[error("Add a GitHub Project or a Jira account in Settings first")]
     NotSignedIn,
-    #[error("You're now signed in to a different Jira site or account, so this was cancelled")]
+    /// A Jira connection whose token Gossamr no longer holds.
+    #[error("Gossamr has no Jira token for this account. Make a new one in Settings")]
+    NoJiraToken,
+    /// The connection a piece of work was started for was removed, or now signs in as another account.
+    #[error("The account this was for was removed or changed, so this was cancelled")]
     SiteChanged,
+    /// Work that needs a tracker, asked of a GitHub account's scope, which has none.
+    #[error("This needs a tracker. Add a GitHub Project or a Jira account in Settings")]
+    NoTracker,
+    /// A GitHub connection Gossamr holds no session for: removed, or not loaded at launch. Holds the login.
+    #[error("The GitHub account {0} isn't connected to Gossamr. Connect it in Settings")]
+    GithubNotConnected(String),
     #[error("Sign-in failed: {0}")]
     Auth(String),
     /// Something the person typed into a form, with the message written for them.
@@ -67,6 +77,12 @@ fn describe(e: &reqwest::Error) -> String {
 /// Failures of the connection itself, which a later attempt may not see.
 pub fn is_transport_failure(e: &reqwest::Error) -> bool {
     e.is_connect() || e.is_timeout() || e.is_request() || e.is_body()
+}
+
+impl From<harness::env::CaptureError> for Error {
+    fn from(e: harness::env::CaptureError) -> Self {
+        Error::Claude(e.to_string())
+    }
 }
 
 impl Error {

@@ -1,6 +1,7 @@
 /** How runs, drafts and spans of time read to the person: by what they are, never by an id or a raw count of hours. */
 import type { Proposal, Run } from "../types";
 import { stepOf, type Step } from "./roles";
+import { shownKey } from "./shownKey";
 
 /** A run's role as a noun, for "the CA-402 review". The same steps the Agents view labels Investigate, Plan, Review... */
 const STEP_NOUN: Record<Step, string> = { investigate: "investigation", triage: "triage", plan: "plan", build: "build", review: "review", verify: "verification" };
@@ -18,7 +19,7 @@ export function runPhrase(run: Named | null | undefined): string {
   if (!run) return "an agent run";
   const step = stepOf(run.spec.role);
   const noun = step ? STEP_NOUN[step] : run.spec.role || "run";
-  if (run.item?.key) return `the ${run.item.key} ${noun}`;
+  if (run.item?.key) return `the ${shownKey(run.item)} ${noun}`;
   if (run.spec.repo) return `the ${noun} on ${run.spec.repo}`;
   return `the ${noun}`;
 }
@@ -45,6 +46,8 @@ export function draftPhrase(p: Pick<Proposal, "intent">, runs: readonly (Named &
       return `the status change for ${i.item.key}`;
     case "update":
       return `the change to ${i.item.key}`;
+    case "convert":
+      return `the issue draft for ${i.item.key}`;
     case "link":
       return `the link from ${i.from.key} to ${i.to.key}`;
     case "startRun":

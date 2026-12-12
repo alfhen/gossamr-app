@@ -3,7 +3,7 @@ import type { Backend } from "../backend/types";
 import { generalOn, workstreamConversation, workstreamOfConversation } from "../lib/conversations";
 import { ofItem, runWorkstream } from "../lib/workstreamStage";
 import { adoptCount, adoptedText, adoptUndoneText } from "../lib/workstreamAdopt";
-import type { ItemRef, ModelChoice, Run, ScreenContext, Workstream, WorkstreamEvent, WorkstreamUndo, WorkstreamView } from "../types";
+import type { ItemRef, ModelChoice, Run, ScreenContext, Wave, WaveAction, Workstream, WorkstreamEvent, WorkstreamUndo, WorkstreamView } from "../types";
 import { useWorkspace } from "../workspaceStore";
 import { drawerConnectionOf, primaryConnection } from "./domains";
 import { currentContext, useScreen } from "./pipHooks";
@@ -17,6 +17,7 @@ import { useRuns, type RunSheetTarget } from "./runsStore";
 import { useTabs } from "./tabsStore";
 import { messageOf, useToasts } from "./toasts";
 import { offerUndo, withdrawUndo } from "./undo";
+import { shownKey, shownKeyOf, shownTitleOf } from "../lib/shownKey";
 
 interface WorkstreamsState {
   backend: Backend | null;
@@ -26,6 +27,10 @@ interface WorkstreamsState {
   loaded: boolean;
   /** The closed workstreams, as the Agents view lists them read-only once asked; empty until `loadClosed` read them. */
   closed: WorkstreamView[];
+  /** Every wave, newest first, read with the list. */
+  waves: Wave[];
+  /** You start, decline or resume wave `id`. False when it couldn't, with a toast saying why. */
+  actOnWave(id: string, action: WaveAction): Promise<boolean>;
   init(backend: Backend): void;
   dispose(): void;
   refresh(): Promise<void>;
@@ -128,6 +133,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
     list: [],
     loaded: false,
     closed: [],
+    waves: [],
     events: {},
     confirmingClose: null,
 
@@ -153,7 +159,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       seq++;
       closedSeq++;
       eventsSeq.clear();
-      set({ backend: null, list: [], loaded: false, closed: [], events: {}, confirmingClose: null });
+      set({ backend: null, list: [], loaded: false, closed: [], waves: [], events: {}, confirmingClose: null });
       useWorkView.getState().reset();
     },
 
@@ -161,9 +167,9 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       const { backend } = get();
       if (!backend) return;
       const mine = ++seq;
-      const list = await backend.workstreamsList().catch(() => null);
+      const [list, waves] = await Promise.all([backend.workstreamsList().catch(() => null), backend.wavesList().catch(() => null)]);
       if (!list || mine !== seq || get().backend !== backend) return;
-      set({ list, loaded: true });
+      set({ list, loaded: true, ...(waves ? { waves } : {}) });
       settleAdoptions(list);
       keepSelectionOpen(list.filter((v) => v.workstream.closedAt === null).map((v) => v.workstream.id));
       // What the Agents view lists as closed follows the open list: one closed meanwhile moves across.
@@ -204,7 +210,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
         focusPip(ws.id);
         return get().list.find((v) => v.workstream.id === ws.id) ?? { workstream: ws, stage: "intake", runs: [], labels: [] };
       } catch (e) {
-        useToasts.getState().push(`Couldn't start a workstream on ${item.key}. ${messageOf(e)}`);
+        useToasts.getState().push(`Couldn't start a workstream on ${shownKey(item)}. ${messageOf(e)}`);
         return null;
       }
     },
@@ -224,7 +230,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
         adoptOffers.delete(id);
         if (get().backend === backend) await get().refresh();
         // Close is one click and a confirmation away from the person's work: Undo reopens it as it stood.
-        const name = ws.itemKey ?? ws.title;
+        const name = ws.itemKey ? shownKeyOf(ws.itemKey) : ws.title;
         withdrawClose(id);
         closeOffers.set(id, { offer: offerUndo({ what: "close", text: `Closed the workstream on ${name}. Its agents and drafts are kept in General.`, undone: `Reopened the workstream on ${name}.`, undo: () => reopenIt(id), refocus: () => showWorkstreamRow(id) }), itemKey: ws.itemKey ?? null });
         return true;
@@ -239,7 +245,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       if (!done.ok) return false;
       withdrawClose(id);
       showWorkstreamRow(id);
-      const name = done.value.itemKey ?? done.value.title;
+      const name = done.value.itemKey ? shownKeyOf(done.value.itemKey) : done.value.title;
       // It comes back as it stood: a pause is still there to lift.
       useToasts.getState().push(done.value.pausedReason ? `Reopened the workstream on ${name}. It is still paused; Resume it to carry on.` : `Reopened the workstream on ${name}.`, "info");
       return true;
@@ -250,7 +256,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
       const done = await act("Couldn't bring them here", (b) => b.workstreamsAdopt(id));
       if (!done.ok) return false;
       const moved = done.value;
-      const key = ws?.itemKey ?? ws?.title ?? "the ticket";
+      const key = ws?.itemKey ? shownKeyOf(ws.itemKey) : (ws?.title ?? "the ticket");
       const count = adoptCount(moved.runs.length, moved.drafts.length);
       withdrawUndo(adoptOffers.get(id));
       adoptOffers.set(id, offerUndo({ text: adoptedText(count, key), undone: adoptUndoneText(count, key), undo: () => undoChange(id, { type: "adopt", ...moved }), refocus: () => focusAdoptButton(id) }));
@@ -261,12 +267,17 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
     async pause(id) {
       const done = await act("Couldn't pause the workstream", (b) => b.workstreamsPause(id));
       if (!done.ok) return false;
-      const name = done.value.itemKey ?? done.value.title;
+      const name = done.value.itemKey ? shownKeyOf(done.value.itemKey) : done.value.title;
       useToasts.getState().push(`Paused ${name}. Resume it to wake Pip there again.`, "info");
       return true;
     },
 
     resume: (id) => ok("Couldn't resume the workstream", (b) => b.workstreamsResume(id)),
+
+    async actOnWave(id, action) {
+      const failed = { start: "Couldn't start the wave", decline: "Couldn't decline the wave", resume: "Couldn't resume the wave" }[action];
+      return (await act(failed, (b) => b.wavesAct(id, action))).ok;
+    },
 
     async dismissAsk(id) {
       return (await act("Couldn't dismiss the question", (b) => b.workstreamsDismissAsk(id))).ok;
@@ -418,8 +429,8 @@ export function useItemWorkstream(item: ItemRef | null | undefined): WorkstreamV
   return useWorkstreams((s) => (item ? ofItem(s.list, item.key, item.connectionId) : null));
 }
 
-/** "Workstream: CA-401 Retry …", or "General", for the head of the Pip pane. */
-export const conversationTitle = (ws: WorkstreamView | null) => (ws ? `Workstream: ${ws.workstream.title}` : "General");
+/** "Workstream: CA-401 Retry …", or "General", for the head of the Pip pane. A project item's key is cut as every view cuts it. */
+export const conversationTitle = (ws: WorkstreamView | null) => (ws ? `Workstream: ${shownTitleOf(ws.workstream.itemKey, ws.workstream.title)}` : "General");
 
 /** The ticket of the workstream whose conversation `conversation` is, as the workspace knows it; null for General or a ticket it hasn't loaded. */
 export function workstreamTicket(conversation: string): ItemRef | null {

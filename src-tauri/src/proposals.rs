@@ -336,11 +336,14 @@ pub fn supersession(older: &Proposal, newer: &Proposal) -> Supersession {
     Supersession::Supersede
 }
 
+/// Said after a refusal that wrote nothing when an earlier attempt may have written: the draft stays unsure.
+pub const EARLIER_MAY_HAVE_WRITTEN: &str = "An earlier approval may have written it already.";
+
 /// The last attempt may have written something: the app closed while it was being applied, or the tracker answered
 /// after the write was sent. A refusal that says nothing was written, or that this tracker can't edit text, is not
-/// one of these, so the next draft of the same kind replaces it.
-fn attempt_unconfirmed(p: &Proposal) -> bool {
-    p.error.as_deref().is_some_and(|e| !e.contains("nothing was written") && !e.contains("can't change a ticket's title or description"))
+/// one of these, so the next draft of the same kind replaces it, unless an attempt before it may have written.
+pub(crate) fn attempt_unconfirmed(p: &Proposal) -> bool {
+    p.error.as_deref().is_some_and(|e| e.contains(EARLIER_MAY_HAVE_WRITTEN) || (!e.contains("nothing was written") && !e.contains("can't change a ticket's title or description")))
 }
 
 #[derive(Debug, Default)]
@@ -433,7 +436,9 @@ pub fn edit_noted(db: &Db, id: &str, intent: Intent, note: &str, at: DateTime<Ut
     p.revisions.push(Revision { at, note: note.into(), intent: intent.clone() });
     p.intent = intent;
     p.updated_at = at;
-    if p.error.as_deref() != Some(crate::inbox::code::REVIEW_HEAD_MOVED_NOTE) {
+    // A new item that may already exist stays one that may: the next approval looks for it first.
+    let unsure_create = matches!(p.intent, Intent::Create { .. }) && attempt_unconfirmed(&p);
+    if p.error.as_deref() != Some(crate::inbox::code::REVIEW_HEAD_MOVED_NOTE) && !unsure_create {
         p.error = None;
     }
     db.save_proposal(&p)?;
@@ -585,8 +590,27 @@ async fn guard_rewrite(tracker: &dyn WorkTracker, item: &ItemRef, title: Option<
     Ok(())
 }
 
-/// Hands the proposal's intent to the tracker. Subtasks a previous attempt created are left out.
-pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
+/// The external ids of the items every draft but `id` made, whatever state it is in now.
+pub fn made_by_others(db: &Db, id: &str) -> Result<Vec<String>> {
+    let all = db.proposals(&ProposalQuery::default())?;
+    Ok(all.into_iter().filter(|p| p.id != id).flat_map(|p| p.created).map(|i| i.external_id).collect())
+}
+
+/// Hands the proposal's intent to the tracker. Subtasks a previous attempt created are left out. A draft whose last
+/// attempt may have written stays one that may have, whatever this attempt says, so a retry still looks first.
+pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal, taken: &[String]) -> Outcome {
+    let mut outcome = attempt(tracker, p, taken).await;
+    if attempt_unconfirmed(p) && outcome.created.is_empty() {
+        if let Some(Error::Proposal(e)) = &outcome.error {
+            if !e.contains(EARLIER_MAY_HAVE_WRITTEN) {
+                outcome.error = Some(Error::Proposal(format!("{e} {EARLIER_MAY_HAVE_WRITTEN}")));
+            }
+        }
+    }
+    outcome
+}
+
+async fn attempt(tracker: &dyn WorkTracker, p: &Proposal, taken: &[String]) -> Outcome {
     if let Intent::Rewrite { item, title, body, .. } = &p.intent {
         if let Err(error) = guard_rewrite(tracker, item, title.as_ref(), body.as_ref()).await {
             return Outcome { created: vec![], error: Some(error) };
@@ -606,7 +630,7 @@ pub async fn execute(tracker: &dyn WorkTracker, p: &Proposal) -> Outcome {
         let reason = untracked_reason(&p.intent).unwrap_or("this draft has nothing for a tracker to apply");
         return Outcome { created: vec![], error: Some(Error::Proposal(reason.into())) };
     };
-    match tracker.apply(&write).await {
+    match tracker.apply_draft(&write, p, taken).await {
         Ok(applied) => Outcome { created: applied.created, error: applied.error },
         Err(error) => Outcome { created: vec![], error: Some(error) },
     }
@@ -724,7 +748,7 @@ mod tests {
 
     async fn approve(db: &Db, tracker: &Recorder, id: &str) -> Result<Proposal> {
         let claimed = begin(db, id, now())?;
-        let outcome = execute(tracker, &claimed).await;
+        let outcome = execute(tracker, &claimed, &[]).await;
         finish(db, id, outcome, now())
     }
 
@@ -947,6 +971,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_refused_after_an_attempt_that_may_have_written_stays_beside_the_next_draft() {
+        let db = Db::in_memory().unwrap();
+        let p = made(&db, Draft::from_pip("r", None, rewrite(Some(("Old", "New")), None), None));
+        let mut stored = load(&db, &p.id).unwrap();
+        stored.error = Some(format!("CA-1 changed since this was drafted, so nothing was written. {EARLIER_MAY_HAVE_WRITTEN}"));
+        db.save_proposal(&stored).unwrap();
+        let newer = made(&db, Draft::from_pip("r", None, rewrite(Some(("Old", "Better")), None), None));
+        assert_eq!(load(&db, &p.id).unwrap().state, ProposalState::Pending);
+        assert_eq!(load(&db, &newer.id).unwrap().state, ProposalState::Pending);
+    }
+
+    #[test]
     fn bringing_a_skip_back_retires_the_later_draft_of_the_same_kind() {
         let db = Db::in_memory().unwrap();
         let first = made(&db, comment_draft("1"));
@@ -1080,7 +1116,7 @@ mod tests {
         ] {
             assert!(intent.write().is_none());
             stored.intent = intent;
-            let outcome = execute(&tracker, &stored).await;
+            let outcome = execute(&tracker, &stored, &[]).await;
             assert!(outcome.error.unwrap().to_string().contains(reason));
         }
         assert!(tracker.intents().is_empty());
@@ -1371,7 +1407,7 @@ mod tests {
         let db = Db::in_memory().unwrap();
         let create = |title: &str| Intent::Create {
             container: ContainerRef { connection_id: "jira".into(), external_id: "project".into() },
-            fields: crate::domain::NewItem { title: title.into(), body: Doc::default(), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![] },
+            fields: crate::domain::NewItem { title: title.into(), body: Doc::default(), kind: crate::domain::ItemKind::Task, assignee: None, parent: None, priority: None, labels: vec![], repo: None },
             link: None,
         };
         let first = made(&db, in_ws("w1", create("First")));

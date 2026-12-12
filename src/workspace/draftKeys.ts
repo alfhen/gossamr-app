@@ -10,7 +10,7 @@ export const DRAFT_CARD = "article[data-draft]";
 /**
  * Drafts the card may approve in place. A rewrite is approved after its diff is read, so it only opens.
  */
-const INLINE: ReadonlySet<Proposal["intent"]["type"]> = new Set(["comment", "transition", "subtasks", "create", "link", "update"]);
+const INLINE: ReadonlySet<Proposal["intent"]["type"]> = new Set(["comment", "transition", "subtasks", "create", "link", "update", "convert"]);
 
 /** Drafts with something to edit: a transition or a link is only approved or skipped, and says nothing to change. */
 const EDITABLE: ReadonlySet<Proposal["intent"]["type"]> = new Set(["comment", "rewrite", "subtasks", "create", "githubReview"]);

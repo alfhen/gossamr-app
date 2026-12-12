@@ -1,3 +1,4 @@
+import { keyTip, shownKey } from "../lib/shownKey";
 import { archiveControl } from "../lib/archiveRuns";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBackend } from "../backend/useBackend";
@@ -7,23 +8,27 @@ import { useWorkspace } from "../workspaceStore";
 import { roleLabel } from "../lib/roles";
 import { Icon } from "./AgentIcons";
 import { Box, BoxTitle, Btn, CodeBox, Details, Sec, SheetFrame } from "./AgentSheet";
-import { RunsOnLine, SignInCommand, StateChip, useSlotQueue, type TrustState } from "./AgentParts";
+import { RunsOnLine, SignInCommand, StateChip, TerminalGate, useSlotQueue } from "./AgentParts";
 import { useRunInstance } from "./runInstance";
-import { agentGroups, ageText, formatTokens, ordinal, progressText, quietMinutes, quietText, repoName, runTitle, slotPosition } from "./agentsLogic";
+import { opensInTerminal, unclearHint } from "./providerLogic";
+import { agentGroups, ageText, formatTokens, ordinal, progressText, quietMinutes, quietText, repoName, runTitle, slotPosition, waitsForClone } from "./agentsLogic";
 import { useStateView } from "./useStateView";
 import { openTicket } from "./jump";
 import { failureHelp, retryEnabled, type FailureAct } from "./failureHelp";
 import { CloneActions } from "./CloneActions";
+import { FailureStep } from "./FailureSteps";
 import { failureAction } from "./failureActions";
 import { PromptParts } from "./RunPrompt";
 import { RunTimeline } from "./RunTimeline";
-import { RunWhere, useDisk } from "./RunWhere";
+import { RunWhere } from "./RunWhere";
 import { RunCleanup } from "./RunCleanup";
 import { cleanupReason } from "./cleanupLogic";
-import { answerable, sheetTopOn, canStartNow, stopControl } from "./runSheetLogic";
+import { answerable, answerSentText, sheetTopOn, canStartNow, stopControl } from "./runSheetLogic";
 import { RunAnswer } from "./RunAnswer";
+import { HandedOverBox, ResumedHereBox } from "./HandedOver";
 import { PermissionAsk } from "./PermissionAsk";
-import { RunContinuation } from "./RunContinuation";
+import { PermissionRequests, useClosingIn } from "./PermissionRequests";
+import { openPermissions } from "./permissionLogic";
 import { Changes, Found, type ResultActions } from "./RunResult";
 import { openOnGithub } from "./githubUi";
 import { askPip } from "./askPip";
@@ -40,8 +45,7 @@ export interface RunSheetActions extends ResultActions {
   cancelStop(): void;
   stop(): void;
   startNow(): void;
-  answer(text: string): Promise<boolean> | void;
-  adoptSession(session: string): Promise<void>;
+  answer(text: string, options?: { tookBack?: boolean }): Promise<boolean> | void;
   retry(): void;
   fix(act: FailureAct): void;
   copied(): void;
@@ -62,7 +66,8 @@ export interface RunSheetViewProps {
   wide: boolean;
   onWide(): void;
   events: readonly RunEvent[] | null;
-  disk: number | null | "unknown";
+  /** What the agent has streamed of its current block, shown after the timeline until the block's row is read. */
+  streamed?: string | null;
   confirmStop: boolean;
   outcome: RunOutcome | null;
   /** Cached tickets the blocker picker searches. */
@@ -75,7 +80,6 @@ export interface RunSheetViewProps {
   answering: boolean;
   /** Terminal was opened for this failed run, or its command copied. */
   opened: boolean;
-  trust?: TrustState;
   /** The person's answer went through and the run hasn't reported anything since. */
   answerSent?: boolean;
   /** Why this run is worth cleaning up, when it is. */
@@ -91,7 +95,7 @@ export interface RunSheetViewProps {
  * The line that says the person's answer went through. The answer box it replaces had the keyboard; once that box has
  * gone, the keyboard lands here rather than on the page.
  */
-function AnswerSent() {
+function AnswerSent({ run }: { run: Run }) {
   const line = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
@@ -103,17 +107,23 @@ function AnswerSent() {
   return (
     <p ref={line} tabIndex={-1} role="status" data-answer-sent className="m-0 flex items-center gap-1.5 text-sm font-semibold text-ws-pip outline-none">
       <Icon name="check" className="size-3.5" />
-      Answer sent. The agent is picking it back up.
+      {answerSentText(run)}
     </p>
   );
 }
 
 function OpenInTerminal({ run, on, filled = true }: { run: Run; on: RunSheetActions; filled?: boolean }) {
   return (
-    <Btn tone={filled ? "primary" : "plain"} icon="term" disabled={!run.shortId} title={run.shortId ? undefined : "There is no session to open yet"} onClick={on.attach}>
-      Open in Terminal
-    </Btn>
+    <TerminalGate run={run}>
+      <Btn tone={filled ? "primary" : "plain"} icon="term" disabled={!run.shortId && !run.harnessSession} title={run.shortId || run.harnessSession ? undefined : "There is no session to open yet"} onClick={on.attach}>
+        Open in Terminal
+      </Btn>
+    </TerminalGate>
   );
+}
+
+function UnclearTitle({ run }: { run: Run }) {
+  return <>{unclearHint(useRunInstance(run))}</>;
 }
 
 /** A run blocked on Claude's sign-in: what to do, and the way into Terminal to do it. The run sheet and the Needs you decision show the same box. */
@@ -126,16 +136,32 @@ export function SignInBox({ run, onAttach }: { run: Run; onAttach(): void }) {
       </BoxTitle>
       <p className="m-0 text-sm text-ws-ink2">Sign in in Terminal. The run carries on once {instance.name} is signed in again.</p>
       {instance.signIn && <SignInCommand command={instance.signIn} />}
-      <div>
-        <Btn tone="primary" icon="term" disabled={!run.shortId} title={run.shortId ? undefined : "There is no session to open yet"} onClick={onAttach}>
-          Open in Terminal
-        </Btn>
-      </div>
+      {opensInTerminal(instance) && (
+        <div>
+          <Btn tone="primary" icon="term" disabled={!run.shortId} title={run.shortId ? undefined : "There is no session to open yet"} onClick={onAttach}>
+            Open in Terminal
+          </Btn>
+        </div>
+      )}
     </Box>
   );
 }
 
-function Attention({ run, label, opened, trust, answering, slotPlace, on }: { run: Run; label?: string; opened: boolean; trust?: TrustState; answering: boolean; slotPlace: number | null; on: RunSheetActions }) {
+function Attention({ run, label, opened, answering, slotPlace, on }: { run: Run; label?: string; opened: boolean; answering: boolean; slotPlace: number | null; on: RunSheetActions }) {
+  const asks = openPermissions(run).length;
+  const closing = useClosingIn(run, "sheet");
+  if (asks || closing)
+    return (
+      <Box tone="needs" label="Permission request">
+        <BoxTitle icon="hand" tone="needs">
+          {asks > 1 ? `Asks for ${asks} permissions` : "Asks for permission"}
+        </BoxTitle>
+        <PermissionRequests run={run} label={label} where="sheet" />
+      </Box>
+    );
+  // Its question is answered with I took it back; any other handed-over run waits for Resume here.
+  if (run.handedOver && run.harnessSession && run.state !== "needsAnswer") return <HandedOverBox run={run} onAttach={on.attach} />;
+  if (run.resumedHere && run.harnessSession) return <ResumedHereBox run={run} answering={answering} />;
   switch (run.state) {
     case "needsPermission":
       return (
@@ -155,7 +181,7 @@ function Attention({ run, label, opened, trust, answering, slotPlace, on }: { ru
       return (
         <Box tone="warn" label="State unclear">
           <BoxTitle icon="help" tone="warn">
-            Open in Terminal to look
+            <UnclearTitle run={run} />
           </BoxTitle>
           <p className="m-0 text-ws-ink2">{run.needs?.trim() || run.lastDetail?.trim() || "Gossamr can't tell what this session is doing."}</p>
           <div>
@@ -164,7 +190,7 @@ function Attention({ run, label, opened, trust, answering, slotPlace, on }: { ru
         </Box>
       );
     case "failed":
-      return <FailureBox run={run} opened={opened} trust={trust} on={on} />;
+      return <FailureBox run={run} opened={opened} on={on} />;
     case "queued":
       return (
         <Box tone="plain" label="Waiting to start">
@@ -185,41 +211,29 @@ function Attention({ run, label, opened, trust, answering, slotPlace, on }: { ru
  */
 export function waitingText(run: Run, place: number | null = null): string {
   if (run.waitReason) return `${run.waitReason} It starts on its own once that changes.`;
+  if (run.slotWaitSince && waitsForClone(run)) return "It is approved and starts on its own once its repository's clone is ready. Stop it if you no longer want it.";
   if (run.slotWaitSince && !run.spec.workstream) return `It is approved and starts on its own when one of the running agents finishes${place ? ` (${ordinal(place)} in line)` : ""}. Stop it if you no longer want it.`;
   if (run.spec.workstream) return `${run.proposalId ? "It is approved and" : "Pip started it, and it"} launches on its own once a slot is free and its workstream isn't paused. Until then it waits.`;
   return "It is approved but has not been launched, as after a restart. Nothing runs until you start it.";
 }
 
-function FailureBox({ run, opened, trust, on }: { run: Run; opened: boolean; trust?: TrustState; on: RunSheetActions }) {
-  const { trusting = false, refused = null } = trust ?? {};
-  const help = failureHelp(run, refused, useRunInstance(run));
+function FailureBox({ run, opened, on }: { run: Run; opened: boolean; on: RunSheetActions }) {
+  const help = failureHelp(run, useRunInstance(run));
   const message = run.error?.trim() || "No reason was recorded.";
   const ready = help ? retryEnabled(help, opened) : true;
   const stepDone = !!help?.primary && help.retryNeedsTerminal && opened;
   return (
     <Box tone="failed" label="Failure">
       <BoxTitle icon="alert" tone="failed">
-        {run.shortId ? "The run stopped without finishing" : "It didn't start"}
+        {run.shortId || run.harnessSession ? "The run stopped without finishing" : "It didn't start"}
       </BoxTitle>
       {help ? (
         <>
           <p className="m-0 font-semibold text-ws-ink">{help.summary}</p>
           <p className="m-0 text-ws-ink2">{help.detail}</p>
-          {help.refusal && (
-            <p role="status" className="m-0 text-ws-blocked">
-              {help.refusal}
-            </p>
-          )}
           <div className="flex flex-wrap items-center gap-2">
             {help.kind === "outsideWorkFolder" && <CloneActions run={run} />}
-            {[help.primary, help.secondary].map(
-              (step, i) =>
-                step && (
-                  <Btn key={step.act} tone={i === 0 && !stepDone ? "primary" : "plain"} icon={step.act === "terminal" ? "term" : step.act === "trust" ? "shield" : "ext"} disabled={step.act === "trust" && trusting} onClick={() => on.fix(step.act)}>
-                    {step.act === "trust" && trusting ? "Trusting…" : step.label}
-                  </Btn>
-                ),
-            )}
+            {[help.primary, help.secondary].map((step, i) => step && <FailureStep key={step.act} run={run} step={step} primary={i === 0 && !stepDone} size="md" onAct={on.fix} />)}
             {help.retry && (
               <Btn tone={stepDone || !help.primary ? "primary" : "plain"} icon="retry" disabled={!ready} title={ready ? undefined : "Do the step above first, then retry"} onClick={on.retry}>
                 Retry
@@ -232,7 +246,7 @@ function FailureBox({ run, opened, trust, on }: { run: Run; opened: boolean; tru
               <CodeBox text={help.command.text} what="the command" wrap onCopied={on.copied} />
             </div>
           )}
-          {help.retry && <p className="m-0 text-xs text-ws-ink3">Retry looks for a session that already exists first, and only then starts one. Same prompt, nothing to approve again.</p>}
+          {help.retry && <p className="m-0 text-xs text-ws-ink3">Retry starts it again with the same prompt. Nothing to approve again.</p>}
           <Details summary="What Gossamr recorded">
             <pre className="selectable m-0 font-mono text-sm leading-normal break-words whitespace-pre-wrap text-ws-ink2">{message}</pre>
           </Details>
@@ -240,7 +254,7 @@ function FailureBox({ run, opened, trust, on }: { run: Run; opened: boolean; tru
       ) : (
         <>
           <pre className="selectable m-0 font-mono text-sm leading-normal break-words whitespace-pre-wrap text-ws-ink2">{message}</pre>
-          {!run.shortId && (
+          {!run.shortId && !run.harnessSession && (
             <div className="grid gap-1.5">
               <div>
                 <Btn tone="primary" icon="retry" onClick={on.retry}>
@@ -273,6 +287,11 @@ function Facts({ run, now, ticketTitle, on }: { run: Run; now: number; ticketTit
         {run.state === "stopped" ? "Stopped" : ended ? "Finished" : "Started"} <b className="font-semibold text-ws-ink">{ageText(run, now)}</b>
       </span>
       {tokens && <span>{tokens}</span>}
+      {run.agentPermissions && (
+        <span data-agent-permissions title={run.agentPermissions === "auto" ? "Claude decides which steps are safe and runs them without asking you. Change it in Agent settings." : "You allow or deny each step that needs it. Change it in Agent settings."}>
+          Permissions <b className="font-semibold text-ws-ink">{run.agentPermissions === "auto" ? "Auto" : "Ask for each step"}</b>
+        </span>
+      )}
       {(run.passes ?? 1) > 1 && (
         <span data-passes title="How many times the agent has been given this job">
           Pass <b className="font-semibold text-ws-ink">{run.passes}</b>
@@ -281,8 +300,8 @@ function Facts({ run, now, ticketTitle, on }: { run: Run; now: number; ticketTit
       {run.item && (
         <span>
           Ticket{" "}
-          <button type="button" onClick={on.openTicket} title={ticketTitle ?? undefined} className="font-mono font-semibold text-ws-accent hover:underline">
-            {run.item.key}
+          <button type="button" onClick={on.openTicket} title={keyTip(run.item, ticketTitle)} className="font-mono font-semibold text-ws-accent hover:underline">
+            {shownKey(run.item)}
           </button>
         </span>
       )}
@@ -291,16 +310,18 @@ function Facts({ run, now, ticketTitle, on }: { run: Run; now: number; ticketTit
 }
 
 /** The whole sheet as a function of what it is shown; `RunSheet` loads the data and connects the actions. */
-export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide, events, disk, confirmStop, outcome, answering, opened, trust, answerSent = false, cleanup = null, slotPlace = null, stoppedHere = false, on }: RunSheetViewProps) {
+export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide, events, streamed = null, confirmStop, outcome, answering, opened, answerSent = false, cleanup = null, slotPlace = null, stoppedHere = false, on }: RunSheetViewProps) {
   const view = useStateView(run, now);
   const stop = stopControl(run);
   const title = runTitle(run, ticketTitle);
-  const attention = ["needsPermission", "needsAnswer", "systemBlocked", "unknown", "failed", "queued"].includes(run.state) || answerable(run);
+  // A request that closed under the pointer keeps its place until the pointer leaves, so the sheet below doesn't move up.
+  const closing = useClosingIn(run, "sheet");
+  const attention = openPermissions(run).length > 0 || closing || ["needsPermission", "needsAnswer", "systemBlocked", "unknown", "failed", "queued"].includes(run.state) || answerable(run) || (!!run.handedOver && !!run.harnessSession) || (!!run.resumedHere && !!run.harnessSession);
   const live = run.state === "working" ? progressText(run) : null;
   return (
     <SheetFrame
       label="Agent run"
-      title={run.item?.key ?? "Agent"}
+      title={run.item ? shownKey(run.item) : "Agent"}
       hint={
         <>
           agent run · <kbd className="font-sans">j</kbd> <kbd className="font-sans">k</kbd> browse · <kbd className="font-sans">esc</kbd> close{place ? ` · run ${place.index} of ${place.total}` : ""}
@@ -327,7 +348,7 @@ export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide
         <h2 className="font-display m-0 text-[20px] leading-tight font-semibold [overflow-wrap:anywhere]">{title}</h2>
         <Facts run={run} now={now} ticketTitle={ticketTitle} on={on} />
         <RunsOnLine run={run} />
-        {answerSent && <AnswerSent />}
+        {answerSent && <AnswerSent run={run} />}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -374,16 +395,15 @@ export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide
           ))}
       </div>
 
-      <RunContinuation key={`continue-${run.id}`} run={run} adopt={on.adoptSession} />
-      {attention && <Attention run={run} label={label} opened={opened} trust={trust} answering={answering} slotPlace={slotPlace} on={on} />}
+      {attention && <Attention run={run} label={label} opened={opened} answering={answering} slotPlace={slotPlace} on={on} />}
       {run.state === "done" && <Found run={run} outcome={outcome} on={on} />}
       {outcome?.change && <Changes change={outcome.change} on={on} />}
 
       <Sec title="What it did" count={events ? `${events.length} ${events.length === 1 ? "entry" : "entries"}` : undefined}>
-        <RunTimeline events={events} live={live} />
+        <RunTimeline events={events} live={live} streamed={streamed} />
       </Sec>
 
-      <RunWhere run={run} disk={disk} onReveal={on.reveal} />
+      <RunWhere run={run} onReveal={on.reveal} />
       <RunCleanup key={`cleanup-${run.id}`} run={run} reason={cleanup} />
 
       <Details summary="What the agent was told">
@@ -393,7 +413,7 @@ export function RunSheetView({ run, now, ticketTitle, place, label, wide, onWide
   );
 }
 
-/** The run sheet for the run `useRuns().sheet` points at, with its timeline, disk size and brief read when it opens. */
+/** The run sheet for the run `useRuns().sheet` points at, with its timeline and brief read when it opens. */
 export function RunSheet({ id }: { id: string }) {
   const backend = useBackend();
   const run = useRuns((s) => s.runs.find((r) => r.id === id));
@@ -405,6 +425,7 @@ export function RunSheet({ id }: { id: string }) {
   const ticket = useWorkspace((s) => (run?.item ? s.items[itemKey(run.item)] : undefined));
   const [wide, setWide] = useState(false);
   const [events, setEvents] = useState<RunEvent[] | null>(null);
+  const streamed = useRuns((s) => s.live[id]?.text ?? null);
   const [confirmStop, setConfirmStop] = useState(false);
   const [stoppedHere, setStoppedHere] = useState(false);
   const [outcome, setOutcome] = useState<RunOutcome | null>(null);
@@ -413,10 +434,7 @@ export function RunSheet({ id }: { id: string }) {
   const drafting = useRuns((s) => s.drafting !== null);
   const answering = useRuns((s) => s.answering.has(id));
   const [now, setNow] = useState(() => Date.now());
-  const disk = useDisk(backend, id);
   const opened = useRuns((s) => s.terminalOpened.has(id));
-  const trusting = useRuns((s) => s.trusting.has(id));
-  const refused = useRuns((s) => s.trustRefused.get(id) ?? null);
   const sentAt = useRuns((s) => s.answered[id]);
   const browseOrder = useRuns((s) => s.browseOrder);
 
@@ -446,8 +464,10 @@ export function RunSheet({ id }: { id: string }) {
   const progress = run ? `${run.state}:${run.lastProgressAt}:${run.lastDetail ?? ""}` : "";
   useEffect(() => {
     let live = true;
+    const from = useRuns.getState().liveHeard;
     backend?.runsEvents(id).then(
-      (list) => live && setEvents(list),
+      // The rows read now hold a block that ended before the read began, so it shows once, as its row.
+      (list) => live && (setEvents(list), useRuns.getState().settleLive(id, from)),
       () => live && setEvents([]),
     );
     return () => {
@@ -472,8 +492,7 @@ export function RunSheet({ id }: { id: string }) {
     stop: () => (setConfirmStop(false), setStoppedHere(true), void store.stop(id)),
     startNow: () => void store.startNow(id),
     archive: () => void store.archive([id]).then((done) => done && store.closeSheet()),
-    answer: (text) => store.answer(id, text),
-    adoptSession: (session) => store.adoptSession(id, session),
+    answer: (text, options) => store.answer(id, text, options),
     retry: () => void store.retryLaunch(id),
     fix: (act) => failureAction(id, act),
     copied: () => store.noteCopied(id),
@@ -489,5 +508,5 @@ export function RunSheet({ id }: { id: string }) {
     },
     openChange: (url) => void openOnGithub(url),
   };
-  return <RunSheetView run={run} now={now} ticketTitle={ticket?.title ?? null} place={place} label={label} wide={wide} onWide={() => setWide((w) => !w)} events={events} disk={disk} confirmStop={confirmStop} outcome={outcome} tickets={tickets} pickBlocker={pickBlocker} waitingBreakdown={false} drafting={drafting} answering={answering} opened={opened} trust={{ trusting, refused }} answerSent={sentAt !== undefined && sentAt === run.lastProgressAt} cleanup={cleanupReason(run, now, { disk: typeof disk === "number" ? disk : null, change: outcome?.change ?? null })} slotPlace={slotPosition(run, slotLine)} stoppedHere={stoppedHere} on={on} />;
+  return <RunSheetView run={run} now={now} ticketTitle={ticket?.title ?? null} place={place} label={label} wide={wide} onWide={() => setWide((w) => !w)} events={events} streamed={streamed} confirmStop={confirmStop} outcome={outcome} tickets={tickets} pickBlocker={pickBlocker} waitingBreakdown={false} drafting={drafting} answering={answering} opened={opened} answerSent={sentAt !== undefined && sentAt === run.lastProgressAt} cleanup={cleanupReason(run, now, { change: outcome?.change ?? null })} slotPlace={slotPosition(run, slotLine)} stoppedHere={stoppedHere} on={on} />;
 }

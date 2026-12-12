@@ -134,25 +134,19 @@ describe("the Archived section", () => {
   const view = (over: Partial<ArchivedSectionViewProps> = {}) =>
     renderToStaticMarkup(<ArchivedSectionView runs={[run({ id: "a1" })]} open now={NOW} ticketTitle={() => "Retry webhooks"} asking={null} onToggle={vi.fn()} onRestore={vi.fn()} onAskDelete={vi.fn()} onCancelDelete={vi.fn()} onRemoveWorktree={vi.fn()} onConfirmDelete={vi.fn()} {...over} />);
 
-  it("names the tool that removes the folder, by the run's login", () => {
-    const folder = { path: "/p", removable: true, reason: null, bytes: 1 };
-    const ask = (over: object) => view({ asking: { id: "a1", info: folder, removeWorktree: false, busy: false, refused: null, ...over } });
-    expect(ask({ remover: "git", login: "Codex" })).toContain("Removed with git");
-    expect(ask({ remover: "git", login: null })).toContain("Removed with git");
-    expect(ask({ remover: "claude", login: "Claude" })).toContain("Removed with claude rm");
-    const unknown = ask({ remover: "unknown", login: null });
-    expect(unknown).toContain("only if the work in it is pushed or merged");
-    expect(unknown).not.toContain("claude rm");
+  it("shows a project item's id by its end, with the whole id in a tooltip", () => {
+    const out = view({ runs: [run({ id: "a1", item: { connectionId: "ghproject:acme/7:ada", externalId: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123", key: "PVTI_lADOBx9kQs4AxYz7zgRm1abc123" } })] });
+    expect(out).toContain('title="PVTI_lADOBx9kQs4AxYz7zgRm1abc123"');
+    expect(out).toContain(">…abc123<");
   });
 
-  it("names git, or the login when Claude removes it, in a refusal", () => {
+  it("says that git removes the folder and what keeps it, and why one was kept", () => {
     const folder = { path: "/p", removable: true, reason: null, bytes: 1 };
-    const ask = (login: string | null) => view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused: "no", remover: "git", login } });
-    expect(ask("Codex")).toContain("Git kept it: no");
-    expect(ask(null)).toContain("Git kept it: no");
-    const claude = view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused: "no", remover: "claude", login: "Claude work" } });
-    expect(claude).toContain("Claude work kept it: no");
-    expect(view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused: "no", remover: "unknown", login: null } })).toContain("The login kept it: no");
+    const ask = (refused: string | null) => view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused } });
+    expect(ask(null)).toContain("Removed with git, never forced.");
+    expect(ask(null)).toContain("commits that aren&#x27;t pushed or merged, keep it.");
+    expect(ask(null)).not.toContain("claude rm");
+    expect(ask("no")).toContain("It was kept: no. Nothing was deleted.");
   });
 
   it("is collapsed to a count and opens to rows with Restore and Delete permanently", () => {
@@ -214,7 +208,7 @@ describe("the Clear finished popover", () => {
 describe("the run sheet's Archive", () => {
   const actions = (): RunSheetActions => new Proxy({ archive: vi.fn() } as unknown as RunSheetActions, { get: (t, k) => (k in t ? (t as never)[k] : vi.fn()) });
   const sheet = (r: Run) =>
-    renderToStaticMarkup(<RunSheetView run={r} now={NOW} ticketTitle="T" place={null} wide={false} onWide={vi.fn()} events={[]} disk={null} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} />);
+    renderToStaticMarkup(<RunSheetView run={r} now={NOW} ticketTitle="T" place={null} wide={false} onWide={vi.fn()} events={[]} confirmStop={false} outcome={null} tickets={[]} pickBlocker={false} drafting={false} answering={false} opened={false} on={actions()} />);
   const base = new MockBackend().runs.list();
 
   it("is enabled for a finished run and disabled, with the reason, while it is going", () => {
