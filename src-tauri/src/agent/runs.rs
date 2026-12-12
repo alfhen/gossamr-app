@@ -12,7 +12,7 @@ use crate::domain::workstream::run_labels;
 use crate::domain::{clip, without_markers, ItemRef, Role, Run, RunQuery, RunState, PIP_BRIEF_LIMIT};
 use crate::inbox::{Core, PipRunAsk, PipStart};
 use crate::runs::message::Delivery;
-use crate::runs::redact::redact;
+use crate::runs::redact::{redact, redact_spaced};
 use crate::inbox::SUMMARY_ONLY;
 use crate::runs::report::{ReportStatus, ResultSource};
 
@@ -501,6 +501,7 @@ async fn start(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> R
     }
     let brief = valid_brief(required(args, "brief")?)?;
     if super::waves::runs_a_wave(&brief) {
+        refused_as_a_wave(st, request_id, "brief", &brief);
         return Err(super::waves::NOT_BY_START.into());
     }
     let (repo, pr) = (opt(args, "repo"), pull_number(args)?);
@@ -519,11 +520,29 @@ async fn start(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> R
         return Ok(format!("Already started: {} (run {}).", name_of(st, pip, &run).await, run.id));
     }
     take_start(st, request_id)?;
-    let made = start_checked(st, pip, request_id, &key, ws_id, PipRunAsk { role, brief, pr }, repo).await;
-    if made.is_err() {
-        give_back_start(st, request_id);
+    let made = start_checked(st, pip, request_id, &key, ws_id, PipRunAsk { role, brief: brief.clone(), pr }, repo).await;
+    match made {
+        Ok(_) => went_through_after_a_refusal(st, request_id, "Reworded the brief and started an agent", &brief),
+        Err(_) => give_back_start(st, request_id),
     }
     made
+}
+
+/// Keeps a brief or message the wave check refused as a step of the turn, so a rewording that gets past the check is
+/// the person's to see and not only Pip's to mention.
+fn refused_as_a_wave(st: &McpState, request_id: &str, what: &str, text: &str) {
+    if let Some(run) = st.runs.lock().expect("runs lock poisoned").get_mut(request_id) {
+        run.wave_refused = true;
+        run.notes.push(format!("The wave check refused this {what}: “{}”", plain_line(&redact_spaced(text), PIP_BRIEF_LIMIT)));
+    }
+}
+
+/// After a refusal by the wave check in the turn, the next brief or message that goes through is a step too.
+fn went_through_after_a_refusal(st: &McpState, request_id: &str, how: &str, text: &str) {
+    if let Some(run) = st.runs.lock().expect("runs lock poisoned").get_mut(request_id).filter(|run| run.wave_refused) {
+        run.wave_refused = false;
+        run.notes.push(format!("{how}: “{}”", plain_line(&redact_spaced(text), PIP_BRIEF_LIMIT)));
+    }
 }
 
 /// Counts an agent started or woken in the turn against its three.
@@ -626,9 +645,10 @@ async fn message(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) ->
     in_reach_of_conversation(pip, run.spec.workstream.as_deref())?;
     not_a_wave(st, &run).await?;
     let text = crate::runs::result::scrub(required(args, "text")?).trim().to_string();
-    // A first line only: what stops a wave no person started is `runs::guard`, on the agent's own calls.
+    // A first line: `runs::guard` sees only some of an agent's calls, and only while the app runs.
     if super::waves::runs_a_wave(&text) {
-        return Err(super::waves::NOT_BY_START.into());
+        refused_as_a_wave(st, request_id, "message", &text);
+        return Err(super::waves::NOT_BY_MESSAGE.into());
     }
     let name = name_of(st, pip, &run).await;
     // A message wakes a finished, stopped or failed run, whichever way it reaches it: it resumes its session, or it is
@@ -645,6 +665,7 @@ async fn message(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) ->
         _ => {}
     }
     let (_, delivery) = sent.map_err(|e| e.to_string())?;
+    went_through_after_a_refusal(st, request_id, &format!("Reworded the message and sent it to {name}"), &text);
     (st.workstreams)(&run.connection_id);
     Ok(match delivery {
         Delivery::Answered => format!("Answered {name}'s question."),

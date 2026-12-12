@@ -47,6 +47,10 @@ pub struct PipRun {
     /// The request is a wake turn (Gossamr asked Pip, the person didn't): what it was woken for. A wake given back and
     /// run again has the same facts, so an agent it started comes back instead of starting twice.
     pub wake: Option<String>,
+    /// The wave check refused a brief or message in this request, and none has gone through since.
+    pub wave_refused: bool,
+    /// Steps a call added after it ran, for the person to see in the turn: the wave check's refusal and the reworded text.
+    pub notes: Vec<String>,
 }
 
 /// Tickets by the connection they are on and their key, upper-cased: two sites can both have `TAF-12`, and what Pip was
@@ -83,7 +87,7 @@ impl Keyed {
 impl PipRun {
     #[cfg(test)]
     pub fn new(scope: Scope) -> Self {
-        Self { scope, handed: Default::default(), read: Default::default(), workstream: None, starts: 0, wake: None }
+        Self { scope, handed: Default::default(), read: Default::default(), workstream: None, starts: 0, wake: None, wave_refused: false, notes: Vec::new() }
     }
 
     /// A request asked in workstream `id`'s conversation.
@@ -126,6 +130,11 @@ impl PipTools {
     /// The turns that may call the tools now, with what each was handed and read.
     pub fn runs(&self) -> &PipRuns {
         &self.0.runs
+    }
+
+    /// The steps the calls of turn `request_id` added since this was last asked.
+    pub fn take_notes(&self, request_id: &str) -> Vec<String> {
+        self.0.runs.lock().expect("runs lock poisoned").get_mut(request_id).map(|run| std::mem::take(&mut run.notes)).unwrap_or_default()
     }
 
     /// The tools, as MCP's `tools/list` gives them.

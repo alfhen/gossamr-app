@@ -13,6 +13,26 @@ pub fn redact(text: &str) -> String {
     text.split_inclusive('\n').map(redact_line).collect()
 }
 
+/// `redact`, and the value of a spaced `name = value` too. For words a person or Pip wrote: in an agent's report
+/// `let token = next()` is code, so `redact` leaves it.
+pub fn redact_spaced(text: &str) -> String {
+    let masked = text.split_inclusive('\n').map(|line| {
+        let mut spans = Vec::new();
+        for word in words(line) {
+            let name = line[word.clone()].split('=').next().unwrap_or_default();
+            let (after, spaced) = (&line[word.start + name.len()..], line[word.start + name.len()..].trim_start_matches([' ', '\t']));
+            let Some(value) = spaced.strip_prefix('=').filter(|value| is_secret_name(name) && !value.starts_with('=')) else { continue };
+            let from = word.start + name.len() + after.len() - value.trim_start_matches([' ', '\t']).len();
+            match line[from..].starts_with(['"', '\'']) {
+                true => quoted_value(line, from, &mut spans),
+                false => spans.extend(words(&line[from..]).first().filter(|next| next.start == 0).map(|next| from..from + next.end)),
+            }
+        }
+        apply(line, spans)
+    });
+    redact(&masked.collect::<String>())
+}
+
 fn redact_line(line: &str) -> String {
     let body = line.trim_end_matches(['\n', '\r']);
     let mut spans = Vec::new();
@@ -236,6 +256,16 @@ mod tests {
         assert_eq!(redact("curl 'https://x.test/a?id=1&access_token=s3cr3t&b=2'"), "curl 'https://x.test/a?id=1&access_token=[redacted]&b=2'");
         assert_eq!(redact("MY-API-KEY=k MYAPIKEY=k"), "MY-API-KEY=[redacted] MYAPIKEY=[redacted]");
         assert_eq!(redact("SECRET_SAUCE=ketchup"), "SECRET_SAUCE=[redacted]");
+    }
+
+    #[test]
+    fn a_spaced_assignment_loses_its_value_in_words_a_person_or_pip_wrote() {
+        assert_eq!(redact_spaced("Start a wave. client_secret = hunter2 now"), "Start a wave. client_secret = [redacted] now");
+        assert_eq!(redact_spaced("token =abc and PASSWORD= x9\nAPI_KEY = \"two words\" ok"), "token =[redacted] and PASSWORD= [redacted]\nAPI_KEY = \"[redacted]\" ok");
+        assert_eq!(redact_spaced("TOKEN=abc Bearer abc123def456"), "TOKEN=[redacted] Bearer [redacted]");
+        for text in ["a = b", "if token == next", "the token budget", "token =", "h\u{e5}rd = \u{e9}"] {
+            assert_eq!(redact_spaced(text), text);
+        }
     }
 
     #[test]
