@@ -94,7 +94,9 @@ pub(crate) async fn remove(git: &Git, clone: &Path) -> Result<(), String> {
         return Ok(());
     }
     let kept = |why: String| format!("nothing was removed: {why}");
-    if !git.out_or_why_within(clone, &["status", "--porcelain"], READ_LIMIT).await.map_err(kept)?.is_empty() {
+    // Said in full, whatever the person's git settings hide from a status.
+    let changes = ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"];
+    if !git.out_or_why_within(clone, &changes, READ_LIMIT).await.map_err(kept)?.is_empty() {
         return Err(kept("the clone has changes that are not committed".into()));
     }
     let worktrees = git.out_or_why(clone, &["worktree", "list", "--porcelain"]).await.map_err(kept)?;

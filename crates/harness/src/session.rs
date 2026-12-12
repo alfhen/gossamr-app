@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -333,10 +333,7 @@ impl Harness {
         let endpoint = endpoint_name();
         // The row is made where the start checks for a shutdown, so a refused open leaves none.
         let (events, second) = self.start(&id, watcher, false, None, |store, live| {
-            // Two agents of one call would work over each other: the second is a host's that did not see the first.
-            if self.inner.setup.is_role_clone(&spec.cwd) && store.sessions_in(&spec.cwd)?.iter().any(|other| live.contains_key(other)) {
-                return Err(Error::Refused("another session works in that clone".into()));
-            }
+            self.role_clone_free(store, &id, &spec.cwd, live)?;
             let new = NewSession {
                 provider: &spec.provider,
                 locked: spec.locked,
@@ -475,6 +472,7 @@ impl Harness {
             if let Some(why) = self.why_not_resumable(store, id, &row, live)? {
                 return Err(why);
             }
+            self.role_clone_free(store, id, &row.cwd, live)?;
             let provider_session = row.provider_session.clone().expect("checked by why_not_resumable");
             // Handed over now or ever before, it may still run in Terminal: two agents on one session would write one
             // transcript. Every resume asks, since a take back's start can end before its first prompt was checked.
@@ -532,6 +530,24 @@ impl Harness {
             return Ok(Some(Error::Refused(format!("another session works in session {id}'s worktree now, so it can't be resumed"))));
         }
         Ok(self.driver(&row.provider).err())
+    }
+
+    /// Refuses a start of `id` in a role clone that is being removed, or that another session works in or may still:
+    /// two agents there would work over each other. Asked under the lock a start takes the session by.
+    fn role_clone_free(&self, store: &Store, id: &str, cwd: &Path, live: &HashMap<String, Live>) -> Result<()> {
+        if !self.inner.setup.is_role_clone(cwd) {
+            return Ok(());
+        }
+        if self.inner.cleaning.lock().unwrap_or_else(|p| p.into_inner()).contains(&clone_key(cwd)) {
+            return Err(Error::Refused("that clone is being removed".into()));
+        }
+        for other in store.sessions_in(cwd)?.iter().filter(|other| *other != id) {
+            let row = store.session(other)?;
+            if live.contains_key(other) || row.handed_over || (row.given_up.is_some() && still_given_up(store, other, live)) {
+                return Err(Error::Refused("another session works in that clone".into()));
+            }
+        }
+        Ok(())
     }
 
     /// Sends a prompt. One sent while a turn runs waits for that turn to end.
@@ -677,6 +693,7 @@ impl Harness {
                     if let Some(why) = self.why_not_resumable(store, id, &row, &live)? {
                         return Err(Error::Refused(format!("session {id} is not handed over, since Terminal could not resume it: {why}")));
                     }
+                    self.role_clone_free(store, id, &row.cwd, &live)?;
                     // Its clean-up may be removing the worktree Terminal would resume in.
                     if self.inner.cleaning.lock().unwrap_or_else(|p| p.into_inner()).contains(id) {
                         return Err(Error::Refused(format!("session {id} is being cleaned up, so it is not handed over")));
@@ -856,10 +873,18 @@ impl Harness {
         // If what follows fails, the row still names the worktree that is gone, and `resume` refuses it.
         if let Some(work) = work {
             self.inner.setup.remove(&work, &cwd).await?;
-        } else if self.inner.setup.is_role_clone(&cwd) && self.inner.with_store(|store| store.sessions_in(&cwd))?.iter().all(|other| other == id) {
-            self.inner.setup.remove_role_clone(&cwd).await?;
+        } else if self.inner.setup.is_role_clone(&cwd) {
+            let (_removing, sessions) = self.reserve_role_clone(&cwd)?;
+            if sessions.iter().all(|other| other == id) {
+                self.inner.setup.remove_role_clone(&cwd).await?;
+            }
         }
         self.inner.with_store(|store| store.clean_up(id))
+    }
+
+    /// Whether a session not cleaned up names this worktree.
+    pub(crate) fn names_worktree(&self, work: &Work) -> Result<bool> {
+        Ok(self.inner.with_store(|store| store.worktree_owner(work, |_| false))?.is_some())
     }
 
     /// Removes each role clone that nothing uses: no call of its run still works there, no session in it runs or may
@@ -870,8 +895,7 @@ impl Harness {
             if setup.run_needs(&clone) {
                 continue;
             }
-            let Ok(sessions) = self.inner.with_store(|store| store.sessions_in(&clone)) else { return };
-            // Held until the clone is gone, so none of them is resumed in it meanwhile.
+            let Ok((_removing, sessions)) = self.reserve_role_clone(&clone) else { continue };
             let held: Result<Vec<_>> = sessions.iter().map(|id| self.reserve_clean_up(id)).collect();
             if held.is_ok() {
                 let _ = setup.remove_role_clone(&clone).await;
@@ -879,9 +903,22 @@ impl Harness {
         }
     }
 
+    /// Takes a role clone for its removal and answers the sessions in it: until the guard goes none opens or resumes
+    /// there. Refused while another removal has it.
+    fn reserve_role_clone(&self, clone: &Path) -> Result<(Cleaning<'_>, Vec<String>)> {
+        // Under the lock a start takes its session by, so a session is among these or sees the reservation.
+        let _live = self.inner.live();
+        let sessions = self.inner.with_store(|store| store.sessions_in(clone))?;
+        let key = clone_key(clone);
+        if !self.inner.cleaning.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
+            return Err(Error::Refused("that clone is being removed".into()));
+        }
+        Ok((Cleaning { inner: &self.inner, id: key }, sessions))
+    }
+
     /// Takes a session that may be cleaned up, so nothing starts it until the guard goes, and answers the worktree it
     /// owns, if any, and its folder. Refused as clean-up is: one that runs, may still run, or is in Terminal.
-    fn reserve_clean_up<'a>(&'a self, id: &'a str) -> Result<(Cleaning<'a>, Option<Work>, PathBuf)> {
+    fn reserve_clean_up(&self, id: &str) -> Result<(Cleaning<'_>, Option<Work>, PathBuf)> {
         // Under the lock a start takes the session by, so a resume cannot start from a row being cleaned up.
         let (work, cwd) = {
             let live = self.inner.live();
@@ -919,7 +956,7 @@ impl Harness {
             }
             (row.work.filter(|_| owned), row.cwd)
         };
-        Ok((Cleaning { inner: &self.inner, id }, work, cwd))
+        Ok((Cleaning { inner: &self.inner, id: id.to_owned() }, work, cwd))
     }
 
     /// The stored events after `after`. A read writes nothing: the sweep runs on its timer.
@@ -1450,15 +1487,20 @@ struct Plan {
     agent: Option<String>,
 }
 
-/// A session's place in `cleaning`, given up however its clean-up ends.
+/// A role clone's name in `cleaning`, beside the sessions' ids: a path is never one.
+fn clone_key(clone: &Path) -> String {
+    clone.to_string_lossy().into_owned()
+}
+
+/// A session's or role clone's place in `cleaning`, given up however its clean-up ends.
 struct Cleaning<'a> {
     inner: &'a Inner,
-    id: &'a str,
+    id: String,
 }
 
 impl Drop for Cleaning<'_> {
     fn drop(&mut self) {
-        self.inner.cleaning.lock().unwrap_or_else(|p| p.into_inner()).remove(self.id);
+        self.inner.cleaning.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
     }
 }
 

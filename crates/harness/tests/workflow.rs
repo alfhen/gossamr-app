@@ -1102,6 +1102,24 @@ fn a_call_whose_session_never_began_is_done_by_a_new_one_in_the_same_place() {
 }
 
 #[test]
+fn a_resume_works_in_the_worktree_a_stopped_harness_made_before_it_wrote_the_session_down() {
+    let mut serving = serve(SLOW, &[]);
+    serving.github();
+    let run = cut(&serving, "return await agent('a', { isolation: 'worktree' })", &["--repo", "acme/webshop"]);
+    unwritten(&serving, &run);
+    let made = serving.folders().remove(0);
+    serving.restart_after(|serving| {
+        let store = rusqlite::Connection::open(serving.dir.join("harness.sqlite")).unwrap();
+        store.execute_batch("DELETE FROM events; DELETE FROM questions; DELETE FROM sessions;").unwrap();
+        serving.write("script.jsonl", ANSWERS);
+    });
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serving.folders(), [made]);
+    assert_eq!(std::fs::read_dir(serving.worktrees()).unwrap().count(), 1, "no second one");
+}
+
+#[test]
 fn a_call_the_harness_refused_to_open_leaves_no_clone_behind_and_needs_no_forget() {
     let serving = serve(ANSWERS, &[]);
     let roles = serving.roles();
