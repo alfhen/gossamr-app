@@ -446,22 +446,38 @@ fn a_commit_the_signing_agent_refused_ends_the_turn_with_signing_needs_you_and_a
 #[test]
 fn a_refused_commit_whose_call_succeeded_still_needs_you_unless_a_commit_after_it_was_made() {
     let refused = "error: 1Password: agent returned an error\n\nfatal: failed to write commit object";
-    let ended = |command: &str, said: String| {
+    let calls = |calls: &[(&str, &str, bool)]| {
         let mut p = Played::new();
         p.play(started());
-        p.play([
-            Body::ToolCall { id: "t1".into(), name: "Bash".into(), input: json!({ "command": command }) },
-            Body::ToolResult { id: "t1".into(), output: json!(said), error: false },
-            Body::TurnEnded { how: TurnEnd::Done },
-        ]);
+        for (command, said, error) in calls {
+            p.play([
+                Body::ToolCall { id: "t1".into(), name: "Bash".into(), input: json!({ "command": command }) },
+                Body::ToolResult { id: "t1".into(), output: json!(said), error: *error },
+            ]);
+        }
+        p.play([Body::TurnEnded { how: TurnEnd::Done }]);
         (p.run.state, p.run.failure.clone())
     };
+    let ended = |command: &str, said: String| calls(&[(command, &said, false)]);
     let needs_you = (RunState::Failed, Some(RunFailure::SigningNeedsYou));
     assert_eq!(ended("git commit -m fix 2>&1; git log --oneline -1", format!("{refused}\n1a2b3c4 Add the cart")), needs_you, "the log's success hides git's failure");
     assert_eq!(ended("git commit -m fix 2>&1 | tail -5", refused.into()), needs_you);
     assert_eq!(ended("git commit -m fix || git commit -m fix", format!("{refused}\n[eng-1-fix 1a2b3c4] fix\n 1 file changed")), (RunState::Done, None), "made at the second try");
     assert_eq!(ended("git commit -m fix && cat notes.md", "[eng-1-fix 1a2b3c4] fix\nWhen the signing agent refuses,\ngit says \"fatal: failed to write commit object\".".into()), (RunState::Done, None), "text that only quotes it");
     assert_eq!(ended("git commit -m fix; true", "error: unable to write file\nfatal: failed to write commit object".into()), (RunState::Done, None), "no signer refused it");
+    let done = (RunState::Done, None);
+    let quiet = "git commit -qm one || git commit -qm one; git log --oneline -1";
+    assert_eq!(ended(quiet, format!("{refused}\n1a2b3c4 one")), done, "the quiet second try may have committed");
+    assert_eq!(ended("for i in 1 2 3; do git commit -qam two && break; done", refused.into()), done);
+    assert_eq!(ended("git commit -am x; git commit -am x 2>&1 | tail -1", format!("{refused}\n 1 file changed")), done);
+    assert_eq!(ended(quiet, format!("{refused}\n{refused}\n1a2b3c4 zero")), needs_you, "both were refused");
+    assert_eq!(calls(&[("for i in 1 2 3; do git commit -qam two && break; done", refused, true)]), needs_you, "the loop failed");
+    assert_eq!(calls(&[("git commit -qm one", refused, true), (quiet, refused, false)]), needs_you, "a result that doesn't say clears nothing");
+    assert_eq!(calls(&[("git commit -qm one", refused, true), ("git commit -qm one", "", false)]), done);
+    assert_eq!(ended("git commit -qam x 2>&1 | tail -1", "fatal: failed to write commit object".into()), needs_you, "the signer's words were cut away");
+    let log = "commit 1a2b3c4\n\n    When the agent refuses to sign:\n    fatal: failed to write commit object";
+    assert_eq!(ended("git commit -qF m && git log -1", log.into()), done, "its own message quotes the error");
+    assert_eq!(ended("git commit -m docs && cat notes.md", format!("[main 1a2b3c4] docs\n{refused}")), done, "the file it shows does");
 }
 
 #[test]

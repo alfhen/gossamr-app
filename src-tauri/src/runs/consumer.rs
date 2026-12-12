@@ -136,9 +136,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             rows.add("update", &text, None);
         }
         Body::ToolCall { id, name, input } => {
-            if runs_git_commit(&input) {
-                follow.commits.push(id);
-            }
+            follow.commits.extend(std::iter::repeat_n(id, git_commits(&input)));
             let what = describe(&name, &input);
             run.last_detail = Some(redact(&what));
             rows.add(tool_kind(&name), &what, None);
@@ -150,15 +148,17 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         Body::ToolResult { id, error, output } => {
             follow.calls.retain(|(open, ..)| *open != id);
             let said = plain(&output);
-            let commit = follow.commits.iter().position(|open| *open == id).map(|at| follow.commits.remove(at)).is_some();
-            if commit && signing_refused(&said) {
+            let commits = follow.commits.iter().filter(|open| **open == id).count();
+            follow.commits.retain(|open| *open != id);
+            let refused = if commits > 0 { signing_refused(&said, commits, error) } else { None };
+            if refused == Some(true) {
                 follow.signing_refused = true;
                 rows.add("error", "A commit wasn't signed: your signing agent refused it", Some(&said));
-            } else if commit && !error {
-                // Committed after all, signed: the turn's work is safe.
-                follow.signing_refused = false;
             } else if error {
                 rows.add("error", "A tool call failed", Some(&said));
+            } else if refused == Some(false) {
+                // Committed after all, signed: the turn's work is safe.
+                follow.signing_refused = false;
             }
         }
         Body::Permission { id, kind, tool, input } => {
@@ -606,29 +606,40 @@ fn drop_answer(run: &mut Run, follow: &mut SessionFollow) {
     }
 }
 
-/// What git says when the signing program refused a commit: it wrote no commit object, and the signer said why. Whether
-/// the call failed says nothing: in `git commit … 2>&1; git log -1` the last command's success hides the refusal. A
-/// commit made after it on the same line (`[branch 1a2b3c4] subject`) takes the refusal back.
-fn signing_refused(said: &str) -> bool {
-    let made = |line: &str| {
+/// Whether the signing program refused the last of the `commits` a call's command can make, by what git printed: it wrote
+/// no commit object, and the signer said why (or a `tail` cut that away). That the call succeeded doesn't say it
+/// committed: in `git commit … 2>&1; git log -1` the last command's success hides the refusal. A commit git says it made
+/// (`[branch 1a2b3c4] subject`) takes back the refusals before it. `None` when the text doesn't say, as after a refusal
+/// with a quiet retry in a call that succeeded.
+fn signing_refused(said: &str, commits: usize, error: bool) -> Option<bool> {
+    let made = |line: &&str| {
         line.strip_prefix('[').and_then(|rest| rest.split_once("] ")).and_then(|(at, _)| at.rsplit(' ').next()).is_some_and(|sha| sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()))
     };
-    let lines: Vec<&str> = said.lines().map(str::trim).collect();
-    let Some(refused) = lines.iter().rposition(|line| line.to_lowercase().starts_with("fatal: failed to write commit object")) else { return false };
-    if lines[refused..].iter().any(|line| made(line)) {
-        return false;
+    // Git starts its own line at the margin, and `git log` indents a message that quotes one.
+    let refusal = |line: &&str| line.to_lowercase().starts_with("fatal: failed to write commit object");
+    let lines: Vec<&str> = said.trim().lines().collect();
+    let Some(refused) = lines.iter().rposition(refusal) else { return Some(false) };
+    let makes = lines.iter().filter(|line| made(line)).count();
+    // With every commit made, the refusal is text the call showed.
+    if makes >= commits || lines[refused..].iter().any(made) {
+        return Some(false);
     }
-    let said = lines[..refused].join("\n").to_lowercase();
+    let why = lines[..refused].join("\n").to_lowercase();
     // Whole words, so "design" or "assign" is no signer.
-    let mut words = said.split(|c: char| !(c.is_alphanumeric() || c == '-'));
-    words.any(|word| ["sign", "signing", "1password", "gpg", "ssh-keygen", "ssh", "key", "agent"].contains(&word))
+    let mut words = why.split(|c: char| !(c.is_alphanumeric() || c == '-'));
+    if !why.is_empty() && !words.any(|word| ["sign", "signing", "1password", "gpg", "ssh-keygen", "ssh", "key", "agent"].contains(&word)) {
+        return None;
+    }
+    let refusals = lines.iter().filter(|line| refusal(line)).count();
+    (error || makes + refusals >= commits).then_some(true)
 }
 
-/// Whether a shell call's command runs `git commit`, past git's own options (`git -C dir -c key=value commit`).
-fn runs_git_commit(input: &Value) -> bool {
-    let Some(command) = input.get("command").and_then(Value::as_str) else { return false };
-    // Split as the shell splits it, so a quoted `-C` folder is one word, and `bash -c "git commit …"` is seen too.
-    super::shell::commands(command).iter().any(|words| {
+/// How many commits a shell call's command can make: each `git commit`, past git's own options (`git -C dir -c key=value
+/// commit`), and several for one in a loop.
+fn git_commits(input: &Value) -> usize {
+    const IN_A_LOOP: usize = 8;
+    let Some(command) = input.get("command").and_then(Value::as_str) else { return 0 };
+    let commits = |words: &&Vec<String>| {
         let mut words = words.iter().map(String::as_str).skip_while(|word| *word != "git" && !word.ends_with("/git")).skip(1);
         while let Some(word) = words.next() {
             match word {
@@ -640,7 +651,11 @@ fn runs_git_commit(input: &Value) -> bool {
             }
         }
         false
-    })
+    };
+    // Split as the shell splits it, so a quoted `-C` folder is one word, and `bash -c "git commit …"` is seen too.
+    let commands = super::shell::commands(command);
+    let loops = commands.iter().any(|words| words.first().is_some_and(|word| ["for", "while", "until"].contains(&word.as_str())));
+    commands.iter().filter(commits).count() * if loops { IN_A_LOOP } else { 1 }
 }
 
 /// How long a run waits, after its background ended between turns, for the turn Claude starts on the task's
