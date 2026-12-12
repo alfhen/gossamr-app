@@ -55,6 +55,7 @@ pub use workstreams::{Adoptable, WorkstreamUndo, WorkstreamView, NOTES_CLOSE, NO
 pub use rewrites::TextSeen;
 mod watch;
 mod waves;
+pub(crate) use waves::BASE_NOT_YET;
 #[cfg(test)]
 pub(crate) use waves::testing as waves_testing;
 

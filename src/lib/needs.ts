@@ -555,7 +555,10 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
     const base = { key: `wave:${w.id}`, ...where(id, null), target: { type: "wave", id: w.id } as const, secondary: [], batchable: false };
     out.push(
       w.state === "proposed"
-        ? { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: `${w.base ? `${WAVE_BASE_NOT_YET} ` : ""}Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to ${waveGuarded(w.base)} it sees, and only branch protection makes that certain.`, at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
+        ? w.base
+          ? // Start refuses a wave with a base, so it is offered only Decline.
+            { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: `${WAVE_BASE_NOT_YET} It stays here until you decline it.`, at: w.proposedAt, primary: action("dismiss", "Decline") }
+          : { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: `Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to ${waveGuarded(w.base)} it sees, and only branch protection makes that certain.`, at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
         : w.state === "blocked"
           ? { ...base, ...(run ? { runId: run.id } : {}), group: "unblock", kind: "waveCut", title: "A wave is blocked", why: `The wave building ${what} ${waveBlockedSaid(run)}`, ifYouWait: "Nothing is sent to it until you resume it; it stays here until you resume or dismiss it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: run ? [action("dismiss", "Dismiss")] : [] }
           : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.`, ifYouWait: "Nothing is sent to it until you resume it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave") },
