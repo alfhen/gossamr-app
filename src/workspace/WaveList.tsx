@@ -28,6 +28,12 @@ const ACTIONS: Partial<Record<WaveState, [WaveAction, string][]>> = {
   blocked: [["resume", "Resume wave"]],
 };
 
+/** A wave with a base can't be started yet (`WAVE_BASE_NOT_YET`), so it is offered no Start. */
+function actionsOf(w: Wave): [WaveAction, string][] | undefined {
+  const all = ACTIONS[w.state];
+  return w.base ? all?.filter(([action]) => action !== "start") : all;
+}
+
 /** Why a blocked wave stopped, by its run's loose ends, and what Resume does then. */
 export function blockedText(ends: Run["looseEnds"] | undefined): string {
   if (ends?.blocked) return "Its agent reported a blocker. Clear it, then resume: its agent finishes the blocked entries.";
@@ -48,6 +54,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
       <ul className="m-0 grid list-none gap-1.5 p-0">
         {waves.map((w) => {
           const need = needs.find((n) => n.key === `wave:${w.id}`);
+          const actions = actionsOf(w);
           return (
             <li key={w.id} data-wave={w.state} className="grid gap-1 rounded-[10px] border border-ws-sep px-2.5 py-2 text-sm">
               <span className="text-ws-ink2">
@@ -69,21 +76,25 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                 <>
                   {w.state === "proposed" && (
                     <span className="text-xs text-ws-ink3">
+                      {w.base && (
+                        <>
+                          <strong data-wave-not-yet className="font-semibold text-ws-ink2">Can't start yet.</strong> {WAVE_BASE_NOT_YET}{" "}
+                        </>
+                      )}
                       {w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge or a push to {waveGuarded(w.base)}, but only while the app runs and only for what it can see: only branch protection on {waveGuarded(w.base)}, with a required review and no direct pushes, makes that certain.
-                      {w.base && ` ${WAVE_BASE_NOT_YET}`}
                     </span>
                   )}
                   {w.state === "interrupted" && <span className="text-xs text-ws-ink3">Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.</span>}
                   {w.state === "blocked" && <span className="text-xs text-ws-ink3">{blockedText(runs.find((r) => r.id === w.runId)?.looseEnds)}</span>}
-                  {ACTIONS[w.state] && (
+                  {actions?.length ? (
                     <span className="flex gap-2">
-                      {ACTIONS[w.state]!.map(([action, label], i) => (
-                        <Button key={action} size="sm" variant={i === 0 ? "primary" : "plain"} onClick={() => onAct(w.id, action)}>
+                      {actions.map(([action, label], i) => (
+                        <Button key={action} size="sm" variant={i === 0 && action !== "decline" ? "primary" : "plain"} onClick={() => onAct(w.id, action)}>
                           {label}
                         </Button>
                       ))}
                     </span>
-                  )}
+                  ) : null}
                 </>
               )}
             </li>

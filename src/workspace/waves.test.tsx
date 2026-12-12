@@ -6,6 +6,7 @@ import { WAVE_BASE_NOT_YET } from "../lib/waveBase";
 import type { Run, Wave, WaveState, WorkstreamView } from "../types";
 import { needsScope, unfinishedKey } from "./agentsLogic";
 import { AgentsScreen, type AgentsActions } from "./AgentsView";
+import { contextDeps } from "./contextActions";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
 import { blockedText, WaveRows } from "./WaveList";
@@ -115,12 +116,50 @@ describe("the wave list", () => {
   it("names a wave's base beside the default branch in the guard and branch protection texts, and says Start turns it down", () => {
     const html = renderToStaticMarkup(<WaveRows waves={[wave("proposed", { base: "harness" })]} onAct={vi.fn()} />);
     for (const said of ["a merge or a push to the default branch or harness", "only branch protection on the default branch or harness", "build on another branch yet, so a wave with a base"]) expect(html).toContain(said);
-    const [need] = of([wave("proposed", { base: "harness" })]);
-    expect(need.ifYouWait).toContain(WAVE_BASE_NOT_YET);
-    expect(need.ifYouWait).toContain("a push to the default branch or harness it sees");
     const [plain] = of([wave("proposed")]);
     expect(plain.ifYouWait).toBe("Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to the default branch it sees, and only branch protection makes that certain.");
     expect(renderToStaticMarkup(<WaveRows waves={[wave("proposed")]} onAct={vi.fn()} />)).not.toContain("build on another branch yet");
+  });
+
+  it("is offered only Decline in Needs you when it has a base, says first that it can't start yet, and never starts by key or button", () => {
+    const act = vi.spyOn(useWorkstreams.getState(), "actOnWave").mockResolvedValue(true);
+    useWorkstreams.setState({ actOnWave: act });
+    const [need] = of([wave("proposed", { base: "harness" })]);
+    expect(need).toMatchObject({ kind: "wave", primary: { id: "dismiss", label: "Decline" }, secondary: [] });
+    expect(need.ifYouWait.startsWith(WAVE_BASE_NOT_YET)).toBe(true);
+    expect(need.ifYouWait).not.toContain("until you start it");
+    const approve = keyPlan(need, "approve");
+    expect(approve?.type).not.toBe("ask");
+    if (approve && approve.type !== "open") approve.run();
+    expect(act).not.toHaveBeenCalled();
+    const decline = keyPlan(need, "dismiss");
+    expect(decline?.type).toBe("do");
+    (decline as { run(): void }).run();
+    expect(act.mock.calls).toEqual([["w-proposed", "decline"]]);
+    contextDeps.needAct(need, need.primary.id);
+    expect(act.mock.calls, "its button declines it too").toEqual([["w-proposed", "decline"], ["w-proposed", "decline"]]);
+    act.mockClear();
+    const [plain] = of([wave("proposed")]);
+    expect(plain).toMatchObject({ primary: { id: "approve", label: "Start wave" }, secondary: [{ id: "dismiss", label: "Decline" }] });
+    (keyPlan(plain, "dismiss") as { run(): void }).run();
+    expect(act.mock.calls, "a wave with no base still declines by key").toEqual([["w-proposed", "decline"]]);
+    act.mockRestore();
+  });
+
+  it("says up front that a wave with a base can't start yet and why, and offers Decline but no Start", () => {
+    const act = vi.fn();
+    const html = renderToStaticMarkup(<WaveRows waves={[wave("proposed", { base: "harness" })]} onAct={act} />);
+    const text = html.replace(/<[^>]+>/g, "").replace(/&#x27;/g, "'");
+    expect(text).toContain(`Can't start yet. ${WAVE_BASE_NOT_YET} Both entries are planned.`);
+    expect(html).toContain("data-wave-not-yet");
+    expect(html).not.toContain("Start wave");
+    expect(html.match(/<button/g)).toHaveLength(1);
+    expect(html).toContain("Decline");
+    const plain = renderToStaticMarkup(<WaveRows waves={[wave("proposed")]} onAct={act} />);
+    expect(plain).not.toContain("data-wave-not-yet");
+    expect(plain).not.toContain("start yet");
+    expect(plain.match(/<button[^>]*>/g)?.length).toBe(2);
+    expect(plain).toContain("Start wave");
   });
 
   it("is turned down by the mock's Start when it has a base, which it keeps", async () => {

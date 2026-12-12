@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use super::mcp::{opt, required, tool, McpState, PipRun, Reply};
 use super::runs::{quoted, DATA_NOTE};
 use crate::domain::wave::{Wave, WaveState, MAX_ENTRIES};
+use crate::inbox::BASE_NOT_YET;
 
 pub(super) const NAMES: [&str; 2] = ["propose_wave", "get_waves"];
 
@@ -22,7 +23,7 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         tool(
             "propose_wave",
-            "Propose a wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests, and merges nothing. Nothing starts: the person starts or declines it in Needs you. A repo without docs/goals.md and .github/pipeline.json on the wave's base (its default branch unless you give base) gets no wave; the reply says what is missing.",
+            &format!("Propose a wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests, and merges nothing. A wave with a base can't be started yet: {BASE_NOT_YET} Nothing starts: the person starts or declines a wave with no base in Needs you. A repo without docs/goals.md and .github/pipeline.json on the wave's base (its default branch unless you give base) gets no wave; the reply says what is missing."),
             json!({
                 "workstream": text("A workstream id from list_workstreams"),
                 "repo": text("owner/name from list_watched_repos"),
@@ -246,8 +247,10 @@ async fn propose(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
         .await
         .map_err(|e| e.to_string())?;
     (st.workstreams)(&pip.scope.connection_id);
-    let base = wave.base.as_deref().map(|b| format!(" on {b}")).unwrap_or_default();
-    Ok(format!("Proposed wave {} in {}{base}. It waits for the person in Needs you; nothing runs until they start it.", wave.id, wave.repo))
+    Ok(match wave.base.as_deref() {
+        Some(base) => format!("Proposed wave {} in {} on {base}. It can't be started yet: {BASE_NOT_YET} It stays in Needs you, where the person can decline it.", wave.id, wave.repo),
+        None => format!("Proposed wave {} in {}. It waits for the person in Needs you; nothing runs until they start it.", wave.id, wave.repo),
+    })
 }
 
 async fn read(st: &McpState, pip: &PipRun, args: &Value) -> Reply {
@@ -305,9 +308,9 @@ mod tests {
         let st = McpState { core: fx.core.clone(), sink: Arc::new(|_| {}), workstreams: Arc::new(|_| {}), view: Arc::new(|_, _, _| {}), runs, driver: FakePlanner::new(fx.home.clone()) };
         let wave = json!({ "workstream": ws.id, "repo": "acme/webshop", "plan": "docs/plan.md", "entries": ["H1. Cart", "H2. Pay"], "why": "Both entries are planned." });
         let (said, failed) = call(&st, "propose_wave", wave).await;
-        println!("{said}");
-        assert!(!failed && said.contains("nothing runs until they start it"), "{said}");
         let waves = fx.core.waves_in(&fx.scope).await.unwrap();
+        assert!(!failed, "{said}");
+        assert_eq!(said, format!("Proposed wave {} in acme/webshop. It waits for the person in Needs you; nothing runs until they start it.", waves[0].id), "a wave with no base is told as before");
         assert_eq!((waves.len(), waves[0].state, waves[0].run_id.clone()), (1, WaveState::Proposed, None));
         assert!(fx.core.runs_in(&fx.scope, &RunQuery::default()).await.unwrap().is_empty(), "proposing started no agent");
         let (listed, _) = call(&st, "get_waves", json!({})).await;
@@ -579,5 +582,28 @@ mod tests {
         assert!(listed.contains("in acme/webshop on harness (H1. Cart"), "{listed}");
         let bases: Vec<_> = fx.core.waves_in(&fx.scope).await.unwrap().into_iter().map(|w| w.base).collect();
         assert_eq!(bases, [None, Some("harness".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn pip_is_told_up_front_that_a_wave_with_a_base_cannot_start_yet_in_the_words_start_refuses_it_with() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        let routes = fx.github_routes.clone().unwrap();
+        repo_files(&routes, true, true);
+        crate::inbox::waves_testing::harness_files(&routes, true, true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let runs: PipRuns = Arc::default();
+        runs.lock().unwrap().insert("turn-1".into(), PipRun::new(fx.scope.clone()));
+        let st = McpState { core: fx.core.clone(), sink: Arc::new(|_| {}), workstreams: Arc::new(|_| {}), view: Arc::new(|_, _, _| {}), runs, driver: FakePlanner::new(fx.home.clone()) };
+
+        let propose = tools().into_iter().find(|t| t["name"] == "propose_wave").unwrap();
+        let description = propose["description"].as_str().unwrap();
+        let up_front = format!("and merges nothing. A wave with a base can't be started yet: {BASE_NOT_YET} Nothing starts: the person starts or declines a wave with no base in Needs you.");
+        assert!(description.contains(&up_front), "{description}");
+
+        let (said, failed) = call(&st, "propose_wave", json!({ "workstream": ws.id, "repo": "acme/webshop", "plan": "docs/plan.md", "entries": ["H1. Cart"], "base": "harness", "why": "Planned." })).await;
+        assert!(!failed, "{said}");
+        let id = fx.core.waves_in(&fx.scope).await.unwrap()[0].id.clone();
+        assert_eq!(said, format!("Proposed wave {id} in acme/webshop on harness. It can't be started yet: {BASE_NOT_YET} It stays in Needs you, where the person can decline it."));
+        assert!(!said.contains("until they start it"), "{said}");
     }
 }
