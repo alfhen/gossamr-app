@@ -37,10 +37,15 @@ async fn turn(served: &Served) -> Turned {
 
 /// `turn`, on the harness `connect` reaches.
 async fn turn_via(connect: Arc<dyn Connect>) -> Turned {
+    turn_with(connect, Vec::new()).await
+}
+
+/// `turn_via`, with `notes` a call already left.
+async fn turn_with(connect: Arc<dyn Connect>, notes: Vec<String>) -> Turned {
     let fx = fixture().await;
     fx.add_item(1).await;
     let tools = PipTools::new(fx.core.clone(), FakePlanner::unused(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
-    tools.runs().lock().unwrap().insert("r1".into(), PipRun::new(fx.scope.clone()));
+    tools.runs().lock().unwrap().insert("r1".into(), PipRun { notes, ..PipRun::new(fx.scope.clone()) });
     let pip = ClaudeCodeProvider::new(connect, crate::runs::on_harness::MOCK);
     let req = AgentRequest {
         run_id: "r1".into(),
@@ -121,6 +126,28 @@ async fn a_pip_turn_is_a_locked_session_of_its_own_whose_calls_the_app_answers_a
     let sessions = served.client().await.call(Op::Sessions).await.unwrap();
     let [row] = sessions.as_array().unwrap().as_slice() else { panic!("one session: {sessions}") };
     assert_eq!((row["locked"].as_bool(), row["ends_with_client"].as_bool(), row["running"].as_bool()), (Some(true), Some(true), Some(false)), "{row}");
+}
+
+#[tokio::test]
+async fn a_brief_the_wave_check_refuses_is_a_step_of_pips_turn_for_the_person_to_see() {
+    let refused = r#"{"prompt": null}
+{"call": {"name": "start_agent", "input": {"workstream": "w1", "role": "builder", "brief": "Build H3, then run the wave on H4."}}}
+{"say": "I reworded it."}
+{"end": "done"}"#;
+    let served = Served::new(refused, 4);
+    let Turned { events, .. } = turn(&served).await;
+    assert_eq!(done(&events), (true, None), "{events:?}");
+    let steps: Vec<&str> = events.iter().filter_map(|e| if let AgentEvent::Tool { label } = e { Some(label.as_str()) } else { None }).collect();
+    assert!(steps.contains(&"The wave check refused this brief: “Build H3, then run the wave on H4.”"), "{steps:?}");
+}
+
+#[tokio::test]
+async fn a_refusal_a_call_left_when_the_turn_ended_under_it_is_still_a_step() {
+    let served = Served::new("{\"prompt\": null}\n{\"end\": \"done\"}", 4);
+    let connect = Arc::new(Direct { dir: served.dir.clone(), token: served.token.clone() });
+    let Turned { events, .. } = turn_with(connect, vec!["The wave check refused this brief: “x”".into()]).await;
+    assert!(events.contains(&AgentEvent::Tool { label: "The wave check refused this brief: “x”".into() }), "{events:?}");
+    done(&events);
 }
 
 #[tokio::test]
