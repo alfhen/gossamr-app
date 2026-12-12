@@ -42,8 +42,8 @@ export function blockedText(ends: Run["looseEnds"] | undefined): string {
 }
 
 /**
- * With `needs`, a wave waiting in Needs you is decided only there: its row names its state and links to its need, so the
- * proposal is not shown again, with its own buttons, in the workstream and Pip's pane.
+ * With `needs`, a wave waiting in Needs you is decided only there: its row names its state, says when it can't start
+ * yet, and links to its need, so the proposal is not shown again, with its own buttons, in the workstream and Pip's pane.
  */
 export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[]; onAct(id: string, action: WaveAction): void; needs?: readonly Need[] }) {
   const runs = useRuns((s) => s.runs);
@@ -55,6 +55,11 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
         {waves.map((w) => {
           const need = needs.find((n) => n.key === `wave:${w.id}`);
           const actions = actionsOf(w);
+          const notYet = w.state === "proposed" && w.base && (
+            <>
+              <strong data-wave-not-yet className="font-semibold text-ws-ink2">Can't start yet.</strong> {WAVE_BASE_NOT_YET}
+            </>
+          );
           return (
             <li key={w.id} data-wave={w.state} className="grid gap-1 rounded-[10px] border border-ws-sep px-2.5 py-2 text-sm">
               <span className="text-ws-ink2">
@@ -68,6 +73,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
               </span>
               {need ? (
                 <span>
+                  {notYet && <span className="block text-xs text-ws-ink3">{notYet}</span>}
                   <button type="button" data-wave-need={need.key} onClick={() => openNeed(need)} className="text-left text-xs text-ws-ink2 underline decoration-ws-sep2 underline-offset-2 hover:bg-ws-hover">
                     Decide in Needs you
                   </button>
@@ -76,12 +82,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                 <>
                   {w.state === "proposed" && (
                     <span className="text-xs text-ws-ink3">
-                      {w.base && (
-                        <>
-                          <strong data-wave-not-yet className="font-semibold text-ws-ink2">Can't start yet.</strong> {WAVE_BASE_NOT_YET}{" "}
-                        </>
-                      )}
-                      {w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge or a push to {waveGuarded(w.base)}, but only while the app runs and only for what it can see: only branch protection on {waveGuarded(w.base)}, with a required review and no direct pushes, makes that certain.
+                      {notYet} {w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge or a push to {waveGuarded(w.base)}, but only while the app runs and only for what it can see: only branch protection on {waveGuarded(w.base)}, with a required review and no direct pushes, makes that certain.
                     </span>
                   )}
                   {w.state === "interrupted" && <span className="text-xs text-ws-ink3">Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.</span>}

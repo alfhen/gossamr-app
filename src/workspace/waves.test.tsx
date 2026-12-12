@@ -162,6 +162,15 @@ describe("the wave list", () => {
     expect(plain).toContain("Start wave");
   });
 
+  it("says in the workstream too that a wave with a base can't start yet, beside its link to Needs you", () => {
+    const listed = (w: Wave) => renderToStaticMarkup(<WaveRows waves={[w]} needs={of([w])} onAct={vi.fn()} />).replace(/&#x27;/g, "'");
+    const html = listed(wave("proposed", { base: "harness" }));
+    expect(html.replace(/<[^>]+>/g, "")).toContain(`Can't start yet. ${WAVE_BASE_NOT_YET}Decide in Needs you`);
+    expect(html).not.toContain("Both entries are planned.");
+    expect(html.match(/<button/g)).toHaveLength(1);
+    expect(listed(wave("proposed"))).not.toContain("start yet");
+  });
+
   it("is turned down by the mock's Start when it has a base, which it keeps", async () => {
     const b = new MockBackend();
     b.waves = [wave("proposed", { base: "harness" })];
