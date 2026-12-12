@@ -444,6 +444,27 @@ fn a_commit_the_signing_agent_refused_ends_the_turn_with_signing_needs_you_and_a
 }
 
 #[test]
+fn a_refused_commit_whose_call_succeeded_still_needs_you_unless_a_commit_after_it_was_made() {
+    let refused = "error: 1Password: agent returned an error\n\nfatal: failed to write commit object";
+    let ended = |command: &str, said: String| {
+        let mut p = Played::new();
+        p.play(started());
+        p.play([
+            Body::ToolCall { id: "t1".into(), name: "Bash".into(), input: json!({ "command": command }) },
+            Body::ToolResult { id: "t1".into(), output: json!(said), error: false },
+            Body::TurnEnded { how: TurnEnd::Done },
+        ]);
+        (p.run.state, p.run.failure.clone())
+    };
+    let needs_you = (RunState::Failed, Some(RunFailure::SigningNeedsYou));
+    assert_eq!(ended("git commit -m fix 2>&1; git log --oneline -1", format!("{refused}\n1a2b3c4 Add the cart")), needs_you, "the log's success hides git's failure");
+    assert_eq!(ended("git commit -m fix 2>&1 | tail -5", refused.into()), needs_you);
+    assert_eq!(ended("git commit -m fix || git commit -m fix", format!("{refused}\n[eng-1-fix 1a2b3c4] fix\n 1 file changed")), (RunState::Done, None), "made at the second try");
+    assert_eq!(ended("git commit -m fix && cat notes.md", "[eng-1-fix 1a2b3c4] fix\nThe signing agent said \"failed to write commit object\".".into()), (RunState::Done, None), "text that only quotes it");
+    assert_eq!(ended("git commit -m fix; true", "error: unable to write file\nfatal: failed to write commit object".into()), (RunState::Done, None), "no signer refused it");
+}
+
+#[test]
 fn a_question_after_the_signing_agent_refused_a_commit_waits_on_signing_until_you_answer_and_a_commit_goes_through() {
     let mut p = Played::new();
     p.play(started());
@@ -762,7 +783,7 @@ fn bash(id: &str, command: &str) -> Body {
 }
 
 #[test]
-fn only_a_failed_git_commit_call_marks_a_refused_signature_never_text_the_agent_reads() {
+fn only_a_git_commit_call_marks_a_refused_signature_never_text_the_agent_reads() {
     let refused_by = |call: Body, error: bool| {
         let mut p = Played::new();
         p.play(started()).play([call, Body::ToolResult { id: "t1".into(), output: json!(REFUSED), error }, Body::TurnEnded { how: TurnEnd::Done }]);
@@ -771,7 +792,7 @@ fn only_a_failed_git_commit_call_marks_a_refused_signature_never_text_the_agent_
     assert_eq!(refused_by(bash("t1", "git -C repo -c commit.gpgsign=true commit -m fix"), true), RunState::Failed, "git's options before commit");
     assert_eq!(refused_by(bash("t1", "cargo test && git commit -am fix"), true), RunState::Failed, "a commit after another command");
     assert_eq!(refused_by(bash("t1", "cat notes.md"), false), RunState::Done, "a file that quotes git's error");
-    assert_eq!(refused_by(bash("t1", "git commit -m fix"), false), RunState::Done, "a result that is no error");
+    assert_eq!(refused_by(bash("t1", "git commit -m fix; git status"), false), RunState::Failed, "a call whose last command worked");
     assert_eq!(refused_by(bash("t1", "grep -r 'failed to write commit object' ."), true), RunState::Done, "a search for the words");
     assert_eq!(refused_by(Body::ToolCall { id: "t1".into(), name: "Read".into(), input: json!({ "file_path": "consumer.rs" }) }, true), RunState::Done, "a file read");
     // "design" holds "sign": a whole word only.

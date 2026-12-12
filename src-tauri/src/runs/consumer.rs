@@ -151,7 +151,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.calls.retain(|(open, ..)| *open != id);
             let said = plain(&output);
             let commit = follow.commits.iter().position(|open| *open == id).map(|at| follow.commits.remove(at)).is_some();
-            if commit && error && signing_refused(&said) {
+            if commit && signing_refused(&said) {
                 follow.signing_refused = true;
                 rows.add("error", "A commit wasn't signed: your signing agent refused it", Some(&said));
             } else if commit && !error {
@@ -606,12 +606,22 @@ fn drop_answer(run: &mut Run, follow: &mut SessionFollow) {
     }
 }
 
-/// What git says when the signing program refused a commit: it wrote no commit object, and the signer said why.
+/// What git says when the signing program refused a commit: it wrote no commit object, and the signer said why. Whether
+/// the call failed says nothing: in `git commit … 2>&1; git log -1` the last command's success hides the refusal. A
+/// commit made after it on the same line (`[branch 1a2b3c4] subject`) takes the refusal back.
 fn signing_refused(said: &str) -> bool {
-    let said = said.to_lowercase();
+    let made = |line: &str| {
+        line.strip_prefix('[').and_then(|rest| rest.split_once("] ")).and_then(|(at, _)| at.rsplit(' ').next()).is_some_and(|sha| sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let lines: Vec<&str> = said.lines().map(str::trim).collect();
+    let Some(refused) = lines.iter().rposition(|line| line.to_lowercase().starts_with("fatal: failed to write commit object")) else { return false };
+    if lines[refused..].iter().any(|line| made(line)) {
+        return false;
+    }
+    let said = lines[..refused].join("\n").to_lowercase();
     // Whole words, so "design" or "assign" is no signer.
     let mut words = said.split(|c: char| !(c.is_alphanumeric() || c == '-'));
-    said.contains("failed to write commit object") && words.any(|word| ["sign", "signing", "1password", "gpg", "ssh-keygen", "ssh", "key", "agent"].contains(&word))
+    words.any(|word| ["sign", "signing", "1password", "gpg", "ssh-keygen", "ssh", "key", "agent"].contains(&word))
 }
 
 /// Whether a shell call's command runs `git commit`, past git's own options (`git -C dir -c key=value commit`).
