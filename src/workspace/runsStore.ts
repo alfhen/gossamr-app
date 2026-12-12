@@ -160,7 +160,7 @@ interface RunsState {
   stopAll(): Promise<void>;
   /** Removes a finished run's worktree. Null when the call failed, which is shown as a message. */
   cleanup(id: string): Promise<CleanupResult | null>;
-  /** Cleans up each run in turn and says how many Claude removed and what it kept. */
+  /** Cleans up each run in turn and says how many worktrees were removed and why the others were kept. */
   cleanupAll(ids: readonly string[]): Promise<{ removed: number; refused: string[] }>;
   setArchivedOpen(open: boolean): void;
   /** Archives runs that are over, with an Undo that restores them. */

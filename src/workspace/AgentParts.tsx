@@ -297,7 +297,7 @@ export function rowText(run: Run, now: number, runs?: readonly Run[], instance: 
     case "needsAnswer":
       return run.needs?.trim() || "It is waiting for you";
     case "systemBlocked":
-      return "Claude needs you to sign in";
+      return `${instance?.name ?? "The agent"} needs you to sign in`;
     case "unknown":
       return unclearHint(instance ?? { driver: "claude" });
     case "failed":

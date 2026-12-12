@@ -121,16 +121,16 @@ pub fn every_row(dir: &Path) -> String {
     all
 }
 
-/// A store's lock outlives the last request by a moment while the session's task ends.
+/// The store in `dir`, once its lock is free: it outlives the last request by a moment while the session's task ends,
+/// and a child another test forks holds a copy of it until it execs.
 pub async fn reopen(dir: &Path) -> Store {
-    for _ in 0..200 {
+    let given = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
         match Store::open(dir) {
-            Ok(store) => return store,
-            Err(harness::error::Error::InUse(_)) => tokio::time::sleep(Duration::from_millis(10)).await,
-            Err(e) => panic!("{e}"),
+            Err(harness::error::Error::InUse(_)) if std::time::Instant::now() < given => tokio::time::sleep(Duration::from_millis(10)).await,
+            opened => return opened.unwrap(),
         }
     }
-    panic!("the store stayed locked");
 }
 
 /// Binds a data folder that was served before, once its lock is free. The test has let go of the lock by then, but on

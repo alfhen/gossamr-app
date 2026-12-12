@@ -101,9 +101,9 @@ describe("the run sheet, by state", () => {
     });
 
     it("names the tool when the request is for something other than a command, and says so when it can't be read", () => {
-      expect(sheet(asking("approve Edit: src/cart.ts"))).toContain("Claude wants to use Edit on:");
+      expect(sheet(asking("approve Edit: src/cart.ts"))).toContain("The agent wants to use Edit on:");
       const odd = sheet(asking("Claude wants to do something"));
-      expect(odd).toContain("Claude is asking permission:");
+      expect(odd).toContain("The agent is asking permission:");
       expect(odd).toContain("Claude wants to do something");
       expect(buttons(asked(odd))).toEqual(["Copy", "Open in Terminal"]);
     });
@@ -438,7 +438,8 @@ describe("agent settings", () => {
     expect(buttons(view(null))).not.toContain("Clean up finished runs (2)");
     const html = view({ count: 2, reason: "Some ended more than 14 days ago.", report: "Removed 1 worktree. 1 kept: unpushed", busy: false });
     expect(buttons(html)).toContain("Clean up finished runs (2)");
-    expect(html).toContain("claude rm");
+    expect(html).toContain("worktrees with git, never forced");
+    expect(html).not.toContain("claude rm");
     expect(html).toContain("Removed 1 worktree. 1 kept: unpushed");
   });
 

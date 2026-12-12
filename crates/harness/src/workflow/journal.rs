@@ -163,6 +163,19 @@ mod tests {
         assert_ne!(first[..16], other[..16]);
     }
 
+    /// The journal in `dir`, once its lock is free: a child another test forks holds a copy of it until it execs.
+    fn reopened(dir: &Path) -> Journal {
+        let given = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match Journal::open(dir) {
+                Err(crate::error::Error::Refused(why)) if why == IN_USE && std::time::Instant::now() < given => std::thread::sleep(std::time::Duration::from_millis(10)),
+                opened => break opened.unwrap(),
+            }
+        }
+    }
+
+    const IN_USE: &str = "another `harness workflow` runs this run now";
+
     #[test]
     fn a_journal_read_back_knows_each_calls_start_session_and_end_and_ignores_a_line_cut_short() {
         let dir = tempfile::tempdir().unwrap();
@@ -177,7 +190,7 @@ mod tests {
         // Cut in the middle of a character.
         let cut = "{\"end\": {\"key\": \"k-1\", \"value\": \"\u{e9}".as_bytes();
         OpenOptions::new().append(true).open(dir.path().join(FILE)).unwrap().write_all(&cut[..cut.len() - 1]).unwrap();
-        let read = Journal::open(dir.path()).unwrap();
+        let read = reopened(dir.path());
         assert_eq!(read.header, header());
         let k1 = Call { started: true, label: Some("a".into()), session: Some("s1".into()), ..Call::default() };
         assert_eq!(read.calls["k-1"], k1);
@@ -186,9 +199,9 @@ mod tests {
         assert_eq!(read.done, None);
         read.write(&Record::Done { value: json!(1) }).unwrap();
         let refused = Journal::open(dir.path()).err().map(|e| e.to_string());
-        assert_eq!(refused.as_deref(), Some("refused: another `harness workflow` runs this run now"), "one host at a time");
+        assert_eq!(refused.as_deref(), Some(format!("refused: {IN_USE}").as_str()), "one host at a time");
         drop(read);
-        assert_eq!(Journal::open(dir.path()).unwrap().done, Some(json!(1)), "a record after the cut line is read");
+        assert_eq!(reopened(dir.path()).done, Some(json!(1)), "a record after the cut line is read");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
     }

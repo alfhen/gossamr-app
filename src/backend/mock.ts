@@ -1523,6 +1523,11 @@ export class MockBackend implements Backend {
     const from: readonly WaveState[] = action === "resume" ? ["interrupted", "blocked"] : ["proposed"];
     if (!wave || !from.includes(wave.state)) throw new Error(action === "resume" ? "Only a wave that was cut short or is blocked can be resumed." : "This wave was already started or declined.");
     if (action === "start" && wave.base) throw new Error(WAVE_BASE_NOT_YET);
+    if (action === "start") {
+      const on = this.runs.choiceFor(wave.workstream)?.instanceId;
+      const login = this.providers.rows().find((r) => r.instanceId === on);
+      if (login && login.driver !== "claude") throw new Error(`Waves run on Claude, and this workstream's agents run on ${login.displayName}. Pick a Claude login for this workstream's agents, then start the wave.`);
+    }
     wave.state = action === "decline" ? "declined" : "running";
     wave.decidedAt ??= new Date().toISOString();
     this.workstreams.changed();

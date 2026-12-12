@@ -57,6 +57,10 @@ impl RunService {
     /// Settles what `run` launches on and freezes it on the run. A run with no choice takes the Settings default.
     pub(super) async fn launch_target(&self, run: &mut Run) -> std::result::Result<Target, Blocked> {
         let (choice, instance) = self.core.agents_target(run.runs_on.as_ref()).map_err(Blocked::Waits)?;
+        // Start checked this, but a queued run's login and the Settings default can change after it.
+        if is_wave(run) && instance.driver != Driver::Claude {
+            return Err(Blocked::Waits(crate::domain::wave::WAITS_FOR_CLAUDE.into()));
+        }
         let model = choice.explicit_model();
         run.runs_on = Some(choice);
         let tc = self.toolchain_of(run).await.map_err(|e| match waiting_words(&e, &instance.display_name) {

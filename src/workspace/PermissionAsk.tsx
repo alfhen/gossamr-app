@@ -17,7 +17,7 @@ export function focusDecision(root: Pick<Element, "closest" | "querySelector"> |
 /** A run at a permission prompt: the command it asked about, and the way to answer it in Terminal. */
 export function PermissionAsk({ run, onAttach, label }: { run: Run; onAttach(): void; label?: string }) {
   const runs = useRuns((s) => s.runs);
-  const name = useMemo(() => label ?? labelsByRun(runs).get(run.id) ?? "Claude", [label, runs, run.id]);
+  const name = useMemo(() => label ?? labelsByRun(runs).get(run.id) ?? "The agent", [label, runs, run.id]);
   const ask = permissionRequest(run.needs);
   const root = useRef<HTMLDivElement>(null);
   const opens = useOpensInTerminal(run);

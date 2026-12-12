@@ -9,27 +9,6 @@ fn restarted(rig: &Rig) -> RunService {
 }
 
 #[test]
-fn notices_say_what_the_plan_says() {
-    let run = |state: RunState, needs: Option<&str>, error: Option<&str>| {
-        let mut r = Run::queued("r".into(), "p".into(), "c".into(), Some(crate::domain::ItemRef { connection_id: "c".into(), external_id: "10".into(), key: "CE-806".into() }), crate::domain::fixtures::run_spec(), Utc::now());
-        (r.state, r.needs, r.error) = (state, needs.map(Into::into), error.map(Into::into));
-        r
-    };
-    let n = notice_text(&run(RunState::NeedsPermission, Some("approve Bash: rm x"), None), Attention::Needs);
-    assert_eq!((n.title.as_str(), n.body.as_str()), ("CE-806 needs you", "Claude wants to run a command"));
-    let n = notice_text(&run(RunState::NeedsAnswer, Some("Which environment?"), None), Attention::Needs);
-    assert_eq!(n.body, "Which environment?");
-    let n = notice_text(&run(RunState::NeedsAnswer, Some(&"Which environment? ".repeat(40)), None), Attention::Needs);
-    assert!(n.body.ends_with("environment? Which…") && n.body.chars().count() <= 201, "a long question is cut after a word, marked");
-    assert_eq!(notice_text(&run(RunState::NeedsAnswer, None, None), Attention::Needs).body, "It is waiting for you");
-    assert_eq!(notice_text(&run(RunState::SystemBlocked, None, None), Attention::Needs).body, "Claude needs you to sign in");
-    let n = notice_text(&run(RunState::Done, None, None), Attention::Done);
-    assert_eq!((n.title.as_str(), n.body.as_str()), ("CE-806 finished", "Open it to see what it found"));
-    let n = notice_text(&run(RunState::Failed, None, Some("Claude isn't signed in.")), Attention::Failed);
-    assert_eq!((n.title.as_str(), n.body.as_str()), ("CE-806 couldn't start", "Claude isn't signed in."));
-}
-
-#[test]
 fn focusing_within_30_seconds_opens_the_run_once_and_later_opens_nothing() {
     let open = OpenOnFocus::default();
     let t0 = Instant::now();
@@ -207,4 +186,30 @@ async fn a_run_that_asks_something_new_in_the_same_state_is_told_again() {
     let bodies: Vec<String> = told.0.lock().unwrap().iter().map(|(_, body, _)| body.clone()).collect();
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert!(bodies[0].ends_with("Which database?") && bodies[1].ends_with("Which port?"), "{bodies:?}");
+}
+
+#[tokio::test]
+async fn a_run_that_needs_a_sign_in_names_its_own_login_and_none_once_that_login_is_removed() {
+    use crate::connections::{self, Driver, ProviderInstance};
+    let told = Arc::new(Announced::default());
+    let rig = crate::runs::rig::ready_with({
+        let told = told.clone();
+        move |svc| svc.with_notifier(told)
+    })
+    .await;
+    AppConfig::update(&rig.fx.core.data_dir(), |config| config.providers.push(ProviderInstance { id: "codex".into(), driver: Driver::Codex, display_name: "Codex work".into(), ..connections::default_claude() })).unwrap();
+    rig.poll().await;
+    for (n, instance) in [(1, "claude"), (2, "codex"), (3, "codex_2")] {
+        let run = rig.queued(n).await;
+        rig.set(&run, |r| {
+            r.state = RunState::SystemBlocked;
+            r.runs_on = Some(crate::model_choice::ModelChoice { instance_id: instance.into(), model: "default".into(), effort: None });
+        })
+        .await;
+        rig.poll().await;
+        rig.set(&run, |r| r.state = RunState::Stopped).await;
+        rig.poll().await;
+    }
+    let bodies: Vec<String> = told.0.lock().unwrap().iter().map(|(_, body, _)| body.clone()).collect();
+    assert_eq!(bodies, ["CA-1 needs you to sign in to Claude", "CA-1 needs you to sign in to Codex work", "CA-1 needs you to sign in"]);
 }

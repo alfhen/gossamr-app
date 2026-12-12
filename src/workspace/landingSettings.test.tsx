@@ -11,12 +11,14 @@ const form = (saved: RepoLanding | null, problem: SaveProblem | null = null) =>
 const saveDisabled = (html: string) => /<button type="submit"[^>]*disabled=""/.test(html);
 
 describe("a repo's landing settings", () => {
-  it("start on I merge, as one choice of two, and say every wave waits for you until you have merged one", () => {
+  it("start on I merge, as one choice of two, and say that Gossamr doesn't merge by itself yet", () => {
     const html = form(SAVED);
     expect(html).toContain('role="radiogroup"');
     expect(html).toMatch(/role="radio" aria-checked="true"[^>]*>I merge</);
+    expect(html).toContain("Gossamr doesn&#x27;t merge by itself yet. You merge each wave&#x27;s pull requests.");
+    expect(html).toContain("Once Gossamr can merge, all five must hold");
     expect(html).toContain("the merge-safety verdict is safe");
-    expect(html).toContain("Until you have merged a wave here yourself, every wave waits for you.");
+    expect(html).toContain("Until you have merged a wave here yourself, every wave will wait for you.");
     expect(html).toContain("Branch protection that applies to admins");
   });
 
@@ -27,7 +29,16 @@ describe("a repo's landing settings", () => {
     expect(saveDisabled(loading)).toBe(true);
     const loaded = form(SAVED);
     expect(loaded).not.toMatch(/<input aria-label="Review bot"[^>]*disabled=""/);
-    expect(loaded).not.toMatch(/role="radio"[^>]*disabled=""/);
+    expect(loaded).toMatch(/role="radio" aria-checked="true"(?![^>]*disabled)[^>]*>I merge</);
+  });
+
+  it("offer no merging by itself, and show a repo saved with it earlier as one you merge, saying so", () => {
+    expect(form(SAVED)).toMatch(/role="radio" aria-checked="false"[^>]*disabled=""[^>]*>Merge when all five hold</);
+    const earlier = form({ ...SAVED, mode: "allFive", reviewBot: "coderabbitai[bot]" });
+    expect(earlier).toMatch(/role="radio" aria-checked="true"[^>]*>I merge</);
+    expect(earlier).toMatch(/role="radio" aria-checked="false"[^>]*disabled=""[^>]*>Merge when all five hold</);
+    expect(earlier).toContain("You chose “Merge when all five hold” here before. It isn&#x27;t on");
+    expect(form(SAVED)).not.toContain("here before");
   });
 
   it("take only an app's login as the review bot, and never github-actions[bot]", () => {
@@ -39,16 +50,16 @@ describe("a repo's landing settings", () => {
   });
 
   it("show a failed save only while the form holds what was sent, and its own checks first", () => {
-    const sent: SaveProblem = { text: "gh holds that account", mode: "allFive", bot: "helper-app[bot]" };
-    const holding = form({ ...SAVED, mode: "allFive", reviewBot: "helper-app[bot]" }, sent);
+    const sent: SaveProblem = { text: "gh holds that account", mode: "person", bot: "helper-app[bot]" };
+    const holding = form({ ...SAVED, reviewBot: "helper-app[bot]" }, sent);
     expect(holding).toContain("gh holds that account");
     expect(saveDisabled(holding)).toBe(false);
-    const edited = form({ ...SAVED, mode: "allFive", reviewBot: "coderabbitai[bot]" }, sent);
+    const edited = form({ ...SAVED, reviewBot: "coderabbitai[bot]" }, sent);
     expect(edited).not.toContain("gh holds that account");
-    const emptied = form({ ...SAVED, mode: "allFive", reviewBot: null }, { ...sent, bot: "" });
-    expect(emptied).toContain("Name the review bot first");
-    expect(emptied).not.toContain("gh holds that account");
-    expect(saveDisabled(emptied)).toBe(true);
+    const wrong = form({ ...SAVED, reviewBot: "ada" }, { ...sent, bot: "ada" });
+    expect(wrong).toContain("isn&#x27;t an app&#x27;s login");
+    expect(wrong).not.toContain("gh holds that account");
+    expect(saveDisabled(wrong)).toBe(true);
   });
 
   it("are kept per repo by the mock, which refuses merging by itself with no review bot", async () => {

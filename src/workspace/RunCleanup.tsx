@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Run } from "../types";
 import { Box, Btn, Sec } from "./AgentSheet";
-import { leftoverSessions, refuserOf, removerOf, type Remover } from "./cleanupLogic";
+import { leftoverSessions, loginLeftIn } from "./cleanupLogic";
 import { useRuns } from "./runsStore";
 import { useWorkspace } from "../workspaceStore";
 
@@ -12,16 +12,14 @@ export interface RunCleanupViewProps {
   busy: boolean;
   /** The name of the login the run was on; null once that login is removed or while it is unknown. */
   login: string | null;
-  /** What removes the worktree. Claude when left out. */
-  remover?: Remover;
-  /** Its own words when it refused. */
+  /** Why the worktree was kept, in git's or the harness's own words. */
   refused: string | null;
   onAsk(): void;
   onCancel(): void;
   onConfirm(): void;
 }
 
-export function RunCleanupView({ run, reason, login, remover = "claude", asking, busy, refused, onAsk, onCancel, onConfirm }: RunCleanupViewProps) {
+export function RunCleanupView({ run, reason, login, asking, busy, refused, onAsk, onCancel, onConfirm }: RunCleanupViewProps) {
   if (run.worktreeRemovedAt) {
     const left = leftoverSessions(run);
     return (
@@ -35,7 +33,7 @@ export function RunCleanupView({ run, reason, login, remover = "claude", asking,
             </p>
             {refused && (
               <p role="alert" data-tone="error" className="selectable m-0 text-ws-danger [overflow-wrap:anywhere] whitespace-pre-wrap">
-                {refuserOf(remover, login)} kept it: {refused}
+                It was kept: {refused}
               </p>
             )}
             <div>
@@ -54,15 +52,11 @@ export function RunCleanupView({ run, reason, login, remover = "claude", asking,
       <Box>
         {reason && <p className="m-0 text-ws-ink">{reason}</p>}
         <p className="m-0 text-sm text-ws-ink2">
-          {remover === "claude"
-            ? "Removes this agent's worktree and branch with claude rm. Claude refuses to remove work that was never pushed, and says why. Gossamr never forces it. The result stays here."
-            : remover === "git"
-              ? "Removes this agent's worktree and branch with git. Git refuses to remove changes or a branch that isn't merged, and says why. Gossamr never forces it. The result stays here."
-              : "Removes this agent's worktree and branch. Gossamr never forces it; work that isn't pushed or merged stays, and you see why. The result stays here."}
+          Removes this agent's worktree and branch with git, never forced. Changes that aren't committed, and commits that aren't pushed or merged, stay, and you see why. The result stays here.
         </p>
         {refused && (
           <p role="alert" data-tone="error" className="selectable m-0 text-ws-danger [overflow-wrap:anywhere] whitespace-pre-wrap">
-            {refuserOf(remover, login)} kept it: {refused}
+            It was kept: {refused}
           </p>
         )}
         {asking ? (
@@ -99,7 +93,5 @@ export function RunCleanup({ run, reason }: { run: Run; reason: string | null })
     setRefused(result?.type === "refused" ? result.message : null);
   };
   const connections = useWorkspace((s) => s.connections);
-  const loaded = useWorkspace((s) => s.connectionsLoaded);
-  const { remover, login } = removerOf(run, connections, loaded);
-  return <RunCleanupView run={run} reason={reason} login={login} remover={remover} asking={asking} busy={busy} refused={refused} onAsk={() => setAsking(true)} onCancel={() => setAsking(false)} onConfirm={() => void confirm()} />;
+  return <RunCleanupView run={run} reason={reason} login={loginLeftIn(run, connections)} asking={asking} busy={busy} refused={refused} onAsk={() => setAsking(true)} onCancel={() => setAsking(false)} onConfirm={() => void confirm()} />;
 }

@@ -242,7 +242,7 @@ describe("timeline: a run is one entry, updated in place", () => {
     expect(runSentence(run("r1", "plan", "queued", 5), "R1", undefined)).toBe("Plan R1 queued");
     expect(runSentence(run("r1", "plan", "needsAnswer", 5), "R1", undefined)).toBe("Plan R1 is waiting on you: it asks a question");
     expect(runSentence(run("r1", "build", "needsPermission", 5), "R1", undefined)).toBe("Build R1 is waiting on you: it needs permission");
-    expect(runSentence(run("r1", "build", "systemBlocked", 5), "R1", undefined)).toBe("Build R1 is waiting on you: sign in to Claude");
+    expect(runSentence(run("r1", "build", "systemBlocked", 5), "R1", undefined)).toBe("Build R1 is waiting on you: it needs you to sign in");
     expect(runSentence(run("r3", "review", "done", 5), "R3", "pass")).toBe("Review R3 finished: the review passes");
     expect(runSentence(run("r3", "review", "done", 5), "R3", "blocking")).toBe("Review R3 finished: changes needed");
     expect(runSentence(run("r3", "review", "done", 5), "R3", null)).toBe("Review R3 finished");
