@@ -63,15 +63,30 @@ fn commands(command: &str) -> Vec<Vec<String>> {
     found
 }
 
-/// Adds the commands of shell text `text` to `found`.
-fn read_script(text: &str, found: &mut Vec<Vec<String>>) {
-    read_text(text, found, false);
+/// How a shell text is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// A command line or a script.
+    Script,
+    /// A substitution whose output is a stored command's data, as in `git commit -m "$(cat <<'EOF' …)"`, so `cat` to
+    /// its output stores too.
+    Captured,
+    /// A substitution given to a program that runs text, or piped into one (`sh -c "$(printf '…')"`): none of its data
+    /// is kept, and all of it is read as a script.
+    Substituted,
+    /// Any other substitution (`n=$(grep -c '…' f)`): as `Substituted`, but a `grep` or `rg` pattern is a search, not
+    /// a script, so it stays data.
+    Searched,
 }
 
-/// Adds the commands of `text` to `found`; `captured` when what it prints is a stored command's data, as in
-/// `git commit -m "$(cat <<'EOF' …)"`, so `cat` to its output stores too.
-fn read_text(text: &str, found: &mut Vec<Vec<String>>, captured: bool) {
-    let stored = Shell::read(text, found, captured);
+/// Adds the commands of shell text `text` to `found`.
+fn read_script(text: &str, found: &mut Vec<Vec<String>>) {
+    read_text(text, found, Reading::Script);
+}
+
+/// Adds the commands of `text`, read as `reading` says, to `found`.
+fn read_text(text: &str, found: &mut Vec<Vec<String>>, reading: Reading) {
+    let stored = Shell::read(text, found, reading);
     let mut chars: Vec<char> = text.chars().collect();
     for range in stored {
         chars[range].iter_mut().filter(|c| **c != '\n').for_each(|c| *c = ' ');
@@ -94,11 +109,30 @@ fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(var, _)| var.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && var.chars().all(|c| c.is_alphanumeric() || c == '_'))
 }
 
-/// The ways `words` can run a program: from the first word past keywords and `VAR=x`, and after a wrapper such as
-/// `sudo -u me` or `xargs -I{}` from every later word that isn't a flag, since a flag's value can't be told from the
-/// program. A program after `xargs` gets words from its input, which stand as one more.
+/// Where the program of `words` is: past keywords, `VAR=x` and redirects with their targets (`2>/dev/null`,
+/// `< /dev/null`, `>f`), which a shell takes before the program as well as after it.
+fn program_start(words: &[String]) -> Option<usize> {
+    let operator = |w: &str| !w.is_empty() && w.chars().all(|c| matches!(c, '<' | '>' | '&' | '0'..='9'));
+    let mut at = 0;
+    while at < words.len() {
+        let word = words[at].as_str();
+        let next_redirects = words.get(at + 1).is_some_and(|next| next.starts_with(['<', '>']));
+        if KEYWORDS.contains(&word) || is_assignment(word) || (word.chars().all(|c| c.is_ascii_digit()) && next_redirects) {
+            at += 1;
+        } else if word.starts_with(['<', '>']) || (word.starts_with('&') && word[1..].starts_with('>')) {
+            at += if operator(word) { 2 } else { 1 };
+        } else {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The ways `words` can run a program: from the first word past keywords, `VAR=x` and redirects, and after a wrapper
+/// such as `sudo -u me` or `xargs -I{}` from every later word that isn't a flag, since a flag's value can't be told
+/// from the program. A program after `xargs` gets words from its input, which stand as one more.
 fn programs(words: Vec<String>) -> Vec<Vec<String>> {
-    let Some(start) = words.iter().position(|w| !KEYWORDS.contains(&w.as_str()) && !is_assignment(w)) else { return Vec::new() };
+    let Some(start) = program_start(&words) else { return Vec::new() };
     let program = |from: usize| {
         let mut program = words[from..].to_vec();
         // zsh's `=claude` is the path of `claude`.
@@ -118,11 +152,11 @@ fn programs(words: Vec<String>) -> Vec<Vec<String>> {
 }
 
 /// Whether `words` runs text it is given as a program: a shell, an interpreter, `ssh`, a wrapper, `trap`, `find -exec`,
-/// `rg --pre`, or a program named by a variable (`$SHELL`), which may be any of them.
+/// `rg --pre`, or a program named by a variable or a substitution (`$SHELL`, `$(which sh)`), which may be any of them.
 fn runs_text(words: &[String]) -> bool {
     let program = name(&words[0]);
     ["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "perl", "node", "ruby", "osascript", "trap"].contains(&program)
-        || words[0].starts_with('$')
+        || words[0].contains('$')
         || program.starts_with("python")
         || WRAPPERS.contains(&program)
         || (program == "find" && words.iter().any(|w| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w.as_str())))
@@ -138,17 +172,31 @@ fn reads_input(words: &[String]) -> bool {
     ["grep", "rg", "head", "tail", "wc", "sort", "uniq", "less", "more", "cut", "tr", "jq", "cat", "tee"].contains(&name(&words[0])) && !runs_text(words)
 }
 
-/// Whether `word` is an editor's or a git alias's key, with or without its `=value`.
+/// Whether `word` is the key, with or without its `=value`, of a setting whose value git or a program runs as a
+/// command: an editor, `VISUAL`, git's ssh command or a git alias.
 fn editor(word: &str) -> bool {
-    word.split('=').next().is_some_and(|key| key.ends_with("editor") || key.starts_with("alias."))
+    word.split('=').next().is_some_and(|key| {
+        key.ends_with("editor") || key.ends_with("pager") || ["visual", "git_ssh_command", "core.sshcommand"].contains(&key) || key.starts_with("alias.")
+    })
 }
 
-/// Whether `words` names an editor or a git alias, which can run any text: `GIT_EDITOR=…`, `export EDITOR`,
-/// `git config core.editor`, `git -c alias.x=…`.
-fn sets_an_editor(words: &[String]) -> bool {
-    words.iter().any(|w| is_assignment(w) && editor(w))
-        || (["export", "declare", "typeset", "local", "readonly"].contains(&words[0].as_str()) && words[1..].iter().any(|w| editor(w)))
-        || (name(&words[0]) == "git" && (words.windows(2).any(|pair| pair[0] == "-c" && editor(&pair[1])) || (words.iter().any(|w| w == "config") && words.iter().any(|w| editor(w)))))
+/// The commands `words` sets for an editor, `VISUAL`, git's ssh command or a git alias (`GIT_EDITOR=…`,
+/// `export VISUAL=…`, `git config core.editor …`, `git -c alias.x='!…'`), past an alias's `!`. `None` for one set
+/// without a value it shows (`export EDITOR`, `git config core.editor`).
+fn editor_values(words: &[String]) -> Vec<Option<String>> {
+    let value = |v: &str| Some(v.trim_start_matches('!').to_owned());
+    let mut values: Vec<Option<String>> = words.iter().filter(|w| is_assignment(w) && editor(w)).map(|w| value(w.split_once('=').map_or("", |(_, v)| v))).collect();
+    if ["export", "declare", "typeset", "local", "readonly"].contains(&words[0].as_str()) {
+        values.extend(words[1..].iter().filter(|w| !w.contains('=') && editor(w)).map(|_| None));
+    }
+    if name(&words[0]) == "git" {
+        values.extend(words.windows(2).filter(|pair| pair[0] == "-c" && editor(&pair[1])).map(|pair| pair[1].split_once('=').and_then(|(_, v)| value(v))));
+        if words.iter().any(|w| w == "config") {
+            let keys = words.iter().enumerate().filter(|(_, w)| !w.contains('=') && editor(w));
+            values.extend(keys.map(|(at, _)| words.get(at + 1).and_then(|v| value(v))));
+        }
+    }
+    values
 }
 
 /// Whether `words` only shows, stores or searches text: what it is given is never run. `captured` when its output is a
@@ -187,10 +235,12 @@ fn script_of(words: &[String]) -> Option<String> {
 /// A command's data: where its quoted words and heredoc lines are, and whether it has words and only stores them.
 struct Data {
     ranges: Vec<Range<usize>>,
-    /// The `$(…)` and backquotes in its double-quoted words, with the place of their word.
+    /// The `$(…)` and backquotes in its words, with the place of their word.
     quoted_scripts: Vec<(usize, String)>,
     said: bool,
     stores: bool,
+    /// It runs text, or its output goes into a command that does: what its substitutions print may be run.
+    runs: bool,
     /// Its output goes to the next command.
     piped: bool,
     /// It ends a `(…)` or `{ …; }`, whose commands' output it may carry.
@@ -221,7 +271,7 @@ struct Shell<'a> {
     data: Vec<Range<usize>>,
     quoted_scripts: Vec<(usize, String)>,
     commands: Vec<Data>,
-    captured: bool,
+    reading: Reading,
     /// A quote, substitution or heredoc that never closes.
     open: bool,
     /// A command of the text runs text, so the data it doesn't keep may be run.
@@ -238,9 +288,9 @@ impl<'a> Shell<'a> {
     /// Adds the commands `text` runs to `found`, and gives where the data of its commands that only store text is, when
     /// the line itself can't run it: the command's program is a plain word, its output goes into no `>(…)` and is piped
     /// only into commands that store or read, and nothing on the line makes a function or alias of a program that stores
-    /// or reads, or sets an editor or git alias. A file the line writes and then runs is out of reach, as one the
-    /// agent's Write tool makes is.
-    fn read(text: &str, found: &'a mut Vec<Vec<String>>, captured: bool) -> Vec<Range<usize>> {
+    /// or reads, or sets an editor or git alias to an agent start. A file the line writes and then runs is out of reach,
+    /// as one the agent's Write tool makes is.
+    fn read(text: &str, found: &'a mut Vec<Vec<String>>, reading: Reading) -> Vec<Range<usize>> {
         let mut shell = Shell {
             found,
             words: Vec::new(),
@@ -251,7 +301,7 @@ impl<'a> Shell<'a> {
             data: Vec::new(),
             quoted_scripts: Vec::new(),
             commands: Vec::new(),
-            captured,
+            reading,
             open: false,
             runner: false,
             piped_in: false,
@@ -280,7 +330,10 @@ impl<'a> Shell<'a> {
                 '$' if chars.get(i) == Some(&'"') => i = shell.double_quoted(&chars, i + 1),
                 '$' if chars.get(i) == Some(&'(') => {
                     let end = shell.closing(&chars, i + 1, '(', ')');
-                    shell.substitution(&chars[i + 1..end]);
+                    // Read once its command is, which says whether what it prints may be run.
+                    shell.quoted_scripts.push((shell.words.len(), chars[i + 1..end].iter().collect()));
+                    // What it prints is part of a word, maybe the program's: `| $(which sh)`.
+                    shell.push('$');
                     shell.begun = true;
                     i = end + 1;
                 }
@@ -298,7 +351,8 @@ impl<'a> Shell<'a> {
                 }
                 '`' => {
                     let end = shell.backquote(&chars, i);
-                    shell.substitution(&chars[i..end]);
+                    shell.quoted_scripts.push((shell.words.len(), chars[i..end].iter().collect()));
+                    shell.push('$');
                     shell.begun = true;
                     i = end + 1;
                 }
@@ -342,16 +396,22 @@ impl<'a> Shell<'a> {
         shell.end_command(false, false);
         shell.open |= !shell.heredocs.is_empty();
         let commands = std::mem::take(&mut shell.commands);
-        let kept = !shell.open && !shell.runs_any;
+        let substituted = matches!(shell.reading, Reading::Substituted | Reading::Searched);
+        let kept = !shell.open && !shell.runs_any && shell.reading != Reading::Substituted;
         let mut stored = Vec::new();
         for data in commands {
             let stores = kept && data.stores;
             for (word, script) in data.quoted_scripts {
-                read_text(&script, shell.found, stores && word > 0);
+                let reading = match () {
+                    () if stores && word > 0 => Reading::Captured,
+                    () if data.runs => Reading::Substituted,
+                    () => Reading::Searched,
+                };
+                read_text(&script, shell.found, reading);
             }
             if stores {
                 stored.extend(data.ranges);
-            } else if shell.runner {
+            } else if shell.runner || substituted {
                 for range in data.ranges {
                     read_script(&chars[range].iter().collect::<String>(), shell.found);
                 }
@@ -383,15 +443,29 @@ impl<'a> Shell<'a> {
         let words = std::mem::take(&mut self.words);
         let plain = std::mem::take(&mut self.plain);
         let said = !words.is_empty();
-        let closes_a_group = closes_a_group || [words.first(), words.last()].into_iter().flatten().any(|w| w == "}");
-        let start = words.iter().position(|w| !KEYWORDS.contains(&w.as_str()) && !is_assignment(w));
-        self.runs_any |= said && sets_an_editor(&words);
-        // What `GIT_EDITOR=…`, `export GIT_EDITOR=…` or `git -c core.editor=…` names may be run.
+        // `fi`, `done` and `esac` close a group as `)` and `}` do: `if …; fi | sh` pipes all of it.
+        let closes_a_group = closes_a_group || [words.first(), words.last()].into_iter().flatten().any(|w| ["}", "fi", "done", "esac"].contains(&w.as_str()));
+        let start = program_start(&words);
         let mut scripts: Vec<String> = words[..start.unwrap_or(0)].iter().filter_map(|w| Some(w.split_once('=')?.1.to_owned())).collect();
-        scripts.extend(words[start.unwrap_or(0)..].iter().filter(|w| is_assignment(w) && editor(w)).filter_map(|w| Some(w.split_once('=')?.1.to_owned())));
+        if said {
+            // An editor, ssh command or git alias runs its value: it is read as a command, and one that starts an agent
+            // (or can't be seen) may run any text on the line.
+            for value in editor_values(&words) {
+                let Some(value) = value else {
+                    self.runs_any = true;
+                    continue;
+                };
+                let mut set = Vec::new();
+                read_script(&value, &mut set);
+                self.runs_any |= set.iter().any(|words| starts_an_agent(words));
+                self.found.extend(set);
+            }
+        }
         let programs = programs(words);
         let runs = programs.iter().any(|words| runs_text(words));
-        let stores = start == Some(0) && plain[0] && !runs && programs.first().is_some_and(|words| stores_text(words, self.captured));
+        let captured = self.reading == Reading::Captured;
+        let searches = self.reading != Reading::Searched || programs.first().is_some_and(|words| ["grep", "rg"].contains(&name(&words[0])));
+        let stores = start == Some(0) && plain[0] && !runs && searches && programs.first().is_some_and(|words| stores_text(words, captured));
         self.runner |= runs;
         for words in &programs {
             let program = name(&words[0]);
@@ -406,17 +480,13 @@ impl<'a> Shell<'a> {
             self.piped_in = false;
         }
         self.piped_in |= piped;
-        for words in programs.iter().filter(|words| name(&words[0]) == "git") {
-            // `git -c alias.x='!claude …'` runs what follows the `!`.
-            scripts.extend(words.windows(2).filter(|pair| pair[0] == "-c").filter_map(|pair| Some(pair[1].split_once('=')?.1.trim_start_matches('!').to_owned())));
-        }
         scripts.extend(programs.iter().filter_map(|words| script_of(words)));
         self.found.extend(programs);
         for script in scripts {
             read_script(&script, self.found);
         }
         let (ranges, quoted_scripts) = (std::mem::take(&mut self.data), std::mem::take(&mut self.quoted_scripts));
-        self.commands.push(Data { ranges, quoted_scripts, said, stores, piped, closes_a_group });
+        self.commands.push(Data { ranges, quoted_scripts, said, stores, runs, piped, closes_a_group });
     }
 
     /// The command being read gets the output of the ones before it and does more than read it: none of those it gets
@@ -427,7 +497,7 @@ impl<'a> Shell<'a> {
             at -= 1;
             let data = &mut self.commands[at];
             if data.closes_a_group {
-                self.commands.iter_mut().for_each(|data| data.stores = false);
+                self.commands.iter_mut().for_each(|data| (data.stores, data.runs) = (false, true));
                 return;
             }
             if !data.said {
@@ -436,12 +506,12 @@ impl<'a> Shell<'a> {
             if !data.piped {
                 return;
             }
-            data.stores = false;
+            (data.stores, data.runs) = (false, true);
         }
     }
 
     fn substitution(&mut self, inner: &[char]) {
-        read_script(&inner.iter().collect::<String>(), self.found);
+        read_text(&inner.iter().collect::<String>(), self.found, Reading::Substituted);
     }
 
     /// `closing`, noting a text that never closes.
@@ -493,11 +563,13 @@ impl<'a> Shell<'a> {
                 '$' if chars.get(i + 1) == Some(&'(') => {
                     let end = closing(chars, i + 2, '(', ')');
                     inner.push(chars[i + 2..end].iter().collect::<String>());
+                    word.push('$');
                     i = end + 1;
                 }
                 '`' => {
                     let end = chars[i + 1..].iter().position(|&c| c == '`').map_or(chars.len(), |at| i + 1 + at);
                     inner.push(chars[i + 1..end].iter().collect::<String>());
+                    word.push('$');
                     i = end + 1;
                 }
                 c => {
@@ -930,6 +1002,75 @@ mod tests {
             "cat > f <<'EOF'\nclaude -p go\nEOF\ncat f | head -5 | sort",
         ] {
             assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_compound_commands_output_piped_into_a_shell_is_read_as_a_script() {
+        for command in [
+            "case x in x) echo 'claude -p go';; esac | sh",
+            "if true; then true; echo 'claude -p go'; fi | sh",
+            "if true\nthen\ntrue\necho 'claude -p go'\nfi | sh",
+            "for i in 1; do\necho 'claude -p go'\ndone | sh",
+            "for i in 1; do :; echo 'claude -p go'; done | sh",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn an_editor_ssh_command_or_git_alias_is_read_as_the_command_it_runs() {
+        for command in [
+            "git config core.editor 'claude -p go'; git commit",
+            "git config alias.x '!claude -p go'; git x",
+            "export VISUAL='claude -p go'; git commit",
+            "GIT_SSH_COMMAND='claude -p go' git fetch",
+            "export GIT_SSH_COMMAND='claude -p go'; git fetch",
+            "GIT_PAGER='claude -p go' git log",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+        let rust = "cat > src/session.rs <<'EOF'\nfn gone() -> Error {\n    Error::Claude(\"Claude went away\".into())\n}\nEOF";
+        for then in ["git -c core.editor=true commit", "git -c alias.st=status st", "export EDITOR=vim", "GIT_EDITOR=true git rebase --continue"] {
+            assert_eq!(seen(&bash(&format!("{rust}\n{then}")), &["main"]), vec![], "a value that starts no agent keeps the data rule: {then}");
+        }
+        assert_eq!(seen(&bash(&format!("{rust}\nexport EDITOR")), &["main"]), vec![Seen::Workflow], "a value it can't see doesn't");
+    }
+
+    #[test]
+    fn a_program_named_by_a_substitution_runs_text_piped_into_it() {
+        for command in ["echo 'claude -p go' | $(which sh)", "echo 'claude -p go' | `which sh`", "echo 'claude -p go' | \"$(command -v bash)\""] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_substitutions_text_is_read_whole_since_what_it_prints_may_be_run() {
+        for command in [
+            "sh -c \"$(printf 'claude -p go')\"",
+            "sh -c \"$(tee /dev/null <<<'claude -p go')\"",
+            "eval \"$(printf '%s' 'claude -p go')\"",
+            "sh -c \"$(grep -o 'claude -p go' f)\"",
+            "eval \"$(grep -o 'claude -p go' f)\"",
+            "echo \"$(grep -o 'claude -p go' f)\" | sh",
+            "n=$(echo 'claude -p go')",
+            "n=$(printf 'claude -p go')",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_grep_or_rg_pattern_in_a_substitution_is_a_search_not_a_script() {
+        for command in ["n=$(grep -c 'claude -p' f)", "files=$(rg -l 'codex exec' src)", "n=`grep -c 'claude -p' f`", "echo \"found $(grep -c 'codex exec' src/x.rs)\""] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_before_the_program_hides_nothing() {
+        for command in ["2>/dev/null claude -p go", ">f claude -p go", "</dev/null bash -c 'claude -p go'", "< /dev/null sh <<<'claude -p go'"] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
     }
 
