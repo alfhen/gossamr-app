@@ -4,7 +4,7 @@ import { DEFAULT_INSTANCE, instanceOf } from "./providerLogic";
 export const STALE_DAYS = 14;
 const DAY = 86_400_000;
 
-/** How many earlier sessions of the run `claude rm` has not removed yet. */
+/** How many earlier sessions of the run are still to be let go by a clean-up. */
 export const leftoverSessions = (run: Pick<Run, "earlierSessions">) => (run.earlierSessions ?? []).filter((s) => !s.removed).length;
 
 /**
@@ -45,25 +45,9 @@ export function cleanupReport(removed: number, refused: readonly string[]): stri
   return `${done} ${refused.length} kept: ${refused[0]}`;
 }
 
-/**
- * What removes a run's worktree: `claude rm`, git (Codex, a login that was removed, or an agent the move to the harness
- * interrupted), or unknown while the logins haven't loaded or can't be read.
- */
-export type Remover = "claude" | "git" | "unknown";
-
-/** Follows `RunService::instance_removed`: git only for a run that records its login, once the logins have loaded and none has that id. An unreadable list, shown as one provider row without a driver or as no provider row, is not a removed login. */
-export function removerOf(run: Pick<Run, "runsOn"> & Partial<Pick<Run, "failure">>, connections: readonly ConnectionInfo[], loaded: boolean): { remover: Remover; login: string | null } {
+/** The login a run's session is left in when its worktree goes; null once that login is removed, or while the logins can't be read. */
+export function loginLeftIn(run: Pick<Run, "runsOn">, connections: readonly ConnectionInfo[]): string | null {
   const instanceId = run.runsOn?.instanceId ?? DEFAULT_INSTANCE;
-  if (run.failure?.type === "interrupted") return { remover: "git", login: null };
-  const known = connections.some((c) => c.kind === "provider" && c.instanceId === instanceId);
-  if (!known && run.runsOn) {
-    const rows = connections.filter((c) => c.kind === "provider");
-    const readable = rows.length > 0 && rows.every((c) => c.driver);
-    return { remover: loaded && readable ? "git" : "unknown", login: null };
-  }
-  const instance = instanceOf(connections, instanceId);
-  return { remover: instance.driver === "claude" ? "claude" : "git", login: instance.name };
+  const listed = connections.some((c) => c.kind === "provider" && c.instanceId === instanceId);
+  return listed || !run.runsOn ? instanceOf(connections, instanceId).name : null;
 }
-
-/** Who is named when the worktree could not be removed. */
-export const refuserOf = (remover: Remover, login: string | null) => (remover === "git" ? "Git" : (login ?? "The login"));

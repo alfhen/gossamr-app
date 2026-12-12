@@ -1031,7 +1031,7 @@ async fn gemini_a_leftover_agy_from_a_dead_harness_is_stopped_by_its_stored_pid_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     second.shutdown().await;
-    assert_eq!(Store::open(&first.data).unwrap().agents().unwrap(), [], "its agent gone, nothing is on record");
+    assert_eq!(reopen(&first.data).await.agents().unwrap(), [], "its agent gone, nothing is on record");
 }
 
 fn rig_at_with(data: &Path, fixture: &Path, store: Store) -> Harness {

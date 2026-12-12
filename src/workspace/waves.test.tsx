@@ -132,6 +132,26 @@ describe("the wave list", () => {
     expect((await b.wavesList())[0].state).toBe("declined");
   });
 
+  it("is turned down by the mock's Start while its agents would run on Codex, and starts on a Claude login or one that was removed", async () => {
+    const b = new MockBackend();
+    const ws = await b.workstreamsOpen({ connectionId: "mock", externalId: "CA-401", key: "CA-401" });
+    const on = (instanceId: string) => b.workstreamsSetModel(ws.id, { instanceId, model: "default" });
+    const codex = (await b.providerAdd("codex", "Codex work")).instanceId;
+    const claude = (await b.providerAdd("claude", "Claude work", "~/.claude-work")).instanceId;
+    b.waves = ["a", "b", "c"].map((id) => wave("proposed", { id, workstream: ws.id }));
+    await on(codex);
+    await expect(b.wavesAct("a", "start")).rejects.toThrow("Waves run on Claude, and this workstream's agents run on Codex work. Pick a Claude login for this workstream's agents, then start the wave.");
+    expect((await b.wavesList())[0]).toMatchObject({ state: "proposed", decidedAt: null });
+    await on(claude);
+    await b.wavesAct("a", "start");
+    await b.workstreamsSetModel(ws.id, null);
+    await b.wavesAct("b", "start");
+    await on(codex);
+    (b as unknown as { providers: { remove(id: string): void } }).providers.remove(codex);
+    await b.wavesAct("c", "start");
+    expect((await b.wavesList()).map((w) => w.state)).toEqual(["running", "running", "running"]);
+  });
+
   it("links a wave waiting in Needs you to its need there, without its buttons or its text, and keeps the rest as they were", () => {
     const waves = [wave("proposed"), wave("blocked"), wave("interrupted"), wave("running")];
     const html = renderToStaticMarkup(<WaveRows waves={waves} needs={of(waves)} onAct={vi.fn()} />);

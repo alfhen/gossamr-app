@@ -178,6 +178,13 @@ describe("needs: the sign-in label", () => {
     expect(n.why).toBe("R1 needs you to sign in to Claude.");
     expect(`${n.title} ${n.why}`).not.toMatch(/permission/i);
   });
+
+  it("names the login the run is on, whichever provider's it is", () => {
+    const ws = view("ws-1", "CA-401", { runs: ["r1"] });
+    const codex = { kind: "provider", id: "codex_2", instanceId: "codex_2", driver: "codex", displayName: "Codex work" } as ConnectionInfo;
+    const [n] = needs(input({ workstreams: [ws], runs: [run("r1", "build", "systemBlocked", { runsOn: { instanceId: "codex_2", model: "default" } })], connections: [codex] }));
+    expect([n.title, n.why]).toEqual(["R1 needs you to sign in to Codex work", "R1 needs you to sign in to Codex work."]);
+  });
 });
 
 describe("needs: rank", () => {

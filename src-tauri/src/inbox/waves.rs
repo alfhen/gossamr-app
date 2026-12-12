@@ -8,6 +8,7 @@ use super::landing::GATES_FILE;
 use super::Core;
 use crate::auth::Scope;
 use crate::config::AppConfig;
+use crate::connections::Driver;
 use crate::domain::wave::{checked_base, checked_plan, wave_brief, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
 use crate::domain::{Actor, ClonePlan, Role, Run, WorkstreamEvent};
 use crate::error::{Error, Result};
@@ -158,6 +159,8 @@ impl Core {
 
     /// The person starts a proposed wave: its agent is queued in the wave's workstream, on the clone `plan` found, in a
     /// worktree cut from the wave's base when it has one. Starting it twice queues one agent.
+    /// A wave needs Claude's Workflow tool and the `run-wave` skill, so it is refused when its agent would run on another
+    /// provider. A login that was removed is let through: its run waits for you to pick another, as any run does.
     pub async fn start_wave(&self, scope: &Scope, wave: &Wave, plan: ClonePlan) -> Result<Run> {
         let default_branch = plan.base.clone();
         let plan = ClonePlan { base: wave.base.clone().unwrap_or(plan.base), ..plan };
@@ -165,13 +168,16 @@ impl Core {
         let (spec, _) = self.build_pip_run(scope, &wave.workstream, None, ask, wave.repo.clone(), plan).await?;
         let now = Utc::now();
         let run = Run::queued(proposals::new_id()?, String::new(), scope.connection_id.clone(), None, spec, now);
-        let default_choice = AppConfig::load(&self.data_dir).models.agents;
+        let AppConfig { providers, models, .. } = AppConfig::load(&self.data_dir);
         let (connection_id, ws, key) = (scope.connection_id.clone(), wave.workstream.clone(), format!("wave:{}", wave.id));
         let _removal = self.draft_gate.lock().await;
         self.with_app_db_atomically_for(scope, |db| {
             let mut run = run;
             super::workstreams::require_startable(db, &connection_id, &ws, None)?;
-            run.runs_on = db.workstream(&ws)?.and_then(|w| w.agents_model).or(default_choice);
+            run.runs_on = db.workstream(&ws)?.and_then(|w| w.agents_model).or(models.agents);
+            if let Some(login) = providers.iter().find(|p| p.id == run.instance_id() && p.driver != Driver::Claude) {
+                return Err(refuse(format!("Waves run on Claude, and this workstream's agents run on {}. Pick a Claude login for this workstream's agents, then start the wave.", login.display_name)));
+            }
             let (run, fresh) = db.insert_started_run(&run, &key)?;
             if fresh {
                 // Declined since it was read: the error rolls the queued run back.
@@ -360,6 +366,58 @@ mod tests {
         assert!(run.spec.brief.contains("from the default branch.") && !run.spec.brief.contains("harness"));
         assert_eq!(run.spec.base, "main", "its worktree is cut from the default branch, as before");
         assert_eq!(fx.core.wave_default_branch(&run.id).await.unwrap(), None, "the guard watches the run's base alone");
+    }
+
+    #[tokio::test]
+    async fn a_wave_starts_only_when_its_agent_runs_on_claude_and_stays_proposed_otherwise() {
+        use crate::connections::{default_claude, remove_provider, ProviderInstance};
+        use crate::model_choice::ModelChoice;
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+        let dir = fx.core.data_dir();
+        AppConfig::update(&dir, |config| {
+            for (id, driver, name) in [("codex", Driver::Codex, "Codex work"), ("gemini", Driver::Gemini, "Gemini"), ("claude_2", Driver::Claude, "Claude work")] {
+                config.providers.push(ProviderInstance { id: id.into(), driver, display_name: name.into(), ..default_claude() });
+            }
+        })
+        .unwrap();
+        let pick = |id: &str| Some(ModelChoice { instance_id: id.into(), model: "default".into(), effort: None });
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let plan = |n: usize| ClonePlan { path: clone.canonicalize().unwrap(), base: "main".into(), name: format!("wave-{n}") };
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let entries = ["H1".to_string()];
+        let propose = || fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &entries, None, "Ready.");
+        let wave = propose().await.unwrap();
+        let on = |choice: Option<ModelChoice>| fx.core.set_workstream_model(&fx.scope, &ws.id, choice);
+
+        let refused = |name: &str| format!("Waves run on Claude, and this workstream's agents run on {name}. Pick a Claude login for this workstream's agents, then start the wave.");
+        for (id, name) in [("codex", "Codex work"), ("gemini", "Gemini")] {
+            on(pick(id)).await.unwrap();
+            assert_eq!(fx.core.start_wave(&fx.scope, &wave, plan(1)).await.unwrap_err().to_string(), refused(name), "the workstream's choice");
+        }
+        on(None).await.unwrap();
+        AppConfig::update(&dir, |config| config.models.agents = pick("codex")).unwrap();
+        assert_eq!(fx.core.start_wave(&fx.scope, &wave, plan(1)).await.unwrap_err().to_string(), refused("Codex work"), "the Settings default");
+        assert_eq!(fx.core.wave_in(&fx.scope, &wave.id).await.unwrap().state, WaveState::Proposed);
+        assert!(fx.core.runs_in(&fx.scope, &crate::domain::RunQuery::default()).await.unwrap().is_empty(), "nothing was queued");
+
+        on(pick("claude_2")).await.unwrap();
+        let run = fx.core.start_wave(&fx.scope, &wave, plan(1)).await.unwrap();
+        assert_eq!(run.runs_on, pick("claude_2"), "another Claude login, over the Settings default");
+
+        on(None).await.unwrap();
+        AppConfig::update(&dir, |config| config.models.agents = None).unwrap();
+        let run = fx.core.start_wave(&fx.scope, &propose().await.unwrap(), plan(2)).await.unwrap();
+        assert_eq!(run.runs_on, None, "no choice starts");
+
+        on(pick("codex")).await.unwrap();
+        AppConfig::update(&dir, |config| {
+            remove_provider(config, "codex");
+        })
+        .unwrap();
+        let run = fx.core.start_wave(&fx.scope, &propose().await.unwrap(), plan(3)).await.unwrap();
+        assert_eq!(run.runs_on, pick("codex"), "a removed login queues, and the run waits for another");
     }
 
     #[tokio::test]

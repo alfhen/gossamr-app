@@ -140,25 +140,13 @@ describe("the Archived section", () => {
     expect(out).toContain(">…abc123<");
   });
 
-  it("names the tool that removes the folder, by the run's login", () => {
+  it("says that git removes the folder and what keeps it, and why one was kept", () => {
     const folder = { path: "/p", removable: true, reason: null, bytes: 1 };
-    const ask = (over: object) => view({ asking: { id: "a1", info: folder, removeWorktree: false, busy: false, refused: null, ...over } });
-    expect(ask({ remover: "git", login: "Codex" })).toContain("Removed with git");
-    expect(ask({ remover: "git", login: null })).toContain("Removed with git");
-    expect(ask({ remover: "claude", login: "Claude" })).toContain("Removed with claude rm");
-    const unknown = ask({ remover: "unknown", login: null });
-    expect(unknown).toContain("only if the work in it is pushed or merged");
-    expect(unknown).not.toContain("claude rm");
-  });
-
-  it("names git, or the login when Claude removes it, in a refusal", () => {
-    const folder = { path: "/p", removable: true, reason: null, bytes: 1 };
-    const ask = (login: string | null) => view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused: "no", remover: "git", login } });
-    expect(ask("Codex")).toContain("Git kept it: no");
-    expect(ask(null)).toContain("Git kept it: no");
-    const claude = view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused: "no", remover: "claude", login: "Claude work" } });
-    expect(claude).toContain("Claude work kept it: no");
-    expect(view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused: "no", remover: "unknown", login: null } })).toContain("The login kept it: no");
+    const ask = (refused: string | null) => view({ asking: { id: "a1", info: folder, removeWorktree: true, busy: false, refused } });
+    expect(ask(null)).toContain("Removed with git, never forced.");
+    expect(ask(null)).toContain("commits that aren&#x27;t pushed or merged, keep it.");
+    expect(ask(null)).not.toContain("claude rm");
+    expect(ask("no")).toContain("It was kept: no. Nothing was deleted.");
   });
 
   it("is collapsed to a count and opens to rows with Restore and Delete permanently", () => {
