@@ -420,36 +420,64 @@ pub struct Stream {
     aside: std::cell::RefCell<Vec<Body>>,
     /// The work running in the background: while any runs the session's work is not finished, though its turn ended.
     tasks: BackgroundTasks,
+    /// Claude said the login's usage limit is refusing turns, and when it resets if it said: a turn that fails while it
+    /// holds fails as one. Claude says the limit only when it changes, so the mark outlasts a turn: a prompt sent before
+    /// the reset meets it again with no new word. A turn that succeeds, a status other than rejected, a fall back to
+    /// another model and a failure of the session clear it; so does a rejected limit that extra usage carries on past.
+    limited: Option<Option<i64>>,
 }
 
 /// Claude's background tasks by task id, each a workflow or a command. The first of a kind to begin and the last of it to
-/// end are said (`background`), so a turn's end with one running is no end of the work. A command run in the foreground
-/// is a task too (`is_backgrounded` false), but it ends inside its turn, so it is no part of this; a task of a type no
-/// recording has shown is none either.
+/// end are said (`background`), so a turn's end with one running is no end of the work. A task run in the foreground
+/// (`is_backgrounded` false, or a command that does not say) ends inside its turn, so it is no part of this until Claude
+/// moves it to the background, which only `task_updated` says: at its timeout, or to let a queued message through. Any
+/// other task (a background subagent, a teammate, a remote agent, a monitor, or a type no recording has shown) counts as
+/// a command: each can wake the session when it ends, and a close of the session would end it. Claude's own
+/// housekeeping after a turn is none of the agent's work.
 #[derive(Default)]
-pub(crate) struct BackgroundTasks(HashMap<String, BackgroundKind>);
+pub(crate) struct BackgroundTasks {
+    running: HashMap<String, BackgroundKind>,
+    foreground: std::collections::HashSet<String>,
+}
+
+/// Claude's own tasks between turns, which the agent never started. Claude marks its housekeeping `ambient` too, which
+/// a host is to leave out (a fork worker, a watcher it starts by itself); these are left out even unmarked.
+const HOUSEKEEPING: [&str; 3] = ["post_turn_memory", "dream", "auto_mode_scan"];
 
 impl BackgroundTasks {
-    /// What a `system` line says of the background, if anything: a workflow or a backgrounded command began
-    /// (`task_started`), or a task ended (`task_notification`, whatever its status).
+    /// What a `system` line says of the background, if anything: a task other than a foreground one began
+    /// (`task_started`), a foreground one moved to the background (`task_updated`), or a task ended
+    /// (`task_notification`, whatever its status).
     pub(crate) fn read(&mut self, line: &Value) -> Option<Body> {
         let task = line["task_id"].as_str()?;
         match line["subtype"].as_str()? {
+            "task_started" if line["ambient"] == true => None,
             "task_started" => {
-                let kind = match line["task_type"].as_str()? {
-                    "local_workflow" => BackgroundKind::Workflow,
-                    "local_bash" if line["is_backgrounded"] == true => BackgroundKind::Command,
-                    _ => return None,
+                let foreground = match line["task_type"].as_str() {
+                    Some(own) if HOUSEKEEPING.contains(&own) => return None,
+                    Some("local_workflow") => return self.begin(task, BackgroundKind::Workflow),
+                    Some("local_bash") => line["is_backgrounded"] != true,
+                    _ => line["is_backgrounded"] == false,
                 };
-                let first = !self.0.values().any(|running| *running == kind);
-                (self.0.insert(task.to_owned(), kind).is_none() && first).then_some(Body::Background { running: true, kind })
+                if foreground {
+                    self.foreground.insert(task.to_owned());
+                    return None;
+                }
+                self.begin(task, BackgroundKind::Command)
             }
+            "task_updated" if line["patch"]["is_backgrounded"] == true && self.foreground.remove(task) => self.begin(task, BackgroundKind::Command),
             "task_notification" => {
-                let kind = self.0.remove(task)?;
-                (!self.0.values().any(|running| *running == kind)).then_some(Body::Background { running: false, kind })
+                self.foreground.remove(task);
+                let kind = self.running.remove(task)?;
+                (!self.running.values().any(|running| *running == kind)).then_some(Body::Background { running: false, kind })
             }
             _ => None,
         }
+    }
+
+    fn begin(&mut self, task: &str, kind: BackgroundKind) -> Option<Body> {
+        let first = !self.running.values().any(|running| *running == kind);
+        (self.running.insert(task.to_owned(), kind).is_none() && first).then_some(Body::Background { running: true, kind })
     }
 }
 
@@ -576,8 +604,8 @@ impl Stream {
         let (permissions, unchecked, switches, confirmed, confirmed_mode, taken) = (None, None, VecDeque::new(), None, None, 0);
         let (streaming, aside) = (Default::default(), Default::default());
         let images = Vec::new();
-        let tasks = Default::default();
-        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside, tasks }
+        let (tasks, limited) = (Default::default(), None);
+        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside, tasks, limited }
     }
 
     /// Closes stdin, which is how Claude is told to go.
@@ -741,7 +769,8 @@ impl Stream {
         (self.turn, self.cancelled) = (false, false);
         self.asked.clear();
         self.held.clear();
-        self.emit(Body::Failed { kind, reason });
+        self.limited = None;
+        self.emit(Body::Failed { kind, reason, resets_at: None });
     }
 
     /// Opens a turn the agent started by itself, so what it says has one to belong to.
@@ -830,7 +859,7 @@ impl Stream {
                 }
                 self.begin();
             }
-            Some("system") if matches!(line["subtype"].as_str(), Some("task_started" | "task_notification")) => {
+            Some("system") if matches!(line["subtype"].as_str(), Some("task_started" | "task_updated" | "task_notification")) => {
                 if let Some(said) = self.tasks.read(&line) {
                     self.emit(said);
                 }
@@ -891,6 +920,14 @@ impl Stream {
                 }
             }
             Some("result") => self.ended(&line),
+            // Said when the login's limit changes: a `rejected` one refuses turns, unless extra usage carries them on.
+            Some("rate_limit_event") => {
+                let info = &line["rate_limit_info"];
+                let overage = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"));
+                self.limited = (info["status"] == "rejected" && !overage).then(|| info["resetsAt"].as_i64().and_then(crate::driver::plausible_reset));
+            }
+            // Claude went on with another model, so the limit it fell back from refuses nothing.
+            Some("system") if line["subtype"] == "model_fallback" => self.limited = None,
             _ => {}
         }
     }
@@ -922,9 +959,16 @@ impl Stream {
             (false, true) => Body::TurnEnded { how: TurnEnd::Cancelled },
             (false, false) => {
                 let reason = result["result"].as_str().or(result["subtype"].as_str()).unwrap_or("the turn failed");
-                Body::Failed { kind: FailKind::Provider, reason: reason.to_owned() }
+                match self.limited {
+                    Some(resets_at) => Body::Failed { kind: FailKind::UsageLimit, reason: reason.to_owned(), resets_at },
+                    None if crate::driver::says_usage_limit(reason) => Body::Failed { kind: FailKind::UsageLimit, reason: reason.to_owned(), resets_at: crate::driver::reset_in_text(reason) },
+                    None => Body::Failed { kind: FailKind::Provider, reason: reason.to_owned(), resets_at: None },
+                }
             }
         };
+        if ok {
+            self.limited = None;
+        }
         (self.turn, self.cancelled) = (false, false);
         self.asked.clear();
         let total = result["total_cost_usd"].as_f64().filter(|total| total.is_finite() && *total >= 0.0);
@@ -1064,6 +1108,74 @@ mod tests {
     }
 
     #[test]
+    fn a_background_subagent_teammate_remote_agent_or_monitor_counts_as_background_work_until_it_ends() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let started = |id: &str, kind: &str| json!({"type": "system", "subtype": "task_started", "task_id": id, "task_type": kind});
+        let ended = |id: &str| json!({"type": "system", "subtype": "task_notification", "task_id": id, "status": "completed"});
+        for kind in ["local_agent", "in_process_teammate", "remote_agent", "monitor_mcp", "a_type_not_seen_yet"] {
+            w.agent(started(kind, kind));
+        }
+        w.agent(result());
+        assert_eq!(w.said(), vec![Body::Background { running: true, kind: BackgroundKind::Command }, Body::TurnEnded { how: TurnEnd::Done }]);
+        for kind in ["local_agent", "in_process_teammate", "remote_agent", "monitor_mcp"] {
+            w.agent(ended(kind));
+        }
+        assert!(w.said().is_empty(), "one still runs");
+        w.agent(ended("a_type_not_seen_yet"));
+        assert_eq!(w.said(), vec![Body::Background { running: false, kind: BackgroundKind::Command }]);
+    }
+
+    #[test]
+    fn a_foreground_command_claude_moves_to_the_background_counts_from_then_until_it_ends() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let ended = |id: &str| json!({"type": "system", "subtype": "task_notification", "task_id": id, "status": "completed"});
+        let moved = |id: &str| json!({"type": "system", "subtype": "task_updated", "task_id": id, "patch": {"is_backgrounded": true}});
+        w.agent(json!({"type": "system", "subtype": "task_started", "task_id": "build", "task_type": "local_bash", "is_backgrounded": false}));
+        w.agent(json!({"type": "system", "subtype": "task_started", "task_id": "quick", "task_type": "local_bash", "is_backgrounded": false}));
+        assert!(w.said().is_empty(), "both run in the foreground");
+        w.agent(ended("quick"));
+        w.agent(moved("quick"));
+        // At its timeout, or to let a queued message through.
+        w.agent(moved("build"));
+        w.agent(moved("build"));
+        w.agent(result());
+        assert_eq!(w.said(), vec![Body::Background { running: true, kind: BackgroundKind::Command }, Body::TurnEnded { how: TurnEnd::Done }], "once, and only for the one still running");
+        w.agent(ended("build"));
+        assert_eq!(w.said(), vec![Body::Background { running: false, kind: BackgroundKind::Command }]);
+    }
+
+    #[test]
+    fn claudes_own_housekeeping_and_a_foreground_subagent_are_no_background_work() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.said();
+        let started = |id: &str, line: Value| {
+            let mut line = line;
+            line["type"] = json!("system");
+            line["subtype"] = json!("task_started");
+            line["task_id"] = json!(id);
+            line
+        };
+        w.agent(started("explore", json!({"task_type": "local_agent", "is_backgrounded": false})));
+        w.agent(result());
+        for (id, kind) in [("memory", "post_turn_memory"), ("dream", "dream"), ("scan", "auto_mode_scan")] {
+            w.agent(started(id, json!({"task_type": kind})));
+        }
+        // Whatever its type, an ambient task is Claude's own.
+        w.agent(started("fork", json!({"task_type": "local_agent", "ambient": true, "skip_transcript": true})));
+        w.agent(started("watch", json!({"task_type": "monitor_ws", "ambient": true})));
+        w.agent(json!({"type": "system", "subtype": "task_updated", "task_id": "fork", "patch": {"is_backgrounded": true}}));
+        assert_eq!(w.said(), vec![Body::TurnEnded { how: TurnEnd::Done }]);
+    }
+
+    #[test]
     fn lines_after_a_result_start_no_turn() {
         let mut w = wire();
         w.stream.prompt("go".into());
@@ -1187,6 +1299,91 @@ mod tests {
         assert_eq!(sent[0]["request"]["subtype"], "interrupt");
         w.agent(json!({"type": "result", "subtype": "error_during_execution", "is_error": true}));
         assert_eq!(w.said().last(), Some(&Body::TurnEnded { how: TurnEnd::Cancelled }));
+    }
+
+    #[test]
+    fn a_turn_a_rejected_rate_limit_refused_fails_as_a_usage_limit_with_its_reset_and_a_turn_that_succeeds_ends_it() {
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        let limit = |status: &str| json!({"type": "rate_limit_event", "rate_limit_info": {"status": status, "resetsAt": 1_765_040_400, "rateLimitType": "five_hour"}});
+        let errored = || json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+        w.agent(limit("allowed_warning"));
+        w.agent(limit("rejected"));
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit · resets 5pm"}));
+        let failed = Body::Failed { kind: FailKind::UsageLimit, reason: "You've hit your limit · resets 5pm".into(), resets_at: Some(1_765_040_400) };
+        assert_eq!(w.said().last(), Some(&failed));
+        w.stream.prompt("again".into());
+        w.agent(errored());
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "error_during_execution".into(), resets_at: Some(1_765_040_400) }), "Claude says the limit only when it changes, so a prompt before the reset meets it with no new word");
+        w.stream.prompt("after the reset".into());
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": false, "result": "done"}));
+        w.stream.prompt("once more".into());
+        w.agent(errored());
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::Provider, reason: "error_during_execution".into(), resets_at: None }), "a turn that succeeded ended the limit");
+        w.stream.prompt("and again".into());
+        w.agent(limit("rejected"));
+        w.agent(limit("allowed"));
+        w.agent(errored());
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a limit that allowed again refused nothing");
+    }
+
+    #[test]
+    fn a_rejected_limit_claude_falls_back_from_or_extra_usage_carries_on_past_refuses_nothing() {
+        let errored = || json!({"type": "result", "subtype": "error_during_execution", "is_error": true});
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1_765_040_400, "rateLimitType": "seven_day_opus"}}));
+        w.agent(json!({"type": "system", "subtype": "model_fallback"}));
+        w.agent(errored());
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a fall back to another model");
+        for overage in ["allowed", "allowed_warning"] {
+            w.stream.prompt("again".into());
+            w.agent(json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1_765_040_400, "rateLimitType": "five_hour", "overageStatus": overage}}));
+            w.agent(errored());
+            assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "extra usage {overage}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_limit_is_forgotten_by_a_failure_of_the_session_and_a_reset_past_a_year_is_unknown() {
+        let rejected = |at: i64| json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": at, "rateLimitType": "five_hour"}});
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(rejected(1_765_040_400));
+        w.stream.fail("claude went away".into());
+        w.said();
+        // A turn Claude starts by itself after the failure.
+        w.agent(json!({"type": "result", "subtype": "error_during_execution", "is_error": true}));
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a failure forgot it");
+        let far = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + crate::driver::RESET_HORIZON_SECS + 60;
+        w.stream.prompt("and again".into());
+        w.agent(rejected(far));
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit"}));
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "You've hit your limit".into(), resets_at: None }), "a reset past a year is unknown");
+    }
+
+    #[test]
+    fn a_failed_turn_whose_text_names_a_usage_limit_is_one_with_a_reset_only_from_the_older_wordings_epoch() {
+        for text in ["Claude AI usage limit reached", "You've hit your limit · resets 5pm (UTC)", "5-hour limit reached", "You're out of extra usage · resets 5pm", "Claude AI usage limit reached|99999999999"] {
+            let mut w = wire();
+            w.stream.prompt("go".into());
+            w.agent(init());
+            w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": text}));
+            assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: text.into(), resets_at: None }), "{text}");
+        }
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "Claude AI usage limit reached|1765040400"}));
+        assert_eq!(w.said().last(), Some(&Body::Failed { kind: FailKind::UsageLimit, reason: "Claude AI usage limit reached|1765040400".into(), resets_at: Some(1_765_040_400) }), "the older wording's reset");
+        let mut w = wire();
+        w.stream.prompt("go".into());
+        w.agent(init());
+        w.agent(json!({"type": "result", "subtype": "success", "is_error": true, "result": "Context limit reached"}));
+        assert_eq!(w.said().last().map(|body| matches!(body, Body::Failed { kind: FailKind::Provider, .. })), Some(true), "a context limit is no usage limit");
     }
 
     #[test]
@@ -1766,7 +1963,7 @@ mod tests {
             }
             let kind = if cut { FailKind::AgentStopped } else { FailKind::Provider };
             assert!(
-                said.iter().any(|body| matches!(body, Body::Failed { kind: k, reason } if *k == kind && reason.starts_with("claude exited in the middle of a turn"))),
+                said.iter().any(|body| matches!(body, Body::Failed { kind: k, reason, .. } if *k == kind && reason.starts_with("claude exited in the middle of a turn"))),
                 "signal {signal}: {said:?}"
             );
         }

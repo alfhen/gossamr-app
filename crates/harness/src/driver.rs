@@ -242,3 +242,28 @@ pub trait Driver: Send + Sync {
         self.open(launch)
     }
 }
+
+/// Whether a failed turn's text is a provider's word for a usage limit: Claude's ("You've hit your limit", "usage limit
+/// reached", "5-hour limit reached", "out of extra usage") and Codex's ("You've hit your usage limit"), for a turn nothing
+/// else said it of. A bare "limit reached" is not one: a context limit says that too.
+pub(crate) fn says_usage_limit(reason: &str) -> bool {
+    let reason = reason.to_lowercase();
+    ["usage limit", "hit your limit", "hour limit reached", "weekly limit reached", "out of extra usage"].iter().any(|words| reason.contains(words))
+}
+
+/// The reset Claude's older wording carries, "Claude AI usage limit reached|<epoch seconds>", when it is one to believe.
+pub(crate) fn reset_in_text(reason: &str) -> Option<i64> {
+    let (_, epoch) = reason.split_once("usage limit reached|")?;
+    plausible_reset(epoch.trim().parse().ok()?)
+}
+
+/// The furthest ahead a usage limit's reset is believed, in seconds: Claude's limits reset within days, so a time past
+/// about a year is a misread field, not a reset.
+pub const RESET_HORIZON_SECS: i64 = 366 * 24 * 60 * 60;
+
+/// `at`, in seconds since the Unix epoch, when it is a reset to believe: after the epoch and no further ahead than
+/// `RESET_HORIZON_SECS`.
+pub(crate) fn plausible_reset(at: i64) -> Option<i64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64);
+    (at > 0 && at <= now + RESET_HORIZON_SECS).then_some(at)
+}

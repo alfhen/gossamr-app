@@ -68,8 +68,14 @@ pub enum Body {
     /// cache, and the cost in US dollars when the provider gives one. Sent before the turn's end.
     Usage { input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_creation_tokens: u64, cost_usd: Option<f64> },
     TurnEnded { how: TurnEnd },
-    /// The turn failed, or the session could not start or go on. Either way no turn is running after it.
-    Failed { kind: FailKind, reason: String },
+    /// The turn failed, or the session could not start or go on. Either way no turn is running after it. `resets_at`:
+    /// for a `usage_limit`, when the provider said the limit resets, in seconds since the Unix epoch, if it said.
+    Failed {
+        kind: FailKind,
+        reason: String,
+        #[serde(default)]
+        resets_at: Option<i64>,
+    },
     /// A word from the harness about the session, for the person: say, that it starts from what was fetched before.
     Notice { text: String },
     /// The session was handed over to Terminal; `closed` follows. Its provider id is kept, to resume it there.
@@ -149,7 +155,7 @@ pub enum ClosedBy {
 /// driver puts those in `input`.
 pub const KEPT_FIELDS: &[&str] = &[
     "provider_session", "resumed", "id", "name", "kind", "tool", "decision", "how", "error", "input_tokens", "output_tokens", "cache_read_tokens",
-    "cache_creation_tokens", "cost_usd", "by", "running", "names",
+    "cache_creation_tokens", "cost_usd", "by", "running", "names", "resets_at",
 ];
 
 /// Fields that can hold what the agent or the person wrote. Every field of every event is on one of the two lists.
@@ -338,6 +344,8 @@ pub enum FailKind {
     VersionNotSupported,
     /// The provider reported an error.
     Provider,
+    /// The provider refused the turn because the login's usage limit is reached. It goes again once the limit resets.
+    UsageLimit,
     /// The agent went away, or would not stop.
     AgentStopped,
     /// The agent has not gone though it was killed; the session stays running until it does.
@@ -429,7 +437,7 @@ mod tests {
             Body::Result { data: json!({}) },
             Body::Usage { input_tokens: 1, output_tokens: 2, cache_read_tokens: 3, cache_creation_tokens: 4, cost_usd: None },
             Body::TurnEnded { how: TurnEnd::Done },
-            Body::Failed { kind: FailKind::Provider, reason: "r".into() },
+            Body::Failed { kind: FailKind::UsageLimit, reason: "r".into(), resets_at: Some(1) },
             Body::Notice { text: "t".into() },
             Body::HandedOver,
             Body::Closed { by: ClosedBy::Stop },

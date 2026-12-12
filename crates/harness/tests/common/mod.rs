@@ -271,7 +271,7 @@ pub fn project(events: &[Event]) -> Vec<String> {
             Body::Permission { kind, tool, input, .. } => format!("permission {} {tool} {}", word(kind), shape(input)),
             Body::Answered { decision, .. } => format!("answered {}", word(decision)),
             Body::TurnEnded { how } => format!("turn_ended {}", word(how)),
-            Body::Failed { kind, reason } => format!("failed {} {reason}", word(kind)),
+            Body::Failed { kind, reason, .. } => format!("failed {} {reason}", word(kind)),
             Body::Background { running, kind } => format!("background {} {}", word(kind), if *running { "running" } else { "ended" }),
             other => other.type_name(),
         })

@@ -593,7 +593,7 @@ impl Rpc {
         self.held.clear();
         self.pending.clear();
         self.changes.clear();
-        self.emit(Body::Failed { kind, reason });
+        self.emit(Body::Failed { kind, reason, resets_at: None });
     }
 
     fn prompt(&mut self, text: String) {
@@ -739,7 +739,7 @@ impl Rpc {
             (Some(Asked::Turn), Some(error)) if self.turn.as_ref().is_some_and(|turn| Some(turn.request) == request) => {
                 self.turn = None;
                 self.changes.clear();
-                self.emit(Body::Failed { kind: FailKind::Provider, reason: error });
+                self.emit(Body::Failed { kind: FailKind::Provider, reason: error, resets_at: None });
                 self.next_prompt();
             }
             (Some(Asked::Interrupt | Asked::Turn) | None, _) => {}
@@ -827,7 +827,11 @@ impl Rpc {
         let body = match turn["status"].as_str() {
             Some("completed") => Body::TurnEnded { how: TurnEnd::Done },
             Some("interrupted") => Body::TurnEnded { how: TurnEnd::Cancelled },
-            status => Body::Failed { kind: FailKind::Provider, reason: turn["error"]["message"].as_str().or(status).unwrap_or("the turn failed").to_owned() },
+            status => {
+                let reason = turn["error"]["message"].as_str().or(status).unwrap_or("the turn failed").to_owned();
+                let kind = if crate::driver::says_usage_limit(&reason) { FailKind::UsageLimit } else { FailKind::Provider };
+                Body::Failed { kind, reason, resets_at: None }
+            }
         };
         self.emit(body);
         self.next_prompt();
@@ -938,6 +942,21 @@ mod tests {
         rpc.cancel();
         let interrupt: Value = serde_json::from_str(&drained(&mut written).pop().expect("an interrupt")).unwrap();
         assert_eq!((&interrupt["method"], &interrupt["params"]["turnId"]), (&json!("turn/interrupt"), &json!("turn-2")), "the running turn is the one interrupted");
+    }
+
+    #[test]
+    fn a_turn_codex_failed_for_its_usage_limit_fails_as_one_and_any_other_as_the_providers() {
+        let (mut rpc, _written, mut said) = rpc();
+        rpc.thread = Some("thr".into());
+        for (n, (message, kind)) in [("You've hit your usage limit. Try again later.", FailKind::UsageLimit), ("stream disconnected", FailKind::Provider)].into_iter().enumerate() {
+            rpc.prompt("go".into());
+            rpc.notified("turn/completed", &json!({"turn": {"id": format!("turn-{n}"), "status": "failed", "error": {"message": message}}}));
+            let mut last = None;
+            while let Ok(body) = said.try_recv() {
+                last = Some(body);
+            }
+            assert_eq!(last, Some(Body::Failed { kind, reason: message.into(), resets_at: None }));
+        }
     }
 
     #[test]

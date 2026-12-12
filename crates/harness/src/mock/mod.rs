@@ -387,7 +387,7 @@ impl Player {
                         false => self.wait(|_| false, false).await,
                     };
                     if let Got::Diverged(reason) = got {
-                        self.send(Body::Failed { kind: FailKind::Provider, reason });
+                        self.send(Body::Failed { kind: FailKind::Provider, reason, resets_at: None });
                     }
                 }
                 return;
@@ -451,8 +451,8 @@ impl Player {
                     self.send(Body::Question { id, text })
                 }
                 Step::End(how) => self.send(Body::TurnEnded { how }),
-                Step::Fail(reason) => self.send(Body::Failed { kind: FailKind::Provider, reason }),
-                Step::SignedOut(reason) => self.send(Body::Failed { kind: FailKind::SignedOut, reason }),
+                Step::Fail(reason) => self.send(Body::Failed { kind: FailKind::Provider, reason, resets_at: None }),
+                Step::SignedOut(reason) => self.send(Body::Failed { kind: FailKind::SignedOut, reason, resets_at: None }),
                 Step::Sleep(ms) => match tokio::time::timeout(Duration::from_millis(ms), self.wait(|_| false, true)).await {
                     Ok(got) => got,
                     Err(_) => Got::Go,
@@ -512,7 +512,7 @@ impl Player {
                 // A diverged replay plays nothing more, and says so once.
                 Got::Diverged(reason) => {
                     self.mock.finish(&self.key, self.run);
-                    self.send(Body::Failed { kind: FailKind::Provider, reason });
+                    self.send(Body::Failed { kind: FailKind::Provider, reason, resets_at: None });
                     return;
                 }
                 Got::Stopped => {

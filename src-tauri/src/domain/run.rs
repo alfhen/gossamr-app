@@ -434,6 +434,8 @@ pub enum RunFailure {
     CapReached,
     /// A commit the person's signing agent refused ended the run.
     SigningNeedsYou,
+    /// The login's usage limit refused a turn. `resets_at`: when the provider said it resets, if it said.
+    UsageLimit { resets_at: Option<DateTime<Utc>> },
     /// An agent an earlier release started, stopped when its runs moved to the harness. Its worktree stays.
     Interrupted,
     /// The installed Codex failed the harness's protocol check, at the start or later. `version` is what `codex
@@ -906,6 +908,13 @@ pub struct SessionFollow {
     /// Whether the run's last report said blocked; none until it gives one.
     #[serde(default)]
     pub report_blocked: Option<bool>,
+    /// The app closed the session because its run finished and its agent sat idle (`consumer::rests`), not because
+    /// anyone stopped it: a message resumes it, until a resume's `started` clears this.
+    #[serde(default)]
+    pub rested: bool,
+    /// The harness took a prompt whose turn has not started yet: sent to the agent, or waiting for a turn slot.
+    #[serde(default)]
+    pub prompt_waits: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

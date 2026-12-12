@@ -65,11 +65,17 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         (follow.taken_back, follow.resuming) = (false, false);
     }
     match body {
+        Body::Prompted { .. } | Body::Waiting => follow.prompt_waits = true,
+        Body::TurnStarted | Body::PromptsDropped | Body::Failed { .. } | Body::Closed { .. } => follow.prompt_waits = false,
+        _ => {}
+    }
+    match body {
         Body::Started { resumed: true, provider_session } => {
             follow.provider_session = Some(provider_session);
             follow.closed = false;
             follow.stop_asked = false;
             follow.ended = false;
+            follow.rested = false;
             let taken_back = follow.taken_back;
             (follow.taken_back, follow.resuming) = (false, false);
             run.handed_over = false;
@@ -276,7 +282,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
         // row says so and the run stays as it was, so nobody is woken. One before the first turn, a setup that failed,
         // still fails its run below.
         // A Codex that fails the protocol check at a resume fails before its turn, and fails the run: it can't go on.
-        Body::Failed { kind, reason } if kind != FailKind::VersionNotSupported && !follow.in_turn && matches!(run.state, RunState::Done | RunState::Failed | RunState::Stopped) => {
+        Body::Failed { kind, reason, .. } if kind != FailKind::VersionNotSupported && !follow.in_turn && matches!(run.state, RunState::Done | RunState::Failed | RunState::Stopped) => {
             follow.permissions.clear();
             follow.calls.clear();
             rows.add("update", &reason, None);
@@ -286,7 +292,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.permissions.clear();
             follow.calls.clear();
         }
-        Body::Failed { kind: FailKind::AgentStopped, reason } => {
+        Body::Failed { kind: FailKind::AgentStopped, reason, .. } => {
             follow.in_turn = false;
             follow.cut = Some(reason.clone());
             follow.permissions.clear();
@@ -296,7 +302,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             run.ended_at = Some(now);
             rows.add("stop", CUT, Some(&reason));
         }
-        Body::Failed { kind, reason } => {
+        Body::Failed { kind, reason, resets_at } => {
             follow.in_turn = false;
             follow.permissions.clear();
             follow.calls.clear();
@@ -306,6 +312,7 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             run.failure = Some(match kind {
                 FailKind::SignedOut => RunFailure::NotSignedIn,
                 FailKind::VersionNotSupported => RunFailure::VersionNotSupported { version: None },
+                FailKind::UsageLimit => RunFailure::UsageLimit { resets_at: resets_at.filter(|at| *at > 0 && *at <= now.timestamp() + harness::driver::RESET_HORIZON_SECS).and_then(|at| DateTime::from_timestamp(at, 0)) },
                 _ => RunFailure::Other,
             });
             run.ended_at = Some(now);
@@ -349,8 +356,9 @@ pub fn fold(run: &mut Run, follow: &mut SessionFollow, event: &Event, now: DateT
             follow.resumed_here = false;
             follow.waits_for_terminal = false;
             run.resumed_here = false;
-            // A message can no longer reach it, so the way out its failure names is the one that still works.
-            if run.failure == Some(RunFailure::SigningNeedsYou) {
+            // A message can no longer reach it, so the way out its failure names is the one that still works. One the
+            // app closed at rest still takes the message its text asks for, which resumes it.
+            if run.failure == Some(RunFailure::SigningNeedsYou) && !follow.rested {
                 run.error = Some(SIGNING_NEEDS_YOU_CLOSED.into());
             }
             // A failed protocol check is why the run stopped, whatever an earlier start cut: its reason stands.
@@ -651,6 +659,41 @@ pub(super) fn finish_settled(run: &mut Run, follow: &mut SessionFollow, now: Dat
 /// Whether background work the run waits on runs: a wave waits on its workflow alone, any other run on its commands too.
 fn busy(run: &Run, follow: &SessionFollow) -> bool {
     follow.background || (follow.commands && !is_wave(run))
+}
+
+/// How long a finished run's session stays open at rest before the app closes it: the moment a turn Claude starts
+/// on its own takes to come.
+pub const REST_AFTER: std::time::Duration = BACKGROUND_SETTLE;
+
+/// The same, once background work has ended: Claude starts its turn on the task's notification, which can take longer.
+pub const REST_AFTER_BACKGROUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a run is over and its session's agent only sits idle, holding a process and its memory: Done or Failed, at
+/// rest between turns, waiting on no one, and running nothing in the background, a wave's own commands included, which
+/// a close would end. The app closes such a session (`link`), and a message resumes it (`on_harness::wakes`), by the
+/// provider's id, so one with none stays open. One already marked `rested` and not closed still rests: its close may
+/// never have reached the harness, so it is sent again, and one the harness already took is refused as not running.
+pub fn rests(run: &Run, follow: &SessionFollow) -> bool {
+    matches!(run.state, RunState::Done | RunState::Failed)
+        && follow.briefed
+        && follow.provider_session.is_some()
+        && !follow.closed
+        && !follow.in_turn
+        && !follow.stop_asked
+        && !follow.prompt_waits
+        && follow.question.is_none()
+        && follow.answered.is_none()
+        && follow.permissions.is_empty()
+        && follow.calls.is_empty()
+        && !follow.background
+        && !follow.commands
+        && follow.background_ended.is_none()
+        && run.background_held.is_none()
+        && !run.handed_over
+        && !follow.taken_back
+        && !follow.resuming
+        && !follow.resumed_here
+        && !follow.waits_for_terminal
 }
 
 /// What a turn that ended as done left undone, as far as its report tells: `link` adds the commits not pushed.

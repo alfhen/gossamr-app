@@ -387,7 +387,7 @@ async fn gemini_r1_collision_is_a_failed_turn_that_says_why() {
     let (rig, _, seen) = play(&acp().join("r1-collision.jsonl"), None).await;
     assert_eq!(rig.report(), "");
     let failed = seen.iter().find_map(|event| match &event.body {
-        Body::Failed { kind, reason } => Some((*kind, reason.clone())),
+        Body::Failed { kind, reason, .. } => Some((*kind, reason.clone())),
         _ => None,
     });
     let (kind, reason) = failed.expect("the turn failed");
@@ -404,7 +404,7 @@ async fn gemini_a_signed_out_agy_fails_the_session_as_signed_out() {
     let client = Client::follow(&rig.harness, &id, events, Vec::new());
     client.until("the failure", |seen| seen.iter().any(|event| matches!(event.body, Body::Failed { .. }))).await;
     let failed = client.events().into_iter().find_map(|event| match event.body {
-        Body::Failed { kind, reason } => Some((kind, reason)),
+        Body::Failed { kind, reason, .. } => Some((kind, reason)),
         _ => None,
     });
     assert_eq!(failed, Some((FailKind::SignedOut, "Authentication required".to_owned())));
@@ -1097,7 +1097,7 @@ async fn gemini_agys_own_turn_with_the_tool_name_conflict_text_fails() {
     let (rig, id, client) = unprompted(rec, Duration::from_millis(1_200)).await;
     closed(&rig, &id, &client).await;
     let last = client.events().iter().rev().find(|event| event.body.ends_turn()).map(|event| event.body.clone());
-    assert!(matches!(&last, Some(Body::Failed { kind: FailKind::Provider, reason }) if reason.contains("tool name conflict")), "{last:?}");
+    assert!(matches!(&last, Some(Body::Failed { kind: FailKind::Provider, reason, .. }) if reason.contains("tool name conflict")), "{last:?}");
 }
 
 #[tokio::test]

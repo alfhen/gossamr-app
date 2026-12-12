@@ -401,6 +401,34 @@ The CLI reference has `--agent <name>`: the session runs as that agent definitio
 
 H21b's acceptance on a scratch repo answers these.
 
+## A finished run's session closes at rest (read from the recordings, not checked on a real `claude`)
+
+The app closes the session of a run that is Done or Failed once it has sat idle for 2 s, or 30 s after background work ended, so its agent's process ends; a message resumes it by id. Nothing in the session's process outlives the close, so whatever the agent left to fire later in it is lost:
+
+- Every normal-profile `init` recorded in `print` mode with 2.1.330 (`spikes/acp/fixtures/claude/native/`) lists `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `Monitor` and, on most logins, `RemoteTrigger` among its tools. An agent can call them in `-p`, and a job or wake-up they set belongs to the process, so the close drops it. In 2.1.332 (from review, not a recording) the `Monitor` tool registers a `local_bash` task with kind `monitor` and `is_backgrounded: true`, which keeps the session from resting while it runs; `monitor_mcp` is an MCP server's monitor. A cron job or wake-up is no task in the stream, so nothing holds the session open for it.
+- Whether `/loop` is offered could not be read: the redactor trims the recorded `slash_commands` to the plugin's own and one count, and no recording sends it.
+- A locked session (Pip) lists none of these.
+- How 2.1.332 says a foreground command moved to the background (at its timeout, or to let a queued message through) comes from review, not a recording: only `task_updated` with `patch.is_backgrounded: true`. The driver counts such a task as background work from then on. Claude's own housekeeping tasks (`post_turn_memory`, `dream`, `auto_mode_scan`, and any task started with `ambient: true`, such as a `skip_transcript` fork worker or a watcher Claude starts by itself) and any task started with `is_backgrounded: false` are not counted.
+
+Not checked: whether a job set with `CronCreate` or `ScheduleWakeup` in `-p` fires at all while the session sits idle with stdin open, and so whether the close loses anything an agent of a run would set.
+
+## A usage limit (Claude Code 2.1.332, read from the CLI's own schema, not a recorded run)
+
+This comes from the installed CLI's message schema, read statically. No real run hit a limit for it, and no stream of one is recorded.
+
+Claude says a `rate_limit_event` line with `rate_limit_info`: `{status: "allowed" | "allowed_warning" | "rejected", resetsAt?: int, rateLimitType?: "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet" | "seven_day_overage_included" | "overage", utilization?, overageStatus?, overageResetsAt?, …}`. `resetsAt` is `Math.round(Number(anthropic-ratelimit-unified-reset))`, the API's reset header, in seconds since the Unix epoch.
+
+The CLI emits `rate_limit_event` only when the info changes, not once per turn. A prompt sent while a limit still holds is refused with no new event. When Claude goes on with another model it says `{type: "system", subtype: "model_fallback", …}`.
+
+What the harness does with it (`crates/harness/src/claude/driver.rs`):
+
+- A `rejected` event marks the session as limited, with its reset, unless `overageStatus` is `allowed` or `allowed_warning` (extra usage carries the turn on). Any other status clears the mark, and so do `model_fallback`, a turn that succeeds and a failure of the session. The mark outlasts a turn that fails and a new prompt, because the CLI does not repeat the event.
+- A turn is a usage limit (`usage_limit`, with `resets_at`) only if its `result` is an error while marked.
+- With no event, a failed turn's text names one: "usage limit", "hit your limit", "hour limit reached", "weekly limit reached" or "out of extra usage". The older wording `Claude AI usage limit reached|<epoch>` carries its reset after the bar.
+- A `resetsAt` not after the epoch, or more than about a year ahead, is taken as unknown, in the harness and again in Gossamr (`src-tauri/src/runs/consumer.rs`).
+
+Not checked: the exact text of a real limited turn's `result`, and whether a `rejected` event always comes before it.
+
 ## Running the real tests
 
 ```

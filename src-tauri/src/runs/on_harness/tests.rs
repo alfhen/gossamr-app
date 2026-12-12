@@ -1155,6 +1155,8 @@ async fn a_run_whose_open_kept_no_branch_has_the_harnesss_at_the_next_connect_wh
     let mut served = Served::idle();
     served.serve_as(FINISHES, 4, setup, "claude");
     let rig = on_harness_as(&served, "claude", 6).await;
+    // The first must still be idle once the third has finished, and the test closes the others itself.
+    rig.svc.harness.as_ref().unwrap().link.rest_after(None);
     let mut runs = Vec::new();
     for n in 1..=3 {
         let run = rig.launched(n).await;
@@ -1597,6 +1599,8 @@ async fn the_move_marks_a_run_whose_login_cannot_be_read_interrupted_without_a_s
 #[tokio::test]
 async fn clean_up_waits_for_a_message_that_holds_the_launch_lock_before_it_stops_the_agent() {
     let (_repo, _served, _git, rig) = shared(FINISHES).await;
+    // Its session must stay open past the wait below, which is longer than a finished run's rest before its close.
+    rig.svc.harness.as_ref().unwrap().link.rest_after(None);
     let rig = Arc::new(rig);
     let run = rig.launched(1).await;
     let done = until_state(&rig, &run, RunState::Done).await;
@@ -1828,6 +1832,11 @@ pub(super) fn from_you(text: &str) -> String {
     crate::runs::answer::labelled(crate::runs::answer::Source::Person, text)
 }
 
+/// `text` as it reaches the agent when Pip sends it.
+pub(super) fn from_pip(text: &str) -> String {
+    crate::runs::answer::labelled(crate::runs::answer::Source::Pip, text)
+}
+
 /// Gossamr's own `text` as it reaches the agent, such as what a wave's Resume sends.
 pub(super) fn from_gossamr(text: &str) -> String {
     crate::runs::answer::labelled(crate::runs::answer::Source::Gossamr, text)
@@ -1911,6 +1920,58 @@ async fn a_run_you_stopped_or_a_crash_failed_is_not_resumed_by_a_message() {
         assert!(refused.to_string().contains("so it takes no message"), "{state:?} {ended}: {refused}");
     }
     assert!(!prompted(&served, &session, "Go on.").await, "the app did not resume it");
+}
+
+/// The Carry on message the page sends a run a usage limit stopped; `CARRY_ON` in src/workspace/failureHelp.ts.
+const LIMIT_CARRY_ON: &str = "Your last turn stopped at the usage limit. Carry on from where you stopped.";
+
+/// As the fold leaves a run a usage limit failed whose session then closed with no cut, as a restart closes it.
+async fn limited_and_closed(rig: &Rig, session: &str) {
+    rig.fx.core.apply_session(session, |run, f| {
+        (f.closed, f.ended, f.cut, f.question) = (true, false, None, None);
+        run.state = RunState::Failed;
+        run.failure = Some(crate::domain::RunFailure::UsageLimit { resets_at: None });
+        run.error = Some("You've hit your limit".into());
+        Vec::new()
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_run_a_usage_limit_failed_whose_session_closed_resumes_with_the_carry_on_message() {
+    let mut served = Served::new(BUILDS_ON, 4);
+    let (rig, run, session) = cut_by_a_shutdown(&mut served).await;
+    limited_and_closed(&rig, &session).await;
+    let (_, delivery) = rig.svc.message_agent(&run.id, LIMIT_CARRY_ON, crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    let working = until_resumed(&rig, &run).await;
+    assert_eq!(working.failure, None);
+    assert!(prompted(&served, &session, &from_you(LIMIT_CARRY_ON)).await, "the Carry on message is the resumed session's prompt");
+}
+
+#[tokio::test]
+async fn a_run_a_usage_limit_failed_is_not_resumed_once_you_stopped_handed_over_or_cleaned_it_up_or_while_it_asks() {
+    let mut served = Served::new(BUILDS_ON, 4);
+    let (rig, run, session) = cut_by_a_shutdown(&mut served).await;
+    for how in ["cleaned up", "stopped", "handed over", "asks"] {
+        limited_and_closed(&rig, &session).await;
+        rig.fx.core.apply_session(&session, move |run, f| {
+            match how {
+                "cleaned up" => run.worktree_removed_at = Some(chrono::Utc::now()),
+                "stopped" => f.ended = true,
+                "handed over" => run.handed_over = true,
+                _ => f.question = Some("q-1".into()),
+            }
+            Vec::new()
+        }).await.unwrap();
+        let refused = rig.svc.message_agent(&run.id, LIMIT_CARRY_ON, crate::domain::Actor::Person).await.unwrap_err().to_string();
+        let why = if how == "handed over" { crate::runs::message::HANDED_OVER_ASK } else { "This run is failed, so it takes no message." };
+        assert!(refused.contains(why), "{how}: {refused}");
+        rig.fx.core.apply_session(&session, |run, _| {
+            (run.worktree_removed_at, run.handed_over) = (None, false);
+            Vec::new()
+        }).await.unwrap();
+    }
+    assert!(!prompted(&served, &session, &from_you(LIMIT_CARRY_ON)).await, "none was resumed");
 }
 
 #[tokio::test]
@@ -2685,6 +2746,354 @@ async fn a_message_wakes_a_finished_run_whose_session_a_restart_closed_and_the_a
     until_detail(&rig, &run, "Back again.").await;
     assert!(prompted(&served, &session, &from_you("Make it darker.")).await, "the agent got the message");
     assert!(!prompted(&served, &session, CARRY_ON).await, "as itself, not a carry on");
+}
+
+/// The run once the app read the close of its session at rest.
+async fn until_rested(rig: &Rig, session: &str) -> crate::domain::SessionFollow {
+    let mut applied = rig.svc.harness.as_ref().unwrap().link.applied();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let (_, follow) = rig.fx.core.session_run(session).await.unwrap().unwrap();
+            if follow.closed {
+                return follow;
+            }
+            applied.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the finished run's session closed at rest")
+}
+
+/// The ways session `session` closed, as the harness recorded them.
+async fn closes(served: &Served, session: &str) -> Vec<harness::event::ClosedBy> {
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.to_owned(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    events.into_iter().filter_map(|e| match e.body {
+        Body::Closed { by } => Some(by),
+        _ => None,
+    }).collect()
+}
+
+#[tokio::test]
+async fn a_finished_runs_idle_session_closes_so_its_agent_ends_and_a_message_then_resumes_it() {
+    let served = Served::new(TWO_TURNS, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested && !follow.ended && !follow.stop_asked, "closed at rest, not stopped: {follow:?}");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!((row["running"].as_bool(), row["cleaned"].as_bool()), (Some(false), Some(false)), "its agent is gone and the session is kept to resume");
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Stop]);
+    let after = rig.get(&run).await;
+    assert_eq!((after.state, after.error), (RunState::Done, None), "it still reads done");
+    let rows: Vec<String> = rig.fx.core.run_events(&run.id).await.unwrap().into_iter().map(|e| e.text).collect();
+    assert!(!rows.iter().any(|text| text == "Stopped"), "{rows:?}");
+    let told: Vec<crate::runs::tracker::Attention> = rig.notices.0.lock().unwrap().iter().filter(|(id, ..)| *id == run.id).map(|(_, why, _)| *why).collect();
+    assert_eq!(told, [crate::runs::tracker::Attention::Done], "Pip hears nothing of the close");
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Pip).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_detail(&rig, &run, "Back again.").await;
+    assert!(prompted(&served, &session, &from_pip("Make it darker.")).await, "the same session got the message");
+    assert_eq!(rig.get(&run).await.harness_session.as_deref(), Some(session.as_str()));
+}
+
+/// A turn that fails, as on a usage limit, with no `turn_ended`, and one more once resumed.
+const FAILS_THEN_WORKS: &str = r#"{"prompt": null}
+{"say": "Looking at the cart."}
+{"fail": "You've hit your usage limit"}
+{"prompt": null}
+{"say": "Back again."}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_failed_runs_idle_session_closes_too_and_a_message_resumes_it_the_same_way() {
+    let served = Served::new(FAILS_THEN_WORKS, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Failed).await.harness_session.unwrap();
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested && !follow.ended, "{follow:?}");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!(row["running"].as_bool(), Some(false), "its agent is gone, and its turn's slot with it");
+    assert_eq!(rig.get(&run).await.state, RunState::Failed, "it still reads failed");
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Try again.", crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    let done = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!((done.last_detail.as_deref(), done.error), (Some("Back again."), None));
+    assert!(prompted(&served, &session, &from_you("Try again.")).await);
+}
+
+#[tokio::test]
+async fn a_run_a_usage_limit_failed_that_was_closed_at_rest_is_resumed_once_by_a_message() {
+    let served = Served::new(FAILS_THEN_WORKS, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Failed).await.harness_session.unwrap();
+    until_rested(&rig, &session).await;
+    // Both ways a closed failed run resumes hold for it: closed at rest, and failed on a usage limit.
+    rig.fx.core.apply_session(&session, |run, _| {
+        run.failure = Some(crate::domain::RunFailure::UsageLimit { resets_at: None });
+        Vec::new()
+    }).await.unwrap();
+    let (_, delivery) = rig.svc.message_agent(&run.id, LIMIT_CARRY_ON, crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_state(&rig, &run, RunState::Done).await;
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.clone(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    let resumes = events.iter().filter(|e| matches!(e.body, Body::Started { resumed: true, .. })).count();
+    let sent = events.iter().filter(|e| e.body == Body::Prompted { text: from_you(LIMIT_CARRY_ON) }).count();
+    assert_eq!((resumes, sent), (1, 1), "one resume, with the message once");
+}
+
+#[tokio::test]
+async fn a_close_at_rest_whose_answer_was_lost_after_the_harness_took_it_still_lets_a_message_resume_a_failed_run() {
+    let served = Served::new(FAILS_THEN_WORKS, 4);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.lose_next_close_reply();
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Failed).await.harness_session.unwrap();
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested && !follow.ended, "the close may have been taken, so it stays marked as one at rest: {follow:?}");
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Stop], "the harness took the close once");
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Try again.", crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    let done = until_state(&rig, &run, RunState::Done).await;
+    assert_eq!((done.last_detail.as_deref(), done.error), (Some("Back again."), None));
+    assert!(prompted(&served, &session, &from_you("Try again.")).await);
+}
+
+/// A turn that ends while a dev server it started runs on, which never ends.
+const DEV_SERVER_RUNS_ON: &str = r#"{"prompt": null}
+{"background_command": true}
+{"say": "The dev server runs."}
+{"end": "done"}
+{"sleep": 600000}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_finished_run_whose_background_work_still_runs_keeps_its_session_open() {
+    let served = Served::new(DEV_SERVER_RUNS_ON, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    tokio::time::sleep(crate::runs::consumer::REST_AFTER * 3).await;
+    let (_, follow) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
+    assert!(!follow.closed && !follow.rested, "{follow:?}");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!(row["running"].as_bool(), Some(true), "the close would end the dev server");
+    assert!(closes(&served, &session).await.is_empty());
+}
+
+#[tokio::test]
+async fn once_background_work_ends_with_no_turn_after_it_the_session_rests_longer_before_its_close() {
+    let served = Served::new(BACKGROUND_ENDS_WITH_NO_TURN, 4);
+    let rig = on_harness(&served).await;
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while rig.fx.core.run(&run.id).await.unwrap().unwrap().background_held.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the hold ends once the settle passes with no turn");
+    tokio::time::sleep(crate::runs::consumer::REST_AFTER * 3).await;
+    assert!(crate::runs::consumer::REST_AFTER * 3 < crate::runs::consumer::REST_AFTER_BACKGROUND);
+    assert!(!rig.fx.core.session_run(&session).await.unwrap().unwrap().1.closed, "Claude may still start its turn on the task's notification");
+    assert!(closes(&served, &session).await.is_empty());
+}
+
+/// A first turn that finishes at once, and a second that holds its slot until the test answers its request.
+const SECOND_TURN_ASKS: &str = r#"{"prompt": null}
+{"say": "First."}
+{"end": "done"}
+{"prompt": null}
+{"say": "On it."}
+{"permission": {"kind": "command", "tool": "Bash", "input": {"command": "npm run build"}}}
+{"say": "Back again."}
+{"end": "done"}
+{"prompt": null}"#;
+
+/// Allows the one request `run` waits on, once it asks.
+async fn allow_its_request(rig: &Rig, run: &Run) {
+    let asking = until_state(rig, run, RunState::NeedsPermission).await;
+    let [open] = asking.permissions.as_slice() else { panic!("one open request: {:?}", asking.permissions) };
+    rig.svc.answer_permission(&run.id, &open.id, Decision::Allow).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_run_that_waits_for_a_turn_slot_is_not_dropped_by_a_close_at_rest() {
+    let served = Served::new(SECOND_TURN_ASKS, 1);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    // Both finished runs stay open while the slot is taken; from the message on, a close at rest would come at once.
+    link.rest_after(Some(std::time::Duration::from_secs(60)));
+    let waits = rig.launched(1).await;
+    let session = until_state(&rig, &waits, RunState::Done).await.harness_session.unwrap();
+    let holds = rig.launched(2).await;
+    until_state(&rig, &holds, RunState::Done).await;
+    rig.svc.message_agent(&holds.id, "Take a while.", crate::domain::Actor::Person).await.unwrap();
+    // Its turn holds the one slot until its request is answered below.
+    until_state(&rig, &holds, RunState::NeedsPermission).await;
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    let (_, delivery) = rig.svc.message_agent(&waits.id, "Make it darker.", crate::domain::Actor::Pip).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Queued);
+    until_detail(&rig, &waits, crate::runs::consumer::SLOT_WAIT).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (_, follow) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
+    assert!(!follow.closed && !follow.rested && follow.prompt_waits, "its message waits for the slot: {follow:?}");
+    assert!(closes(&served, &session).await.is_empty());
+    assert_eq!(rig.get(&holds).await.state, RunState::NeedsPermission, "the slot is still taken");
+    allow_its_request(&rig, &holds).await;
+    allow_its_request(&rig, &waits).await;
+    until_detail(&rig, &waits, "Back again.").await;
+    assert!(prompted(&served, &session, &from_pip("Make it darker.")).await, "the message ran once the slot freed");
+}
+
+#[tokio::test]
+async fn a_close_asked_for_from_the_apps_copy_before_it_read_a_messages_turn_leaves_the_turn_running() {
+    let served = Served::new(SECOND_TURN_ASKS, 4);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.rest_after(None);
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    let (_, idle) = rig.fx.core.session_run(&session).await.unwrap().unwrap();
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Person).await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Queued);
+    // Its turn waits on this request until the close below has judged the session.
+    let asking = until_state(&rig, &run, RunState::NeedsPermission).await;
+    let request = asking.permissions[0].id.clone();
+    // As the app reads it while its watch is held up: done and idle, none of the message's events applied yet.
+    rig.fx.core.apply_session(&session, move |run, follow| {
+        *follow = idle;
+        run.state = RunState::Done;
+        run.permissions.clear();
+        Vec::new()
+    }).await.unwrap();
+    let mut checks = link.rest_checks();
+    let before = *checks.borrow_and_update();
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    link.rest_again(&session).await;
+    tokio::time::timeout(WAIT, checks.wait_for(|checks| *checks > before)).await.expect("the close compared the app's copy with the harness").unwrap();
+    assert!(closes(&served, &session).await.is_empty(), "the harness holds events the app has not read, so nothing is closed");
+    let row = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    assert_eq!(row["running"].as_bool(), Some(true));
+    served.client().await.call(Op::Answer { session: session.clone(), request, decision: Decision::Allow, message: None }).await.unwrap();
+    until_detail(&rig, &run, "Back again.").await;
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.clone(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    assert!(events.iter().filter(|e| matches!(e.body, Body::TurnEnded { how: harness::event::TurnEnd::Done })).count() == 2, "the message's turn ran to its end");
+}
+
+/// A first turn that finishes, an agent that exits by itself a moment later, and a second turn, once resumed, that
+/// takes a while.
+const FINISHES_THEN_EXITS: &str = r#"{"prompt": null}
+{"say": "First."}
+{"end": "done"}
+{"sleep": 1500}
+{"exit": 0}
+{"prompt": null}
+{"say": "On it."}
+{"sleep": 1500}
+{"say": "Back again."}
+{"end": "done"}
+{"prompt": null}"#;
+
+#[tokio::test]
+async fn a_message_that_resumes_a_session_whose_agent_exited_while_its_close_at_rest_was_under_way_waits_for_that_close() {
+    let served = Served::new(FINISHES_THEN_EXITS, 4);
+    let rig = Arc::new(on_harness(&served).await);
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    // The close finds the agent idle and marks it, then waits before it sends Close.
+    link.hold_close_sends(true);
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while !rig.fx.core.session_run(&session).await.unwrap().unwrap().1.rested {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the close marked the session");
+    // Meanwhile its agent exits by itself.
+    until_rested(&rig, &session).await;
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Agent]);
+    let messaging = tokio::spawn({
+        let (rig, id) = (rig.clone(), run.id.clone());
+        async move { rig.svc.message_agent(&id, "Make it darker.", crate::domain::Actor::Person).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!messaging.is_finished(), "the resume waits for the close under way");
+    link.hold_close_sends(false);
+    let (_, delivery) = messaging.await.unwrap().unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_detail(&rig, &run, "Back again.").await;
+    let mut client = served.client().await;
+    let events: Vec<Event> = serde_json::from_value(client.call(Op::Events { session: session.clone(), after: 0 }).await.unwrap()["events"].clone()).unwrap();
+    let resumed = events.iter().position(|e| matches!(e.body, Body::Started { resumed: true, .. })).expect("resumed");
+    let finished = events.iter().rposition(|e| matches!(e.body, Body::TurnEnded { how: harness::event::TurnEnd::Done })).expect("its turn ended");
+    assert!(resumed < finished, "the resumed turn ran to its end");
+    assert!(!events[resumed..finished].iter().any(|e| matches!(e.body, Body::Closed { .. })), "the old close stopped nothing of the new start: {:?}", &events[resumed..]);
+}
+
+#[tokio::test]
+async fn a_call_the_harness_refuses_while_a_close_at_rest_is_due_leaves_it_due() {
+    let served = Served::new(FINISHES, 4);
+    let rig = on_harness(&served).await;
+    let link = &rig.svc.harness.as_ref().unwrap().link;
+    link.rest_after(Some(std::time::Duration::from_millis(200)));
+    // No close goes before the resume below has been refused.
+    link.hold_closes(true);
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    // A resume of a session that still runs is refused, so nothing reached its agent.
+    let refused = link.call(Op::Resume { session: session.clone(), carry_on: None, permissions: None }).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(closes(&served, &session).await.is_empty());
+    link.hold_closes(false);
+    let follow = until_rested(&rig, &session).await;
+    assert!(follow.rested, "{follow:?}");
+    assert_eq!(closes(&served, &session).await, [harness::event::ClosedBy::Stop]);
+}
+
+#[tokio::test]
+async fn a_message_that_finds_the_session_closing_at_rest_resumes_it_once_the_close_comes() {
+    let served = Served::new(TWO_TURNS, 4);
+    let rig = Arc::new(on_harness(&served).await);
+    rig.svc.harness.as_ref().unwrap().link.rest_after(None);
+    let run = rig.launched(1).await;
+    let session = until_state(&rig, &run, RunState::Done).await.harness_session.unwrap();
+    // As a close at rest leaves it: marked, the harness's close taken, and its `closed` not read yet.
+    rig.fx.core.apply_session(&session, |_, follow| {
+        follow.rested = true;
+        Vec::new()
+    }).await.unwrap();
+    served.client().await.call(Op::Close { session: session.clone() }).await.unwrap();
+    until_rested(&rig, &session).await;
+    rig.fx.core.apply_session(&session, |_, follow| {
+        follow.closed = false;
+        Vec::new()
+    }).await.unwrap();
+    let reads_the_close = tokio::spawn({
+        let (rig, session) = (rig.clone(), session.clone());
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            rig.fx.core.apply_session(&session, |_, follow| {
+                follow.closed = true;
+                Vec::new()
+            }).await.unwrap();
+        }
+    });
+    let (_, delivery) = rig.svc.message_agent(&run.id, "Make it darker.", crate::domain::Actor::Person).await.unwrap();
+    reads_the_close.await.unwrap();
+    assert_eq!(delivery, crate::runs::message::Delivery::Resumed);
+    until_detail(&rig, &run, "Back again.").await;
+    assert!(prompted(&served, &session, &from_you("Make it darker.")).await);
 }
 
 #[tokio::test]

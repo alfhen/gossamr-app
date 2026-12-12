@@ -343,7 +343,7 @@ impl Converter {
                     .map(|response| decision(response["response"]["behavior"] == "allow"));
                 self.push(Step::Permission { kind, tool, input: request["input"].clone(), answer });
             }
-            Some("system") if !self.stdin_closed && matches!(data["subtype"].as_str(), Some("task_started" | "task_notification")) => {
+            Some("system") if !self.stdin_closed && matches!(data["subtype"].as_str(), Some("task_started" | "task_updated" | "task_notification")) => {
                 if let Some(Body::Background { running, kind }) = self.tasks.read(data) {
                     self.push(match kind {
                         BackgroundKind::Workflow => Step::Background(running),
