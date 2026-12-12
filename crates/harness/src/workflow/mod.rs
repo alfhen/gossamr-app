@@ -336,7 +336,12 @@ impl Host {
                 let _ = back.stops.send(why);
                 return;
             }
-            Err(e) => json!({ "reply": id, "error": e.to_string() }),
+            Err(e) => {
+                // Said here too: in a `parallel()` the script sees only null.
+                let call = request["opts"]["label"].as_str().or(request["opts"]["agentType"].as_str()).unwrap_or(&key);
+                eprintln!("harness: the call {call} did not run: {e}");
+                json!({ "reply": id, "error": e.to_string() })
+            }
         };
         let _ = back.replies.send(reply);
     }
@@ -429,7 +434,7 @@ impl Host {
                 clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
                 Ok(Answer::Value(value))
             }
-            Err(e) => Ok(Answer::Stop(format!("{e}; `harness workflow resume {} --token-stdin` carries on in session {session}", self.run))),
+            Err(e) => Ok(Answer::Stop(format!("{e}; `harness workflow resume {} --token-stdin` goes on with this call, of session {session}", self.run))),
         }
     }
 
@@ -459,25 +464,37 @@ impl Host {
 
     /// Sends a fresh session its prompt and follows it. A session an earlier start opened is read from its first event:
     /// one that never got its prompt gets it now, and one whose last turn failed carries on, resumed if it no longer runs.
-    /// None: it never got its prompt and no longer runs, as when the harness restarted before the prompt went out.
+    /// None: it never began and no longer runs, as when the harness restarted before the prompt went out.
     /// `held`: the session runs as the role's agent definition, which gives it the role's words.
     async fn carry(&self, client: &mut Client, session: &str, request: &Value, fresh: bool, held: bool) -> Result<Option<Value>> {
         let send = |text: String| Op::Send { session: session.to_owned(), text, permissions: None };
         if fresh {
-            client.call(send(self.prompt(request, held)?)).await?;
+            if let Err(e) = client.call(send(self.prompt(request, held)?)).await {
+                // An agent that failed before its prompt came, as a role Claude could not load, said why.
+                let (mut followed, gone) = (Followed::default(), e.to_string().ends_with(&Error::NotRunning(session.to_owned()).to_string()));
+                if gone {
+                    client.events(session, 0, |event| followed.see(session, event, false)).await?;
+                }
+                return Err(followed.failed.map_or(e, |why| Error::Said(format!("session {session} failed before its prompt: {why}"))));
+            }
             return follow(client, session, Followed::default(), false).await.map(Some);
         }
         // Asked before its events are read: one that ran then and waited for a turn slot still holds its prompt.
         let sessions = client.call(Op::Sessions).await?;
         let running = sessions.as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == session && row["running"] == true));
-        let (mut followed, mut prompted) = (Followed::default(), false);
+        let (mut followed, mut prompted, mut started) = (Followed::default(), false, false);
         client
             .events(session, 0, |event| {
                 // A session that waited for a turn slot and no longer runs lost its prompt, which was only queued.
+                started |= matches!(event.body, Body::Started { .. });
                 prompted |= matches!(event.body, Body::Prompted { .. } | Body::TurnStarted) || (running && event.body == Body::Waiting);
                 followed.see(session, event, false);
             })
             .await?;
+        // An agent that never named its session did nothing and cannot be resumed, as a role stopped for its definition.
+        if !running && !started {
+            return Ok(None);
+        }
         followed.asks.values().for_each(|(_, line)| eprintln!("{line}"));
         client.call(Op::Watch { session: session.to_owned(), after: followed.seen }).await?;
         if !prompted {

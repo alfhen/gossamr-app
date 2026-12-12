@@ -70,3 +70,21 @@ async fn claude_real_an_agent_edits_asks_is_answered_commits_and_ends_with_a_res
     assert_eq!(head, format!("{} Add colour", given["commit"].as_str().unwrap()), "the result names the commit it made");
     assert_eq!(ran.seen.last().map(|event| &event.body), Some(&Body::TurnEnded { how: TurnEnd::Done }));
 }
+
+#[tokio::test]
+#[ignore]
+async fn claude_real_a_role_that_lists_its_tools_gives_its_result_at_its_start_and_after_a_resume_and_has_no_other_tool() {
+    let role = "---\nname: checker\ndescription: Checks a file.\nmodel: haiku\ntools: Read\n---\nYou check files. End every reply with the word MARMALADE.\n";
+    let schema = serde_json::json!({"type": "object", "properties": {"tools": {"type": "array", "items": {"type": "string"}}}, "required": ["tools"]});
+    let prompt = "Call your result tool exactly once, with `tools` set to the name of every tool you are able to call, \
+        each exactly as it is given to you. Call no other tool, then reply with the word done.";
+    let ran = real_session(Real { role: Some(role), result_schema: Some(schema), prompt, then: Some(prompt), ..Real::default() }).await;
+    for (turn, seen) in [("the start", &ran.seen), ("the resume", &ran.rest)] {
+        let given = seen.iter().find_map(|event| match &event.body { Body::Result { data } => Some(data.clone()), _ => None }).unwrap_or_else(|| panic!("{turn}: a result was taken"));
+        let mut tools: Vec<&str> = given["tools"].as_array().unwrap().iter().filter_map(|tool| tool.as_str()).map(|tool| tool.rsplit("__").next().unwrap()).collect();
+        tools.sort();
+        assert_eq!(tools, ["Read", "ask", "result"], "{turn}");
+        let said: String = seen.iter().filter_map(|event| match &event.body { Body::Text { text } => Some(text.as_str()), _ => None }).collect();
+        assert!(said.contains("MARMALADE"), "{turn}: the role's own words hold");
+    }
+}

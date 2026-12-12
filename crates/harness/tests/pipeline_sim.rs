@@ -181,3 +181,22 @@ fn the_io_command_run_wave_builds_with_its_folder_shell_quoted_runs_the_pinned_i
     assert_eq!(answered["printed"], "pipeline-io: begin\n<o/r><it's 41>\npipeline-io: exit 0\n");
     assert_eq!(std::fs::read_to_string(io_tmp.join("brief.md")).unwrap(), "the brief");
 }
+
+/// A new field in a role there fails here first, rather than in a wave.
+#[test]
+fn pipeline_sim_each_role_of_agent_pr_pipeline_can_run_as_its_definition_and_most_list_their_tools() {
+    use harness::claude::role::{Places, definition};
+    let (pipeline, tmp) = (pipeline(), tempfile::tempdir().unwrap());
+    let listed = tmp.path().join("plugins.json");
+    std::fs::write(&listed, serde_json::json!([{"id": "agent-pr-pipeline@market", "enabled": true, "installPath": pipeline}]).to_string()).unwrap();
+    let claude = harness::testing::fake_cli(&tmp.path().join("claude"), &format!("exec cat '{}'", listed.display()));
+    let env = [("PATH".into(), "/usr/bin:/bin".into())];
+    let given: Vec<bool> = std::fs::read_dir(pipeline.join("agents"))
+        .unwrap()
+        .map(|file| {
+            let role = format!("agent-pr-pipeline:{}", file.unwrap().path().file_stem().unwrap().to_str().unwrap());
+            definition(&role, &["mcp__e1__result".into()], &Places { claude: &claude, env: &env, cwd: tmp.path() }).unwrap_or_else(|why| panic!("{why}")).is_some()
+        })
+        .collect();
+    assert_eq!((given.len(), given.iter().filter(|given| **given).count()), (21, 15));
+}

@@ -114,6 +114,10 @@ pub struct Real<'a> {
     pub prompt: &'a str,
     /// What the client answers a question with; a question with none fails the test.
     pub answer: Option<&'a str>,
+    /// The text of an agent definition named `checker` the session runs as, written in the scratch repo's own agents.
+    pub role: Option<&'a str>,
+    /// The prompt of a second turn, in the session resumed after its close.
+    pub then: Option<&'a str>,
 }
 
 /// What a real session left: its first turn's events, those after it, and its scratch repo, kept until this is dropped.
@@ -140,6 +144,10 @@ pub async fn real_session(real: Real<'_>) -> Ran {
         git(&["-C", scratch.to_str().unwrap(), "config", key, value]);
     }
     let scratch = scratch.canonicalize().unwrap();
+    if let Some(role) = real.role {
+        std::fs::create_dir_all(scratch.join(".claude/agents")).unwrap();
+        std::fs::write(scratch.join(".claude/agents/checker.md"), role).unwrap();
+    }
     let setup = Setup::of_this_machine(data.clone());
     setup.capture().await.expect("the shell's environment is read");
     // Run from inside a Claude Code session, the test process has that session's variables; none reaches the agent.
@@ -175,11 +183,11 @@ pub async fn real_session(real: Real<'_>) -> Ran {
         false => Arc::new(ClaudeDriver::new(binary)),
     };
     let harness = Harness::with_setup(Store::open(&data).unwrap(), vec![(provider.into(), driver)], settings(4), Arc::new(setup));
-    let spec = Open { provider: provider.into(), cwd: scratch.clone(), locked: real.locked, model, effort, result_schema: real.result_schema, tools: real.tools, ..Open::default() };
+    let spec = Open { provider: provider.into(), cwd: scratch.clone(), locked: real.locked, model, effort, result_schema: real.result_schema, tools: real.tools, agent: real.role.map(|_| "checker".to_owned()), ..Open::default() };
     let (id, mut events) = harness.open(spec).await.unwrap();
     harness.send(&id, real.prompt).unwrap();
     // One deadline for the whole turn, so an agent that keeps talking cannot hold the test open.
-    let turn = async {
+    let turn = async |events: &mut tokio::sync::broadcast::Receiver<Event>| {
         let mut seen = vec![];
         while !seen.last().is_some_and(|event: &Event| event.body.ends_turn()) {
             let event = events.recv().await.unwrap();
@@ -192,10 +200,17 @@ pub async fn real_session(real: Real<'_>) -> Ran {
         }
         seen
     };
-    let seen = tokio::time::timeout(Duration::from_secs(300), turn).await.expect("the turn ends within 300 s");
+    let seen = tokio::time::timeout(Duration::from_secs(300), turn(&mut events)).await.expect("the turn ends within 300 s");
     assert!(!working_in(&scratch).is_empty(), "the agent runs in the scratch folder while the session is open");
     harness.close(&id).unwrap();
-    let rest = until_within(&mut events, 60, |body| matches!(*body, Body::Closed { .. })).await;
+    let mut rest = until_within(&mut events, 60, |body| matches!(*body, Body::Closed { .. })).await;
+    if let Some(prompt) = real.then {
+        let mut events = harness.resume_with(&id, None).await.unwrap();
+        harness.send(&id, prompt).unwrap();
+        rest.extend(tokio::time::timeout(Duration::from_secs(300), turn(&mut events)).await.expect("the second turn ends within 300 s"));
+        harness.close(&id).unwrap();
+        rest.extend(until_within(&mut events, 60, |body| matches!(*body, Body::Closed { .. })).await);
+    }
     eprintln!("events: {:?} then {:?}", types(&seen), types(&rest));
     assert!(!seen.iter().chain(&rest).any(|event| matches!(event.body, Body::Failed { .. })), "nothing failed");
     // Claude says nothing beside its turn when it took the endpoint; Codex's own warnings are notices too.

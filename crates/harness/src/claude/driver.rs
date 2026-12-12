@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use super::role;
 use crate::binary::CliPlaces;
 use crate::driver::{AgentEnd, Capabilities, Command, Driver, EndReport, Launch, Link, OpenError, Permissions, guard};
 use crate::env::RunEnv;
@@ -202,8 +203,9 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
     }
 }
 
-/// The argv for `launch`, after the program.
-pub fn args(launch: &Launch) -> Vec<String> {
+/// The argv for `launch`, after the program. `role`: the definition of the role it runs as, when the harness passes it
+/// (`role::definition`).
+pub fn args(launch: &Launch, role: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = STREAM.iter().map(|flag| (*flag).to_owned()).collect();
     if launch.locked {
         args.extend(LOCKED.iter().map(|flag| (*flag).to_owned()));
@@ -226,6 +228,8 @@ pub fn args(launch: &Launch) -> Vec<String> {
     if let Some(agent) = launch.agent.as_ref().filter(|_| !launch.locked) {
         // On every start, a resume's included, so a resumed role is still held to its definition's tools.
         args.push(format!("--agent={agent}"));
+        // The definition under the role's own name, which wins over the file it was read from.
+        args.extend(role.map(|role| format!("--agents={role}")));
     }
     if let Some(session) = &launch.resume {
         // One argument, so no id could be read as a flag of its own.
@@ -278,9 +282,25 @@ impl Driver for ClaudeDriver {
 pub const BACKGROUND_WAIT: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
 
 impl ClaudeDriver {
+    /// What `--agents` is given for the role `launch` runs as, read again on every start, a resume's included: the
+    /// endpoint's name can be new, and the definition is the person's to change.
+    fn role(&self, launch: &Launch, binary: &std::path::Path) -> Result<Option<String>, OpenError> {
+        let Some(agent) = launch.agent.as_ref().filter(|_| !launch.locked) else { return Ok(None) };
+        let places = role::Places { claude: binary, env: &launch.env, cwd: &launch.cwd };
+        let read = || role::definition(agent, &launch.tools.allowed, &places);
+        // It waits for `claude plugin list`, so the runtime's other work moves off this thread, where it can.
+        let found = match tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(read),
+            _ => read(),
+        };
+        found.map_err(|message| OpenError { kind: FailKind::Provider, message })
+    }
+
     fn start(&self, launch: Launch, end: Option<EndReport>) -> Result<Link, OpenError> {
-        let mut command = tokio::process::Command::new(self.binary(&launch)?);
-        command.args(args(&launch)).env_clear().envs(launch.env.iter().map(|(k, v)| (k, v))).current_dir(&launch.cwd);
+        let binary = self.binary(&launch)?;
+        let role = self.role(&launch, &binary)?;
+        let mut command = tokio::process::Command::new(binary);
+        command.args(args(&launch, role.as_deref())).env_clear().envs(launch.env.iter().map(|(k, v)| (k, v))).current_dir(&launch.cwd);
         if launch.locked {
             // `--setting-sources` does not cover auto memory, which Claude would otherwise put in its prompt.
             command.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
@@ -326,6 +346,11 @@ impl ClaudeDriver {
         let mut stream = Stream::new(lines, output, launch.resume.as_deref());
         stream.locked = launch.locked.then(|| launch.tools.allowed.clone());
         stream.images = launch.brief.images.clone();
+        stream.role = launch.agent.clone().filter(|_| !launch.locked).map(|name| {
+            let result = crate::tools::RESULT;
+            let result = launch.tools.tools.iter().any(|tool| tool == result).then(|| format!("mcp__{}__{result}", launch.tools.name));
+            Role { name, result }
+        });
         stream.permissions = (!launch.locked).then_some(launch.permissions);
         (stream.unchecked, stream.confirmed) = (stream.permissions, stream.permissions);
         let agent = Agent {
@@ -371,6 +396,12 @@ struct Agent {
     sent: Vec<libc::c_int>,
 }
 
+/// A role's name, and the full name of the endpoint's `result`, where the session serves one.
+struct Role {
+    name: String,
+    result: Option<String>,
+}
+
 /// What the agent and the client say to each other, apart from the process: lines in, events and lines out.
 pub struct Stream {
     /// None once stdin is closed.
@@ -394,7 +425,9 @@ pub struct Stream {
     setup: Option<(String, Vec<String>)>,
     /// A locked session's allowed tools: Claude may offer it nothing else.
     locked: Option<Vec<String>>,
-    /// Claude offered a locked session another tool, so the agent must go and nothing more it says is passed on.
+    /// The role a workflow's session runs as: Claude must list it before the first prompt and offer it its `result`.
+    role: Option<Role>,
+    /// Claude offered a locked session another tool, or cannot hold a role to its definition, so the agent must go and nothing more it says is passed on.
     refused: bool,
     /// Images that go with the next prompt, the first: a locked session's brief.
     images: Vec<crate::driver::Image>,
@@ -599,13 +632,13 @@ impl Stream {
         }
         let (turn, cancelled, held, asked, requests) = (false, false, VecDeque::new(), HashMap::new(), 0);
         let (waiting, servers, setup) = (Some(vec![]), None, None);
-        let (locked, refused) = (None, false);
+        let (locked, role, refused) = (None, None, false);
         let cost_so_far = 0.0;
         let (permissions, unchecked, switches, confirmed, confirmed_mode, taken) = (None, None, VecDeque::new(), None, None, 0);
         let (streaming, aside) = (Default::default(), Default::default());
         let images = Vec::new();
         let (tasks, limited) = (Default::default(), None);
-        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside, tasks, limited }
+        Stream { lines: Some(lines), output, started: resume.is_some(), turn, cancelled, held, asked, requests, waiting, servers, setup, locked, role, refused, images, permissions, unchecked, switches, confirmed, confirmed_mode, taken, cost_so_far, streaming, aside, tasks, limited }
     }
 
     /// Closes stdin, which is how Claude is told to go.
@@ -648,6 +681,11 @@ impl Stream {
             self.emit(Body::Notice { text: "Claude did not take the session's tools endpoint, so its tools will not work.".into() });
         }
         if let Some(servers) = self.servers.take() {
+            // Claude runs an `--agent` it does not know with every tool, and says nothing (2.1.332).
+            let listed = |name: &str| answer["response"]["response"]["agents"].as_array().into_iter().flatten().any(|agent| agent["name"] == name);
+            if let Some(Role { name, .. }) = self.role.as_ref().filter(|role| !listed(&role.name)) {
+                return self.refuse(format!("Claude did not load the role {name}, and would run it with every tool, so it was stopped before it began"));
+            }
             let adds = servers.as_object().map(|servers| servers.keys().cloned().collect()).unwrap_or_default();
             return self.setup(json!({"subtype": "mcp_set_servers", "servers": servers}), adds);
         }
@@ -754,6 +792,13 @@ impl Stream {
         self.aside.take();
     }
 
+    /// Fails the session with `why`, and passes on nothing more the agent says: it is told to go.
+    fn refuse(&mut self, why: String) {
+        self.drop_aside();
+        self.fail(why);
+        self.refused = true;
+    }
+
     /// Whether a setup answer is still awaited.
     fn setting_up(&self) -> bool {
         self.setup.is_some()
@@ -817,10 +862,16 @@ impl Stream {
         match line["type"].as_str() {
             Some("system") if line["subtype"] == "init" => {
                 if let Some(refusal) = self.locked.as_deref().and_then(|allowed| offered_beyond(allowed, &line["tools"])) {
-                    self.drop_aside();
-                    self.fail(refusal);
-                    self.refused = true;
-                    return;
+                    return self.refuse(refusal);
+                }
+                // Before `started`: Claude keeps no transcript of a session stopped here, so none can be resumed.
+                if let Some(Role { name, result: Some(result) }) = &self.role
+                    && !line["tools"].as_array().into_iter().flatten().any(|tool| tool == result.as_str())
+                {
+                    return self.refuse(format!(
+                        "Claude did not offer the role {name} its `result` tool, so it could never give its result, and was stopped. \
+                         A `disallowedTools` in its definition, or a deny rule in this login's settings, may name every MCP tool"
+                    ));
                 }
                 if self.locked.is_some() {
                     // What Claude said it offers, for the client to check against its own tools before it answers a call.
@@ -832,10 +883,7 @@ impl Stream {
                 {
                     // It goes back to Claude as `--resume=<id>` and is stored: only the form Claude's ids have.
                     if !is_session_id(session) {
-                        self.drop_aside();
-                        self.fail("Claude named its session in a form it does not use, so it was stopped".into());
-                        self.refused = true;
-                        return;
+                        return self.refuse("Claude named its session in a form it does not use, so it was stopped".into());
                     }
                     self.started = true;
                     self.emit(Body::Started { provider_session: session.to_owned(), resumed: false });
@@ -1405,7 +1453,7 @@ mod tests {
         let with = |locked: bool, model: Option<&str>, effort: Option<&str>| {
             let mut launch = launch(locked, model, None);
             launch.effort = effort.map(str::to_owned);
-            args(&launch)
+            args(&launch, None)
         };
         let normal = with(false, Some("haiku"), Some("low"));
         assert_eq!(normal[STREAM.len()..STREAM.len() + 6], ["--permission-mode", "default", "--model", "haiku", "--effort", "low"]);
@@ -1456,15 +1504,15 @@ mod tests {
             .chain(["--allowedTools", "mcp__e1__search_items,mcp__e1__draft", "--model", "sonnet", "--effort", "medium", "--resume=s-1", "--append-system-prompt=-be Pip"])
             .map(str::to_owned)
             .collect();
-        assert_eq!(args(&pips("-be Pip")), want, "words that start with `-` stay in the flag's own argument");
+        assert_eq!(args(&pips("-be Pip"), None), want, "words that start with `-` stay in the flag's own argument");
         let mut plain = pips("x");
         plain.brief.system = None;
-        assert!(!args(&plain).iter().any(|arg| arg.starts_with("--append-system-prompt")), "no guard and no system words of its own");
+        assert!(!args(&plain, None).iter().any(|arg| arg.starts_with("--append-system-prompt")), "no guard and no system words of its own");
     }
 
     #[test]
     fn the_locked_profile_turns_off_every_built_in_tool_setting_and_server_and_loosens_nothing() {
-        let a = args(&pips("sys"));
+        let a = args(&pips("sys"), None);
         let after = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
         assert_eq!(after("--permission-mode"), "dontAsk");
         assert_eq!(after("--tools"), "", "every built-in tool is off");
@@ -1511,7 +1559,7 @@ mod tests {
 
     #[test]
     fn the_argv_names_the_agent_definition_as_one_argument_before_the_resume_and_never_for_a_locked_session() {
-        let tail = |launch: &Launch| args(launch)[STREAM.len()..].to_vec();
+        let tail = |launch: &Launch| args(launch, None)[STREAM.len()..].to_vec();
         let mut role = launch(false, Some("haiku"), Some("s-1"));
         role.agent = Some("agent-pr-pipeline:reviewer".into());
         assert_eq!(tail(&role), ["--permission-mode", "default", "--model", "haiku", "--agent=agent-pr-pipeline:reviewer", "--resume=s-1", "--append-system-prompt", GUARD]);
@@ -1532,7 +1580,7 @@ mod tests {
 
     #[test]
     fn the_argv_names_a_model_only_when_chosen_and_a_session_only_on_a_resume() {
-        let tail = |launch: &Launch| args(launch)[STREAM.len()..].to_vec();
+        let tail = |launch: &Launch| args(launch, None)[STREAM.len()..].to_vec();
         assert_eq!(tail(&launch(false, None, None)), ["--permission-mode", "default", "--append-system-prompt", GUARD]);
         assert_eq!(tail(&launch(false, Some("haiku"), Some("s-1"))), ["--permission-mode", "default", "--model", "haiku", "--resume=s-1", "--append-system-prompt", GUARD]);
         let locked = tail(&launch(true, None, Some("s-1")));
@@ -1545,7 +1593,7 @@ mod tests {
         let with = |locked: bool, resume: Option<&str>, permissions: Permissions| {
             let mut launch = launch(locked, Some("sonnet"), resume);
             launch.permissions = permissions;
-            args(&launch)[STREAM.len()..].to_vec()
+            args(&launch, None)[STREAM.len()..].to_vec()
         };
         let start = ["--permission-mode", "auto", "--model", "sonnet", "--append-system-prompt", GUARD];
         assert_eq!(with(false, None, Permissions::Auto), start);
@@ -1790,12 +1838,12 @@ mod tests {
         let with = |locked: bool| {
             let mut launch = launch(locked, None, None);
             launch.tools.allowed = vec!["mcp__k3x9q2w7e5r1t8__result".into(), "mcp__k3x9q2w7e5r1t8__find".into()];
-            args(&launch)
+            args(&launch, None)
         };
         let names = "mcp__k3x9q2w7e5r1t8__result,mcp__k3x9q2w7e5r1t8__find";
         assert_eq!(with(false)[STREAM.len()..], ["--permission-mode", "default", "--allowedTools", names, "--append-system-prompt", GUARD]);
         assert_eq!(with(true)[STREAM.len() + LOCKED.len()..], ["--allowedTools", names]);
-        assert!(!args(&launch(false, None, None)).iter().any(|arg| arg == "--allowedTools"), "none when nothing is allowed");
+        assert!(!args(&launch(false, None, None), None).iter().any(|arg| arg == "--allowedTools"), "none when nothing is allowed");
     }
 
     #[test]
@@ -1806,7 +1854,7 @@ mod tests {
         let bearer = format!("Bearer {}", launch.tools_token.expose());
         let want = json!({"k3x9q2w7e5r1t8": {"type": "http", "url": "http://127.0.0.1:9/mcp/k3x9q2w7e5r1t8", "headers": {"Authorization": bearer}, "timeout": 600_000}});
         assert!(servers(&launch) == want, "the endpoint differs");
-        assert!(!args(&launch).iter().any(|arg| arg.contains(launch.tools_token.expose())), "and its token is in no argument");
+        assert!(!args(&launch, None).iter().any(|arg| arg.contains(launch.tools_token.expose())), "and its token is in no argument");
     }
 
     #[test]
@@ -1817,7 +1865,7 @@ mod tests {
         let named: Vec<&String> = given.as_object().unwrap().keys().collect();
         assert_eq!(named, ["e1"], "one server, the session's own");
         assert_eq!(given["e1"]["url"], "http://127.0.0.1:9/mcp/e1");
-        let a = args(&launch);
+        let a = args(&launch, None);
         assert!(a.contains(&"--strict-mcp-config".to_owned()), "none of the person's servers, and none of the app's");
         assert!(!a.iter().any(|arg| arg.starts_with("--mcp-config") || arg.contains("/agent/") || arg.contains("http")), "no server in argv: {a:?}");
     }
@@ -2107,8 +2155,8 @@ mod tests {
         assert!(!said.contains("mcp__"), "by the declared names, the same on every provider");
         let mut launch = launch(false, None, Some("s-1"));
         launch.tools.tools = tools;
-        assert_eq!(args(&launch).last(), Some(&said), "a resume gets it too");
+        assert_eq!(args(&launch, None).last(), Some(&said), "a resume gets it too");
         launch.locked = true;
-        assert!(!args(&launch).iter().any(|arg| arg == "--append-system-prompt"), "a locked session never does");
+        assert!(!args(&launch, None).iter().any(|arg| arg == "--append-system-prompt"), "a locked session never does");
     }
 }

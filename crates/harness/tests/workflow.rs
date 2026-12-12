@@ -54,9 +54,15 @@ fn serve(script: &str, extra: &[&str]) -> Serving {
 impl Serving {
     /// Stops this harness as the person would and starts it again on the same data folder and script.
     fn restart(&mut self) {
+        self.restart_after(|_| {});
+    }
+
+    /// As `restart`, with `between` done to the data folder while no harness serves it.
+    fn restart_after(&mut self, between: impl FnOnce(&Serving)) {
         let stopped = self.output(&["shutdown"]);
         assert!(stopped.status.success(), "{stopped:?}");
         self.child.wait().unwrap();
+        between(self);
         let script = self.tmp.path().join("script.jsonl");
         let mut child = Command::new(HARNESS)
             .args(["serve".as_ref(), "--data".as_ref(), self.dir.as_os_str(), "--mock-script".as_ref(), script.as_os_str()])
@@ -783,6 +789,42 @@ fn a_role_on_a_provider_that_holds_roles_runs_as_the_persons_definition_in_the_r
     let store = rusqlite::Connection::open_with_flags(serving.dir.join("harness.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let agent: Option<String> = store.query_row("SELECT agent_definition FROM sessions WHERE id = ?1", [id], |row| row.get(0)).unwrap();
     assert_eq!(agent.as_deref(), Some("agent-pr-pipeline:reviewer"), "kept, so a resume runs as it too");
+}
+
+#[test]
+fn a_call_refused_before_it_starts_is_said_to_the_person_though_parallel_gives_the_script_null() {
+    let serving = serve(ANSWERS, &[]);
+    let out = serving.run("return await parallel([() => agent('review', { agentType: 'reviewer', label: 'the review' })])", &[]);
+    assert_eq!(printed(&out), json!([null]));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("the call the review did not run: refused: the role reviewer needs the run's --roles folder"), "{said}");
+}
+
+#[test]
+fn an_agent_that_fails_before_its_prompt_comes_stops_the_workflow_with_the_reason_it_gave() {
+    // As a role Claude did not load fails: the agent may be gone by the time the host sends the prompt, or not yet.
+    let serving = serve("{\"fail\": \"the role was not loaded\"}\n{\"exit\": 1}\n", &[]);
+    let out = serving.run("return await parallel([() => agent('review')])", &[]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && said.contains("stopped: ") && said.contains("the role was not loaded"), "{said}");
+}
+
+#[test]
+fn a_call_whose_agent_never_named_its_session_is_done_by_a_new_one_on_resume() {
+    // As a role Claude could not hold to its definition leaves it: prompted, failed and with no session to resume.
+    let mut serving = serve("{\"prompt\": null}\n{\"fail\": \"no result tool\"}\n{\"exit\": 1}\n", &[]);
+    let out = serving.run("return await agent('review')", &[]);
+    assert!(!out.status.success());
+    let run = run_name(&out);
+    // The mock always names its session, so that event is taken out.
+    serving.restart_after(|serving| {
+        let store = rusqlite::Connection::open(serving.dir.join("harness.sqlite")).unwrap();
+        assert_eq!(store.execute("DELETE FROM events WHERE type = 'started'", []).unwrap(), 1);
+        serving.write("script.jsonl", ANSWERS);
+    });
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serving.journal(&run).iter().filter(|record| record.get("session").is_some()).count(), 2);
 }
 
 #[test]
