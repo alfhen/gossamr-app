@@ -956,10 +956,10 @@ export class MockRuns {
     return next;
   }
 
-  /** Has a working run be blocked on Claude's sign-in, as `track` does when Claude reports it, for tests. */
+  /** Has a working run be blocked on its login's sign-in, for tests. */
   block(id: string): Run {
     if (this.get(id)?.state !== "working") throw new Error("only a working run can be blocked on a sign-in");
-    const next = this.update(id, { state: "systemBlocked", needs: null, lastDetail: "Claude needs you to sign in", lastProgressAt: this.now() });
+    const next = this.update(id, { state: "systemBlocked", needs: null, lastDetail: "The agent needs you to sign in", lastProgressAt: this.now() });
     this.changed();
     return next;
   }
@@ -1571,7 +1571,7 @@ export class MockRuns {
   }
 
   private limits: AgentSettings = { maxRuns: 3, terminal: "terminal", notifications: "workstream", permissions: "auto" };
-  /** Run ids whose worktree holds work that was never pushed; `claude rm` refuses these. */
+  /** Run ids whose worktree holds work that was never pushed; a clean-up keeps these. */
   readonly unpushed = new Set<string>();
   /** The run of every answer tried, refused or not, oldest first. */
   readonly answerTries: string[] = [];

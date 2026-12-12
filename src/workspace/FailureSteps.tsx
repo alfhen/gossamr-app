@@ -4,7 +4,6 @@ import { Button, type ButtonProps } from "../components/Button";
 import { PipGlyph } from "../components/PipGlyph";
 import { Icon } from "./AgentIcons";
 import type { FailureAct, FailureStepHelp } from "./failureHelp";
-import { refuserOf } from "./cleanupLogic";
 import { useRuns } from "./runsStore";
 import { ownKey } from "./agentKeys";
 import { usePassed } from "./useNow";
@@ -61,7 +60,7 @@ function CleanupStep({ run, label, primary, size }: { run: Run; label: string; p
   };
   const refusal = refused && (
     <p role="alert" data-tone="error" className="selectable m-0 basis-full text-sm whitespace-pre-wrap text-ws-danger [overflow-wrap:anywhere]">
-      {refuserOf("git", null)} kept it: {refused}
+      It was kept: {refused}
     </p>
   );
   if (asking)

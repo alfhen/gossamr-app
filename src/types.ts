@@ -660,9 +660,9 @@ export interface Run {
   launchedAt: string | null;
   lastProgressAt: string;
   endedAt: string | null;
-  /** Set once `claude rm` has taken the worktree away; the run stays for its result. */
+  /** Set once a clean-up removed the worktree; the run stays for its result. */
   worktreeRemovedAt?: string | null;
-  /** The worktree was removed with git because the run's instance was removed: its sessions stay in that login's folder. */
+  /** The clean-up left the run's sessions in its login's folder, as it does for a run an earlier release started. */
   sessionsLeft?: boolean;
   /** Set when the person archived the run: it is out of Agents and Needs you, and kept until deleted. */
   archivedAt?: string | null;
@@ -1019,7 +1019,7 @@ export interface ModelDefaults {
 /** System notices for each new thing in Needs you ("workstream", the stored name), or none. */
 export type NoticeMode = "workstream" | "off";
 
-/** What `claude rm` said: it removed the worktree, or refused and explained in its own words. */
+/** What a clean-up did: the worktree was removed, or kept for a reason in git's or the harness's own words. */
 export type CleanupResult = { type: "removed" } | { type: "refused"; message: string };
 
 /** Which finished runs "Clear finished" archives. `keep` is the runs the page lists in Needs you. */

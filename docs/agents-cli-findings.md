@@ -1,8 +1,10 @@
-# Claude CLI findings for background agent runs
+# CLI findings for agent runs
 
-Verified against Claude Code 2.1.286 on macOS. The wrapper is `src-tauri/src/runs/`; it is the only code that runs `claude` for agent runs. Pip's turns run on the harness, as locked sessions (see "Pip on the harness").
+Every agent run is a harness session: `claude -p`, `codex app-server` or `agy acp`, started by the drivers in `crates/harness/src/`. Pip's turns are locked ones (see "Pip on the harness"). How they run today is in the sections on a session reopened in Terminal, auto mode, a workflow role, a session at rest, a usage limit, and Codex and Gemini on the harness.
 
-The kind-specific briefs, structured reports, heading parsing and automatic drafts described in historical checks below are no longer runtime behaviour after simplification step 6. Agents now report `{status, note}` in prose; Pip drafts from those reports. The CLI observations about trust, background sessions, MCP, stopping and resuming still apply.
+The rest records earlier releases, which ran agents with `claude --bg` and `codex exec`, first verified against Claude Code 2.1.286 on macOS. What they say of a CLI was seen on the version named. Most of what they say Gossamr does is gone, with the files and `real_` tests they name; "Historical" in a heading marks a section that is mostly that. The app still asks `claude` itself for `auth status`, its session listing and `stop` (`src-tauri/src/runs/cli.rs`).
+
+The kind-specific briefs, structured reports, heading parsing and automatic drafts described in historical checks below are no longer runtime behaviour after simplification step 6. Agents now report `{status, note}` in prose, through the `result` tool; Pip drafts from those reports. The CLI observations about trust, background sessions, MCP, stopping and resuming still apply.
 
 ## Commands
 
@@ -23,44 +25,33 @@ Each `CLAUDE_CONFIG_DIR` has its own background daemon, Keychain login and agent
 
 - `claude agents --json --all` lists only the agents of its own folder. `claude stop <id>` in the wrong folder finds no job and changes nothing in the other.
 - Removing one folder's last agent leaves the other folder's daemon and agents running.
-- Short ids differ between folders in the check, but Gossamr keys a run by instance and short id anyway.
+- Short ids differ between folders in the check, but Gossamr keyed a run by instance and short id anyway.
 - The default login runs with `CLAUDE_CONFIG_DIR` unset. Setting it to `~/.claude` reads as signed out.
-- A resume that passes flags starts a copy of the session. Gossamr resumes without flags, so a run keeps the model it started with.
+- A `--bg` resume that passes flags starts a copy of the session, so Gossamr resumed without flags.
 
 ## What the real run showed (scratch config, signed out)
 
-- A fresh `CLAUDE_CONFIG_DIR` is not logged in and refuses an untrusted folder: exit 1, stderr `Workspace not trusted. Run `claude` in <path> once and accept the trust prompt, then retry.` Trust is written to the scratch `<config>/.claude.json` as `projects.<path>.hasTrustDialogAccepted`, which the tests do through `runs::trust::trust` and the app does only on a click (see Folder trust).
-
-## Folder trust (Gossamr writes one key, on a click)
-
-What Claude does, checked on the owner's Mac with Claude Code 2.1.316:
-
-- No command trusts a folder. `claude -p` skips the question. `--bg` does not, and refuses with exit 1 and `Workspace not trusted` on stderr. Gossamr stores that as the run's `failure` `untrustedFolder` with the folder.
-- Claude keeps trust per login and per exact path, as `projects["<absolute path>"].hasTrustDialogAccepted: true` in the login's global config. That file is `~/.claude.json` when `CLAUDE_CONFIG_DIR` is unset, and `<CLAUDE_CONFIG_DIR>/.claude.json` when it is set. Claude's own refusal in other places names the same key.
-- Claude looks trust up by the real path of the folder's repository. A trusted clone covers the worktrees made in it (U5 below). A trusted parent such as `~/Code` does not trust a new folder inside it.
-- `CLAUDE_CONFIG_DIR=~/.claude` set on purpose reads as signed out (step o10). The default login runs with the variable unset.
-- With `CLAUDE_CODE_CUSTOM_OAUTH_URL` set, the file is `.claude-custom-oauth.json`. With `CLAUDE_CODE_IGNORE_PERSISTED_TRUST` set, Claude ignores every stored entry. Neither changes the `configDirectory` that `claude auth status --json` reports.
-- Claude rewrites the file often while sessions run. Each save makes the folder `<file>.lock` (the `proper-lockfile` package, which counts a lock older than 10 s as stale), reads the file again, applies its change, writes a temp file and renames it into place.
-- The file can also hold account details and, for a login by API key, the key. Gossamr never logs it, copies it or keeps a backup.
-
-What Gossamr does (`src-tauri/src/runs/trust.rs`):
-
-- Before a launch, `check()` takes the file from the run's environment and the same `auth status` answer as the launch. A missing or `false` entry, with no folder above it trusted, fails the run at once with `untrustedFolder`, and `claude` is not started. A file it cannot read, name or recognise, or a trusted folder above, launches as before, and Claude's answer decides.
-- The file must agree with `configDirectory`, and `<folder>/.config.json` (a name older releases used) must not exist. Otherwise Gossamr cannot tell which file Claude reads, and it refuses to write.
-- Retry with `trust` is allowed only for a run that failed with `untrustedFolder`, and only for its own `clone_path` in the work folder: its real path, a watched repository, an origin that matches, not a link. The page sends a run id and never a path.
-- The write follows Claude's own steps: take the `<file>.lock` folder (retry every 100 ms for up to 3 s, never remove a lock Gossamr did not make), parse the file as ordered raw values, set only `projects[folder].hasTrustDialogAccepted`, write a temp file with the original's mode, sync it, rename it over the file and remove the lock. Every other key keeps its bytes and its place. One second later the file is read again. A missing entry sends Gossamr round once more, then it refuses.
-- Each refusal has a sentence on the card, and Terminal becomes the first button. If Claude still refuses after a confirmed write, the one-click button goes away for that run.
-- `Purpose::Trust` stays for the Terminal script, which runs plain `claude` in the clone.
-- `serde_json`'s `preserve_order` stays off, because it would change the key order of every `json!` object and with it `RunSpec::digest()`. A test pins the fixture spec's digest.
-
-Not yet checked against a real signed-in Claude: that the written entry is accepted by a running session while Claude holds its own settings in memory. After this change merges, the owner trusts one real clone with each login while a session is open, and records the result here.
-
+- A fresh `CLAUDE_CONFIG_DIR` is not logged in and refuses an untrusted folder: exit 1, stderr `Workspace not trusted. Run `claude` in <path> once and accept the trust prompt, then retry.` Trust is written to the scratch `<config>/.claude.json` as `projects.<path>.hasTrustDialogAccepted` (see Folder trust).
 - A signed-out session is listed as `state:"blocked"`, `status:"idle"` with a pid, and its `state.json` has `needs:"login required — run /login"` and `tempo:"blocked"`. `output` and `children` are `null`, so a null where a list or object is expected must be tolerated.
 - `state.json` also holds `intent`, `providerEnv`, `cwd`, `linkScanPath` and other internals. The wrapper reads only the whitelisted fields. `updatedAt` is an ISO string in 2.1.286; old fixtures use a number, so timestamps are kept as text.
 - `timeline.jsonl` lines are `{at, state, detail, text}`.
 - **The public `cwd` is not the worktree at first.** Right after launch the session is listed with `cwd` equal to the clone root; it changes to `<clone>/.claude/worktrees/<name>` once the worktree exists (observed after 0.8 s to about 6 s). Matching a run by `cwd == expected_worktree` therefore fails for the first seconds, and a launch that is still waiting must not be reported as "not found" until the worktree window has passed. Matching needs the real path: `/var/...` is reported as `/private/var/...`, so compare canonicalised paths.
 - **`claude rm` straight after `claude stop` is refused** for a few seconds (exit 1, explanation on stdout, stderr empty): "A Claude Code lock on the worktree names a process that is still running". It succeeds after about 4 s. The wrapper puts the stdout text into the error when stderr is empty. Anything that removes a run needs to retry.
 - The scratch daemon was started by the first `claude --bg` (`Starting background service…`), was reparented to launchd, and exited by itself within 25 s of the last session being removed.
+
+## Folder trust
+
+What Claude does, checked on the owner's Mac with Claude Code 2.1.316:
+
+- No command trusts a folder. `claude -p` skips the question. `--bg` does not, and refuses with exit 1 and `Workspace not trusted` on stderr. Only a run stored by an earlier release can still hold that failure (`untrustedFolder`).
+- Claude keeps trust per login and per exact path, as `projects["<absolute path>"].hasTrustDialogAccepted: true` in the login's global config. That file is `~/.claude.json` when `CLAUDE_CONFIG_DIR` is unset, and `<CLAUDE_CONFIG_DIR>/.claude.json` when it is set. Claude's own refusal in other places names the same key.
+- Claude looks trust up by the real path of the folder's repository. A trusted clone covers the worktrees made in it (U5 below). A trusted parent such as `~/Code` does not trust a new folder inside it.
+- `CLAUDE_CONFIG_DIR=~/.claude` set on purpose reads as signed out (step o10). The default login runs with the variable unset.
+- With `CLAUDE_CODE_CUSTOM_OAUTH_URL` set, the file is `.claude-custom-oauth.json`. With `CLAUDE_CODE_IGNORE_PERSISTED_TRUST` set, Claude ignores every stored entry. Neither changes the `configDirectory` that `claude auth status --json` reports.
+- Claude rewrites the file often while sessions run. Each save makes the folder `<file>.lock` (the `proper-lockfile` package, which counts a lock older than 10 s as stale), reads the file again, applies its change, writes a temp file and renames it into place.
+- The file can also hold account details and, for a login by API key, the key.
+
+Gossamr writes no trust and answers no trust question. Agents run `claude -p` on the harness, which does not ask it.
 
 ## Spike results (PR 1 brief)
 
@@ -72,11 +63,11 @@ Not yet checked against a real signed-in Claude: that the written entry is accep
 | (d) environment | Passes (`real_daemon_gets_the_captured_environment_and_nothing_added_after_the_capture`), run as `env -i HOME=$HOME PATH=/usr/bin:/bin`. The capture from `/bin/zsh -ilc` returned the full interactive PATH, including entries that only `.zshrc` adds (Herd, LM Studio, nvm), against `/usr/bin:/bin` for the test process. The scratch daemon's environment (read with `ps eww`) had exactly the captured PATH, and a variable set in the process after the capture did not reach it. Not done: a comparison with a daemon started from Terminal, which is the same shell and the same rc files by construction. Note that the capture inherits the app's own environment as the shell's base, so anything exported in the environment Gossamr was started from is in the capture. |
 | (e) stop then `--bg --resume <sessionId> "say OK"` (U2) | Passes with a settle time: see "Resume after stop" below. |
 
-## Launcher check (PR 4)
+## Historical: launcher check (PR 4)
 
 `real_approved_run_launches_into_its_worktree_is_adopted_by_retry_then_stops_and_removes` runs `RunService` against the real CLI in a scratch config. The scratch config is signed out, which the service refuses before launching, so the test reports it as signed in to exercise the launch itself. It passes: the run gets a short id, the session is listed at its worktree path, `retry_launch` on a run whose answer was "lost" adopts that session without a second `--bg`, and `stop` then `rm` removes it (`rm` was refused for about 4 s after `stop`, as above). Not covered: a signed-in session doing model work.
 
-## Tracker check (PR 5)
+## Historical: tracker check (PR 5)
 
 `real_signed_out_session_is_tracked_as_a_system_block_then_stops_and_a_foreign_session_is_left_alone` polls a real signed-out session in a scratch config: the run goes `Working`, then `SystemBlocked` with `needs` `login required \u2014 run /login` (public JSON and `state.json` agree), the session id is filled in from the listing, `jobs/<id>` is measured (about 2 KB), `Stop` marks it `Stopped`, and a second session that was not in the run index stays untouched. The timeline of a signed-out session had no lines. Not checked against a signed-in session: a permission prompt (`NeedsPermission`) and `Done` come from the fixtures only.
 
@@ -84,7 +75,7 @@ Not yet checked against a real signed-in Claude: that the written entry is accep
 
 Attach in Terminal: `open -a Terminal <file>.command` was run once from the build sandbox. Terminal started but the script's marker file did not appear within 15 s, which may be a first-run prompt for a file created by a sandboxed process (it carries `com.apple.provenance`). The file Gossamr writes has to be tried by hand from the app (U11); the fallback is `osascript` with the same validated inputs.
 
-## Kinds check (PR 11a)
+## Historical: kinds check (PR 11a)
 
 Not run, because both need a signed-in session spending the person's own Claude account, and the real tests only use a scratch config that is signed out:
 
@@ -99,7 +90,7 @@ Not run, because both need a signed-in session spending the person's own Claude 
 - `--` before the message is accepted, as with launch.
 - Not tested: a session stopped in the middle of a tool call, a resumed `needsPermission` session, and whether the guard text still applies after a conversation has been compacted.
 
-## Answering a permission prompt (Claude Code 2.1.296, read from --help only; Gossamr's classifier and buttons removed in step 5)
+## Historical: answering a permission prompt of a background session (Claude Code 2.1.296, read from --help only; Gossamr's classifier and buttons removed in step 5)
 
 Read from `claude --help` and `claude agents --help`, `claude attach --help`, `claude logs --help`, `claude respawn --help` and `claude stop --help` of the installed 2.1.296; no session was started and nothing went over the network. There is no supported way to answer a pending permission prompt of a background session from outside it:
 
@@ -109,7 +100,7 @@ Read from `claude --help` and `claude agents --help`, `claude attach --help`, `c
 - `--permission-prompt-tool` and `--permission-prompts host|none` apply only with `--print`, which `--bg` rejects.
 - An allow rule on resume isn't usable: any flag on `--bg --resume` makes `claude` start a copy, and a copy is a new job without the run's saved flags (see "Resume after stop" and the agent tools section). `--allowedTools "Bash(<exact command>)"` on resume was therefore not used, and `ClaudeCli::resume` still passes no flag.
 
-What Gossamr did until step 5 of the simplification proposal, which removed `runs/permission.rs`, the Deny and Allow-once buttons and the read-only kinds (an agent now launches with the person's own permission mode and settings, and a prompt is answered in Terminal):
+What Gossamr did until step 5 of the simplification proposal, which removed `runs/permission.rs`, the Deny and Allow-once buttons and the read-only kinds (a prompt on the harness is answered in Needs you, with Allow or Deny):
 
 - **Deny** is delivered for real, by the same mechanism as an answer: the session is stopped (which drops the pending prompt, so the request never runs) and woken in place with `--bg --resume <session id> -- <reminder + message>`. The message is fixed text that quotes nothing of the request, since the agent knows what it asked: the person did not allow it, don't run it or anything that does the same, carry on without it and say so in the answer if the work can't be finished. The exact command is recorded only in the run's log and the workstream audit. A wake that starts a copy is handled as for an answer (stopped, and removed for a read-only run). If the wake fails, the run is left stopped with the denial kept to send again. Deny is offered for every prompt, read-only runs included.
 - **Allow once** can't be delivered by Gossamr, so it is "Allow once in Terminal": Gossamr checks the policy below, records the person's choice with the exact command (the run's log and the workstream audit, actor person, action `permission_allowed_in_terminal`), and opens Terminal on `claude attach <id>`. The page copies the exact command, and the person picks Claude Code's own one-time "Yes" for exactly that request. Gossamr never stops or resumes the session for it and writes no allow rule anywhere. The choice is forgotten once the run moves past that prompt or asks something else.
@@ -127,7 +118,7 @@ To check by hand, with a signed-in session (not done yet):
 1. Whether a session stopped while it waits on a permission prompt and resumed in place treats the prompt as interrupted (the request isn't run) and reads the denial as the next turn. Expected from the stop-and-resume runs above, which never covered a `needsPermission` session.
 2. Whether a later CLI offers a way to answer a background session's prompt from outside it (a respond subcommand of `claude agents`, or `--permission-prompt-tool` without `--print`). If one appears, Allow once can be delivered in place and the Terminal step dropped.
 
-## A finished run's final answer (Claude Code 2.1.287)
+## Historical: a finished run's final answer (Claude Code 2.1.287)
 
 Seen on one real Triage run (CA-271) in the person's own config, reading structure and lengths only:
 
@@ -140,7 +131,7 @@ Seen on one real Triage run (CA-271) in the person's own config, reading structu
 
 Timeline events: `claude` writes millisecond times (`2026-10-02T12:22:45.174Z`) and Gossamr stores whole seconds, so a line was never recognised as stored and was appended again on every poll (the run sheet showed one command eight times). Times are now cut to whole seconds before comparing.
 
-## A session left open at its prompt (Claude Code 2.1.287)
+## Historical: a session left open at its prompt (Claude Code 2.1.287)
 
 When someone attaches (`claude attach <id>`, which "Open in Terminal" runs), Claude keeps the session's process alive at the prompt after the turn ends. The session then never reports `done`. Observed on a real Build run (CA-271) and on other sessions in the person's config, reading only keys and values of `state`, `status`, `waitingFor`, `kind`, pid presence, `state.json`'s non-private keys and the shape of `timeline.jsonl` lines (never message text, `intent` or `providerEnv`).
 
@@ -168,7 +159,7 @@ A finished run is watched for 6 hours after it ended (one listing per poll, no j
 
 Not verified: the attached `working`/`busy` to `idle` flicker between tool calls (if it exists the two-poll rule and the timeline condition cover it); a permission prompt on an attached session after a follow-up; what the listing shows for a session whose terminal was closed without stopping it.
 
-## Plan mode, and read-only runs enforced by the permission mode (Claude Code 2.1.288, 2.1.296; enforcement removed in step 5)
+## Historical: plan mode, and read-only runs enforced by the permission mode (Claude Code 2.1.288, 2.1.296; enforcement removed in step 5)
 
 Read from `claude --help` (and, for 2.1.296, the binary) only; nothing was launched, because a run needs a signed-in session spending the person's own account.
 
@@ -188,7 +179,7 @@ When a Plan run finishes with its full answer and `draft_on_finish` is on, `RunS
 
 The Plan instruction now also asks for plain Markdown (a short heading per part, numbered steps, bullet lists, no tables, HTML or images), which is what the description converter keeps. Unverified: how a real Jira renders the converted section, and what a real plan run's answer looks like in practice.
 
-## Build opens a draft pull request, and a Review can follow it (to hand-verify)
+## Historical: Build opens a draft pull request, and a Review can follow it (to hand-verify)
 
 Nothing here was run against a real `claude`; the scripted CLI only proves the prompt that is sent. A person with a signed-in session should check, in a scratch repository with a GitHub remote:
 
@@ -197,7 +188,9 @@ Nothing here was run against a real `claude`; the scripted CLI only proves the p
 - That repository hooks (`pre-push`, commit hooks) behave in a worktree and in the checkout a Review does (`git fetch origin pull/<n>/head`), and do not run code from the pull request with more reach than the person intended. A Review only reads, but a hook runs on whatever it checks out.
 - That a Review of a draft pull request works (`gh pr view` and `gh pr diff` on a draft), and that the pinned commit is still the pull request's head when the Review starts.
 
-## The agent tools (one MCP server)
+## Historical: the agent tools (one MCP server)
+
+The app runs no MCP server now. A run on the harness has `result` and `ask` from the harness (`crates/harness/src/tools.rs`) and `read_workstream` and `read_ticket` from the app (`src-tauri/src/agent/agent_tools.rs`), on its session's own endpoint. `ask` still returns after `ASK_WAIT`, or earlier for `agy`. This is how it was:
 
 Every run's session is given Gossamr's one MCP server (`agent/mcp.rs`) with four tools of its own, served on a loopback port by `agent/agent_tools.rs`. Pip's tools are not: since H16 they are client tools of Pip's own locked harness sessions, and the server serves only `/agent/{run_id}`, for runs that are not on the harness.
 
@@ -282,7 +275,7 @@ Take over in Terminal shows `claude --resume <id>` in the run's worktree, and Re
 
 So a take back is refused while a process holds the session (`harness::process::holding`, in `resume_from`, under the start lock): one whose arguments hold the session's provider id, or one started as a provider's program (by its first argument, its path, the script an interpreter such as `node` runs, as an npm install of Claude Code is, or, under an interpreter, an argument inside the provider's package, `@anthropic-ai/claude-code/`, as a pnpm or cmd-shim `claude` runs `node …/cli.js`) whose working folder is inside the session's. `claude --continue` in the worktree carries no id, so only that second test finds it. A shell left in the folder is no holder, nor is an agent of the harness's own. The first prompt after a take back checks again, with the new agent counted as the harness's own, since Terminal may start its `claude` seconds after it was asked to; a holder found then has the prompt dropped, unsent. The app also waits 10 s after its own Open in Terminal before it takes a run back. The app also asks Claude's listing on the run's login for an interactive row with the session's id, which finds a `/resume` started from another folder when Claude lists it.
 
-## Cleanup check (PR 12a)
+## Historical: cleanup check (PR 12a)
 
 `real_rm_straight_after_stop_is_retried_until_it_succeeds_and_unpushed_work_is_refused` (scratch config, signed out) stops two sessions and removes them straight away. The clean one was removed on the first try (0 waits, 0.7 s): the lock refusal described above did not appear for a signed-out session that never did model work, so the retry loop is covered by the scripted CLI and was not seen firing for real in this run. The session with a commit that was never pushed was refused with stdout text ending in a suggestion to run `claude rm <id> --discard-unpushed`, and its worktree and branch were left in place. Gossamr returns that text unchanged and never passes the flag. Not checked: the lock refusal for a session that was doing model work when stopped.
 
@@ -431,24 +424,30 @@ Not checked: the exact text of a real limited turn's `result`, and whether a `re
 
 ## Running the real tests
 
+They use your own logins and spend a little of each, so run them one at a time, by name. The ones in the app start the debug harness, so build it first.
+
 ```
-GOSSAMR_SCRATCH=<folder> cargo test real_ -- --ignored --test-threads=1
-env -i HOME=$HOME PATH=/usr/bin:/bin GOSSAMR_SCRATCH=<folder> <test binary> real_daemon --ignored --nocapture
+cargo build -p harness
+cargo test -p gossamr -- --ignored claude_on_harness_real --nocapture
+cargo test -p harness -- --ignored claude_real
 ```
 
-Each test creates its own config directory and repository under `GOSSAMR_SCRATCH` (default: the system temp folder), trusts the repository in that scratch config only, and on exit stops and removes what it started, waits for the scratch daemon to exit, and deletes the folder. They never read or write the real `~/.claude`.
+- In the app (`src-tauri/src/runs/harness_real_tests.rs`): `claude_on_harness_real`, `auto_mode_real`, `pip_real`, `codex_on_harness_real`, `gemini_on_harness_real`.
+- In the harness (`crates/harness/tests/`): `claude_real`, `codex_real`, `codex_approvals_real`, `gemini_real`.
+
+Each works in a scratch repository whose remote is a local bare repository. It only reads the login and compares it before and after. The app's tests keep the app's data, its vault and the clones in temp folders, never `~/Gossamr`.
 
 ## Fixtures
 
-`src-tauri/test-fixtures/agents/` holds hand-sanitised files that follow the field structure above, with neutral names and paths: `agents-2.1.286.json` (working, blocked with a question, permission-waiting, done, stopped, an old blocked session, two interactive), `agents-unknown.json` (unknown state, unknown fields, mistyped fields, non-objects), `state-question.json`, `state-permission.json`, `state-done.json`, `state-old-2.1.236.json`, `timeline.jsonl`. They were written from the shapes recorded in the plan and checked against the scratch run's output, not copied from the person's own sessions, which were not read. `intent` and `providerEnv` appear in them with marker text so tests prove they are never read.
+`src-tauri/test-fixtures/agents/` holds hand-sanitised files that follow the field structure above, with neutral names and paths: `agents-2.1.286.json` (working, blocked with a question, permission-waiting, done, stopped, an old blocked session, two interactive), `agents-unknown.json` (unknown state, unknown fields, mistyped fields, non-objects), `state-question.json`, `state-permission.json`, `state-done.json`, `state-old-2.1.236.json`, `timeline.jsonl`. Only the two `agents-*.json` files are still read by a test. They were written from the shapes recorded in the plan and checked against the scratch run's output, not copied from the person's own sessions, which were not read. `intent` and `providerEnv` appear in them with marker text so tests prove they are never read.
 
 ## Fake `claude`
 
-`crates/harness/test-support/fake-claude.sh` (`harness::testing::FAKE_CLAUDE`) is driven by `FAKE_CLAUDE_SCENARIO` (a `key=value` file; its keys are listed at the top of the script). It keeps sessions and `jobs/<id>/` files next to the scenario, records every call's cwd and arguments in `calls.log` and the names of its environment variables in `env.last`.
+`crates/harness/test-support/fake-claude.sh` (`harness::testing::FAKE_CLAUDE`) stands in for the sign-in check and the old background commands; the harness's drivers are tested with `wire-replay` and `fake-codex-app-server`. It is driven by `FAKE_CLAUDE_SCENARIO` (a `key=value` file; its keys are listed at the top of the script). It keeps sessions and `jobs/<id>/` files next to the scenario, records every call's cwd and arguments in `calls.log` and the names of its environment variables in `env.last`.
 
-## Session names
+## Historical: session names
 
-Gossamr titles every session it starts `Gossamr: <ticket key> <kind>` (for example `Gossamr: CE-773 investigate`) so it is recognisable in `claude agents`, `claude attach` and the desktop sessions. `--name` carries the title; `--worktree`, the folder and the `worktree-<slug>` branch keep the plain slug, and the run spec and its digest are untouched (the prefix is added where the launch request is built). Verified on 2.1.286 by `real_prefixed_session_name_is_listed_unchanged_and_the_worktree_keeps_the_slug` (ignored, scratch config): a colon and a space in `--name` arrive as one argument, the `backgrounded \u00b7 <id> \u00b7 <name>` line prints the name whole, `claude agents --json` returns it unchanged, and the worktree and branch use the slug. Nothing reads a session's name to find a run: runs are matched by worktree path or short id, `--resume` keeps the saved name, and the `name` fields of the listing and of the launch output are not used outside tests. Sessions started before this keep their old titles.
+A harness session has no title from Gossamr; only `move_to_harness` still looks for this one. Gossamr titled every `--bg` session it started `Gossamr: <ticket key> <kind>` (for example `Gossamr: CE-773 investigate`) so it is recognisable in `claude agents`, `claude attach` and the desktop sessions. `--name` carries the title; `--worktree`, the folder and the `worktree-<slug>` branch keep the plain slug, and the run spec and its digest are untouched (the prefix is added where the launch request is built). Verified on 2.1.286 by `real_prefixed_session_name_is_listed_unchanged_and_the_worktree_keeps_the_slug` (ignored, scratch config): a colon and a space in `--name` arrive as one argument, the `backgrounded \u00b7 <id> \u00b7 <name>` line prints the name whole, `claude agents --json` returns it unchanged, and the worktree and branch use the slug. Nothing reads a session's name to find a run: runs are matched by worktree path or short id, `--resume` keeps the saved name, and the `name` fields of the listing and of the launch output are not used outside tests. Sessions started before this keep their old titles.
 
 ## Codex smoke test (step c0 of docs/connections-proposal.md)
 
@@ -506,7 +505,9 @@ Seen on 2 Nov 2026 with codex-cli 0.165.0-alpha.1.2. Gossamr's code relies on ea
 - **If it fails.** A non-zero exit, output that is not this shape, more than 8 MB, or no answer in 20 seconds gives the built-in list. A failed ask is tried again after a minute and a good one after ten.
 - **Not used here.** `codex delete --force <uuid>` and the MCP approval key `default_tools_approval_mode="approve"` (C2) matter from c4 on, when Gossamr starts and removes Codex sessions.
 
-## Codex runner (steps X04 to X08 of docs/plan-codex-runner.md)
+## Historical: Codex runner (steps X04 to X08 of docs/plan-codex-runner.md)
+
+Codex runs go through the harness now (see "Codex runs on the harness"). `runs/codex/`, its run folder and the tests named here are gone.
 
 Read from the code on `main` after X05 and from the 0.166 binary's help and strings (codex-cli 0.166.0-alpha.5.1, 3 Nov 2026). Nothing in this section was run against a real login; the owner check at the end does that.
 

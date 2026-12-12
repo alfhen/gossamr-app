@@ -10,10 +10,10 @@ use chrono::{DateTime, Utc};
 use super::notices::{stuck_runs, Key, Need, Outgoing, Settings as NoticeSettings, Waiting, GENERAL};
 use super::redact::redact;
 use super::service::RunService;
+use crate::config::AppConfig;
 use crate::db::connection_of;
 use crate::domain::workstream::{passes_on, PipAsk};
 use crate::domain::{Intent, Origin, ProposalQuery, ProposalState, Run, RunEvent, RunQuery, RunState, StateKind};
-use crate::notify::Notice;
 
 pub const POLL_BUSY: Duration = Duration::from_secs(4);
 pub const POLL_IDLE: Duration = Duration::from_secs(30);
@@ -21,8 +21,6 @@ pub const POLL_IDLE: Duration = Duration::from_secs(30);
 pub const OPEN_WINDOW: Duration = Duration::from_secs(30);
 
 pub(crate) const NEEDS_KEPT: usize = 500;
-/// How much of a question a notification says: the rest waits in Needs you.
-const NOTICE_KEPT: usize = 200;
 pub(super) const RESULT_KEPT: usize = 20_000;
 
 /// Why a run is worth interrupting for. Being quiet is not one of them.
@@ -61,22 +59,6 @@ impl RunNotifier for NoNotices {
 
 fn topic(run: &Run) -> &str {
     run.item.as_ref().map_or_else(|| run.spec.repo.as_str(), |i| i.key.as_str())
-}
-
-pub fn notice_text(run: &Run, why: Attention) -> Notice {
-    let topic = topic(run);
-    match why {
-        Attention::Needs => {
-            let body = match run.state {
-                RunState::NeedsPermission => "Claude wants to run a command".to_owned(),
-                RunState::SystemBlocked => "Claude needs you to sign in".to_owned(),
-                _ => run.needs.as_deref().map_or_else(|| "It is waiting for you".to_owned(), |n| super::consumer::cut_at_word(n, NOTICE_KEPT)),
-            };
-            Notice { title: format!("{topic} needs you"), body }
-        }
-        Attention::Done => Notice { title: format!("{topic} finished"), body: "Open it to see what it found".into() },
-        Attention::Failed => Notice { title: format!("{topic} couldn't start"), body: run.error.clone().unwrap_or_else(|| "Something went wrong".into()) },
-    }
 }
 
 /// The run a notification was about, for a short while. The notification plugin has no click handler on desktop, so
@@ -163,7 +145,10 @@ impl RunService {
             let name = label_of(&run.id, &ws).unwrap_or_else(|| topic(run).to_owned());
             let what = match run.state {
                 RunState::NeedsPermission => format!("{name} wants to run a command"),
-                RunState::SystemBlocked => format!("{name} needs you to sign in"),
+                RunState::SystemBlocked => match AppConfig::load(&self.core.data_dir()).providers.iter().find(|p| p.id == run.instance_id()) {
+                    Some(login) => format!("{name} needs you to sign in to {}", login.display_name),
+                    None => format!("{name} needs you to sign in"),
+                },
                 _ => match run.needs.as_deref().map(|n| cut(&n.split_whitespace().collect::<Vec<_>>().join(" "), 100)).filter(|n| !n.is_empty()) {
                     Some(question) => format!("{name} asks: {question}"),
                     None => format!("{name} has a question"),

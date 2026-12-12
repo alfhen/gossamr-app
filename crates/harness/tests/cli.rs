@@ -103,7 +103,16 @@ fn lock_a_second_harness_process_on_a_locked_data_folder_is_refused() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr == format!("harness: another harness is using the data folder {}\n", data.display()), "the lock is named");
     drop(held);
-    assert!(run(&data, &["--script".as_ref(), fixture("claude/native/2-permission.jsonl").as_os_str()]).status.success());
+    // A child another test forks holds a copy of the lock until it execs.
+    let given = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let freed = loop {
+        let out = run(&data, &["--script".as_ref(), fixture("claude/native/2-permission.jsonl").as_os_str()]);
+        if !String::from_utf8_lossy(&out.stderr).contains("another harness is using") || std::time::Instant::now() >= given {
+            break out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(freed.status.success());
 }
 
 /// `harness serve` on a temp data folder with a mock script, its first token handed over on stdin. It is ready once it

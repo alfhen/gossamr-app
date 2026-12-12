@@ -543,7 +543,7 @@ pub struct Run {
     /// Set when the worktree was removed; the run is kept for its result.
     #[serde(default)]
     pub worktree_removed_at: Option<DateTime<Utc>>,
-    /// Set when the worktree was removed with git because the run's instance is gone: its sessions stay in that login's folder.
+    /// Set when a clean-up left the run's sessions in its login's folder, as it does for a run an earlier release started.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sessions_left: bool,
     /// Set when the person archived the run: it leaves the Agents view and Needs you but stays here until deleted.
@@ -851,8 +851,8 @@ pub struct SessionFollow {
     /// A commit in this turn failed because the person's signing agent refused it, as git reported it.
     #[serde(default)]
     pub signing_refused: bool,
-    /// The shell calls of this turn that run `git commit` and have no result yet: only their failure can be a refused
-    /// signature, never text the agent read.
+    /// The shell calls of this turn that run `git commit` and have no result yet, once for each commit their command can
+    /// make: only their failure can be a refused signature, never text the agent read.
     #[serde(default)]
     pub commits: Vec<String>,
     /// The provider's own id of the session, from its `started`: what a person resumes it by in Terminal.

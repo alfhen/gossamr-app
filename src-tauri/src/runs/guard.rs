@@ -7,9 +7,9 @@
 //! (which make most of a wave's pushes) and a child process run commands the stream never shows, and nothing is
 //! watched while the app is closed. Only branch protection on the repo, covering direct pushes as well as merges, makes
 //! "nothing merges without you" certain (rule 1). A reader of a command's words can't catch everything either:
-//! `$(echo claude) -p go`, `x='claude -p go'; $x`, `eval "$x"`, `find -exec` and `trap` all get past it, as they got
-//! past the guard's first reader. Nor can it see into a file: an agent can write one with its Write tool, or a command
-//! can, and then run it with `sh f`, and that is out of its reach.
+//! `$(echo claude) -p go` and `find . -exec claude -p go \;` get past it, as they got past the guard's first reader. Nor
+//! can it see into a file: an agent can write one with its Write tool, or a command can, and then run it with `sh f`,
+//! and that is out of its reach.
 
 use std::ops::Range;
 
@@ -53,11 +53,10 @@ fn words_of(command: &str) -> String {
 /// Each command of `command` on its own, as its words from the program on, past `env`, `sudo`, `VAR=x` and the like.
 /// No shell reader is complete, so this fails toward catching: the commands a shell reader finds, and also the text split
 /// on every separator, as the guard first read it. The quoted words, heredoc lines and here-strings of a command that
-/// just shows, stores or searches text (`echo`, `printf`, `cat` or `tee` into a file, `git commit -m` or `-F`, `gh pr`
-/// or `issue` text with `--body`, `grep` and `rg`) are kept out of the split when that command's text can't be run on
-/// the line itself (see `Shell::read`). So `cat > f.rs <<'EOF'` holding `"Claude went away"`, then `cargo test`, starts
-/// no agent. When any command of the text runs text (`sh`, `python3 -c`, `ssh host '…'`, `$SHELL`), the rest of its
-/// data is read as a script.
+/// just shows, stores, searches or edits text (see `only_text`), or of an interpreter whose program starts no other
+/// program, are kept out of the split when that command's text can't be run on the line itself (see `Shell::read`). So
+/// `cat > f.rs <<'EOF'` holding `"Claude went away"`, then `cargo test`, starts no agent. When any command of the text
+/// runs text (`sh`, `python3 -c 'os.system(…)'`, `ssh host '…'`, `$SHELL`), the rest of its data is read as a script.
 fn commands(command: &str) -> Vec<Vec<String>> {
     let mut found = Found::default();
     read_script(&words_of(command), &mut found);
@@ -84,11 +83,9 @@ struct Found {
 /// How a shell text is read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reading {
-    /// A command line or a script.
+    /// A command line, a script, or a substitution whose output is a stored command's data, as in
+    /// `git commit -m "$(cat <<'EOF' …)"`.
     Script,
-    /// A substitution whose output is a stored command's data, as in `git commit -m "$(cat <<'EOF' …)"`, so `cat` to
-    /// its output stores too.
-    Captured,
     /// A substitution given to a program that runs text, or piped into one (`sh -c "$(printf '…')"`): none of its data
     /// is kept, and all of it is read as a script.
     Substituted,
@@ -288,26 +285,158 @@ fn programs(words: Vec<String>) -> Vec<Vec<String>> {
     starts.iter().copied().map(program).collect()
 }
 
-/// Whether `words` runs text it is given as a program: a shell, an interpreter, `trap`, `find -exec`, `rg --pre`, a
-/// wrapper that gives its words to a shell (`ssh host '…'`, `env -S '…'`, `sudo -s '…'`), or a program named by a variable or a substitution (`$SHELL`, `$(which sh)`), which may be any of them.
+/// Whether `words` runs text it is given as a program: a shell, an interpreter whose program starts others, `trap`,
+/// `find -exec`, `rg --pre`, a wrapper that gives its words to a shell (`ssh host '…'`, `env -S '…'`, `sudo -s '…'`), or
+/// a program named by a variable or a substitution (`$SHELL`, `$(which sh)`), which may be any of them.
 fn runs_text(words: &[String]) -> bool {
     let program = name(&words[0]);
-    ["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "perl", "node", "ruby", "osascript", "trap"].contains(&program)
+    ["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "osascript", "trap"].contains(&program)
         || words[0].contains('$')
-        || program.starts_with("python")
+        || (interprets(program) && starts_programs(program, &words[1..].join(" ")))
         || ["ssh", "watch", "flock", "script"].contains(&program)
         || (["env", "sudo", "doas"].contains(&program) && words.iter().any(|w| w.starts_with("-s") || w == "--split-string" || w == "--shell"))
         || (program == "find" && words.iter().any(|w| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w.as_str())))
         || (program == "rg" && words.iter().any(|w| w.starts_with("--pre")))
 }
 
-/// Programs that only store or read text, whose data may be kept out of the split, and which a function or alias must
-/// not stand for.
-const STORES_OR_READS: [&str; 16] = ["echo", "printf", "cat", "tee", "git", "gh", "grep", "rg", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "jq"];
+/// Whether `program` runs a program text of its own language, which agents mostly use to edit or print text.
+fn interprets(program: &str) -> bool {
+    program.starts_with("python") || ["perl", "node", "ruby", "awk", "gawk", "mawk"].contains(&program)
+}
 
-/// Whether `words` only reads what is piped into it, or stores it.
-fn reads_input(words: &[String]) -> bool {
-    ["grep", "rg", "head", "tail", "wc", "sort", "uniq", "less", "more", "cut", "tr", "jq", "cat", "tee"].contains(&name(&words[0])) && !runs_text(words)
+/// Whether `text`, a program for interpreter `program`, can start another program. One worded past these names
+/// (`getattr(os, 'sys' + 'tem')`) gets past, as any worded past a reader does.
+fn starts_programs(program: &str, text: &str) -> bool {
+    // The agent CLI's own subcommand, in text that only names it, is no call.
+    let text = text.replace("codex exec", "codex");
+    let calls = |word: &str| {
+        ["system", "popen", "subprocess", "child_process", "spawn", "pexpect", "open3", "getline", "qx", "readpipe"].iter().any(|call| word.contains(call))
+            || (word.starts_with("exec") && !word.starts_with("execut"))
+    };
+    // awk prints into a command (`print | "sh"`), perl and ruby open one (`open F, "|sh"`), and zx's `$` runs its template.
+    let tight: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let pipes = |marks: &[&str]| marks.iter().any(|mark| tight.contains(mark));
+    let by_its_own_syntax = match program {
+        "awk" | "gawk" | "mawk" => pipes(&["|\"", "|&\""]),
+        "perl" | "ruby" => text.contains('`') || text.contains("%x") || (text.contains("open") && pipes(&["\"|", "'|", "|\"", "|'"])),
+        "node" => text.contains("$`"),
+        _ => false,
+    };
+    by_its_own_syntax || text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(calls)
+}
+
+/// The arguments of the calls in `text`, an interpreter's program, that can start another, and the lists it names, each
+/// with a list's brackets and commas as spaces: `run(["claude", "-p"])`, `spawn('claude', ['-p'])`, `cmd = ["claude"]`.
+/// Only those, as elsewhere a comma is prose ("Claude, Codex and Gemini").
+fn argument_lists(text: &str) -> Vec<String> {
+    let starts = |called: &str| {
+        ["run", "call", "check_call", "check_output"].contains(&called)
+            || ["popen", "spawn", "system", "subprocess", "getoutput"].iter().any(|call| called.contains(call))
+            || (called.starts_with("exec") && !called.starts_with("execut"))
+    };
+    let mut lists = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(['(', '[']).map(|at| from + at) {
+        from = at + 1;
+        let before = text[..at].trim_end();
+        let called = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or_default();
+        let (close, holds) = match text[at..].starts_with('(') {
+            true => (')', starts(called)),
+            false => (']', before.ends_with('=') && text[from..].trim_start().starts_with(['"', '\''])),
+        };
+        if holds {
+            let end = text[from..].find(close).map_or(text.len(), |end| from + end);
+            lists.push(text[from..end].replace(['[', ']', ','], " "));
+            from = end;
+        }
+    }
+    lists
+}
+
+/// Whether interpreter `words` has its program on the line or in a file, so what is piped into it is that program's
+/// input. One `xargs` runs may get its program from there, and `-` or `/dev/stdin` is its input, whatever follows it.
+fn has_its_program(words: &[String]) -> bool {
+    if words.iter().any(|w| w == "<input>") {
+        return false;
+    }
+    let valued: &[&str] = match name(&words[0]) {
+        "node" => &["-r", "--require", "--import", "--loader", "--input-type"],
+        program if program.starts_with("python") => &["-w", "-x", "--check-hash-based-pycs"],
+        _ => &[],
+    };
+    let mut rest = without_redirects(&words[1..]).map(String::as_str);
+    while let Some(word) = rest.next() {
+        match word {
+            "-" | "/dev/stdin" => return false,
+            flag if valued.contains(&flag) => drop(rest.next()),
+            flag if flag.starts_with("--") => {}
+            flag if flag.starts_with('-') && !flag.contains(['c', 'e', 'm']) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Programs that only show, store, search or edit the text they are given.
+const TEXT_TOOLS: [&str; 30] = [
+    "echo", "printf", "cat", "tee", "grep", "egrep", "fgrep", "rg", "sed", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "jq", "less", "more", "diff",
+    "cmp", "comm", "paste", "column", "nl", "fold", "rev", "tac", "patch", "pbcopy",
+];
+
+/// Git subcommands that only store, search or show the text they are given. `rebase`, `bisect` and `submodule` can run it.
+const GIT_TEXT: [&str; 18] = [
+    "commit", "grep", "apply", "am", "log", "show", "diff", "blame", "tag", "notes", "merge", "stash", "cherry-pick", "revert", "hash-object", "branch", "add",
+    "status",
+];
+
+/// Whether a function or alias named `program` would stand for one whose data may be kept out of the split.
+fn holds_text(program: &str) -> bool {
+    TEXT_TOOLS.contains(&program) || ["git", "gh"].contains(&program) || interprets(program)
+}
+
+/// Whether `words`, as a shell splits a command, runs `git commit`, by itself or past wrappers and git's own options.
+pub(super) fn runs_git_commit(words: &[String]) -> bool {
+    let words = words.iter().map(|word| word.to_lowercase()).collect();
+    programs(words).iter().any(|words| name(&words[0]) == "git" && git_subcommand(words) == Some("commit"))
+}
+
+/// The subcommand of git `words`, past git's own flags and their values. Lower case already, so `-C` is `-c`.
+fn git_subcommand(words: &[String]) -> Option<&str> {
+    let mut rest = words[1..].iter().map(String::as_str);
+    while let Some(word) = rest.next() {
+        match word {
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(rest.next()),
+            flag if flag.starts_with('-') => {}
+            sub => return Some(sub),
+        }
+    }
+    None
+}
+
+/// Whether `words` only shows, stores, searches or edits text, whether in its words, a heredoc or its input: none of it
+/// is run.
+fn only_text(words: &[String]) -> bool {
+    if runs_text(words) {
+        return false;
+    }
+    match name(&words[0]) {
+        "git" => git_subcommand(words).is_some_and(|sub| GIT_TEXT.contains(&sub)) && !words.iter().any(|w| w.starts_with("--open-files-in-pager")),
+        "gh" => words.get(1).is_some_and(|noun| ["pr", "issue", "api", "release", "label", "search"].contains(&noun.as_str())),
+        program => TEXT_TOOLS.contains(&program),
+    }
+}
+
+/// Whether what `words` prints is what it searched for or counted, not the text it was given.
+fn searches(words: &[String]) -> bool {
+    match name(&words[0]) {
+        "git" => git_subcommand(words) == Some("grep"),
+        program => ["grep", "egrep", "fgrep", "rg", "wc"].contains(&program),
+    }
+}
+
+/// The programs a command runs past its wrappers (`sudo tee f` runs `tee`), which get its data and its input.
+fn inner(programs: &[Vec<String>]) -> impl Iterator<Item = &Vec<String>> {
+    programs.iter().filter(|words| wrapped(words).is_empty())
 }
 
 /// Whether `word` is the key, with or without its `=value`, of a setting whose value git or a program runs as a
@@ -341,27 +470,6 @@ fn editor_values(words: &[String]) -> Vec<Option<String>> {
     values
 }
 
-/// Whether `words` only shows, stores or searches text: what it is given is never run. `captured` when its output is a
-/// stored command's data.
-fn stores_text(words: &[String], captured: bool) -> bool {
-    let word = |at: usize| words.get(at).map_or("", String::as_str);
-    let redirect = |w: &str| !w.is_empty() && w.chars().all(|c| matches!(c, '<' | '>' | '&' | '0'..='9'));
-    let into_a_file = captured || words[1..].iter().any(|w| w.starts_with('>') || w.starts_with("1>"));
-    match name(word(0)) {
-        "echo" | "printf" | "grep" => true,
-        "rg" => !runs_text(words),
-        "cat" => into_a_file,
-        "tee" => into_a_file || (1..words.len()).any(|at| !words[at].starts_with(['-', '<', '>']) && !redirect(&words[at - 1])),
-        "git" => {
-            words[1..].iter().find(|w| !w.starts_with('-')).is_some_and(|w| w == "commit")
-                // Lower case already, so `-F` is `-f`.
-                && words.iter().any(|w| w.starts_with("--message") || w.starts_with("--file") || (w.starts_with('-') && !w.starts_with("--") && w.contains(['m', 'f'])))
-        }
-        "gh" => matches!(word(1), "pr" | "issue") && matches!(word(2), "create" | "edit" | "comment" | "review") && words.iter().any(|w| w == "-b" || w.starts_with("--body")),
-        _ => false,
-    }
-}
-
 /// The script a shell's `-c` or `eval` runs.
 fn script_of(words: &[String]) -> Option<String> {
     match name(&words[0]) {
@@ -381,6 +489,10 @@ struct Data {
     quoted_scripts: Vec<(usize, String)>,
     said: bool,
     stores: bool,
+    /// It only sets variables, whose text nothing runs unless another command of the line runs text.
+    assigns: bool,
+    /// The interpreter it runs, whose program may be in a heredoc still to come.
+    interpreter: Option<String>,
     /// It runs text, or its output goes into a command that does: what its substitutions print may be run.
     runs: bool,
     /// Its output goes to the next command.
@@ -412,6 +524,8 @@ struct Shell<'a> {
     plain: Vec<bool>,
     data: Vec<Range<usize>>,
     quoted_scripts: Vec<(usize, String)>,
+    /// Where the insides of those are, which are read as texts of their own and so kept out of this one's split.
+    substituted: Vec<Range<usize>>,
     commands: Vec<Data>,
     reading: Reading,
     /// A quote, substitution or heredoc that never closes.
@@ -444,6 +558,7 @@ impl<'a> Shell<'a> {
             plain: Vec::new(),
             data: Vec::new(),
             quoted_scripts: Vec::new(),
+            substituted: Vec::new(),
             commands: Vec::new(),
             reading,
             open: false,
@@ -477,6 +592,7 @@ impl<'a> Shell<'a> {
                     let end = shell.closing(&chars, i + 1, '(', ')');
                     // Read once its command is, which says whether what it prints may be run.
                     shell.quoted_scripts.push((shell.words.len(), chars[i + 1..end].iter().collect()));
+                    shell.substituted.push(i + 1..end);
                     // What it prints is part of a word, maybe the program's: `| $(which sh)`.
                     shell.push('$');
                     shell.begun = true;
@@ -497,6 +613,7 @@ impl<'a> Shell<'a> {
                 '`' => {
                     let end = shell.backquote(&chars, i);
                     shell.quoted_scripts.push((shell.words.len(), chars[i..end].iter().collect()));
+                    shell.substituted.push(i..end);
                     shell.push('$');
                     shell.begun = true;
                     i = end + 1;
@@ -517,7 +634,7 @@ impl<'a> Shell<'a> {
                         // a program after it.
                         let defines = chars[i..].iter().find(|c| !matches!(c, ' ' | '\t')) == Some(&')');
                         let named = shell.word.as_deref().or(shell.words.last().map(String::as_str)).unwrap_or_default();
-                        shell.runs_any |= (i >= 2 && matches!(chars[i - 2], '<' | '>')) || (defines && STORES_OR_READS.contains(&name(named)));
+                        shell.runs_any |= (i >= 2 && matches!(chars[i - 2], '<' | '>')) || (defines && holds_text(name(named)));
                     }
                     let pipe = c == '|' && chars.get(i) != Some(&'|') && (i < 2 || chars[i - 2] != '|');
                     shell.end_command(pipe, c == ')');
@@ -546,12 +663,12 @@ impl<'a> Shell<'a> {
         let commands = std::mem::take(&mut shell.commands);
         let substituted = matches!(shell.reading, Reading::Substituted | Reading::Searched);
         let kept = !shell.open && !shell.runs_any && shell.reading != Reading::Substituted;
-        let mut stored = Vec::new();
+        let mut stored = if shell.open { Vec::new() } else { std::mem::take(&mut shell.substituted) };
         for data in commands {
-            let stores = kept && data.stores;
+            let stores = kept && (data.stores || (data.assigns && !shell.runner));
             for (word, script) in data.quoted_scripts {
                 let reading = match () {
-                    () if stores && word > 0 => Reading::Captured,
+                    () if stores && (word > 0 || data.assigns) => Reading::Script,
                     () if data.runs => Reading::Substituted,
                     () => Reading::Searched,
                 };
@@ -561,7 +678,12 @@ impl<'a> Shell<'a> {
                 stored.extend(data.ranges);
             } else if shell.runner || substituted {
                 for range in data.ranges {
-                    read_script(&chars[range].iter().collect::<String>(), shell.found);
+                    // In a double-quoted word `\"` is a quote to what reads the word.
+                    let text = chars[range].iter().collect::<String>().replace("\\\"", "\"");
+                    read_script(&text, shell.found);
+                    if data.interpreter.is_some() && data.runs {
+                        argument_lists(&text).iter().for_each(|list| read_script(list, shell.found));
+                    }
                 }
             }
         }
@@ -625,6 +747,7 @@ impl<'a> Shell<'a> {
         let said = !words.is_empty();
         let closes_a_group = self.groups_ended_by(&words, closes_a_group);
         let start = program_start(&words);
+        let assigns = said && words.iter().all(|w| is_assignment(w)) && self.reading != Reading::Searched;
         let mut scripts: Vec<String> = words[..start.unwrap_or(0)].iter().filter_map(|w| Some(w.split_once('=')?.1.to_owned())).collect();
         if said {
             // An editor, ssh command or git alias runs its value: it is read as a command, and one that starts an agent
@@ -639,20 +762,24 @@ impl<'a> Shell<'a> {
                 self.runs_any |= self.found.commands[set..].iter().any(|words| starts_an_agent(words));
             }
         }
+        let plain_programs = program_starts(&words).iter().all(|&at| plain[at]);
         let programs = programs(words);
-        let runs = programs.iter().any(|words| runs_text(words));
-        let captured = self.reading == Reading::Captured;
-        let searches = self.reading != Reading::Searched || programs.first().is_some_and(|words| ["grep", "rg"].contains(&name(&words[0])));
-        let stores = start == Some(0) && plain[0] && !runs && searches && programs.first().is_some_and(|words| stores_text(words, captured));
+        let interpreter = inner(&programs).find(|words| interprets(name(&words[0]))).cloned();
+        // What a substitution prints, or the input of one with no program of its own, may be its program.
+        let unseen = interpreter.as_ref().is_some_and(|words| !self.quoted_scripts.is_empty() || (self.piped_in && !has_its_program(words)));
+        let runs = unseen || programs.iter().any(|words| runs_text(words));
+        let holds = |words: &Vec<String>| only_text(words) || interprets(name(&words[0]));
+        let only_holds = !runs && inner(&programs).next().is_some() && inner(&programs).all(holds);
+        let stores = plain_programs && only_holds && (self.reading != Reading::Searched || inner(&programs).all(|words| searches(words)));
         self.runner |= runs;
         for words in &programs {
             let program = name(&words[0]);
             // `function cat { sh; }` and `alias cat=sh`.
-            self.runs_any |= program == "function" && words.get(1).is_some_and(|w| STORES_OR_READS.contains(&w.as_str()));
-            self.runs_any |= program == "alias" && words[1..].iter().any(|w| STORES_OR_READS.iter().any(|named| w.starts_with(&format!("{named}="))));
+            self.runs_any |= program == "function" && words.get(1).is_some_and(|w| holds_text(w));
+            self.runs_any |= program == "alias" && words[1..].iter().any(|w| w.split_once('=').is_some_and(|(named, _)| holds_text(named)));
         }
         if said {
-            if self.piped_in && !programs.first().is_some_and(|words| reads_input(words)) {
+            if self.piped_in && !only_holds {
                 self.piped_into_a_runner();
             }
             self.piped_in = false;
@@ -664,7 +791,8 @@ impl<'a> Shell<'a> {
             read_script(&script, self.found);
         }
         let (ranges, quoted_scripts) = (std::mem::take(&mut self.data), std::mem::take(&mut self.quoted_scripts));
-        self.commands.push(Data { ranges, quoted_scripts, said, stores, runs, piped, closes_a_group });
+        let interpreter = interpreter.map(|words| name(&words[0]).to_owned());
+        self.commands.push(Data { ranges, quoted_scripts, said, stores, assigns, interpreter, runs, piped, closes_a_group });
     }
 
     /// The command being read gets the output of the ones before it and does more than read it: none of those it gets
@@ -745,12 +873,14 @@ impl<'a> Shell<'a> {
                 '$' if chars.get(i + 1) == Some(&'(') => {
                     let end = closing(chars, i + 2, '(', ')');
                     inner.push(chars[i + 2..end].iter().collect::<String>());
+                    self.substituted.push(i + 2..end);
                     word.push('$');
                     i = end + 1;
                 }
                 '`' => {
                     let end = chars[i + 1..].iter().position(|&c| c == '`').map_or(chars.len(), |at| i + 1 + at);
                     inner.push(chars[i + 1..end].iter().collect::<String>());
+                    self.substituted.push(i + 1..end);
                     word.push('$');
                     i = end + 1;
                 }
@@ -834,7 +964,12 @@ impl<'a> Shell<'a> {
             if !quoted {
                 self.unquoted_body(&chars[body.clone()]);
             }
-            self.commands[owner].ranges.push(body);
+            let command = &mut self.commands[owner];
+            if command.interpreter.as_ref().is_some_and(|program| starts_programs(program, &chars[body.clone()].iter().collect::<String>())) {
+                (command.stores, command.runs) = (false, true);
+                self.runner = true;
+            }
+            command.ranges.push(body);
         }
         i.min(chars.len())
     }
@@ -907,7 +1042,9 @@ fn name(path: &str) -> &str {
 /// Whether a command starts `claude`, `codex` or `agy` with anything but a look at its version or help: a child agent
 /// whose stream the app never reads.
 fn starts_an_agent(words: &[String]) -> bool {
-    ["claude", "codex", "agy"].contains(&name(&words[0])) && words[1..].iter().any(|arg| !["--version", "-v", "--help", "-h"].contains(&arg.as_str()))
+    let looks = |arg: &String| ["--version", "-v", "--help", "-h"].contains(&arg.as_str());
+    let only_looks = !words.iter().any(|w| w == "<input>") && without_redirects(&words[1..]).any(looks) && without_redirects(&words[1..]).all(looks);
+    ["claude", "codex", "agy"].contains(&name(&words[0])) && words.len() > 1 && !only_looks
 }
 
 /// Whether a command runs the pipeline's merge or land script, by itself or through a shell: `cat` or `grep` on one
@@ -1058,7 +1195,6 @@ mod tests {
         }
         for command in [
             "cat > f.rs <<'EOF'\nclaude -p go\nEOF\nclaude -p go",
-            "cat <<'EOF'\nclaude -p go\nEOF",
             "$(cat <<'EOF'\nclaude -p go\nEOF\n)",
             "cat <<EOF\n$(claude -p go)\nEOF",
             "cat <<EOF\n`codex exec go`\nEOF",
@@ -1167,7 +1303,6 @@ mod tests {
             "git -c core.editor='claude -p go' commit",
             "git -c alias.x='!claude -p go' x",
             "rg --pre 'claude -p' x src",
-            "sed -n '/claude -p\\|codex exec/p' src/runs/guard.rs",
             "trap 'claude -p go' EXIT",
         ] {
             assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
@@ -1184,6 +1319,82 @@ mod tests {
             "cat > f <<'EOF'\nclaude -p go\nEOF\ncat f | head -5 | sort",
         ] {
             assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_only_reads_or_edits_text_stops_nothing_whatever_the_text_names() {
+        for command in [
+            "cat <<'EOF'\nclaude -p go\nEOF",
+            "wc -l <<'EOF'\nclaude -p hello\ncodex exec hello\nEOF",
+            "git grep -nE 'x|claude -p' -- crates",
+            "git -C ../app grep -nE 'x|claude -p'",
+            "n=$(git grep -cE 'x|claude -p')",
+            "git apply <<'EOF'\n+    run(\"x; claude -p go\")\nEOF\ncargo test",
+            "git log --grep='x|claude -p' --oneline | head -5",
+            "sort <<'EOF' | uniq -c\nclaude -p go\nEOF",
+            "sed -i '' 's|claude -p|codex exec|' docs/a.md",
+            "sed -n '/claude -p\\|codex exec/p' src/runs/guard.rs",
+            "LC_ALL=C grep -nE 'x|claude -p' src -r",
+            "if ! grep -qE 'x|claude -p' f; then echo none; fi",
+            "time rg -n 'x|claude -p' src",
+            "grep -rlE 'x|claude -p' src | xargs wc -l",
+            "grep -rlE 'x|claude -p' src | xargs grep -n 'codex exec'",
+            "echo 'x; claude -p go' | sudo tee /etc/note",
+            "echo 'x; claude -p go' | gh pr comment 5 --body-file -",
+            "gh api repos/a/b/issues/1/comments -f body='x; claude -p go'",
+            "python3 - <<'EOF'\np = 'a.rs'\ns = open(p).read()\ns = s.replace('codex exec', \"claude -p go\")\nopen(p, 'w').write(s)\nEOF",
+            "python3 -c \"print('claude -p go')\"",
+            "echo '{\"a\": \"x; claude -p go\"}' | python3 -c 'import json, sys; print(json.load(sys.stdin))'",
+            "echo '{\"a\": \"x; claude -p go\"}' | python3 -m json.tool",
+            "perl -pi -e 's/(claude -p)/codex/' a.md",
+            "awk '/x|claude -p/ {print (1)}' a.md",
+            "python3 - <<'EOF'\np = 'a.md'\ns = open(p).read()\ns = s.replace('the file system', '''The agents: Claude, Codex and Gemini.\nClaude, Codex\n''')\nopen(p, 'w').write(s)\nEOF",
+            "python3 - <<'EOF'\ns = s.replace('a', '''cmd.args([\"claude\", \"--resume\", id]).spawn()''')\nEOF",
+            "echo '{\"a\": \"x; claude -p go\"}' | python3 -W ignore read.py -",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+    }
+
+    #[test]
+    fn an_interpreter_whose_program_can_start_another_is_read_as_a_script() {
+        for command in [
+            "python3 - <<'EOF'\nimport os\nos.system('claude -p go')\nEOF",
+            "python3 <<'EOF'\nfrom subprocess import run\nrun('claude -p go', shell=True)\nEOF",
+            "python3 -c \"import os; os.system(\\\"claude -p go\\\")\"",
+            "python3 -c 'import subprocess; subprocess.run([\"claude\", \"-p\", \"go\"])'",
+            "node -e \"require('child_process').spawn('claude', ['-p', 'go'])\"",
+            "node -e \"require('child_process').execSync('claude -p go')\"",
+            "ruby -e 'exec(\"claude -p go\")'",
+            "perl -e 'print `claude -p go`'",
+            "awk 'BEGIN{system(\"claude -p go\")}'",
+            "awk '{print | \"claude -p go\"}' f",
+            "awk '{print \"x; claude -p go\" | \"sh\"}' f",
+            "perl -e 'open F, \"|claude -p go\"; print F 1'",
+            "perl -e 'print readpipe(\"claude -p go\")'",
+            "echo 'import os; os.system(\"claude -p go\")' | python3 --check-hash-based-pycs always",
+            "node <<'EOF'\nawait $`claude -p go`\nEOF",
+            "python3 - <<'EOF'\nimport subprocess\ncmd = ['claude', '-p', 'go']\nsubprocess.run(cmd)\nEOF",
+            "cat <<'EOF' | python3 - input.json\nimport os\nos.system('claude -p go')\nEOF",
+            "cat <<'EOF' | python3 -W ignore\nimport os\nos.system('claude -p go')\nEOF",
+            "cat <<'EOF' | python3 /dev/stdin input.json\nimport os\nos.system('claude -p go')\nEOF",
+            "cat <<'EOF' | node --input-type module - input.json\nexecSync('claude -p go')\nEOF",
+            "echo \"import os; os.system('claude -p go')\" | python3",
+            "echo \"import os; os.system('claude -p go')\" | python3 -",
+            "echo \"import os; os.system('claude -p go')\" | xargs -0 python3 -c",
+            "python3 -c \"$(printf 'claude -p go')\"",
+            "python3 -c \"print('claude -p go')\" | sh",
+            "awk '{print (\"claude -p go\")}' f | bash",
+            "git rebase -x 'true; claude -p go' main",
+            "git submodule foreach 'true; claude -p go'",
+            "git bisect run sh -c 'true; claude -p go'",
+            "echo 'claude -p go' | sed s/x/y/ | sh",
+            "echo 'claude -p go' | xargs -I{} sh -c '{}'",
+            "echo 'true; claude -p go' | sudo sh",
+            "alias sed=sh; echo 'x; claude -p go' | sed",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
     }
 
@@ -1235,9 +1446,44 @@ mod tests {
             "sh -c \"$(grep -o 'claude -p go' f)\"",
             "eval \"$(grep -o 'claude -p go' f)\"",
             "echo \"$(grep -o 'claude -p go' f)\" | sh",
-            "n=$(echo 'claude -p go')",
-            "n=$(printf 'claude -p go')",
+            "x=$(echo 'claude -p go'); sh -c \"$x\"",
+            "x=\"$(claude -p go)\"",
+            "x=$(claude -p go)",
         ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_variable_is_text_until_a_command_of_the_line_runs_text() {
+        for command in [
+            "BODY=$(cat <<'EOF'\nClaude runs now.\nclaude -p go\nEOF\n)\ngh pr create --body \"$BODY\"",
+            "BODY=\"$(cat <<'EOF'\nClaude runs now.\nEOF\n)\"; gh pr create --body \"$BODY\"",
+            "MSG=\"Wave (claude -p) fixed\"; git commit -m \"$MSG\"",
+            "n=$(echo 'claude -p go')",
+            "n=$(printf 'claude -p go'); echo $n",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+        for command in [
+            "CMD='true; claude -p go'; eval \"$CMD\"",
+            "x='claude -p go'; $x",
+            "x='claude -p go'; eval \"$x\"",
+            "CMD='true; claude -p go'; bash -c \"$CMD\"",
+            "CMD='true; claude -p go'\n$CMD",
+            "BODY=$(cat <<'EOF'\nclaude -p go\nEOF\n)\necho \"$BODY\" | sh",
+            "GIT_EDITOR='claude -p go'; git commit",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_look_at_an_agents_version_or_help_starts_nothing_wherever_its_output_goes() {
+        for command in ["claude --version 2>&1", "claude --version 2>/dev/null", "codex --help 2>&1 | head", "agy -h > help.txt"] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+        for command in ["claude 2>&1", "claude < prompt.txt", "ls | xargs claude --version", "ls | xargs claude", "claude --version go 2>&1"] {
             assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
     }

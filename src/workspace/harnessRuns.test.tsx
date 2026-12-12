@@ -4,7 +4,7 @@ import { MockBackend } from "../backend/mock";
 import { HANDED_OVER_ASK, HANDED_OVER_CLEANUP, type Run } from "../types";
 import { CARRY_ON, failureHelp, nextLimitReset } from "./failureHelp";
 import { failureAction } from "./failureActions";
-import { cleanable, cleanupReason, removerOf } from "./cleanupLogic";
+import { cleanable, cleanupReason } from "./cleanupLogic";
 import { RunCleanupView } from "./RunCleanup";
 import { RunAnswer, forgetKeptAnswers } from "./RunAnswer";
 import { RunSheetView, type RunSheetActions } from "./RunSheet";
@@ -185,9 +185,8 @@ describe("an agent the move to the harness interrupted", () => {
     expect(failureHelp({ ...byKey(harness(), "WEB-106"), inWorkFolder: false })?.kind).toBe("interrupted");
   });
 
-  it("is removed with git, and its sheet doesn't offer a second Clean up below the failure", () => {
+  it("has one Clean up: its sheet doesn't offer a second Clean up below the failure", () => {
     const run = byKey(harness(), "WEB-106");
-    expect(removerOf(run, [], true).remover).toBe("git");
     expect(cleanupReason({ ...run, endedAt: new Date(NOW - 30 * 86_400_000).toISOString() }, NOW, { change: null })).toBeNull();
     expect(buttons(sheet(run)).filter((b) => b === "Clean up")).toHaveLength(1);
   });
@@ -248,7 +247,7 @@ describe("cleaning up a run on the harness", () => {
     expect(await backend.runsCleanup(run.id)).toMatchObject({ type: "refused", message: expect.stringContaining("unpushed commits") });
     expect(byKey(backend, "DEVOPS-490").worktreeRemovedAt ?? null).toBeNull();
     const html = renderToStaticMarkup(<RunCleanupView run={run} reason="It ended more than 14 days ago." login="Claude" asking={false} busy={false} refused="The worktree has unpushed commits." onAsk={vi.fn()} onCancel={vi.fn()} onConfirm={vi.fn()} />);
-    expect(html).toContain("Claude kept it: The worktree has unpushed commits.");
+    expect(html).toContain("It was kept: The worktree has unpushed commits.");
   });
 });
 

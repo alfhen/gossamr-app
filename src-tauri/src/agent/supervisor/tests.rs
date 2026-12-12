@@ -1431,12 +1431,15 @@ async fn a_waves_question_permission_or_stop_wakes_no_pip_and_its_end_does() {
 struct OnMock {
     rig: crate::runs::rig::Rig,
     sup: Arc<Supervisor>,
+    link: Arc<crate::runs::link::Link>,
     _pip: Arc<AgentService>,
     _served: crate::runs::link::served::Served,
 }
 
 async fn on_mock(script: &str) -> OnMock {
-    on_mock_in(crate::inbox::testing::fixture_watching(&["acme/webshop"]).await, script).await
+    let m = on_mock_in(crate::inbox::testing::fixture_watching(&["acme/webshop"]).await, script).await;
+    m.link.count_unpushed_within(harness::repo::testing::READ_LIMIT);
+    m
 }
 
 async fn on_mock_in(fx: Fixture, script: &str) -> OnMock {
@@ -1448,9 +1451,9 @@ async fn on_mock_in(fx: Fixture, script: &str) -> OnMock {
     let notifier: Arc<dyn RunNotifier> = sup.clone();
     let reads = Arc::new(crate::agent::agent_tools::HarnessReads(fx.core.clone()));
     let link = Arc::new(crate::runs::link::Link::start(fx.core.clone(), direct, reads, notifier.clone(), Arc::new(|_| {})));
-    let on = crate::runs::on_harness::OnHarness { link, provider: crate::runs::on_harness::MOCK.into() };
+    let on = crate::runs::on_harness::OnHarness { link: link.clone(), provider: crate::runs::on_harness::MOCK.into() };
     let rig = crate::runs::rig::ready_on(fx, |svc| svc.with_harness(on).with_notifier(notifier)).await;
-    OnMock { rig, sup, _pip: svc, _served: served }
+    OnMock { rig, sup, link, _pip: svc, _served: served }
 }
 
 impl OnMock {

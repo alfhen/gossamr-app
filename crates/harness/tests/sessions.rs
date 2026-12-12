@@ -1608,7 +1608,7 @@ async fn resume_a_locked_session_that_said_it_cannot_be_resumed_stays_refused_af
     drop(harness);
     // A locked session's `failed` keeps no reason, and the sweep can delete the rows: the mark is on the session.
     rusqlite::Connection::open(dir.join("harness.sqlite")).unwrap().execute("DELETE FROM events WHERE session = ?1", [&id]).unwrap();
-    let harness = Harness::new(Store::open(&dir).unwrap(), drivers, settings(4));
+    let harness = Harness::new(reopen(&dir).await, drivers, settings(4));
     assert!(matches!(harness.resume(&id).await, Err(Error::CannotResume(_))), "refused after a reopen, with no event left");
 }
 

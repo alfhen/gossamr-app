@@ -2,9 +2,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
 import type { Run, RunState } from "../types";
-import { bulkCleanup, cleanable, cleanupReason, cleanupReport, removerOf } from "./cleanupLogic";
+import { bulkCleanup, cleanable, cleanupReason, cleanupReport, loginLeftIn } from "./cleanupLogic";
 import type { ConnectionInfo } from "../types";
-import { RunCleanup, RunCleanupView } from "./RunCleanup";
+import { RunCleanupView } from "./RunCleanup";
 import { useRuns } from "./runsStore";
 import { useToasts } from "./toasts";
 
@@ -42,7 +42,7 @@ describe("when cleaning up is offered", () => {
     expect(bulkCleanup([run("done", { worktreeRemovedAt: "2026-09-01T00:00:00Z" }), { ...stale, worktreeRemovedAt: "2026-09-01T00:00:00Z" }], NOW)).toBeNull();
   });
 
-  it("reports what was removed and what Claude kept, in its words", () => {
+  it("reports what was removed and what was kept, in the words it was given", () => {
     expect(cleanupReport(3, [])).toBe("Removed 3 worktrees.");
     expect(cleanupReport(1, ["has unpushed commits"])).toBe("Removed 1 worktree. 1 kept: has unpushed commits");
   });
@@ -52,9 +52,11 @@ describe("the clean up section of the run sheet", () => {
   const view = (over: Partial<Parameters<typeof RunCleanupView>[0]> = {}) =>
     renderToStaticMarkup(<RunCleanupView run={{ worktreeRemovedAt: null }} login="Claude" reason="Its pull request is merged." asking={false} busy={false} refused={null} onAsk={vi.fn()} onCancel={vi.fn()} onConfirm={vi.fn()} {...over} />);
 
-  it("says why, explains claude rm and asks before removing", () => {
+  it("says why, says that git removes it and what stays, and asks before removing", () => {
     expect(view()).toContain("Its pull request is merged.");
-    expect(view()).toContain("refuses to remove work that was never pushed");
+    expect(view()).toContain("Removes this agent&#x27;s worktree and branch with git, never forced.");
+    expect(view()).toContain("commits that aren&#x27;t pushed or merged, stay");
+    expect(view()).not.toContain("claude rm");
     expect(view()).toContain(">Clean up</button>");
     const asking = view({ asking: true });
     expect(asking).toContain("Remove the worktree?");
@@ -62,38 +64,21 @@ describe("the clean up section of the run sheet", () => {
     expect(asking).not.toContain(">Clean up</button>");
   });
 
-  it("names the removing tool of a Codex run and never claude rm", () => {
-    const html = view({ remover: "git", login: "Codex" });
-    expect(html).toContain("with git");
-    expect(html).not.toContain("claude rm");
+  it("says the same whichever login the run was on, and when that login is unknown", () => {
+    for (const login of ["Codex", "Claude work", null]) expect(view({ login, refused: "not merged" })).toBe(view({ refused: "not merged" }));
   });
 
-  it("names git and never claude rm for a run whose login is removed", () => {
-    const html = view({ remover: "git", login: null });
-    expect(html).toContain("with git");
-    expect(html).not.toContain("claude rm");
-  });
-
-  it("uses neutral words, and never claude rm or git, while the login is unknown", () => {
-    const html = view({ remover: "unknown", login: null, refused: "worktree has 2 unpushed commits" });
-    expect(html).not.toContain("claude rm");
-    expect(html).not.toContain("with git");
-    expect(html).toContain("The login kept it: worktree has 2 unpushed commits");
-  });
-
-  it("names git in a refusal when git removes the worktree", () => {
-    expect(view({ remover: "git", login: "Codex", refused: "not merged" })).toContain("Git kept it: not merged");
-  });
-
-  it("shows Claude's refusal as it was said", () => {
-    expect(view({ refused: "worktree has 2 unpushed commits" })).toContain("Claude kept it: worktree has 2 unpushed commits");
+  it("shows why a worktree was kept as it was said, naming no one", () => {
+    const html = view({ refused: "worktree has 2 unpushed commits" });
+    expect(html).toContain("It was kept: worktree has 2 unpushed commits");
+    expect(html).not.toContain("Claude kept it");
   });
 
   it("offers to try again for an earlier session that was kept, once the worktree is gone", () => {
     const kept = { worktreeRemovedAt: "2026-09-30T00:00:00Z", earlierSessions: [{ shortId: "a0000001", removed: true }, { shortId: "a0000002", removed: false }] };
     const html = view({ run: kept, reason: null, refused: "worktree has 1 unpushed commit" });
     expect(html).toContain("An earlier session of this run is still there.");
-    expect(html).toContain("Claude kept it: worktree has 1 unpushed commit");
+    expect(html).toContain("It was kept: worktree has 1 unpushed commit");
     expect(html).toContain("Try removing again");
     expect(view({ run: { ...kept, earlierSessions: [{ shortId: "a0000001", removed: true }] }, reason: null })).not.toContain("Try removing again");
     expect(cleanable(run("done", { worktreeRemovedAt: kept.worktreeRemovedAt, earlierSessions: kept.earlierSessions }))).toBe(true);
@@ -182,41 +167,21 @@ describe("the mock settings", () => {
   });
 });
 
-describe("what removes a run's worktree", () => {
+describe("the login a cleaned-up run's session is left in", () => {
   const login = (instanceId: string, driver: string, displayName: string) => ({ kind: "provider", id: instanceId, instanceId, driver, displayName }) as ConnectionInfo;
   const on = (instanceId: string) => ({ runsOn: { instanceId, model: "m" } });
 
-  it("is the login's own tool while that login is listed", () => {
-    expect(removerOf(on("c1"), [login("c1", "claude", "Claude work")], true)).toEqual({ remover: "claude", login: "Claude work" });
-    expect(removerOf(on("x1"), [login("x1", "codex", "Codex")], true)).toEqual({ remover: "git", login: "Codex" });
+  it("is the run's own login while it is listed", () => {
+    expect(loginLeftIn(on("c1"), [login("c1", "claude", "Claude work")])).toBe("Claude work");
+    expect(loginLeftIn(on("x1"), [login("x1", "codex", "Codex")])).toBe("Codex");
   });
 
-  it("is git once the logins have loaded and none has the run's id", () => {
-    expect(removerOf(on("x1"), [login("claude", "claude", "Claude")], true)).toEqual({ remover: "git", login: null });
+  it("is not named once it is removed, or while the logins can't be read", () => {
+    expect(loginLeftIn(on("x1"), [login("claude", "claude", "Claude")])).toBeNull();
+    expect(loginLeftIn(on("x1"), [])).toBeNull();
   });
 
-  it("is unknown while the logins have not loaded", () => {
-    expect(removerOf(on("c1"), [], false)).toEqual({ remover: "unknown", login: null });
-  });
-
-  it("is unknown when the providers list can't be read, as one row without a driver or as none", () => {
-    const unreadable = { kind: "provider", id: "providers", instanceId: "providers", driver: null, displayName: "Models", error: "config.json can't be read" } as unknown as ConnectionInfo;
-    expect(removerOf(on("x1"), [unreadable], true)).toEqual({ remover: "unknown", login: null });
-    expect(removerOf(on("x1"), [], true)).toEqual({ remover: "unknown", login: null });
-  });
-
-  it("stays Claude for a run that records no login, even when the list is empty", () => {
-    expect(removerOf({}, [], true)).toEqual({ remover: "claude", login: "Claude" });
-    expect(removerOf({}, [], false)).toEqual({ remover: "claude", login: "Claude" });
-  });
-});
-
-describe("the clean-up panel before the logins have loaded", () => {
-  it("names no tool for a Codex run", () => {
-    const codexRun = run("done", { runsOn: { instanceId: "codex", model: "m" } });
-    const html = renderToStaticMarkup(<RunCleanup run={codexRun} reason="Its pull request is merged." />);
-    expect(html).toContain("Gossamr never forces it");
-    expect(html).not.toContain("with git");
-    expect(html).not.toContain("claude rm");
+  it("is Claude for a run that records no login", () => {
+    expect(loginLeftIn({}, [])).toBe("Claude");
   });
 });

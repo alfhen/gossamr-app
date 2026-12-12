@@ -331,6 +331,7 @@ Split in two, since it does not fit in one pull request of about 800 lines: H21a
 
 ### H22. Pipelines, stage 2
 
+- **When (owner decision):** after `harness` merges to `main`, as pull requests to `main`. The final pull request (H23) goes without it, and the docs describe stage 1 only.
 - **Touches:** `agent/` (waves run on the host), Settings (a login per role), the wave view, landing (the merge-safety verdict now comes from its own session).
 - **Rule 4:** the app starts the host with `--repo`, and every call isolated in Gossamr's own clones; with `--repo` given, the host refuses a call with no isolation. Role clones move from the temp folder to the harness's work home.
 - **Regression test:** a wave on the host with the mock provider and the fake GitHub, with review on a different provider from build; "merge when all five hold" merges on the fake GitHub only when all five do.
@@ -355,8 +356,9 @@ Split in two, since it does not fit in one pull request of about 800 lines: H21a
 | 6 | H17 | H19 beside it |
 | 7 | H18 | |
 | 8 | H20, P1 | Parallel: two repos |
-| 9 | H21a, H21b, H22 | One after the other |
-| 10 | H23 | |
+| 9 | H21a, H21b | One after the other |
+| 10 | H23 | Merges `harness` to `main` |
+| 11 | H22 | After `harness` is on `main` |
 
 The owner has something usable after wave 4: all three providers, live state, and permission answers in the app. Each later wave adds one thing.
 

@@ -995,7 +995,7 @@ async fn claude_a_restart_in_the_middle_of_a_turn_stops_the_leftover_and_resumes
     until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
     assert_eq!(second.report(), "");
     second.harness.shutdown().await;
-    assert_eq!(Store::open(&data).unwrap().agents().unwrap(), [], "its agent gone, nothing is on record");
+    assert_eq!(common::reopen(&data).await.agents().unwrap(), [], "its agent gone, nothing is on record");
 }
 
 #[tokio::test]

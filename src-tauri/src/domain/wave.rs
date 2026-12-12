@@ -9,6 +9,9 @@ use super::{LooseEnds, RunState};
 /// Only the app starts a run with this role, for a wave (`Core::start_wave`); Pip's `start_agent` refuses it.
 pub const ROLE: &str = "wave";
 
+/// Why a queued wave run waits once its login is another provider's.
+pub const WAITS_FOR_CLAUDE: &str = "Waves run on Claude. Pick a Claude login for this run.";
+
 /// What a repo must hold on its default branch, or on the wave's base when it has one, before it gets a wave.
 pub const GOALS_FILE: &str = "docs/goals.md";
 

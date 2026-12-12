@@ -48,7 +48,7 @@ pub struct ClearPreview {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Deleted {
     Deleted,
-    /// Claude's own explanation; nothing was deleted.
+    /// The harness's or git's own explanation; nothing was deleted.
     Refused { message: String },
 }
 
@@ -182,7 +182,7 @@ impl RunService {
     }
 
     /// Removes an archived run's records, after its worktree when `remove_worktree` and only if that lies inside
-    /// `~/Gossamr/agents`. When Claude refuses to remove the worktree, nothing is deleted.
+    /// `~/Gossamr/agents`. When the worktree is kept, nothing is deleted.
     pub async fn delete(&self, id: &str, remove_worktree: bool) -> Result<Deleted> {
         let run = self.load(id).await?;
         if run.archived_at.is_none() {

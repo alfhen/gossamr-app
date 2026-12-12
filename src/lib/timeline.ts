@@ -182,7 +182,7 @@ export function runSentence(run: Run, label: string | undefined, verdict: Review
     case "started":
       return `${name} started`;
     case "waiting":
-      return `${name} is waiting on you: ${run.state === "needsPermission" ? "it needs permission" : run.state === "systemBlocked" ? "sign in to Claude" : "it asks a question"}`;
+      return `${name} is waiting on you: ${run.state === "needsPermission" ? "it needs permission" : run.state === "systemBlocked" ? "it needs you to sign in" : "it asks a question"}`;
     case "finished":
       return verdict === "pass" ? `${name} finished: the review passes` : verdict === "blocking" ? `${name} finished: changes needed` : `${name} finished`;
     case "failed":

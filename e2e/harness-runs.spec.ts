@@ -113,7 +113,7 @@ test("a refused clean-up shows its reason in its own words and removes nothing",
   const sheet = await sheetOf(page, "DEVOPS-490");
   await sheet.getByRole("button", { name: "Clean up", exact: true }).click();
   await sheet.getByRole("group", { name: "Clean up this run" }).getByRole("button", { name: "Yes, remove it" }).click();
-  await expect(sheet.getByRole("alert")).toHaveText(/kept it: The worktree has unpushed commits\. Push them or discard them yourself, then try again\.$/);
+  await expect(sheet.getByRole("alert")).toHaveText(/^It was kept: The worktree has unpushed commits\. Push them or discard them yourself, then try again\.$/);
   await expect(sheet).not.toContainText("The worktree and its branch were removed.");
 });
 

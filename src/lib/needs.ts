@@ -173,8 +173,8 @@ export function leftOutLabel(p: Proposal, title: string): string {
 /** What the batch confirm says of a comment it left out because an earlier one has the same text. */
 export const REPEATED_COMMENT_NOTE = "Same text as the comment above, left out";
 
-/** What a sign-in need reads: the run, then this. */
-export const SIGN_IN_TEXT = "needs you to sign in to Claude";
+/** What a sign-in need reads: the run, then this, with the name of the login the run is on. */
+const signInText = (login: string) => `needs you to sign in to ${login}`;
 
 /** Highest rank first: decide, unblock, approve; within a group oldest first, then by key. */
 export function byRank(a: Pick<Need, "group" | "at" | "key">, b: Pick<Need, "group" | "at" | "key">): number {
@@ -456,12 +456,13 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         batchable: false,
       });
     } else if (run.state === "systemBlocked") {
+      const signIn = `${name} ${signInText(instanceOf(connections, run.runsOn?.instanceId ?? DEFAULT_INSTANCE).name)}`;
       out.push({
         ...base,
         group: "unblock",
         kind: "signIn",
-        title: `${name} ${SIGN_IN_TEXT}`,
-        why: `${name} ${SIGN_IN_TEXT}.`,
+        title: signIn,
+        why: `${signIn}.`,
         ifYouWait: `The run stays blocked; ${stays}.`,
         primary: action("open", "Open Terminal to sign in"),
         secondary: [],
