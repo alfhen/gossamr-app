@@ -1028,7 +1028,7 @@ async fn codex_a_leftover_app_server_from_a_dead_harness_is_stopped_by_its_store
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     second.shutdown().await;
-    assert_eq!(Store::open(&data).unwrap().agents().unwrap(), [], "its agent gone, nothing is on record");
+    assert_eq!(reopen(&data).await.agents().unwrap(), [], "its agent gone, nothing is on record");
 }
 
 #[tokio::test]

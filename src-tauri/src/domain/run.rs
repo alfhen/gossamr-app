@@ -543,7 +543,7 @@ pub struct Run {
     /// Set when the worktree was removed; the run is kept for its result.
     #[serde(default)]
     pub worktree_removed_at: Option<DateTime<Utc>>,
-    /// Set when the worktree was removed with git because the run's instance is gone: its sessions stay in that login's folder.
+    /// Set when a clean-up left the run's sessions in its login's folder, as it does for a run an earlier release started.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sessions_left: bool,
     /// Set when the person archived the run: it leaves the Agents view and Needs you but stays here until deleted.

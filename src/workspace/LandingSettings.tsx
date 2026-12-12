@@ -61,10 +61,10 @@ export interface LandingFormProps {
 }
 
 export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onSave, onClose }: LandingFormProps) {
-  const [mode, setMode] = useState<LandingMode>(saved?.mode ?? "person");
+  // Nothing in the app calls `Core::land` yet, so whatever was saved, you merge.
+  const mode: LandingMode = "person";
   const [bot, setBot] = useState(saved?.reviewBot ?? "");
   useEffect(() => {
-    setMode(saved?.mode ?? "person");
     setBot(saved?.reviewBot ?? "");
   }, [saved]);
   const typed = bot.trim();
@@ -86,14 +86,17 @@ export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onS
         kind="radio"
         label="Who merges a wave's pull requests"
         value={mode}
-        onChange={(m: LandingMode) => setMode(m)}
+        onChange={() => undefined}
         options={[
           { value: "person", label: "I merge", disabled: locked },
-          { value: "allFive", label: "Merge when all five hold", disabled: locked },
+          { value: "allFive", label: "Merge when all five hold", disabled: true, title: "Not available yet" },
         ]}
       />
       <p className="m-0 text-ws-ink3">
-        All five: the head is the commit that was verified, the changed paths pass the gates on the default branch, CI is green, the review bot approved that commit, and the merge-safety verdict is safe. Until you have merged a wave here yourself, every wave waits for you.
+        Gossamr doesn't merge by itself yet. You merge each wave's pull requests.{saved?.mode === "allFive" && " You chose “Merge when all five hold” here before. It isn't on, and Save puts this repo on “I merge”."}
+      </p>
+      <p className="m-0 text-ws-ink3">
+        Once Gossamr can merge, all five must hold: the head is the commit that was verified, the changed paths pass the gates on the default branch, CI is green, the review bot approved that commit, and the merge-safety verdict is safe. Until you have merged a wave here yourself, every wave will wait for you.
       </p>
       <input aria-label="Review bot" placeholder="Review bot, like coderabbitai[bot]" value={bot} {...VERBATIM} disabled={locked} onChange={(e) => setBot(e.target.value)} className={FIELD} />
       {shown && (
