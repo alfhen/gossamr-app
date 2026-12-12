@@ -154,6 +154,8 @@ struct Inner {
     follow_limit: std::sync::Mutex<Option<Duration>>,
     #[cfg(test)]
     holding_follows: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    unpushed_limit: std::sync::Mutex<Option<Duration>>,
 }
 
 /// A session's close at rest. A message, answer, resume, hand over or stop takes the due close off under `lock`, which
@@ -213,7 +215,7 @@ impl Link {
     /// Starts the watching task, which follows every session the app's runs still follow.
     pub fn start(core: Arc<Core>, connect: Arc<dyn Connect>, tools: Arc<dyn ClientTools>, notifier: Arc<dyn RunNotifier>, changed: Arc<dyn Fn(&str) + Send + Sync>) -> Link {
         let (commands, received) = mpsc::unbounded_channel();
-        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), resting: Default::default(), rest_asks: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] rest_after: Default::default(), #[cfg(test)] closes_held: watch::channel(false).0, #[cfg(test)] lose_close_reply: Default::default(), #[cfg(test)] rest_checks: watch::channel(0).0, #[cfg(test)] close_sends_held: watch::channel(false).0, #[cfg(test)] follow_limit: Default::default(), #[cfg(test)] holding_follows: Default::default() });
+        let inner = Arc::new(Inner { core, connect, tools, notifier, changed, commands, applied: watch::channel(0).0, unread: Default::default(), answering: Default::default(), permissions: std::sync::Mutex::new(AgentPermissions::Ask), choosing: tokio::sync::Mutex::new(()), runtime: tokio::runtime::Handle::current(), live: Default::default(), resting: Default::default(), rest_asks: Default::default(), streaming: Default::default(), #[cfg(test)] failing_follows: Default::default(), #[cfg(test)] rest_after: Default::default(), #[cfg(test)] closes_held: watch::channel(false).0, #[cfg(test)] lose_close_reply: Default::default(), #[cfg(test)] rest_checks: watch::channel(0).0, #[cfg(test)] close_sends_held: watch::channel(false).0, #[cfg(test)] follow_limit: Default::default(), #[cfg(test)] holding_follows: Default::default(), #[cfg(test)] unpushed_limit: Default::default() });
         tokio::spawn(watching(Arc::downgrade(&inner), received));
         Link { inner }
     }
@@ -222,6 +224,12 @@ impl Link {
     #[cfg(test)]
     pub fn rest_after(&self, after: Option<Duration>) {
         *self.inner.rest_after.lock().unwrap() = Some(after);
+    }
+
+    /// Gives a finish's count of unpushed commits `limit`, so a test of what it says doesn't fail on the machine's load.
+    #[cfg(test)]
+    pub fn count_unpushed_within(&self, limit: Duration) {
+        *self.inner.unpushed_limit.lock().unwrap() = Some(limit);
     }
 
     /// Holds every close at rest that comes due, before it takes its session's lock, until called with false.
@@ -1451,11 +1459,20 @@ impl Inner {
             return None;
         }
         let shell = self.core.shell();
+        let limit = self.unpushed_limit();
         let count = async move {
-            let git = super::repo::Git::new(shell.get().await.ok()?).with_read_limit(UNPUSHED_LIMIT);
+            let git = super::repo::Git::new(shell.get().await.ok()?).with_read_limit(limit);
             git.unpushed(&run.expected_worktree, &branch).await
         };
-        tokio::time::timeout(UNPUSHED_LIMIT, count).await.ok().flatten().filter(|n| *n > 0)
+        tokio::time::timeout(limit, count).await.ok().flatten().filter(|n| *n > 0)
+    }
+
+    fn unpushed_limit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(limit) = *self.unpushed_limit.lock().unwrap() {
+            return limit;
+        }
+        UNPUSHED_LIMIT
     }
 
     /// Fails, on the harness agents leave, each call of the app's tools an agent there waits on: its answer could only
