@@ -29,6 +29,7 @@ pub mod provider_probe;
 pub mod providers;
 pub mod redact;
 pub mod repo;
+mod role_clones;
 pub mod run;
 pub mod schema;
 pub mod server;

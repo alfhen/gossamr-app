@@ -71,6 +71,8 @@ fn on_host(workflow: &str, args: &str, cwd: &Path, extra: &[&str], env: &[(&str,
     let token = harness::auth::Token::random().hex();
     let mut serving = Command::new(HARNESS)
         .args(["serve".as_ref(), "--data".as_ref(), dir.as_os_str(), "--mock-script".as_ref(), mock.as_os_str()])
+        // Never the machine's own `~/Gossamr`.
+        .env("HARNESS_WORK_HOME", tmp.path())
         .env_remove("HARNESS_DATA")
         .env_remove(harness::cli::TOKEN_VARIABLE)
         .stdin(Stdio::piped())

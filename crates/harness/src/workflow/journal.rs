@@ -40,9 +40,11 @@ pub struct Header {
 pub enum Record {
     Run(Header),
     /// `digest`: a script step's file, so a step run again is the one that started.
-    Start { key: String, kind: String, #[serde(default)] label: Option<String>, #[serde(default)] digest: Option<String> },
-    /// The session an agent call opened, once its prompt was sent, and the throwaway clone it works in, if any.
-    Session { key: String, id: String, #[serde(default)] clone: Option<PathBuf>, #[serde(default)] limits_not_enforced: bool },
+    /// `place`: what an agent call's worktree or clone is named, drawn before either is made, so a resume finds the
+    /// session that works in it even when the host was killed before it wrote that session down.
+    Start { key: String, kind: String, #[serde(default)] label: Option<String>, #[serde(default)] digest: Option<String>, #[serde(default)] place: Option<String> },
+    /// The session an agent call opened, before its prompt is sent.
+    Session { key: String, id: String, #[serde(default)] limits_not_enforced: bool },
     End { key: String, value: Value },
     /// The person said to go on without what the journal knew of a call that started and did not end (`--forget`).
     Forget { key: String },
@@ -55,8 +57,8 @@ pub struct Call {
     pub started: bool,
     pub label: Option<String>,
     pub digest: Option<String>,
+    pub place: Option<String>,
     pub session: Option<String>,
-    pub clone: Option<PathBuf>,
     pub limits_not_enforced: bool,
     pub end: Option<Value>,
 }
@@ -83,27 +85,9 @@ impl Journal {
         // Read under the lock, so a host that held it until now has written all it will.
         let file = locked(OpenOptions::new().append(true).open(&path)?)?;
         let bytes = std::fs::read(&path)?;
-        let mut records = bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Record>(line).ok());
-        let Some(Record::Run(header)) = records.next() else {
+        let Some((header, calls, done)) = read(&bytes) else {
             return Err(crate::error::Error::Refused(format!("{} does not start with its run", path.display())));
         };
-        let (mut calls, mut done) = (HashMap::<String, Call>::new(), None);
-        for record in records {
-            match record {
-                Record::Run(_) => {}
-                Record::Start { key, label, digest, .. } => {
-                    let call = calls.entry(key).or_default();
-                    (call.started, call.label, call.digest) = (true, label, digest);
-                }
-                Record::Session { key, id, clone, limits_not_enforced } => {
-                    let call = calls.entry(key).or_default();
-                    (call.session, call.clone, call.limits_not_enforced) = (Some(id), clone, limits_not_enforced);
-                }
-                Record::End { key, value } => calls.entry(key).or_default().end = Some(value),
-                Record::Forget { key } => drop(calls.remove(&key)),
-                Record::Done { value } => done = Some(value),
-            }
-        }
         if bytes.last().is_some_and(|last| *last != b'\n') {
             (&file).write_all(b"\n")?;
         }
@@ -117,6 +101,40 @@ impl Journal {
         (&*file).write_all(&line)?;
         file.sync_data()?;
         Ok(())
+    }
+}
+
+/// What the journal's lines say, or None when they do not start with their run.
+fn read(bytes: &[u8]) -> Option<(Header, HashMap<String, Call>, Option<Value>)> {
+    let mut records = bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Record>(line).ok());
+    let Some(Record::Run(header)) = records.next() else { return None };
+    let (mut calls, mut done) = (HashMap::<String, Call>::new(), None);
+    for record in records {
+        match record {
+            Record::Run(_) => {}
+            Record::Start { key, label, digest, place, .. } => {
+                let call = calls.entry(key).or_default();
+                (call.started, call.label, call.digest, call.place) = (true, label, digest, place);
+            }
+            Record::Session { key, id, limits_not_enforced } => {
+                let call = calls.entry(key).or_default();
+                (call.session, call.limits_not_enforced) = (Some(id), limits_not_enforced);
+            }
+            Record::End { key, value } => calls.entry(key).or_default().end = Some(value),
+            Record::Forget { key } => drop(calls.remove(&key)),
+            Record::Done { value } => done = Some(value),
+        }
+    }
+    Some((header, calls, done))
+}
+
+/// Whether the run in `dir` still needs `place`: a call that works there began and has not ended, so a resume follows
+/// it. A journal that can't be read still needs it; a run whose folder is gone can't be resumed. Read without the
+/// lock, as its host may be writing: a line half written is one not written yet.
+pub fn needs(dir: &Path, place: &str) -> bool {
+    match std::fs::read(dir.join(FILE)) {
+        Ok(bytes) => read(&bytes).is_none_or(|(_, calls, _)| calls.values().any(|call| call.place.as_deref() == Some(place) && call.end.is_none())),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -180,10 +198,10 @@ mod tests {
     fn a_journal_read_back_knows_each_calls_start_session_and_end_and_ignores_a_line_cut_short() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::create(dir.path(), header()).unwrap();
-        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: Some("a".into()), digest: None }).unwrap();
-        journal.write(&Record::Session { key: "k-1".into(), id: "s1".into(), clone: None, limits_not_enforced: false }).unwrap();
-        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: Some("d".into()) }).unwrap();
-        journal.write(&Record::Start { key: "k-3".into(), kind: "script".into(), label: None, digest: None }).unwrap();
+        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: Some("a".into()), digest: None, place: None }).unwrap();
+        journal.write(&Record::Session { key: "k-1".into(), id: "s1".into(), limits_not_enforced: false }).unwrap();
+        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: Some("d".into()), place: None }).unwrap();
+        journal.write(&Record::Start { key: "k-3".into(), kind: "script".into(), label: None, digest: None, place: None }).unwrap();
         journal.write(&Record::Forget { key: "k-3".into() }).unwrap();
         journal.write(&Record::End { key: "k-2".into(), value: json!({"exitCode": 0}) }).unwrap();
         drop(journal);

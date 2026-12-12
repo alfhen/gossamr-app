@@ -28,6 +28,17 @@ impl Drop for Serving {
     }
 }
 
+/// A home folder and a shell of its own for a harness under test, so it never reaches `~/Gossamr` nor GitHub: the git
+/// settings there have what it would fetch from GitHub come from a folder beside it.
+fn own_places(tmp: &tempfile::TempDir) -> [(&'static str, PathBuf); 3] {
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let remote = tmp.path().canonicalize().unwrap().join("remote/github.com");
+    let text = format!("[url \"file://{}/\"]\n\tinsteadOf = https://github.com/\n[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n", remote.display());
+    std::fs::write(home.join(".gitconfig"), text).unwrap();
+    [("HARNESS_WORK_HOME", home.clone()), ("HOME", home), ("SHELL", "/bin/bash".into())]
+}
+
 fn serve(script: &str, extra: &[&str]) -> Serving {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, path) = (tmp.path().join("d"), tmp.path().join("script.jsonl"));
@@ -38,6 +49,7 @@ fn serve(script: &str, extra: &[&str]) -> Serving {
     let mut child = Command::new(HARNESS)
         .args(["serve".as_ref(), "--data".as_ref(), dir.as_os_str(), "--mock-script".as_ref(), path.as_os_str()])
         .args(extra)
+        .envs(own_places(&tmp))
         .env_remove("HARNESS_DATA")
         .env_remove(harness::cli::TOKEN_VARIABLE)
         .stdin(Stdio::piped())
@@ -66,6 +78,7 @@ impl Serving {
         let script = self.tmp.path().join("script.jsonl");
         let mut child = Command::new(HARNESS)
             .args(["serve".as_ref(), "--data".as_ref(), self.dir.as_os_str(), "--mock-script".as_ref(), script.as_os_str()])
+            .envs(own_places(&self.tmp))
             .env_remove("HARNESS_DATA")
             .env_remove(harness::cli::TOKEN_VARIABLE)
             .stdin(Stdio::null())
@@ -135,7 +148,36 @@ impl Serving {
         String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 
-    /// Makes the run's folder a git repository, as a role's throwaway clone needs.
+    /// Puts the repository `acme/webshop`, with one commit, where the harness finds GitHub.
+    fn github(&self) {
+        let bare = self.tmp.path().join("remote/github.com/acme/webshop.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(dir).envs(own_places(&self.tmp)).output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&bare, &["init", "--quiet", "--bare", "--initial-branch=main"]);
+        git(self.tmp.path(), &["clone", "--quiet", bare.to_str().unwrap(), "seed"]);
+        let seed = self.tmp.path().join("seed");
+        git(&seed, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        git(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+    }
+
+    /// Where the worktrees of `acme/webshop` are.
+    fn worktrees(&self) -> PathBuf {
+        self.tmp.path().canonicalize().unwrap().join("home/Gossamr/agents/acme/webshop+worktrees")
+    }
+
+    fn role_clones(&self) -> PathBuf {
+        self.tmp.path().canonicalize().unwrap().join("home/Gossamr/role-clones")
+    }
+
+    /// The folder each session works in.
+    fn folders(&self) -> Vec<PathBuf> {
+        self.sessions().iter().map(|row| PathBuf::from(row["cwd"].as_str().unwrap())).collect()
+    }
+
+    /// Makes the run's folder a git repository, as a role's clone needs.
     fn roles_repository(&self) {
         let work = self.work();
         let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&work).output().unwrap().status.success(), "git {args:?}");
@@ -203,6 +245,15 @@ fn finished(child: std::process::Child) -> Output {
     let _ = done.send(());
     assert!(!watchdog.join().unwrap(), "a harness command ran past two minutes and was killed");
     output
+}
+
+/// Waits until the harness has removed `folder`, as it does once the session there has ended.
+fn gone(folder: &std::path::Path) {
+    let started = Instant::now();
+    while folder.exists() {
+        assert!(started.elapsed() < Duration::from_secs(60), "{folder:?} is still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn run_name(out: &Output) -> String {
@@ -316,11 +367,11 @@ fn an_agent_call_that_had_started_is_followed_in_its_own_session_after_the_host_
     assert_eq!(serving.sessions().len(), 1, "no second session");
     let sessions: Vec<Value> = serving.journal(&run).into_iter().filter_map(|record| record.get("session").cloned()).collect();
     assert_eq!(sessions.len(), 1, "followed, not opened again");
-    assert!(!PathBuf::from(sessions[0]["clone"].as_str().unwrap()).exists(), "its clone is removed when the call ends");
+    gone(&serving.folders().remove(0));
 }
 
 #[test]
-fn a_role_on_a_provider_that_cannot_hold_it_to_its_limits_works_in_a_throwaway_clone_marked_so() {
+fn a_role_on_a_provider_that_cannot_hold_it_to_its_limits_works_in_a_clone_in_the_work_home_marked_so() {
     let serving = serve(ANSWERS, &[]);
     let roles = serving.roles();
     let out = serving.run("return await agent('review the branch', { agentType: 'agent-pr-pipeline:reviewer', label: 'review' })", &["--roles", &roles]);
@@ -329,9 +380,9 @@ fn a_role_on_a_provider_that_cannot_hold_it_to_its_limits_works_in_a_throwaway_c
 
     let session = serving.journal(&run_name(&out)).into_iter().find_map(|record| record.get("session").cloned()).unwrap();
     assert_eq!(session["limits_not_enforced"], true);
-    let clone = PathBuf::from(session["clone"].as_str().unwrap());
-    assert!(clone.starts_with(std::env::temp_dir()), "{clone:?}");
-    assert!(!clone.exists(), "removed when the call ended");
+    let clone = serving.folders().remove(0);
+    assert!(clone.starts_with(serving.role_clones()), "{clone:?}");
+    gone(&clone);
 
     let id = session["id"].as_str().unwrap();
     let events = serving.output(&["events", id]);
@@ -570,7 +621,7 @@ fn a_token_the_output_cap_cuts_is_dropped_rather_than_kept_too_short_to_mask() {
 }
 
 #[test]
-fn a_throwaway_clone_left_by_an_earlier_start_of_the_call_is_made_again() {
+fn a_role_whose_folder_could_not_be_cloned_is_done_on_resume_once_it_can() {
     let serving = serve(ANSWERS, &[]);
     std::fs::create_dir(serving.tmp.path().join("roles")).unwrap();
     serving.write("roles/reviewer.md", "You review.\n");
@@ -578,15 +629,10 @@ fn a_throwaway_clone_left_by_an_earlier_start_of_the_call_is_made_again() {
     let out = serving.run("return await agent('review', { agentType: 'reviewer' })", &["--roles", roles.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1), "no git repository to clone yet");
     let run = run_name(&out);
-    let key = serving.journal(&run).into_iter().find_map(|record| record["start"]["key"].as_str().map(str::to_owned)).unwrap();
-    let left = std::env::temp_dir().join(format!("harness-{run}-{key}"));
-    std::fs::create_dir(&left).unwrap();
-    std::fs::write(left.join("left"), "").unwrap();
-
     serving.roles_repository();
     let out = serving.output(&["workflow", "resume", &run]);
     assert_eq!(printed(&out), json!({ "ok": true }));
-    assert!(!left.exists(), "made again in the same place, and removed when the call ended");
+    gone(&serving.folders().remove(0));
 }
 
 #[test]
@@ -779,7 +825,7 @@ fn a_role_on_a_provider_that_holds_roles_runs_as_the_persons_definition_in_the_r
     assert!(!String::from_utf8_lossy(&out.stderr).contains("limits not enforced"));
 
     let session = serving.journal(&run_name(&out)).into_iter().find_map(|record| record.get("session").cloned()).unwrap();
-    assert_eq!((&session["limits_not_enforced"], &session["clone"]), (&json!(false), &Value::Null));
+    assert_eq!(session["limits_not_enforced"], false);
     let id = session["id"].as_str().unwrap();
     let prompted = serving.events(id).into_iter().find(|event| event["type"] == "prompted").unwrap();
     assert_eq!(prompted["text"], "review the branch", "the definition holds the role's words, so the prompt is the task alone");
@@ -828,7 +874,7 @@ fn a_call_whose_agent_never_named_its_session_is_done_by_a_new_one_on_resume() {
 }
 
 #[test]
-fn a_held_role_that_asks_for_a_worktree_in_a_run_with_no_repo_works_in_a_throwaway_clone_still_as_its_definition() {
+fn a_held_role_that_asks_for_a_worktree_in_a_run_with_no_repo_works_in_a_role_clone_still_as_its_definition() {
     let serving = serve(&format!("{{\"capabilities\": {{\"holds_roles\": true}}}}\n{ANSWERS}"), &[]);
     serving.roles_repository();
     let out = serving.run("return await agent('build it', { agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree', label: 'build' })", &[]);
@@ -836,8 +882,9 @@ fn a_held_role_that_asks_for_a_worktree_in_a_run_with_no_repo_works_in_a_throwaw
     assert!(!String::from_utf8_lossy(&out.stderr).contains("limits not enforced"));
     let session = serving.journal(&run_name(&out)).into_iter().find_map(|record| record.get("session").cloned()).unwrap();
     assert_eq!(session["limits_not_enforced"], false);
-    let clone = PathBuf::from(session["clone"].as_str().unwrap());
-    assert!(clone.starts_with(std::env::temp_dir()) && !clone.exists(), "{clone:?}");
+    let clone = serving.folders().remove(0);
+    assert!(clone.starts_with(serving.role_clones()), "{clone:?}");
+    gone(&clone);
     let prompted = serving.events(session["id"].as_str().unwrap()).into_iter().find(|event| event["type"] == "prompted").unwrap();
     assert_eq!(prompted["text"], "build it");
 }
@@ -943,4 +990,127 @@ fn the_runner_and_so_whatever_the_workflow_starts_has_the_agent_marker() {
     let serving = serve(ANSWERS, &[]);
     let out = serving.run("return process.env.AGENT_PR_PIPELINE_AGENT", &[]);
     assert_eq!(printed(&out), json!("1"));
+}
+
+const SLOW: &str = "{\"prompt\": null}\n{\"sleep\": 1500}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+
+#[test]
+fn in_a_run_with_a_repo_every_agent_works_in_a_worktree_of_its_own_in_the_work_home_a_role_not_held_to_its_limits_too() {
+    let serving = serve(ANSWERS, &[]);
+    serving.github();
+    let roles = serving.roles();
+    let workflow = "return await parallel([() => agent('a', { isolation: 'worktree' }), () => agent('b', { isolation: 'worktree', agentType: 'reviewer' })])";
+    let out = serving.run(workflow, &["--repo", "acme/webshop", "--roles", &roles]);
+    assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }]), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("limits not enforced"));
+    let folders = serving.folders();
+    assert!(folders.len() == 2 && folders[0] != folders[1], "{folders:?}");
+    let run = run_name(&out);
+    for folder in &folders {
+        assert_eq!(folder.parent().unwrap(), serving.worktrees(), "no call works outside the work home");
+        assert!(folder.file_name().unwrap().to_str().unwrap().starts_with(&run) && folder.join(".git").is_file(), "{folder:?}");
+    }
+    assert!(!serving.role_clones().exists(), "the run's folder is not cloned");
+}
+
+#[test]
+fn a_call_with_no_isolation_in_a_run_with_a_repo_is_refused_before_it_starts() {
+    let serving = serve(ANSWERS, &[]);
+    serving.github();
+    let roles = serving.roles();
+    let workflow = "return await parallel([() => agent('a', { label: 'plain' }), () => agent('b', { agentType: 'reviewer' })])";
+    let out = serving.run(workflow, &["--repo", "acme/webshop", "--roles", &roles]);
+    assert_eq!(printed(&out), json!([null, null]));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("the call plain did not run: refused: in a run with --repo") && said.contains("the call reviewer did not run"), "{said}");
+    assert!(serving.sessions().is_empty());
+    assert!(!serving.journal(&run_name(&out)).iter().any(|record| record.get("start").is_some()), "nothing of it is written down as begun");
+    assert!(!serving.worktrees().parent().unwrap().exists(), "and nothing is cloned");
+}
+
+/// Runs `workflow` until a session is written down, kills the host, and answers the run's name.
+fn cut(serving: &Serving, workflow: &str, extra: &[&str]) -> String {
+    let script = serving.write("workflow.js", workflow);
+    let mut args = vec!["workflow", "run", script.to_str().unwrap(), "--provider", "mock"];
+    args.extend(extra);
+    let mut host = serving.spawn(&args);
+    let started = Instant::now();
+    while !std::fs::read_dir(serving.dir.join("workflows")).into_iter().flatten().flatten().any(|run| std::fs::read_to_string(run.path().join("journal.jsonl")).is_ok_and(|text| text.contains("{\"session\":"))) {
+        assert!(started.elapsed() < Duration::from_secs(60), "the host wrote no session");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.kill().unwrap();
+    run_name(&finished(host))
+}
+
+/// Takes the session's record out of the run's journal, as when the host was killed between its open and that record.
+fn unwritten(serving: &Serving, run: &str) {
+    let kept: String = serving.journal(run).into_iter().filter(|record| record.get("session").is_none()).map(|record| format!("{record}\n")).collect();
+    std::fs::write(serving.dir.join("workflows").join(run).join("journal.jsonl"), kept).unwrap();
+}
+
+#[test]
+fn a_resume_goes_on_in_the_worktree_the_call_had_and_makes_no_second_one_even_when_its_session_was_not_written_down() {
+    for lost in [false, true] {
+        let serving = serve(SLOW, &[]);
+        serving.github();
+        let run = cut(&serving, "return await agent('a', { isolation: 'worktree' })", &["--repo", "acme/webshop"]);
+        if lost {
+            unwritten(&serving, &run);
+        }
+        let out = serving.output(&["workflow", "resume", &run]);
+        assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(serving.sessions().len(), 1, "the same session");
+        assert_eq!(std::fs::read_dir(serving.worktrees()).unwrap().count(), 1, "the same worktree");
+    }
+}
+
+#[test]
+fn a_resume_goes_on_in_the_role_clone_the_call_had_even_when_its_session_was_not_written_down() {
+    let serving = serve(SLOW, &[]);
+    let roles = serving.roles();
+    let run = cut(&serving, "return await agent('a', { agentType: 'reviewer' })", &["--roles", &roles]);
+    unwritten(&serving, &run);
+    assert!(serving.folders()[0].exists(), "kept for the resume");
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    let folders = serving.folders();
+    assert_eq!(folders.len(), 1, "the same session: {folders:?}");
+    gone(&folders[0]);
+}
+
+#[test]
+fn a_call_whose_session_never_began_is_done_by_a_new_one_in_the_same_place() {
+    for (options, extra) in [("{ isolation: 'worktree' }", "--repo"), ("{ agentType: 'reviewer' }", "--roles")] {
+        let mut serving = serve("{\"prompt\": null}\n{\"fail\": \"no result tool\"}\n{\"exit\": 1}\n", &[]);
+        serving.github();
+        let roles = serving.roles();
+        let value = if extra == "--repo" { "acme/webshop" } else { &roles };
+        let out = serving.run(&format!("return await agent('a', {options})"), &[extra, value]);
+        assert!(!out.status.success());
+        let run = run_name(&out);
+        serving.restart_after(|serving| {
+            let store = rusqlite::Connection::open(serving.dir.join("harness.sqlite")).unwrap();
+            assert_eq!(store.execute("DELETE FROM events WHERE type = 'started'", []).unwrap(), 1);
+            serving.write("script.jsonl", ANSWERS);
+        });
+        let out = serving.output(&["workflow", "resume", &run]);
+        assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+        let folders = serving.folders();
+        assert!(folders.len() == 2 && folders[0] == folders[1], "{folders:?}");
+    }
+}
+
+#[test]
+fn a_call_the_harness_refused_to_open_leaves_no_clone_behind_and_needs_no_forget() {
+    let serving = serve(ANSWERS, &[]);
+    let roles = serving.roles();
+    let out = serving.run("return await parallel([() => agent('a', { agentType: 'reviewer', effort: 'NOT ONE' })])", &["--roles", &roles]);
+    assert_eq!(printed(&out), json!([null]));
+    assert!(serving.journal(&run_name(&out)).iter().any(|record| record.get("forget").is_some()), "it never began");
+    // Any session that ends has the harness sweep.
+    let clones = std::fs::read_dir(serving.role_clones()).unwrap().next().unwrap().unwrap().path();
+    let left = std::fs::read_dir(clones).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(printed(&serving.run("return await agent('b')", &[])), json!({ "ok": true }));
+    gone(&left);
 }

@@ -332,7 +332,11 @@ impl Harness {
         let id = random_hex(8);
         let endpoint = endpoint_name();
         // The row is made where the start checks for a shutdown, so a refused open leaves none.
-        let (events, second) = self.start(&id, watcher, false, None, |store, _| {
+        let (events, second) = self.start(&id, watcher, false, None, |store, live| {
+            // Two agents of one call would work over each other: the second is a host's that did not see the first.
+            if self.inner.setup.is_role_clone(&spec.cwd) && store.sessions_in(&spec.cwd)?.iter().any(|other| live.contains_key(other)) {
+                return Err(Error::Refused("another session works in that clone".into()));
+            }
             let new = NewSession {
                 provider: &spec.provider,
                 locked: spec.locked,
@@ -517,8 +521,8 @@ impl Harness {
         if row.provider_session.is_none() {
             return Ok(Some(Error::Driver(format!("session {id} has no provider session id to resume"))));
         }
-        // A clean-up cut short after the worktree went leaves nothing to resume in.
-        if row.work.is_some() && row.cwd.symlink_metadata().is_err() {
+        // A clean-up cut short after the worktree went leaves nothing to resume in, nor does a role clone swept.
+        if (row.work.is_some() || self.inner.setup.is_role_clone(&row.cwd)) && row.cwd.symlink_metadata().is_err() {
             return Ok(Some(Error::Refused(format!("session {id}'s worktree is gone, so it can't be resumed: clean it up"))));
         }
         // A later session may have the same branch, and so the same folder, again: it is that session's now.
@@ -633,7 +637,12 @@ impl Harness {
     /// Stops the session. It is closed once its agent has gone, which its `closed` event says; until then it takes no
     /// more requests.
     pub fn close(&self, id: &str) -> Result<()> {
-        self.stop(id, Request::Stop(ClosedBy::Stop))
+        let stopped = self.stop(id, Request::Stop(ClosedBy::Stop));
+        if stopped.is_err() {
+            // Its agent went by itself, maybe before its workflow wrote the call's end: so its role clone may go only now.
+            self.inner.left.notify_waiters();
+        }
+        stopped
     }
 
     /// As `close`, for a session that ends with its client, which has left.
@@ -758,14 +767,23 @@ impl Harness {
         self.inner.with_store(|store| store.sweep_except(now_ms(), &running))
     }
 
-    /// Sweeps every `every`, first one `every` from now, until the harness shuts down. `swept` counts the sweeps.
+    /// Sweeps every `every`, first one `every` from now, until the harness shuts down. `swept` counts the sweeps. Role
+    /// clones are swept as it starts too, and each time a session ends.
     pub fn sweep_on_timer(&self, every: Duration) -> (tokio::task::JoinHandle<()>, tokio::sync::watch::Receiver<u64>) {
         let (count, swept) = tokio::sync::watch::channel(0);
         let harness = self.clone();
         let task = tokio::spawn(async move {
             let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
             loop {
-                timer.tick().await;
+                let left = harness.inner.left.notified();
+                tokio::pin!(left);
+                // Before the sweep, so a session that ends during it is swept for next.
+                left.as_mut().enable();
+                harness.sweep_role_clones().await;
+                tokio::select! {
+                    _ = timer.tick() => {}
+                    () = left => continue,
+                }
                 if let Err(e) = harness.sweep() {
                     eprintln!("harness: the sweep failed: {e}");
                     if matches!(e, Error::ShutDown) {
@@ -830,11 +848,42 @@ impl Harness {
         providers
     }
 
-    /// Removes a session that named a repo's worktree and branch, never forcing: what git keeps, the session keeps,
-    /// and clean-up is refused. Then drops the session's payload. A running session is refused.
+    /// Removes a session that named a repo's worktree and branch, or the role clone it works in, never forcing: what
+    /// git keeps, the session keeps, and clean-up is refused. Then drops the session's payload. A running session is
+    /// refused.
     pub async fn clean_up(&self, id: &str) -> Result<()> {
+        let (_cleaning, work, cwd) = self.reserve_clean_up(id)?;
+        // If what follows fails, the row still names the worktree that is gone, and `resume` refuses it.
+        if let Some(work) = work {
+            self.inner.setup.remove(&work, &cwd).await?;
+        } else if self.inner.setup.is_role_clone(&cwd) && self.inner.with_store(|store| store.sessions_in(&cwd))?.iter().all(|other| other == id) {
+            self.inner.setup.remove_role_clone(&cwd).await?;
+        }
+        self.inner.with_store(|store| store.clean_up(id))
+    }
+
+    /// Removes each role clone that nothing uses: no call of its run still works there, no session in it runs or may
+    /// run elsewhere, and it holds no work of its own. Its sessions keep their events.
+    pub async fn sweep_role_clones(&self) {
+        let setup = &self.inner.setup;
+        for clone in setup.role_clones().map(|root| crate::role_clones::all(&root)).unwrap_or_default() {
+            if setup.run_needs(&clone) {
+                continue;
+            }
+            let Ok(sessions) = self.inner.with_store(|store| store.sessions_in(&clone)) else { return };
+            // Held until the clone is gone, so none of them is resumed in it meanwhile.
+            let held: Result<Vec<_>> = sessions.iter().map(|id| self.reserve_clean_up(id)).collect();
+            if held.is_ok() {
+                let _ = setup.remove_role_clone(&clone).await;
+            }
+        }
+    }
+
+    /// Takes a session that may be cleaned up, so nothing starts it until the guard goes, and answers the worktree it
+    /// owns, if any, and its folder. Refused as clean-up is: one that runs, may still run, or is in Terminal.
+    fn reserve_clean_up<'a>(&'a self, id: &'a str) -> Result<(Cleaning<'a>, Option<Work>, PathBuf)> {
         // Under the lock a start takes the session by, so a resume cannot start from a row being cleaned up.
-        let work = {
+        let (work, cwd) = {
             let live = self.inner.live();
             if live.contains_key(id) {
                 return Err(Error::Running(id.to_owned()));
@@ -868,14 +917,9 @@ impl Harness {
             if !cleaning.insert(id.to_owned()) {
                 return Err(Error::Running(id.to_owned()));
             }
-            row.work.filter(|_| owned).map(|work| (work, row.cwd))
+            (row.work.filter(|_| owned), row.cwd)
         };
-        let _cleaning = Cleaning { inner: &self.inner, id };
-        if let Some((work, worktree)) = work {
-            // If what follows fails, the row still names the worktree that is gone, and `resume` refuses it.
-            self.inner.setup.remove(&work, &worktree).await?;
-        }
-        self.inner.with_store(|store| store.clean_up(id))
+        Ok((Cleaning { inner: &self.inner, id }, work, cwd))
     }
 
     /// The stored events after `after`. A read writes nothing: the sweep runs on its timer.

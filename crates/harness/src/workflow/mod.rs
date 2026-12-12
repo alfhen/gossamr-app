@@ -4,7 +4,8 @@
 //! `<data>/workflows/<run>`. `harness workflow resume <run>` replays each call that finished, follows each agent call
 //! that had started in its own session, and runs a script step that had started but not ended again only if the
 //! workflow marked it safe to repeat (`safeToRepeat`) or the person says so (`--repeat`): such a step may already have
-//! written to GitHub. The workflow and its scripts are the person's own code, run with their credentials: `--scripts`
+//! written to GitHub. With `--repo` every agent works in a worktree of the harness's own clone, never in the run's
+//! folder. The workflow and its scripts are the person's own code, run with their credentials: `--scripts`
 //! keeps the journal's script steps to known files and is no boundary.
 
 pub mod journal;
@@ -28,7 +29,7 @@ use crate::client::{Client, Push};
 use crate::driver::Permissions;
 use crate::error::{Error, Result};
 use crate::event::{BackgroundKind, Body, Event, FailKind, TurnEnd};
-use crate::repo::{PINNED, random_hex};
+use crate::repo::random_hex;
 use journal::{Call, Header, Journal, Keys, Record};
 
 const RUNNER: &str = include_str!("runner.mjs");
@@ -354,9 +355,14 @@ impl Host {
         }
         let opts = &request["opts"];
         let label = opts["label"].as_str().map(str::to_owned);
-        let start = |kind: &str, digest: Option<String>| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest });
+        let start = |kind: &str, digest: Option<String>, place: Option<String>| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest, place });
         match request["kind"].as_str() {
-            Some("agent") => self.agent(key, request, known, |kind| start(kind, None)).await,
+            Some("agent") => {
+                if self.journal.header.repo.is_some() && !isolated(request) {
+                    return Err(Error::Refused("in a run with --repo every agent works in a worktree of its own, so the call must ask for `isolation: 'worktree'`".into()));
+                }
+                self.agent(key, request, known, |place| start("agent", None, Some(place.to_owned()))).await
+            }
             kind @ (Some("script") | Some("pipeline")) => {
                 let pipeline = kind == Some("pipeline");
                 let (run, shown) = (&self.run, if pipeline { "io.sh" } else { request["path"].as_str().unwrap_or_default() });
@@ -375,7 +381,7 @@ impl Host {
                          repeat that step. Put it back, or run the changed one as a new step with `harness workflow resume {run} --forget {key} --token-stdin`"
                     )));
                 }
-                start(if pipeline { "pipeline" } else { "script" }, Some(digest))?;
+                start(if pipeline { "pipeline" } else { "script" }, Some(digest), None)?;
                 let value = if pipeline { self.pipeline(request).await? } else { self.script(&path, request).await? };
                 self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
                 Ok(Answer::Value(value))
@@ -398,25 +404,37 @@ impl Host {
                 Client::connect(&self.dir, &self.token).await?
             }
         };
-        let (mut session, mut clone, mut held, mut fresh) = match known.session {
+        let place = match known.place {
+            Some(place) => place,
+            None => {
+                let place = format!("{}-{}", self.run, random_hex(8));
+                start(&place)?;
+                place
+            }
+        };
+        let (mut session, mut held, mut fresh) = match known.session {
             Some(session) => {
                 if known.limits_not_enforced {
                     limits_not_enforced(&session);
                 }
                 let held = request["opts"]["agentType"].is_string() && !known.limits_not_enforced;
-                (session, known.clone, held, false)
+                (session, held, false)
             }
-            None => {
-                start("agent")?;
-                let (session, clone, held) = self.open(&mut client, key, request).await?;
-                (session, clone, held, true)
-            }
+            None => self.open(&mut client, key, request, &place).await?,
         };
         let carried = loop {
             match self.carry(&mut client, &session, request, fresh, held).await {
                 Ok(Some(value)) => break Ok(value),
-                // It never got its prompt and no longer runs, so it never ran: a new session does the call.
-                Ok(None) => ((session, clone, held), fresh) = (self.open(&mut client, key, request).await?, true),
+                // It never got its prompt and no longer runs, so it never ran: a new session does the call, in the same
+                // place once the old one's clean-up has freed it.
+                Ok(None) => {
+                    if self.in_place(&mut client, &place, false).await?.is_some()
+                        && let Err(e) = client.call(Op::CleanUp { session: session.clone() }).await
+                    {
+                        break Err(e);
+                    }
+                    (session, held, fresh) = self.open(&mut client, key, request, &place).await?;
+                }
                 Err(e) => break Err(e),
             }
         };
@@ -431,7 +449,6 @@ impl Host {
                         idle.push(client);
                     }
                 }
-                clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
                 Ok(Answer::Value(value))
             }
             Err(e) => Ok(Answer::Stop(format!("{e}; `harness workflow resume {} --token-stdin` goes on with this call, of session {session}", self.run))),
@@ -439,27 +456,42 @@ impl Host {
     }
 
     /// Opens the call's session and writes it down, before its prompt is sent, so a later start follows this session
-    /// rather than open a second agent beside it.
-    /// Answers too whether it runs as the role's agent definition.
-    async fn open(&self, client: &mut Client, key: &str, request: &Value) -> Result<(String, Option<PathBuf>, bool)> {
-        let (open, clone, held) = self.open_op(client, key, request).await?;
-        let opened = async {
-            let opened = client.call(open).await?;
-            Ok::<_, Error>(opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned())
-        };
-        let session = match opened.await {
-            Ok(session) => session,
-            Err(e) => {
-                clone.iter().for_each(|clone| drop(std::fs::remove_dir_all(clone)));
-                return Err(e);
-            }
+    /// rather than open a second agent beside it. One already in the call's place is that session: the host that
+    /// opened it was killed before it wrote it down. Answers too whether it runs as the role's agent definition, and
+    /// whether it is new.
+    async fn open(&self, client: &mut Client, key: &str, request: &Value, place: &str) -> Result<(String, bool, bool)> {
+        let (open, held) = self.open_op(client, request, place).await?;
+        let (session, fresh) = match self.in_place(client, place, false).await? {
+            Some(session) => (session, false),
+            None => match client.call(open).await {
+                Ok(opened) => (opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned(), true),
+                // The killed host's open may have ended just before this one: its session runs and waits for a prompt.
+                Err(e) => match self.in_place(client, place, true).await? {
+                    Some(session) => (session, false),
+                    None => {
+                        // Refused, so it never began, and nothing needs its place.
+                        if matches!(e, Error::Said(_)) {
+                            self.journal.write(&Record::Forget { key: key.to_owned() })?;
+                        }
+                        return Err(e);
+                    }
+                },
+            },
         };
         let limits = request["opts"]["agentType"].is_string() && !held;
-        self.journal.write(&Record::Session { key: key.to_owned(), id: session.clone(), clone: clone.clone(), limits_not_enforced: limits })?;
+        self.journal.write(&Record::Session { key: key.to_owned(), id: session.clone(), limits_not_enforced: limits })?;
         if limits {
             limits_not_enforced(&session);
         }
-        Ok((session, clone, held))
+        Ok((session, held, fresh))
+    }
+
+    /// The session opened in the worktree or role clone named `place` and not cleaned up, and with `running` only one
+    /// whose agent runs.
+    async fn in_place(&self, client: &mut Client, place: &str, running: bool) -> Result<Option<String>> {
+        let sessions = client.call(Op::Sessions).await?;
+        let here = |row: &&Value| row["cleaned"] != true && (!running || row["running"] == true) && row["cwd"].as_str().is_some_and(|cwd| Path::new(cwd).file_name() == Some(place.as_ref()));
+        Ok(sessions.as_array().into_iter().flatten().find(here).and_then(|row| row["id"].as_str()).map(str::to_owned))
     }
 
     /// Sends a fresh session its prompt and follows it. A session an earlier start opened is read from its first event:
@@ -528,13 +560,13 @@ impl Host {
         Ok(holds)
     }
 
-    /// The session an agent call opens, the throwaway clone it works in, if it has one, and whether it runs as its
-    /// role's agent definition.
-    async fn open_op(&self, client: &mut Client, key: &str, request: &Value) -> Result<(Op, Option<PathBuf>, bool)> {
+    /// The session an agent call opens, and whether it runs as its role's agent definition. With the run's --repo it
+    /// works in a worktree of the harness's own clone, named `place`.
+    async fn open_op(&self, client: &mut Client, request: &Value, place: &str) -> Result<(Op, bool)> {
         let (opts, header) = (&request["opts"], &self.journal.header);
         let text = |name: &str| opts[name].as_str().map(str::to_owned);
         let provider = text("provider").unwrap_or_else(|| header.provider.clone());
-        let (role, isolated) = (text("agentType"), text("isolation").as_deref() == Some("worktree"));
+        let (role, isolated) = (text("agentType"), isolated(request));
         let held = match &role {
             // The definition holds the session to the role's tools, so it works where a call with no role would.
             Some(_) => self.holds_roles(client, &provider).await?,
@@ -543,23 +575,25 @@ impl Host {
         if role.is_some() && !held {
             self.prompt(request, false)?;
         }
-        let (mut cwd, mut repo, mut clone) = (Some(header.cwd.clone()), None, None);
-        // A role its provider cannot hold to its tools works in a throwaway clone, where what it writes touches neither
-        // the run's folder nor another call's work; so does a held one that asks for a worktree of a run with no --repo.
-        if role.is_some() && (!held || (isolated && header.repo.is_none())) {
-            let made = self.throwaway(key).await?;
-            (cwd, clone) = (Some(made.clone()), Some(made));
-        } else if isolated {
-            let named = header.repo.clone().ok_or_else(|| Error::Refused("`isolation: 'worktree'` needs the run's --repo".into()))?;
-            (cwd, repo) = (None, Some(named));
-        }
+        let repo = header.repo.clone();
+        let cwd = match &repo {
+            Some(_) => None,
+            // A role its provider cannot hold to its tools works in a clone of its own, where what it writes touches
+            // neither the run's folder nor another call's work; so does a held one that asks for a worktree.
+            None if role.is_some() && (!held || isolated) => {
+                let made = client.call(Op::RoleClone { from: header.cwd.clone(), name: place.to_owned() }).await?;
+                Some(made["cwd"].as_str().ok_or_else(|| Error::Protocol("`role_clone` named no folder".into()))?.into())
+            }
+            None if isolated => return Err(Error::Refused("`isolation: 'worktree'` needs the run's --repo".into())),
+            None => Some(header.cwd.clone()),
+        };
         let agent = role.filter(|_| held);
         let open = Op::Open {
             provider,
             cwd,
+            branch: repo.as_ref().map(|_| place.to_owned()),
             repo,
             base: None,
-            branch: None,
             locked: false,
             model: text("model"),
             login: text("login"),
@@ -570,7 +604,7 @@ impl Host {
             result_schema: Some(opts["schema"].clone()).filter(|schema| !schema.is_null()),
             agent,
         };
-        Ok((open, clone, held))
+        Ok((open, held))
     }
 
     /// The role file's text without its front matter: `<roles>/<name>.md`, where `name` is what follows the agent
@@ -585,40 +619,6 @@ impl Host {
         let text = std::fs::read_to_string(&path).map_err(|e| Error::Refused(format!("the role file {}: {e}", path.display())))?;
         let body = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map_or(text.as_str(), |(_, body)| body);
         Ok(body.trim().to_owned())
-    }
-
-    /// A clone of the run's folder in the temp folder, which pushes where the run's folder pushes. Its path is the run's
-    /// and the call's, so a clone a killed host made before it wrote down the session is found and made again.
-    async fn throwaway(&self, key: &str) -> Result<PathBuf> {
-        let from = &self.journal.header.cwd;
-        let into = std::env::temp_dir().join(format!("harness-{}-{key}", self.run));
-        let _ = std::fs::remove_dir_all(&into);
-        let git = |args: &[&std::ffi::OsStr]| tokio::process::Command::new("git").args(PINNED).args(args).stdin(Stdio::null()).output();
-        let cloned = git(&["clone".as_ref(), "--quiet".as_ref(), "--no-hardlinks".as_ref(), "--".as_ref(), from.as_os_str(), into.as_os_str()]).await?;
-        if !cloned.status.success() {
-            let why = String::from_utf8_lossy(&cloned.stderr);
-            return Err(Error::Refused(format!("a role works in a throwaway clone of the run's folder, and git could not clone {}: {}", from.display(), why.trim())));
-        }
-        let origin = git(&["-C".as_ref(), from.as_os_str(), "remote".as_ref(), "get-url".as_ref(), "origin".as_ref()]).await?;
-        let url = String::from_utf8_lossy(&origin.stdout).trim().to_owned();
-        let into_git = ["-C".as_ref(), into.as_os_str(), "remote".as_ref()];
-        let set = if origin.status.success() && !url.is_empty() {
-            git(&[&into_git[..], &["set-url".as_ref(), "origin".as_ref(), url.as_ref()]].concat()).await?
-        } else {
-            git(&[&into_git[..], &["remove".as_ref(), "origin".as_ref()]].concat()).await?
-        };
-        // A push URL of its own, as SSH beside an HTTPS fetch, is where the run's folder pushes.
-        let push = git(&["-C".as_ref(), from.as_os_str(), "remote".as_ref(), "get-url".as_ref(), "--push".as_ref(), "origin".as_ref()]).await?;
-        let push_url = String::from_utf8_lossy(&push.stdout).trim().to_owned();
-        let pushes = match push.status.success() && !push_url.is_empty() && push_url != url && set.status.success() {
-            true => git(&[&into_git[..], &["set-url".as_ref(), "--push".as_ref(), "origin".as_ref(), push_url.as_ref()]].concat()).await?.status.success(),
-            false => true,
-        };
-        if !set.status.success() || !pushes {
-            let _ = std::fs::remove_dir_all(&into);
-            return Err(Error::Refused("git could not point the throwaway clone away from the run's folder".into()));
-        }
-        Ok(into)
     }
 
     /// The script's file, which must be a program inside the run's --scripts folder, checked before the step is written
@@ -774,8 +774,12 @@ fn what_it_does(request: &Value) -> Value {
     }
 }
 
+fn isolated(request: &Value) -> bool {
+    request["opts"]["isolation"] == "worktree"
+}
+
 fn limits_not_enforced(session: &str) {
-    eprintln!("harness: session {session}: {LIMITS_NOT_ENFORCED}: its provider cannot hold it to its role's tools, so it works in a throwaway clone");
+    eprintln!("harness: session {session}: {LIMITS_NOT_ENFORCED}: its provider cannot hold it to its role's tools, so it works in a clone or a worktree of its own");
 }
 
 /// How long the end of a turn waits for what may still follow it: a background task a driver reports on a later tick,

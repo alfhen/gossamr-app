@@ -14,6 +14,7 @@ use crate::provider::{Login, Provider};
 use crate::provider_env::{ProviderState, states};
 use crate::provider_folder::{Places, expand};
 use crate::repo::{Git, Worktree, remove_with_git};
+use crate::role_clones;
 
 /// In the data folder: where a locked session with no folder of its own works.
 pub const SANDBOX: &str = "pip-sandbox";
@@ -229,6 +230,34 @@ impl Setup {
         }
         git.add_worktree(&clone, &worktree, branch, &format!("origin/{base}")).await.map_err(|e| Error::Refused(self.masked(&format!("the worktree can't be made: {e}"))))?;
         Ok((Work { repo: repo.to_owned(), base, branch: branch.to_owned(), clone }, worktree, note))
+    }
+
+    /// The clone named `name` of `from`, for a role of a workflow run (`role_clones`).
+    pub async fn clone_for_role(&self, from: &Path, name: &str) -> Result<PathBuf> {
+        let root = self.role_clones().ok_or_else(|| Error::Refused("the harness doesn't know the home folder, so it has no work root".into()))?;
+        role_clones::make(&self.git(), &root, from, name).await.map_err(|why| Error::Refused(self.masked(&why)))
+    }
+
+    /// The folder of this harness's role clones; None without a home or a data folder.
+    pub(crate) fn role_clones(&self) -> Option<PathBuf> {
+        let home = self.work_root_home().filter(|_| !self.data_dir.as_os_str().is_empty())?;
+        Some(role_clones::root(home, &self.data_dir))
+    }
+
+    /// Whether a session in `cwd` works in one of this harness's role clones.
+    pub(crate) fn is_role_clone(&self, cwd: &Path) -> bool {
+        self.role_clones().is_some_and(|root| cwd.parent() == Some(&root))
+    }
+
+    /// Whether a call of the clone's run still works there, or would on a resume.
+    pub(crate) fn run_needs(&self, clone: &Path) -> bool {
+        let name = clone.file_name().unwrap_or_default().to_string_lossy();
+        crate::role_clones::run_of(&name).is_none_or(|run| crate::workflow::journal::needs(&self.data_dir.join(crate::workflow::FOLDER).join(run), &name))
+    }
+
+    /// Removes a role clone that holds nothing of its own, or says what it holds.
+    pub(crate) async fn remove_role_clone(&self, clone: &Path) -> Result<()> {
+        role_clones::remove(&self.git(), clone).await.map_err(|why| Error::Refused(self.masked(&why)))
     }
 
     /// Removes the worktree and branch of a start that never ran, while nothing was done in them.

@@ -581,6 +581,10 @@ impl Client {
                 self.watch(id.clone(), (vec![], false, 0), Some(events), 0);
                 Ok(json!({ "session": id }))
             }
+            Op::RoleClone { from, name } => {
+                self.captured().await;
+                Ok(json!({ "cwd": harness.setup().clone_for_role(&from, &name).await? }))
+            }
             Op::OpenLocked { provider, cwd, model, login, effort, tools, system, images, continues } => {
                 self.captured().await;
                 harness.check_open(&provider, login.as_deref(), effort.as_deref())?;

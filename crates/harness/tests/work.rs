@@ -748,3 +748,185 @@ async fn a_closed_session_a_take_back_would_refuse_is_not_handed_over_and_its_cl
     clean_up(&mut client, &session).await.expect("not blocked by a hand-over");
     assert!(!rig.worktree("harness-1").exists());
 }
+
+/// A harness that clones `seed`, and the sweep of its role clones.
+struct Cloning {
+    rig: Rig,
+    harness: harness::session::Harness,
+}
+
+impl Cloning {
+    fn new() -> Cloning {
+        let rig = Rig::new();
+        let store = harness::store::Store::open(&rig.data).unwrap();
+        let harness = harness::session::Harness::with_setup(store, drivers(&Seer::default()), settings(4), Arc::new(rig.setup()));
+        Cloning { rig, harness }
+    }
+
+    /// The clone of call `call` of a run, whose journal says the call began and, with `ended`, ended.
+    async fn clone(&self, call: u32, ended: bool) -> PathBuf {
+        let name = format!("wf-{call:08x}-{call:08x}");
+        let run = self.rig.data.join("workflows").join(&name[..11]);
+        std::fs::create_dir_all(&run).unwrap();
+        let mut journal = format!(
+            "{{\"run\":{{\"script\":\"/w.js\",\"args\":null,\"cwd\":\"/c\",\"provider\":\"mock\"}}}}\n{{\"start\":{{\"key\":\"k-1\",\"kind\":\"agent\",\"place\":\"{name}\"}}}}\n"
+        );
+        if ended {
+            journal.push_str("{\"end\":{\"key\":\"k-1\",\"value\":null}}\n");
+        }
+        std::fs::write(run.join("journal.jsonl"), journal).unwrap();
+        self.harness.setup().clone_for_role(&seed(&self.rig), &name).await.unwrap()
+    }
+
+    async fn session(&self, cwd: &Path) -> String {
+        self.harness.open(harness::session::Open { provider: "mock".into(), cwd: cwd.to_owned(), ..Default::default() }).await.unwrap().0
+    }
+
+    async fn close(&self, id: &str) {
+        self.harness.close(id).unwrap();
+        while self.harness.sessions().unwrap().iter().any(|row| row.id == id && row.running) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn commit(&self, clone: &Path) {
+        std::fs::write(clone.join("work"), "work\n").unwrap();
+        self.rig.git(clone, &["add", "work"]);
+        self.rig.git(clone, &["commit", "--quiet", "-m", "work"]);
+    }
+}
+
+#[tokio::test]
+async fn a_role_clone_is_in_the_work_home_apart_from_the_clones_of_repos_and_pushes_where_its_folder_does() {
+    let at = Cloning::new();
+    let seed = seed(&at.rig);
+    at.rig.git(&seed, &["remote", "set-url", "--push", "origin", "ssh://example.invalid/acme/webshop.git"]);
+    let clone = at.clone(1, false).await;
+    assert!(clone.starts_with(at.rig.home.join("Gossamr/role-clones")), "{clone:?}");
+    let url = |dir: &Path, push: &[&str]| at.rig.git(dir, &[&["remote", "get-url"], push, &["origin"]].concat());
+    assert_eq!((url(&clone, &[]), url(&clone, &["--push"])), (url(&seed, &[]), "ssh://example.invalid/acme/webshop.git".to_owned()));
+    std::fs::write(clone.join("mark"), "").unwrap();
+    assert_eq!(at.clone(1, false).await, clone);
+    assert!(clone.join("mark").exists(), "the same clone, as it was left");
+    for bad in ["wf-00000001", "../wf-00000001-00000001", "wf-00000001-0000000g", "x"] {
+        assert!(at.harness.setup().clone_for_role(&seed, bad).await.is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_removes_a_role_clone_whose_call_ended_and_whose_work_if_any_was_pushed() {
+    let at = Cloning::new();
+    // What the run's folder had that no remote has, a tag and a detached HEAD included, is not the role's work.
+    let seed = seed(&at.rig);
+    at.rig.git(&seed, &["checkout", "--quiet", "--detach"]);
+    at.commit(&seed);
+    at.rig.git(&seed, &["tag", "kept-here"]);
+    let (unused, pushed, run_gone) = (at.clone(1, true).await, at.clone(2, true).await, at.clone(3, false).await);
+    let id = at.session(&pushed).await;
+    at.close(&id).await;
+    at.rig.git(&pushed, &["checkout", "--quiet", "-b", "done"]);
+    std::fs::write(pushed.join("more"), "more\n").unwrap();
+    at.rig.git(&pushed, &["add", "more"]);
+    at.rig.git(&pushed, &["commit", "--quiet", "-m", "more"]);
+    at.rig.git(&pushed, &["push", "--quiet", "origin", "done"]);
+    std::fs::remove_dir_all(at.rig.data.join("workflows/wf-00000003")).unwrap();
+
+    at.harness.sweep_role_clones().await;
+    assert!(!unused.exists() && !pushed.exists(), "nothing uses them");
+    assert!(!run_gone.exists(), "a run whose journal is gone can't be resumed");
+    let refused = at.harness.resume(&id).await.unwrap_err().to_string();
+    assert!(refused.contains("worktree is gone"), "{refused}");
+    let kept = at.harness.events(&id, 0).unwrap();
+    assert!(!kept.is_empty() && !kept.iter().any(|event| matches!(event.body, Body::Withheld { .. })), "its session keeps its events");
+    assert_eq!(std::fs::read_dir(unused.parent().unwrap()).unwrap().count(), 0, "nothing half removed is left");
+}
+
+#[tokio::test]
+async fn the_sweep_keeps_a_role_clone_of_a_live_session_or_an_interrupted_run() {
+    let at = Cloning::new();
+    let (live, cut, unread) = (at.clone(1, true).await, at.clone(2, false).await, at.clone(3, true).await);
+    let running = at.session(&live).await;
+    let ended = at.session(&cut).await;
+    at.close(&ended).await;
+    std::fs::write(at.rig.data.join("workflows/wf-00000003/journal.jsonl"), "not a journal\n").unwrap();
+    at.harness.sweep_role_clones().await;
+    assert!(live.join(".git").exists(), "its session runs");
+    assert!(cut.join(".git").exists(), "a resume of its run goes on in it");
+    assert!(unread.join(".git").exists(), "its run may still need it");
+
+    let refused = at.harness.open(harness::session::Open { provider: "mock".into(), cwd: live.clone(), ..Default::default() }).await.unwrap_err().to_string();
+    assert!(refused.contains("another session works in that clone"), "{refused}");
+    at.close(&running).await;
+    at.harness.sweep_role_clones().await;
+    assert!(!live.exists(), "once its session ended");
+}
+
+#[tokio::test]
+async fn the_sweep_keeps_a_role_clone_that_holds_work_of_its_own_and_so_does_a_clean_up() {
+    let at = Cloning::new();
+    let (changed, committed, detached, stashed, linked) = (at.clone(1, true).await, at.clone(2, true).await, at.clone(3, true).await, at.clone(4, true).await, at.clone(5, true).await);
+    let id = at.session(&changed).await;
+    at.close(&id).await;
+    std::fs::write(changed.join("notes"), "not committed\n").unwrap();
+    at.commit(&committed);
+    at.rig.git(&detached, &["checkout", "--quiet", "--detach"]);
+    at.commit(&detached);
+    std::fs::write(stashed.join("README"), "changed\n").unwrap();
+    at.rig.git(&stashed, &["stash", "--quiet"]);
+    let beside = at.rig.home.join("beside");
+    at.rig.git(&linked, &["worktree", "add", "--quiet", beside.to_str().unwrap()]);
+    let strange = changed.with_file_name("mine");
+    std::fs::create_dir(&strange).unwrap();
+
+    at.harness.sweep_role_clones().await;
+    for (clone, why) in [(&changed, "changes"), (&committed, "a commit"), (&detached, "a commit on no branch"), (&stashed, "a stash"), (&linked, "a worktree"), (&strange, "a name that is no call's")] {
+        assert!(clone.exists(), "{why}");
+    }
+    let refused = at.harness.clean_up(&id).await.unwrap_err().to_string();
+    assert!(refused.contains("not committed"), "{refused}");
+    std::fs::remove_file(changed.join("notes")).unwrap();
+    at.harness.clean_up(&id).await.unwrap();
+    assert!(!changed.exists());
+}
+
+#[tokio::test]
+async fn the_sweep_takes_no_role_clone_of_a_harness_with_another_data_folder() {
+    let at = Cloning::new();
+    let data = at.rig.home.join("other-data");
+    let other = Setup::new(Some(at.rig.home.clone()), data).with_shell_env(RunEnv::from_pairs(at.rig.env()));
+    let theirs = other.clone_for_role(&seed(&at.rig), "wf-00000009-00000009").await.unwrap();
+    at.harness.sweep_role_clones().await;
+    assert!(theirs.join(".git").exists());
+}
+
+#[tokio::test]
+async fn a_serving_harness_sweeps_role_clones_as_it_starts_and_as_a_session_ends() {
+    let at = Cloning::new();
+    let (before, after) = (at.clone(1, true).await, at.clone(2, true).await);
+    let id = at.session(&after).await;
+    let (task, _) = at.harness.sweep_on_timer(Duration::from_secs(3600));
+    let gone = |clone: PathBuf| async move {
+        tokio::time::timeout(WAIT, async {
+            while clone.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("swept")
+    };
+    gone(before).await;
+    assert!(after.exists());
+    at.harness.close(&id).unwrap();
+    gone(after).await;
+
+    // An agent that goes by itself may do so before its workflow has written the call's end; the host closes it then.
+    let late = at.clone(3, false).await;
+    let id = at.session(&late).await;
+    at.close(&id).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(late.exists());
+    at.clone(3, true).await;
+    assert!(at.harness.close(&id).is_err(), "it has gone already");
+    gone(late).await;
+    task.abort();
+}
