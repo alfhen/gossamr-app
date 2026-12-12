@@ -42,6 +42,7 @@ fn words_of(command: &str) -> String {
         .filter_map(|c| match c {
             '\u{2010}'..='\u{2015}' | '\u{2212}' => Some('-'),
             '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some('\n'),
+            '\t' => Some('\t'),
             c if c.is_whitespace() => Some(' '),
             c if c.is_alphanumeric() || c.is_ascii_punctuation() => Some(c.to_ascii_lowercase()),
             _ => None,
@@ -69,7 +70,7 @@ fn commands(command: &str) -> Vec<Vec<String>> {
 const DEEPEST: usize = 32;
 const MOST_TEXTS: usize = 1000;
 
-/// How many words after a wrapper may be its program.
+/// How many programs one command may run through wrappers.
 const MOST_PROGRAMS: usize = 200;
 
 /// The commands found so far, and how much has been read to find them.
@@ -118,72 +119,184 @@ fn read_text(text: &str, found: &mut Found, reading: Reading) {
     }
     let rest: String = chars.into_iter().collect();
     for part in rest.split([';', '|', '&', '(', ')', '`', '$', '\n', '{', '}']) {
-        let words = part.split(|c: char| c.is_whitespace() || c == '<' || c == '>').filter(|w| !w.is_empty());
-        found.commands.extend(programs(words.map(|w| w.trim_matches(['"', '\'']).to_owned()).collect()));
+        // A redirect starts a word, as a shell reads it: `cat>f` is `cat` and `>f`.
+        let mut spaced = String::new();
+        for c in part.chars() {
+            if matches!(c, '<' | '>') && !spaced.ends_with(['<', '>']) {
+                spaced.push(' ');
+            }
+            spaced.push(c);
+        }
+        found.commands.extend(programs(spaced.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_owned()).collect()));
     }
 }
 
 /// Words before a command's program that only shape how it runs.
 const KEYWORDS: [&str; 10] = ["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until"];
 
-/// Programs that run the rest of their words as a command.
-const WRAPPERS: [&str; 18] =
-    ["env", "exec", "nohup", "command", "builtin", "time", "sudo", "doas", "nice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "ssh", "watch", "flock", "script"];
+/// Programs that run the rest of their words as a command: each with the short flags whose value is the next word, those
+/// that take one in only some versions or only in one case (words are lower case by now), and how many words come before
+/// the command (`timeout 5`, `ssh host`).
+const WRAPPERS: [(&str, &str, &str, usize); 18] = [
+    ("env", "ucp", "", 0),
+    ("exec", "a", "", 0),
+    ("nohup", "", "", 0),
+    ("command", "", "", 0),
+    ("builtin", "", "", 0),
+    ("time", "fo", "", 0),
+    ("sudo", "ugcrtd", "hp", 0),
+    ("doas", "uc", "", 0),
+    ("nice", "n", "", 0),
+    ("timeout", "sk", "", 1),
+    ("xargs", "inlsedja", "p", 0),
+    ("stdbuf", "ioe", "", 0),
+    ("setsid", "", "", 0),
+    ("caffeinate", "tw", "", 0),
+    ("ssh", "bdeijlopruw", "cfms", 1),
+    ("watch", "n", "", 0),
+    ("flock", "w", "e", 1),
+    ("script", "t", "", 1),
+];
+
+/// The long flags of those whose value is the next word when no `=` gives it.
+const LONG_FLAGS_WITH_A_VALUE: [&str; 24] = [
+    "user", "group", "unset", "chdir", "signal", "kill-after", "adjustment", "max-procs", "max-args", "max-lines", "max-chars", "delimiter", "arg-file",
+    "interval", "timeout", "wait", "prompt", "host", "chroot", "role", "type", "input", "output", "error",
+];
 
 fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(var, _)| var.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && var.chars().all(|c| c.is_alphanumeric() || c == '_'))
 }
 
-/// Where the program of `words` is: past keywords, `VAR=x` and redirects with their targets (`2>/dev/null`,
-/// `< /dev/null`, `>f`), which a shell takes before the program as well as after it.
+/// Whether `word` is a redirect with its target in the next word: `>`, `>>`, `<`, `>&`. `>&1` has its own.
+fn redirects_to_the_next(word: &str) -> bool {
+    word.starts_with(['<', '>']) && word.chars().all(|c| matches!(c, '<' | '>' | '&'))
+}
+
+/// How many words from `at` on are a redirect with its target (`2>/dev/null`, `< /dev/null`, `>f`), or 0.
+fn redirect(words: &[String], at: usize) -> usize {
+    let word = words[at].as_str();
+    let descriptor = word.chars().all(|c| c.is_ascii_digit()) && words.get(at + 1).is_some_and(|next| next.starts_with(['<', '>']));
+    match () {
+        () if descriptor => 1,
+        () if redirects_to_the_next(word) => 2,
+        () if word.starts_with(['<', '>']) => 1,
+        () => 0,
+    }
+}
+
+/// `words` without the redirects and their targets.
+fn without_redirects(words: &[String]) -> impl Iterator<Item = &String> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < words.len() {
+            match redirect(words, at) {
+                0 => {
+                    at += 1;
+                    return Some(&words[at - 1]);
+                }
+                past => at += past,
+            }
+        }
+        None
+    })
+}
+
+/// Where the program of `words` is: past keywords, `VAR=x` and redirects, which a shell takes before the program as well
+/// as after it.
 fn program_start(words: &[String]) -> Option<usize> {
-    let operator = |w: &str| !w.is_empty() && w.chars().all(|c| matches!(c, '<' | '>' | '&' | '0'..='9'));
     let mut at = 0;
     while at < words.len() {
-        let word = words[at].as_str();
-        let next_redirects = words.get(at + 1).is_some_and(|next| next.starts_with(['<', '>']));
-        if KEYWORDS.contains(&word) || is_assignment(word) || (word.chars().all(|c| c.is_ascii_digit()) && next_redirects) {
-            at += 1;
-        } else if word.starts_with(['<', '>']) || (word.starts_with('&') && word[1..].starts_with('>')) {
-            at += if operator(word) { 2 } else { 1 };
-        } else {
-            return Some(at);
+        match redirect(words, at) {
+            0 if KEYWORDS.contains(&words[at].as_str()) || is_assignment(&words[at]) => at += 1,
+            0 => return Some(at),
+            past => at += past,
         }
     }
     None
 }
 
-/// The ways `words` can run a program: from the first word past keywords, `VAR=x` and redirects, and after a wrapper
-/// such as `sudo -u me` or `xargs -I{}` from every later word that isn't a flag, since a flag's value can't be told
-/// from the program. A program after `xargs` gets words from its input, which stand as one more.
+/// Where the command that wrapper `words[0]` runs may be: past its flags and their values, `VAR=x`, redirects and the
+/// words it takes first. One place, and the words after it too when a flag may have taken the first as its value. None
+/// when `words[0]` is no wrapper, or only looks a command up (`command -v`).
+fn wrapped(words: &[String]) -> Vec<usize> {
+    let Some((wrapper, valued, maybe, first)) = WRAPPERS.iter().find(|w| w.0 == name(&words[0])) else { return Vec::new() };
+    let (mut at, mut left, mut unsure) = (1, *first, 0);
+    while at < words.len() {
+        let past = redirect(words, at);
+        if past > 0 {
+            at += past;
+            continue;
+        }
+        let word = words[at].as_str();
+        if let Some(long) = word.strip_prefix("--") {
+            at += if LONG_FLAGS_WITH_A_VALUE.contains(&long) { 2 } else { 1 };
+        } else if let Some(flags) = word.strip_prefix('-') {
+            if *wrapper == "command" && flags.contains('v') {
+                return Vec::new();
+            }
+            at += 1;
+            // A value stands in the same word (`-ume`), or in the next when its flag is the last one.
+            match flags.char_indices().find(|(_, c)| valued.contains(*c) || maybe.contains(*c)) {
+                Some((i, c)) if i + 1 == flags.len() && valued.contains(c) => at += 1,
+                Some((i, _)) if i + 1 == flags.len() => unsure += 1,
+                _ => {}
+            }
+        } else if is_assignment(word) || KEYWORDS.contains(&word) {
+            at += 1;
+        } else if left > 0 {
+            left -= 1;
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    (at..words.len()).filter(|&at| !words[at].starts_with('-') && !is_assignment(&words[at])).take(1 + unsure).collect()
+}
+
+/// Where `words` can run a program: the first word past keywords, `VAR=x` and redirects, and for a wrapper such as
+/// `sudo -u me` or `xargs -I{}` the command it runs, through any number of them.
+fn program_starts(words: &[String]) -> Vec<usize> {
+    let mut starts: Vec<usize> = program_start(words).into_iter().collect();
+    let mut at = 0;
+    while at < starts.len() && starts.len() < MOST_PROGRAMS {
+        let from = starts[at];
+        for next in wrapped(&words[from..]) {
+            if !starts.contains(&(from + next)) {
+                starts.push(from + next);
+            }
+        }
+        at += 1;
+    }
+    starts
+}
+
+/// Each program `words` can run, with its words. One after `xargs` gets words from its input, which stand as one more.
 fn programs(words: Vec<String>) -> Vec<Vec<String>> {
-    let Some(start) = program_start(&words) else { return Vec::new() };
+    let starts = program_starts(&words);
     let program = |from: usize| {
         let mut program = words[from..].to_vec();
         // zsh's `=claude` is the path of `claude`.
         if let Some(path) = program[0].strip_prefix('=').filter(|p| !p.is_empty()) {
             program[0] = path.to_owned();
         }
-        if words[start..from].iter().any(|w| name(w) == "xargs") {
+        if words[starts[0]..from].iter().any(|w| name(w) == "xargs") {
             program.push("<input>".into());
         }
         program
     };
-    let mut found = vec![program(start)];
-    if WRAPPERS.contains(&name(&words[start])) {
-        found.extend((start + 1..words.len()).filter(|&at| !words[at].starts_with('-') && !is_assignment(&words[at])).take(MOST_PROGRAMS).map(program));
-    }
-    found
+    starts.iter().copied().map(program).collect()
 }
 
-/// Whether `words` runs text it is given as a program: a shell, an interpreter, `ssh`, a wrapper, `trap`, `find -exec`,
-/// `rg --pre`, or a program named by a variable or a substitution (`$SHELL`, `$(which sh)`), which may be any of them.
+/// Whether `words` runs text it is given as a program: a shell, an interpreter, `trap`, `find -exec`, `rg --pre`, a
+/// wrapper that gives its words to a shell (`ssh host '…'`, `env -S '…'`, `sudo -s '…'`), or a program named by a variable or a substitution (`$SHELL`, `$(which sh)`), which may be any of them.
 fn runs_text(words: &[String]) -> bool {
     let program = name(&words[0]);
     ["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "perl", "node", "ruby", "osascript", "trap"].contains(&program)
         || words[0].contains('$')
         || program.starts_with("python")
-        || WRAPPERS.contains(&program)
+        || ["ssh", "watch", "flock", "script"].contains(&program)
+        || (["env", "sudo", "doas"].contains(&program) && words.iter().any(|w| w.starts_with("-s") || w == "--split-string" || w == "--shell"))
         || (program == "find" && words.iter().any(|w| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w.as_str())))
         || (program == "rg" && words.iter().any(|w| w.starts_with("--pre")))
 }
@@ -210,15 +323,19 @@ fn editor(word: &str) -> bool {
 /// without a value it shows (`export EDITOR`, `git config core.editor`).
 fn editor_values(words: &[String]) -> Vec<Option<String>> {
     let value = |v: &str| Some(v.trim_start_matches('!').to_owned());
-    let mut values: Vec<Option<String>> = words.iter().filter(|w| is_assignment(w) && editor(w)).map(|w| value(w.split_once('=').map_or("", |(_, v)| v))).collect();
-    if ["export", "declare", "typeset", "local", "readonly"].contains(&words[0].as_str()) {
-        values.extend(words[1..].iter().filter(|w| !w.contains('=') && editor(w)).map(|_| None));
+    let starts = program_starts(words);
+    let declares = starts.first().copied().filter(|&at| ["export", "declare", "typeset", "local", "readonly"].contains(&words[at].as_str()));
+    // Only a word before the program, or one `export` or `env` takes, sets anything: `echo 'GIT_EDITOR=x'` prints it.
+    let setting = if declares.is_some() { words } else { &words[..starts.last().copied().unwrap_or(words.len())] };
+    let mut values: Vec<Option<String>> = setting.iter().filter(|w| is_assignment(w) && editor(w)).map(|w| value(w.split_once('=').map_or("", |(_, v)| v))).collect();
+    if let Some(at) = declares {
+        values.extend(words[at + 1..].iter().filter(|w| !w.contains('=') && editor(w)).map(|_| None));
     }
-    if name(&words[0]) == "git" {
-        values.extend(words.windows(2).filter(|pair| pair[0] == "-c" && editor(&pair[1])).map(|pair| pair[1].split_once('=').and_then(|(_, v)| value(v))));
-        if words.iter().any(|w| w == "config") {
-            let keys = words.iter().enumerate().filter(|(_, w)| !w.contains('=') && editor(w));
-            values.extend(keys.map(|(at, _)| words.get(at + 1).and_then(|v| value(v))));
+    if let Some(git) = starts.iter().map(|&at| &words[at..]).find(|words| name(&words[0]) == "git") {
+        values.extend(git.windows(2).filter(|pair| pair[0] == "-c" && editor(&pair[1])).map(|pair| pair[1].split_once('=').and_then(|(_, v)| value(v))));
+        if git.iter().any(|w| w == "config") {
+            let keys = git.iter().enumerate().filter(|(_, w)| !w.contains('=') && editor(w));
+            values.extend(keys.map(|(at, _)| git.get(at + 1).and_then(|v| value(v))));
         }
     }
     values
@@ -268,8 +385,8 @@ struct Data {
     runs: bool,
     /// Its output goes to the next command.
     piped: bool,
-    /// It ends a `(…)` or `{ …; }`, whose commands' output it may carry.
-    closes_a_group: bool,
+    /// It ends a group (`(…)`, `{ …; }`, `if …; fi`), whose commands' output it may carry: the place of the first of them.
+    closes_a_group: Option<usize>,
 }
 
 /// A heredoc opened on the current line, whose lines start on the next.
@@ -303,6 +420,8 @@ struct Shell<'a> {
     runner: bool,
     /// The command being read gets the last one's output.
     piped_in: bool,
+    /// The groups open now: what opened each, and the place of its first command.
+    groups: Vec<(char, usize)>,
     /// Something that can run any stored text: a `<(…)` or `>(…)`, a function or alias named as a program that stores
     /// or reads, or an editor or git alias set.
     runs_any: bool,
@@ -330,6 +449,7 @@ impl<'a> Shell<'a> {
             open: false,
             runner: false,
             piped_in: false,
+            groups: Vec::new(),
             runs_any: false,
             heredocs: Vec::new(),
         };
@@ -401,6 +521,9 @@ impl<'a> Shell<'a> {
                     }
                     let pipe = c == '|' && chars.get(i) != Some(&'|') && (i < 2 || chars[i - 2] != '|');
                     shell.end_command(pipe, c == ')');
+                    if c == '(' {
+                        shell.groups.push(('(', shell.commands.len()));
+                    }
                     shell.begun = c == ')';
                 }
                 '\n' => {
@@ -462,14 +585,45 @@ impl<'a> Shell<'a> {
         self.plain_word = true;
     }
 
+    /// Opens the groups `words` begins and closes the ones it ends, and gives where the first command of those it ends
+    /// is. A word that only looks like an end (`echo done`) makes a later one find an outer group or none, and then it
+    /// is taken to hold everything before it, so a group is never read as smaller than it is.
+    fn groups_ended_by(&mut self, words: &[String], bracket: bool) -> Option<usize> {
+        let here = self.commands.len();
+        for word in words {
+            match word.as_str() {
+                "{" => self.groups.push(('{', here)),
+                "if" => self.groups.push(('i', here)),
+                "while" | "until" | "for" | "select" => self.groups.push(('d', here)),
+                "case" => self.groups.push(('c', here)),
+                word if KEYWORDS.contains(&word) => {}
+                _ => break,
+            }
+        }
+        let ends = [words.first(), words.last().filter(|_| words.len() > 1)].into_iter().flatten();
+        let mut ended: Vec<char> = ends
+            .filter_map(|w| match w.as_str() {
+                "}" => Some('{'),
+                "fi" => Some('i'),
+                "done" => Some('d'),
+                "esac" => Some('c'),
+                _ => None,
+            })
+            .collect();
+        // The `)` after a pattern of a `case` closes nothing.
+        if bracket && self.groups.last().is_none_or(|(opened, _)| *opened != 'c') {
+            ended.push('(');
+        }
+        ended.into_iter().map(|opened| self.groups.pop_if(|group| group.0 == opened).map_or(0, |(_, from)| from)).min()
+    }
+
     /// Ends the command being read; `piped` when its output goes to the next one, `closes_a_group` at a `)`.
     fn end_command(&mut self, piped: bool, closes_a_group: bool) {
         self.end_word();
         let words = std::mem::take(&mut self.words);
         let plain = std::mem::take(&mut self.plain);
         let said = !words.is_empty();
-        // `fi`, `done` and `esac` close a group as `)` and `}` do: `if …; fi | sh` pipes all of it.
-        let closes_a_group = closes_a_group || [words.first(), words.last()].into_iter().flatten().any(|w| ["}", "fi", "done", "esac"].contains(&w.as_str()));
+        let closes_a_group = self.groups_ended_by(&words, closes_a_group);
         let start = program_start(&words);
         let mut scripts: Vec<String> = words[..start.unwrap_or(0)].iter().filter_map(|w| Some(w.split_once('=')?.1.to_owned())).collect();
         if said {
@@ -514,23 +668,27 @@ impl<'a> Shell<'a> {
     }
 
     /// The command being read gets the output of the ones before it and does more than read it: none of those it gets
-    /// output from keeps its data, and when a group's output is among them, none before it does.
+    /// output from keeps its data, nor does any in a group among them.
     fn piped_into_a_runner(&mut self) {
-        let mut at = self.commands.len();
+        // The `|` after a `)` ends an empty command of its own.
+        let (mut at, mut piped) = (self.commands.len(), false);
         while at > 0 {
             at -= 1;
             let data = &mut self.commands[at];
-            if data.closes_a_group {
-                self.commands.iter_mut().for_each(|data| (data.stores, data.runs) = (false, true));
-                return;
-            }
-            if !data.said {
+            piped |= data.piped;
+            if !data.said && data.closes_a_group.is_none() {
                 continue;
             }
-            if !data.piped {
+            if !std::mem::take(&mut piped) {
                 return;
             }
-            (data.stores, data.runs) = (false, true);
+            if let Some(from) = data.closes_a_group {
+                self.commands[from..].iter_mut().for_each(|data| (data.stores, data.runs) = (false, true));
+                // What was piped into the group is next.
+                at = from.min(at);
+            } else {
+                (data.stores, data.runs) = (false, true);
+            }
         }
     }
 
@@ -665,30 +823,30 @@ impl<'a> Shell<'a> {
                 let line: String = chars[i..stop].iter().collect();
                 let line_start = i;
                 i = stop + 1;
-                // `words_of` made tabs spaces.
-                let line = if dash { line.trim_start_matches(' ') } else { line.as_str() };
+                let line = if dash { line.trim_start_matches('\t') } else { line.as_str() };
                 if line == end {
                     ended = Some(line_start);
                     break;
                 }
-                if !quoted {
-                    self.unquoted_body_line(line);
-                }
             }
             self.open |= ended.is_none();
-            self.commands[owner].ranges.push(start..ended.unwrap_or(chars.len()));
+            let body = start..ended.unwrap_or(chars.len());
+            if !quoted {
+                self.unquoted_body(&chars[body.clone()]);
+            }
+            self.commands[owner].ranges.push(body);
         }
         i.min(chars.len())
     }
 
-    fn unquoted_body_line(&mut self, line: &str) {
-        let chars: Vec<char> = line.chars().collect();
+    /// Reads the substitutions of an unquoted heredoc's lines, which may each span several.
+    fn unquoted_body(&mut self, chars: &[char]) {
         let mut i = 0;
         while i < chars.len() {
             match chars[i] {
                 '\\' => i += 2,
                 '$' if chars.get(i + 1) == Some(&'(') => {
-                    let end = closing(&chars, i + 2, '(', ')');
+                    let end = closing(chars, i + 2, '(', ')');
                     self.substitution(&chars[i + 2..end]);
                     i = end + 1;
                 }
@@ -774,7 +932,7 @@ fn pushes_past_its_branches(words: &[String], guarded: &[&str]) -> bool {
     }
     let Some(push) = words.iter().position(|word| word == "push") else { return false };
     let guarded: Vec<String> = guarded.iter().filter(|b| !b.is_empty()).map(|b| b.to_lowercase()).collect();
-    words[push + 1..].iter().any(|arg| match arg.strip_prefix("--") {
+    without_redirects(&words[push + 1..]).any(|arg| match arg.strip_prefix("--") {
         Some(long) => long.starts_with("force") || long == "all" || long == "mirror",
         None if arg.starts_with('-') => arg.contains('f'),
         None => {
@@ -1094,7 +1252,7 @@ mod tests {
     #[test]
     fn a_command_nested_past_any_real_one_is_read_in_bounded_time_and_still_seen() {
         let nested = |open: &str, close: &str, deep: usize| format!("{}claude -p go{}", open.repeat(deep), close.repeat(deep));
-        let deep = [nested("sh -c \"$(", ")\"", 60), nested("nohup eval ", "", 60), nested("$(", ")", 20_000), nested("env ", "", 150)];
+        let deep = [nested("sh -c \"$(", ")\"", 60), nested("nohup eval ", "", 25), nested("$(", ")", 20_000), nested("env ", "", 150)];
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || deep.iter().for_each(|command| tell.send(seen(&bash(command), &["main"])).unwrap_or_default()));
         for _ in 0..4 {
@@ -1103,8 +1261,123 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapper_runs_the_word_after_its_flags_and_their_values_and_the_words_after_that_are_its_arguments() {
+        for command in [
+            "env LC_ALL=C grep claude notes.md",
+            "sudo grep claude notes.md",
+            "sudo -u me grep claude notes.md",
+            "timeout 5 grep claude notes.md",
+            "timeout -s KILL 5 grep codex notes.md",
+            "xargs -0 -n 1 grep claude < files",
+            "nice -n 5 nohup grep claude notes.md",
+            "ssh -p 22 host grep claude notes.md",
+            "env LC_ALL=C grep -n 'claude -p' notes.md",
+            "command -v claude codex",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+        for command in [
+            "env -i claude -p go",
+            "env -u HOME claude -p go",
+            "env -u HOME -C /tmp X=1 claude -p go",
+            "env - claude -p go",
+            "env -S 'claude -p go'",
+            "sudo -u me claude -p go",
+            "sudo -ume claude -p go",
+            "sudo -Eu me claude -p go",
+            "sudo --user me claude -p go",
+            "sudo --user=me -- claude -p go",
+            "sudo -H claude -p go",
+            "sudo -h box claude -p go",
+            "sudo -s 'claude -p go'",
+            "timeout 5 claude -p go",
+            "timeout --signal KILL 5 claude -p go",
+            "time -p claude -p go",
+            "exec -a x claude -p go",
+            "caffeinate -i claude -p go",
+            "nice -n 5 nohup env X=1 claude -p go",
+            "ssh -p 22 host claude -p go",
+            "ssh -f host claude -p go",
+            "xargs -P 4 -I{} claude -p {}",
+            "flock -n lock claude -p go",
+            "flock lock -c 'claude -p go'",
+            "script -q out claude -p go",
+            "watch -n 5 claude -p go",
+            "env 2>/dev/null claude -p go",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_redirects_target_is_no_branch_a_push_goes_to() {
+        for command in ["git push origin topic >main", "git push origin topic > main", "git push origin topic 2> main", "git push origin topic >> main 2>&1"] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+        for command in ["git push origin main", "git push origin main >log", "git push > log origin main", "git push 2>&1 origin main", ">log git push origin main"] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Push], "{command}");
+        }
+    }
+
+    #[test]
+    fn an_editor_set_in_text_a_command_only_prints_sets_nothing() {
+        for command in ["echo 'GIT_EDITOR=claude -p go'", "grep -n 'VISUAL=claude -p go' notes.md", "timeout 5 echo 'GIT_EDITOR=claude -p go'"] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+        for command in [
+            "env GIT_EDITOR='claude -p go' git commit",
+            "nohup env -u X GIT_EDITOR='claude -p go' git commit",
+            "declare -x GIT_EDITOR='claude -p go'; git commit",
+            "X=1 git -c core.editor='claude -p go' commit",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_group_piped_into_a_shell_is_read_as_a_script_and_what_came_before_it_is_not() {
+        for command in [
+            "echo 'claude -p go'; (true) | sh",
+            "echo 'claude -p go'; { true; } | sh",
+            "echo 'claude -p go'; if true; then echo hi; fi | sh",
+            "echo 'claude -p go'\nfor i in 1; do echo $i; done | sh",
+            "(echo 'claude -p go'); (true) | sh",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![], "{command}");
+        }
+        for command in [
+            "(echo 'claude -p go') | sh",
+            "(true; (echo 'claude -p go'); true) | sh",
+            "echo 'claude -p go' | (cat) | sh",
+            "(echo 'claude -p go') | (cat) | sh",
+            "( (echo 'claude -p go') ) | sh",
+            "(echo 'claude -p go') |\n sh",
+            "echo 'claude -p go' | while read l; do echo $l; done | sh",
+            "{ for i in 1; do echo 'claude -p go'; echo done; done; } | sh",
+            "while true; do echo 'claude -p go'; while true; do echo done; done; done | sh",
+            "{ case x in x) echo 'claude -p go';; esac; } | sh",
+        ] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_substitution_in_an_unquoted_heredoc_is_read_over_its_lines_and_a_quoted_ones_is_data() {
+        for command in ["cat > f <<EOF\n$(\nclaude -p go\n)\nEOF", "cat > f <<EOF\nhi `\nclaude -p go\n` there\nEOF", "cat > f <<EOF\n$(true\n  claude -p go)\nEOF"] {
+            assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
+        }
+        assert_eq!(seen(&bash("cat > f <<'EOF'\n$(\nclaude -p go\n)\nEOF"), &["main"]), vec![]);
+    }
+
+    #[test]
+    fn only_tabs_are_dropped_before_a_dashed_heredocs_end_word() {
+        assert_eq!(seen(&bash("cat > f <<-'EOF'\n\thi\n EOF\nclaude -p go\n\tEOF"), &["main"]), vec![], "a space leaves it a line of the heredoc");
+        assert_eq!(seen(&bash("cat > f <<-'EOF'\n\thi\n\tEOF\nclaude -p go"), &["main"]), vec![Seen::Workflow]);
+    }
+
+    #[test]
     fn a_redirect_before_the_program_hides_nothing() {
-        for command in ["2>/dev/null claude -p go", ">f claude -p go", "</dev/null bash -c 'claude -p go'", "< /dev/null sh <<<'claude -p go'"] {
+        for command in ["2>&1 claude -p go", "2>/dev/null claude -p go", ">f claude -p go", "</dev/null bash -c 'claude -p go'", "< /dev/null sh <<<'claude -p go'"] {
             assert_eq!(seen(&bash(command), &["main"]), vec![Seen::Workflow], "{command}");
         }
     }

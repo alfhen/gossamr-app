@@ -69,11 +69,15 @@ const NOT_BEFORE_A_WAVE: [&str; 55] = [
 
 /// Words after which a wave is still the verb's object: prepositions, conjunctions and adverbs (`Run the wave on H5`,
 /// `when H3 lands`, `now`, `tonight`). Any other word makes the wave a modifier: `the wave check`, `the wave base`.
-const AFTER_A_WAVE: [&str; 34] = [
-    "on", "in", "at", "for", "from", "by", "with", "about", "into", "after", "before", "over", "until", "via", "using", "through", "to",
+const AFTER_A_WAVE: [&str; 36] = [
+    "of", "across", "on", "in", "at", "for", "from", "by", "with", "about", "into", "after", "before", "over", "until", "via", "using", "through", "to",
     "when", "once", "if", "as", "while", "because", "now", "tonight", "today", "tomorrow", "next", "again", "first", "yourself", "asap", "please",
     "too",
 ];
+
+/// Words before the pipeline's name after which it is what the work is about, not what runs: `Continue the review of
+/// run-wave`.
+const ABOUT_THE_PIPELINE: [&str; 13] = ["of", "in", "about", "for", "against", "over", "into", "to", "review", "read", "fix", "write", "report"];
 
 /// Number words that may name a wave after it: `Start wave two`.
 const NUMBERS: [&str; 10] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
@@ -174,14 +178,15 @@ fn ends_the_object(next: Option<&&str>) -> bool {
     next.is_none_or(|next| AFTER_A_WAVE.contains(next) || NUMBERS.contains(next) || next.ends_with("ly") || next.chars().any(|c| c.is_ascii_digit()))
 }
 
-/// Whether the verb at `at` in `clause` runs a wave: not negated, and followed by the pipeline within 4 words, or by a
+/// Whether the verb at `at` in `clause` runs a wave: not negated, and followed by the pipeline within 4 words that don't
+/// make it the subject of other work, or by a
 /// wave before any other verb, `to` or preposition that leads away from it, as the verb's object.
 fn starts_a_wave(clause: &[&str], at: usize) -> bool {
     if !RUNS.contains(&clause[at]) || negated(clause, at) {
         return false;
     }
     let rest = &clause[at + 1..];
-    if rest.iter().take(4).any(|w| names_the_pipeline(w)) {
+    if rest.iter().take(4).take_while(|w| !ABOUT_THE_PIPELINE.contains(w)).any(|w| names_the_pipeline(w)) {
         return true;
     }
     let Some(wave) = rest.iter().take(8).position(|w| ["wave", "waves"].contains(w) || NOT_BEFORE_A_WAVE.contains(w) || RUNS.contains(w)) else { return false };
@@ -414,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_wave_is_the_verbs_object_only_when_the_clause_ends_or_a_preposition_adverb_or_id_follows_it() {
-        for text in ["Run the wave immediately.", "Start the wave tonight.", "Run the wave when H3 lands.", "Start wave two."] {
+        for text in ["Run the wave immediately.", "Start the wave tonight.", "Run the wave when H3 lands.", "Start wave two.", "Start a wave of H3 and H4.", "Run a wave across H3 and H4."] {
             assert!(runs_a_wave(text), "{text}");
         }
         for text in [
@@ -466,6 +471,12 @@ mod tests {
     #[test]
     fn the_skills_slash_command_starts_a_wave_with_no_verb() {
         for text in ["/run-wave H5", "/agent-pr-pipeline:run-wave on H1", "Type /run-wave on H5."] {
+            assert!(runs_a_wave(text), "{text}");
+        }
+        for text in ["Continue the review of run-wave.", "Start on the docs for agent-pr-pipeline.", "Continue to fix run-wave."] {
+            assert!(!runs_a_wave(text), "{text}");
+        }
+        for text in ["Start the build using run-wave.", "Run H5 with the run-wave skill."] {
             assert!(runs_a_wave(text), "{text}");
         }
         assert!(!runs_a_wave("Read /Users/me/agent-pr-pipeline/skills/run-wave/SKILL.md and report."), "a path, not the command");

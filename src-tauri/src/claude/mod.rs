@@ -279,6 +279,13 @@ struct Turn {
 }
 
 impl Turn {
+    /// Says the steps its calls left since it last did.
+    fn send_notes(&self) {
+        for label in self.tools.take_notes(&self.run_id) {
+            let _ = self.tx.send(AgentEvent::Tool { label });
+        }
+    }
+
     async fn drive(mut self, mut cancel: oneshot::Receiver<()>, running: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>) {
         let deadline = tokio::time::sleep(self.limit);
         tokio::pin!(deadline);
@@ -353,9 +360,7 @@ impl Turn {
                         Ok(answered) => answered,
                         Err(why) => break ended(false, why),
                     };
-                    for label in self.tools.take_notes(&self.run_id) {
-                        let _ = self.tx.send(AgentEvent::Tool { label });
-                    }
+                    self.send_notes();
                     let answer = Op::ToolResult { session: self.session.clone(), call: id, output: Value::String(text), error };
                     if let Err(e) = self.client.call(answer).await {
                         break ended(false, format!("Pip's tool answer didn't reach Claude: {e}"));
@@ -374,6 +379,8 @@ impl Turn {
             }
         };
         running.lock().expect("lock poisoned").remove(&self.run_id);
+        // Those of a call that a stop cut short: they go with the run below.
+        self.send_notes();
         // At once, not when the app has read the end: a call still going must not start what an ended turn asked for.
         self.tools.runs().lock().expect("lock poisoned").remove(&self.run_id);
         // Closed here, and by the harness when this connection goes in any case.

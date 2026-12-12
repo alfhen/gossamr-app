@@ -12,7 +12,7 @@ use crate::domain::workstream::run_labels;
 use crate::domain::{clip, without_markers, ItemRef, Role, Run, RunQuery, RunState, PIP_BRIEF_LIMIT};
 use crate::inbox::{Core, PipRunAsk, PipStart};
 use crate::runs::message::Delivery;
-use crate::runs::redact::redact;
+use crate::runs::redact::{redact, redact_spaced};
 use crate::inbox::SUMMARY_ONLY;
 use crate::runs::report::{ReportStatus, ResultSource};
 
@@ -533,7 +533,7 @@ async fn start(st: &McpState, pip: &PipRun, request_id: &str, args: &Value) -> R
 fn refused_as_a_wave(st: &McpState, request_id: &str, what: &str, text: &str) {
     if let Some(run) = st.runs.lock().expect("runs lock poisoned").get_mut(request_id) {
         run.wave_refused = true;
-        run.notes.push(format!("The wave check refused this {what}: “{}”", plain_line(text, PIP_BRIEF_LIMIT)));
+        run.notes.push(format!("The wave check refused this {what}: “{}”", plain_line(&redact_spaced(text), PIP_BRIEF_LIMIT)));
     }
 }
 
@@ -541,7 +541,7 @@ fn refused_as_a_wave(st: &McpState, request_id: &str, what: &str, text: &str) {
 fn went_through_after_a_refusal(st: &McpState, request_id: &str, how: &str, text: &str) {
     if let Some(run) = st.runs.lock().expect("runs lock poisoned").get_mut(request_id).filter(|run| run.wave_refused) {
         run.wave_refused = false;
-        run.notes.push(format!("{how}: “{}”", plain_line(text, PIP_BRIEF_LIMIT)));
+        run.notes.push(format!("{how}: “{}”", plain_line(&redact_spaced(text), PIP_BRIEF_LIMIT)));
     }
 }
 
