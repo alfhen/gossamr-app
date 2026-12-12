@@ -634,28 +634,23 @@ fn signing_refused(said: &str, commits: usize, error: bool) -> Option<bool> {
     (error || makes + refusals >= commits).then_some(true)
 }
 
-/// How many commits a shell call's command can make: each `git commit`, past git's own options (`git -C dir -c key=value
-/// commit`), and several for one in a loop.
+/// How many commits a shell call's command can make: one for each `git commit` it runs, and several for one in a loop.
 fn git_commits(input: &Value) -> usize {
     const IN_A_LOOP: usize = 8;
     let Some(command) = input.get("command").and_then(Value::as_str) else { return 0 };
-    let commits = |words: &&Vec<String>| {
-        let mut words = words.iter().map(String::as_str).skip_while(|word| *word != "git" && !word.ends_with("/git")).skip(1);
-        while let Some(word) = words.next() {
-            match word {
-                "-c" | "-C" => {
-                    words.next();
-                }
-                option if option.starts_with('-') => {}
-                sub => return sub == "commit",
-            }
-        }
-        false
-    };
+    let (mut loops, mut commits) = (0_usize, 0);
     // Split as the shell splits it, so a quoted `-C` folder is one word, and `bash -c "git commit …"` is seen too.
-    let commands = super::shell::commands(command);
-    let loops = commands.iter().any(|words| words.first().is_some_and(|word| ["for", "while", "until"].contains(&word.as_str())));
-    commands.iter().filter(commits).count() * if loops { IN_A_LOOP } else { 1 }
+    for words in super::shell::commands(command) {
+        match words.first().map(String::as_str) {
+            Some("for" | "while" | "until") => loops += 1,
+            Some("done") => loops = loops.saturating_sub(1),
+            _ => {}
+        }
+        if super::guard::runs_git_commit(&words) {
+            commits += if loops > 0 { IN_A_LOOP } else { 1 };
+        }
+    }
+    commits
 }
 
 /// How long a run waits, after its background ended between turns, for the turn Claude starts on the task's

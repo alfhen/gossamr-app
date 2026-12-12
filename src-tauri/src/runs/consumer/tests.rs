@@ -472,6 +472,9 @@ fn a_refused_commit_whose_call_succeeded_still_needs_you_unless_a_commit_after_i
     assert_eq!(ended("git commit -am x; git commit -am x 2>&1 | tail -1", format!("{refused}\n 1 file changed")), done);
     assert_eq!(ended(quiet, format!("{refused}\n{refused}\n1a2b3c4 zero")), needs_you, "both were refused");
     assert_eq!(calls(&[("for i in 1 2 3; do git commit -qam two && break; done", refused, true)]), needs_you, "the loop failed");
+    assert_eq!(ended("for i in 1 2 3; do true; done; git commit -m fix; true", refused.into()), needs_you, "the loop before it commits nothing");
+    assert_eq!(ended("echo git commit; cat notes.md", refused.into()), done, "nothing committed");
+    assert_eq!(ended("cd app && GIT_PAGER=cat env X=1 git -C . commit -m fix; true", refused.into()), needs_you);
     assert_eq!(calls(&[("git commit -qm one", refused, true), (quiet, refused, false)]), needs_you, "a result that doesn't say clears nothing");
     assert_eq!(calls(&[("git commit -qm one", refused, true), ("git commit -qm one", "", false)]), done);
     assert_eq!(ended("git commit -qam x 2>&1 | tail -1", "fatal: failed to write commit object".into()), needs_you, "the signer's words were cut away");

@@ -310,7 +310,7 @@ fn starts_programs(program: &str, text: &str) -> bool {
     // The agent CLI's own subcommand, in text that only names it, is no call.
     let text = text.replace("codex exec", "codex");
     let calls = |word: &str| {
-        ["system", "popen", "subprocess", "child_process", "spawn", "pexpect", "open3", "getline", "qx"].iter().any(|call| word.contains(call))
+        ["system", "popen", "subprocess", "child_process", "spawn", "pexpect", "open3", "getline", "qx", "readpipe"].iter().any(|call| word.contains(call))
             || (word.starts_with("exec") && !word.starts_with("execut"))
     };
     // awk prints into a command (`print | "sh"`), perl and ruby open one (`open F, "|sh"`), and zx's `$` runs its template.
@@ -361,7 +361,7 @@ fn has_its_program(words: &[String]) -> bool {
     }
     let valued: &[&str] = match name(&words[0]) {
         "node" => &["-r", "--require", "--import", "--loader", "--input-type"],
-        program if program.starts_with("python") => &["-w", "-x"],
+        program if program.starts_with("python") => &["-w", "-x", "--check-hash-based-pycs"],
         _ => &[],
     };
     let mut rest = without_redirects(&words[1..]).map(String::as_str);
@@ -392,6 +392,12 @@ const GIT_TEXT: [&str; 18] = [
 /// Whether a function or alias named `program` would stand for one whose data may be kept out of the split.
 fn holds_text(program: &str) -> bool {
     TEXT_TOOLS.contains(&program) || ["git", "gh"].contains(&program) || interprets(program)
+}
+
+/// Whether `words`, as a shell splits a command, runs `git commit`, by itself or past wrappers and git's own options.
+pub(super) fn runs_git_commit(words: &[String]) -> bool {
+    let words = words.iter().map(|word| word.to_lowercase()).collect();
+    programs(words).iter().any(|words| name(&words[0]) == "git" && git_subcommand(words) == Some("commit"))
 }
 
 /// The subcommand of git `words`, past git's own flags and their values. Lower case already, so `-C` is `-c`.
@@ -1366,6 +1372,8 @@ mod tests {
             "awk '{print | \"claude -p go\"}' f",
             "awk '{print \"x; claude -p go\" | \"sh\"}' f",
             "perl -e 'open F, \"|claude -p go\"; print F 1'",
+            "perl -e 'print readpipe(\"claude -p go\")'",
+            "echo 'import os; os.system(\"claude -p go\")' | python3 --check-hash-based-pycs always",
             "node <<'EOF'\nawait $`claude -p go`\nEOF",
             "python3 - <<'EOF'\nimport subprocess\ncmd = ['claude', '-p', 'go']\nsubprocess.run(cmd)\nEOF",
             "cat <<'EOF' | python3 - input.json\nimport os\nos.system('claude -p go')\nEOF",
