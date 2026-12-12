@@ -717,7 +717,7 @@ impl AgentService {
         // Registered before the run starts, since the agent may call the tools straight away.
         let workstream_id = workstream.map(|w| w.workstream.id);
         let wake = self.wakes.lock().expect("lock poisoned").get(&run_id).map(|w| wake_identity(&w.facts));
-        let pip = mcp::PipRun { scope: scope.clone(), handed, read, workstream: workstream_id.clone(), starts: 0, wake };
+        let pip = mcp::PipRun { scope: scope.clone(), handed, read, workstream: workstream_id.clone(), starts: 0, wake, wave_refused: false, notes: Vec::new() };
         self.tools.runs().lock().expect("lock poisoned").insert(run_id.clone(), pip);
         self.live.lock().expect("lock poisoned").insert(run_id.clone(), LiveTurn::default());
         recorded(self.core.pip_turn_status(&scope, &run_id, "running").await);
