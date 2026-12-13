@@ -9,7 +9,7 @@ import { AgentsScreen, type AgentsActions } from "./AgentsView";
 import { contextDeps } from "./contextActions";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
-import { blockedText, WaveRows } from "./WaveList";
+import { blockedText, cutText, HOST_BLOCKED, prepText, WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 
 const base = new MockBackend().runs.list()[0];
@@ -27,6 +27,11 @@ const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
   runId: state === "proposed" || state === "declined" ? null : "r-wave",
   proposedAt: "2026-12-01T09:00:00Z",
   decidedAt: state === "proposed" ? null : "2026-12-01T09:05:00Z",
+  prep: null,
+  workflow: null,
+  args: null,
+  said: null,
+  unsure: [],
   ...over,
 });
 const of = (waves: Wave[], runs: Run[] = []) => needs({ workstreams: [VIEW], runs, proposals: [], dismissed: new Set(), waves });
@@ -273,5 +278,36 @@ describe("a waiting wave in the Work list", () => {
     );
     expect(html).toContain("Wave proposed: docs/plans/release-2-checkout-and-payments.md");
     expect(html).not.toContain("Open it to see what needs you.");
+  });
+
+  it("says a wave on the host that was cut may still have agents running, and names the steps that may have written", () => {
+    const cut = wave("interrupted", { prep: "wf-0123abcd", workflow: "wf-0123abce", unsure: ["Open PR"], said: "Its host stopped." });
+    expect(cutText(cut)).toContain("Interrupted. Its agents may still be running, and nothing watches or answers them until you resume it.");
+    expect(cutText(cut)).toContain("These steps may have written to GitHub before it stopped: Open PR. Check them there: Resume runs them again.");
+    expect(cutText(wave("interrupted"))).toBe("Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.");
+    const [need] = of([cut]);
+    expect(need.why).toBe("The wave building H1. Cart, H2. Pay in acme/webshop stopped before it ended. Its agents may still be running. Its host stopped.");
+    expect(need.ifYouWait).toContain("Nothing watches or answers its agents until you resume it. These steps may have written to GitHub before it stopped: Open PR.");
+    const html = renderToStaticMarkup(<WaveRows waves={[cut]} onAct={vi.fn()} />);
+    expect(html).toContain("Its host stopped.");
+    expect(html).toContain("Resume wave");
+  });
+
+  it("shows what the prep chose, and offers no Resume for a blocked wave on the host, whose workflow ended", async () => {
+    const args = { prs: [{ id: "T01", title: "Cart", branch: "feat/cart" }], checks: ["cargo test"] };
+    expect(prepText(args)).toBe("The prep chose T01 on feat/cart, checked with cargo test.");
+    expect(prepText(null)).toBeNull();
+    const blocked = wave("blocked", { prep: "wf-0123abcd", workflow: "wf-0123abce", args });
+    const html = renderToStaticMarkup(<WaveRows waves={[blocked]} onAct={vi.fn()} />);
+    expect(html).toContain(HOST_BLOCKED.replace("'", "&#x27;"));
+    expect(html).toContain("The prep chose T01 on feat/cart");
+    expect(html).not.toContain("Resume wave");
+    expect(of([blocked])).toEqual([]);
+    const b = new MockBackend();
+    b.waves = [blocked, wave("proposed")];
+    await expect(b.wavesAct(blocked.id, "resume")).rejects.toThrow("This wave's workflow ended");
+    await b.wavesAct("w-proposed", "start");
+    const started = (await b.wavesList()).find((w) => w.id === "w-proposed");
+    expect(started?.args?.prs?.map((pr) => pr.branch)).toEqual(["feat/h1-cart", "feat/h2-pay"]);
   });
 });

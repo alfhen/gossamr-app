@@ -1,0 +1,442 @@
+//! Waves on the harness's workflow host. Start runs a prep call that reads the plan and the repo and answers
+//! run-wave.js's arguments that need judgement; the app checks them and runs agent-pr-pipeline's own wave workflow
+//! with them. The host is `harness workflow` beside the app, tied to it by its stdin: it stops when the app quits, and
+//! its agents' sessions run on, unwatched, until Resume wave. Each session it opens is followed as a run of the wave,
+//! so its questions and permission requests come to Needs you.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness::api::Op;
+use harness::auth::Token;
+use harness::env::RunEnv;
+use serde_json::{json, Value};
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::Notify;
+
+use super::on_harness::{provider_for, MOCK};
+use super::service::RunService;
+use super::toolchain::Toolchain;
+use crate::agent::AgentDriver;
+use crate::auth::Scope;
+use crate::config::AppConfig;
+use crate::connections::Driver;
+use crate::domain::wave::{Wave, WaveState};
+use crate::domain::wave_host::{self, Call, PIPELINE, PREP_SCRIPT, RUN_WAVE};
+use crate::error::{Error, Result};
+use crate::model_choice::{AgentPermissions, ModelChoice, DEFAULT_MODEL};
+
+/// How often a running host's journal is read for the sessions it opened.
+const ADOPT_EVERY: Duration = Duration::from_secs(2);
+/// How many of a host's last lines are kept to say why it stopped.
+const SAID_LINES: usize = 40;
+
+pub const WAVE_RUNS: &str = "This wave runs now.";
+pub const WAVE_ENDED: &str = "This wave's workflow ended. Ask Pip for a new wave for what is left.";
+pub const WAVE_CALL_CLEANUP: &str = "This agent is one of a wave's: the wave's workflow cleans up its worktree.";
+
+/// A host started for a wave: its end, `Err` with what it said last when it stopped before the workflow ended, and
+/// what stops it as a kill would.
+pub struct Hosted {
+    pub ended: tokio::task::JoinHandle<std::result::Result<(), String>>,
+    pub stop: Arc<Notify>,
+}
+
+/// Starts `harness workflow <args>` in `cwd`.
+pub trait Launch: Send + Sync {
+    fn launch(&self, args: Vec<String>, cwd: &Path, env: &RunEnv) -> std::result::Result<Hosted, String>;
+}
+
+/// The harness program beside the app, serving `dir`, given the client token on its stdin and nothing after it.
+pub struct Spawned {
+    pub program: PathBuf,
+    pub dir: PathBuf,
+    pub token: Token,
+}
+
+impl Launch for Spawned {
+    fn launch(&self, args: Vec<String>, cwd: &Path, env: &RunEnv) -> std::result::Result<Hosted, String> {
+        let mut command = tokio::process::Command::new(&self.program);
+        command.arg("workflow").args(&args).arg("--data").arg(&self.dir).args(["--token-stdin", "--until-stdin-closes"]);
+        command.current_dir(cwd).env_clear().envs(env.clone().into_pairs()).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| format!("the workflow host didn't start: {e}"))?;
+        let (mut stdin, stderr) = (child.stdin.take(), child.stderr.take());
+        let stop = Arc::new(Notify::new());
+        let (token, told) = (self.token.hex(), stop.clone());
+        let ended = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let said = tokio::spawn(last_said(stderr));
+            if let Some(pipe) = stdin.as_mut() {
+                let _ = pipe.write_all(format!("{token}\n").as_bytes()).await;
+            }
+            // The pipe stays open, and the host with it, until the app quits or `stop`.
+            let waited = tokio::select! {
+                status = child.wait() => Some(status),
+                () = told.notified() => None,
+            };
+            let status = match waited {
+                Some(status) => status,
+                None => {
+                    drop(stdin.take());
+                    child.wait().await
+                }
+            };
+            let said = said.await.unwrap_or_default();
+            match status {
+                Ok(status) if status.success() => Ok(()),
+                Ok(_) => Err(said),
+                Err(e) => Err(format!("Gossamr lost the workflow host: {e}")),
+            }
+        });
+        Ok(Hosted { ended, stop })
+    }
+}
+
+/// What a host said last about why it stopped, in the person's words: its `stopped:` or `failed:` line, else its last.
+async fn last_said(stderr: Option<tokio::process::ChildStderr>) -> String {
+    let Some(stderr) = stderr else { return String::new() };
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let mut kept = std::collections::VecDeque::new();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.starts_with("harness: ") && !line.starts_with("harness: log:") {
+            if kept.len() == SAID_LINES {
+                kept.pop_front();
+            }
+            kept.push_back(line);
+        }
+    }
+    let why = kept.iter().rev().find(|line| line.contains(" stopped: ") || line.contains(" failed: ")).or(kept.back());
+    why.map_or_else(String::new, |line| plain_said(line))
+}
+
+/// A host's line without its prefix or the harness's own commands, which are not the person's.
+pub fn plain_said(line: &str) -> String {
+    let line = line.strip_prefix("harness: ").unwrap_or(line);
+    let line = [" stopped: ", " failed: "].iter().find_map(|mark| line.split_once(mark).map(|(_, why)| why)).unwrap_or(line);
+    let line = match line.find("`harness ") {
+        Some(at) => line[..at].rfind(['.', ';']).map_or(&line[..at], |end| &line[..=end]),
+        None => line,
+    };
+    let line = line.trim_end_matches([';', ',', ' ']);
+    let mut said = line.trim().to_owned();
+    if said.ends_with(';') || !said.ends_with('.') {
+        said = format!("{}.", said.trim_end_matches(';'));
+    }
+    said
+}
+
+/// Where a wave's host runs and as whom.
+struct Place {
+    launch: Arc<dyn Launch>,
+    provider: String,
+    login: Option<String>,
+    permissions: AgentPermissions,
+    env: RunEnv,
+    /// The app's folder for the wave: the prep's script, the roles-on file and the pipeline's temp folder.
+    folder: PathBuf,
+    /// The app's clone of the repo, where the workflow's script steps run once the harness has made it.
+    clone: PathBuf,
+    default_branch: String,
+    root: PathBuf,
+}
+
+impl Place {
+    /// What every start of the wave's host is given: who it runs as, and that each call works in a worktree of the repo.
+    fn common(&self, repo: &str) -> Vec<String> {
+        let mut words = vec!["--provider".into(), self.provider.clone()];
+        if let Some(login) = &self.login {
+            words.extend(["--login".into(), login.clone()]);
+        }
+        let permissions = match self.permissions {
+            AgentPermissions::Auto => "auto",
+            AgentPermissions::Ask => "ask",
+        };
+        words.extend(["--permissions".into(), permissions.into(), "--repo".into(), repo.into()]);
+        words
+    }
+
+    fn roles_on(&self) -> PathBuf {
+        self.folder.join("roles-on.json")
+    }
+
+    fn cwd(&self) -> &Path {
+        if self.clone.join(".git").exists() {
+            &self.clone
+        } else {
+            &self.folder
+        }
+    }
+}
+
+fn run_name() -> Result<String> {
+    Ok(format!("wf-{}", &crate::proposals::new_id()?[..8]))
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+impl RunService {
+    /// The person's Start: the wave's own login and each role's checked, then its prep started on the host. What
+    /// refuses the start is kept on the wave too, so it says which role and why.
+    pub async fn start_wave_on_host(self: &Arc<Self>, scope: &Scope, wave: &Wave) -> Result<()> {
+        let place = match self.wave_place(scope, wave).await {
+            Ok(place) => place,
+            Err(why) => {
+                let _ = self.core.note_wave_end(&wave.id, None, Some(&why), &[]).await;
+                return Err(Error::Proposal(why));
+            }
+        };
+        let prep = run_name()?;
+        let script = place.folder.join("prep.js");
+        std::fs::write(&script, PREP_SCRIPT)?;
+        if !self.claim_host(&wave.id) {
+            return Err(Error::Proposal(WAVE_RUNS.into()));
+        }
+        if let Err(e) = self.core.start_wave_on_host(scope, wave, &prep, &place.default_branch).await {
+            self.let_go_of_host(&wave.id);
+            return Err(e);
+        }
+        let args = json!({ "prompt": wave_host::prep_prompt(&wave.repo, &wave.plan, &wave.entries), "schema": wave_host::prep_schema() });
+        let mut words = vec!["run".into(), text(&script), "--args".into(), args.to_string(), "--run".into(), prep.clone()];
+        words.extend(place.common(&wave.repo));
+        match place.launch.launch(words, &place.folder, &place.env) {
+            Ok(hosted) => drop(tokio::spawn(self.clone().host(wave.clone(), prep, hosted, place))),
+            Err(why) => {
+                self.let_go_of_host(&wave.id);
+                let _ = self.core.note_wave_end(&wave.id, Some(WaveState::Failed), Some(&why), &[]).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The person's Resume of a wave on the host that was cut: its prep's or its workflow's own resume, which follows
+    /// the sessions it had open. The steps it left unfinished, which the wave listed for the person to check, run again.
+    pub async fn resume_wave_on_host(self: &Arc<Self>, scope: &Scope, wave: &Wave) -> Result<()> {
+        if self.core.with_app_db(|db| db.wave_ended(&wave.id)).await?.is_some() {
+            return Err(Error::Proposal(WAVE_ENDED.into()));
+        }
+        let run = wave.workflow.clone().or_else(|| wave.prep.clone()).ok_or_else(|| Error::Proposal(WAVE_ENDED.into()))?;
+        let place = self.wave_place(scope, wave).await.map_err(Error::Proposal)?;
+        if !self.claim_host(&wave.id) {
+            return Err(Error::Proposal(WAVE_RUNS.into()));
+        }
+        let mut words = vec!["resume".into(), run.clone()];
+        for key in &wave.unsure_keys {
+            words.extend(["--repeat".into(), key.clone()]);
+        }
+        match place.launch.launch(words, place.cwd(), &place.env) {
+            Ok(hosted) => {
+                let _ = self.core.note_wave_end(&wave.id, None, None, &[]).await;
+                drop(tokio::spawn(self.clone().host(wave.clone(), run, hosted, place)));
+                Ok(())
+            }
+            Err(why) => {
+                self.let_go_of_host(&wave.id);
+                Err(Error::Proposal(why))
+            }
+        }
+    }
+
+    /// Marks the wave hosted here; false when it already is.
+    fn claim_host(&self, wave: &str) -> bool {
+        let mut hosting = self.core.hosting.lock().unwrap_or_else(|e| e.into_inner());
+        if hosting.contains_key(wave) {
+            return false;
+        }
+        hosting.insert(wave.to_owned(), Arc::new(Notify::new()));
+        true
+    }
+
+    fn let_go_of_host(&self, wave: &str) {
+        self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).remove(wave);
+    }
+
+    /// Where the wave's host runs: on this Mac's harness, as the workstream's agents' Claude login, with the pipeline
+    /// that login has. The roles-on file is written from Settings > Wave roles.
+    async fn wave_place(&self, scope: &Scope, wave: &Wave) -> std::result::Result<Place, String> {
+        let on = self.harness.as_ref().ok_or("Gossamr has no harness to run waves on.")?;
+        let launch = on.link.host().await?;
+        let stored = self.core.workstream_agents(scope, &wave.workstream).await.map_err(|e| e.to_string())?;
+        let (choice, instance) = self.core.agents_target(stored.as_ref())?;
+        if instance.driver != Driver::Claude {
+            return Err(format!("Waves run on Claude, and this workstream's agents run on {}. Pick a Claude login for this workstream's agents, then start the wave.", instance.display_name));
+        }
+        let provider = provider_for(&on.provider, instance.driver);
+        let tc = self.tools.for_instance(&choice.instance_id).await.map_err(|e| super::failure::Failure::from(e).to_string())?;
+        if provider != MOCK {
+            tc.preflight().await.map_err(|why| why.to_string())?;
+        }
+        let plan = self.plan(&wave.repo, "", "wave").await?;
+        let folder = self.core.data_dir().join("waves").join(&wave.id);
+        std::fs::DirBuilder::new().recursive(true).create(folder.join("tmp")).map_err(|e| format!("Gossamr couldn't make the wave's folder: {e}"))?;
+        let root = self.pipeline_root(&tc, &folder).await?;
+        let login = instance.config.config_dir.clone().filter(|_| provider != MOCK);
+        let place = Place { launch, provider, login, permissions: on.link.permissions(), env: (*tc.env).clone(), folder, clone: plan.path, default_branch: plan.base, root };
+        // On the mock every role runs on the mock, which has no logins.
+        if place.provider != MOCK && wave.prep.is_none() {
+            let roles = self.core.wave_roles_on(Driver::Claude)?;
+            let file: serde_json::Map<String, Value> = roles
+                .iter()
+                .map(|r| (r.role.to_owned(), json!({ "provider": r.on.driver.name(), "login": r.on.config.config_dir, "model": r.choice.explicit_model(), "effort": r.choice.effort })))
+                .collect();
+            std::fs::write(place.roles_on(), Value::Object(file).to_string()).map_err(|e| format!("Gossamr couldn't write the wave's roles: {e}"))?;
+        }
+        Ok(place)
+    }
+
+    /// The folder of the agent-pr-pipeline plugin the login has on, which holds the wave workflow and its scripts.
+    async fn pipeline_root(&self, tc: &Toolchain, cwd: &Path) -> std::result::Result<PathBuf, String> {
+        let root = match &self.pipeline_root {
+            Some(root) => root.clone(),
+            None => {
+                let claude = tc.binary().ok_or("Gossamr can't find this login's `claude`.")?;
+                let env: Vec<_> = tc.login.as_ref().map_or_else(|| (*tc.env).clone(), |login| login.over(&tc.env)).into_pairs().collect();
+                let cwd = cwd.to_owned();
+                let found = tokio::task::spawn_blocking(move || harness::claude::role::plugin_folder(PIPELINE, &harness::claude::role::Places { claude: &claude, env: &env, cwd: &cwd }));
+                found.await.map_err(|e| e.to_string())?.map_err(|why| format!("Waves run agent-pr-pipeline's wave workflow: {why}"))?
+            }
+        };
+        if !root.join(RUN_WAVE).is_file() || !root.join("scripts/io.sh").is_file() || !root.join("agents").is_dir() {
+            return Err(format!("The agent-pr-pipeline plugin at {} has no {RUN_WAVE}, scripts/io.sh or agents folder.", root.display()));
+        }
+        Ok(root)
+    }
+
+    /// Follows a host to its end, adopting each session it opens, then settles the wave: after the prep, its checked
+    /// choice starts the wave workflow.
+    async fn host(self: Arc<Self>, wave: Wave, mut run: String, mut hosted: Hosted, place: Place) {
+        if let Some(stop) = self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&wave.id) {
+            *stop = hosted.stop.clone();
+        }
+        (self.changed)(&wave.connection_id);
+        loop {
+            let mut tick = tokio::time::interval(ADOPT_EVERY);
+            let ended = loop {
+                tokio::select! {
+                    ended = &mut hosted.ended => break ended.unwrap_or_else(|e| Err(e.to_string())),
+                    _ = tick.tick() => self.adopt_calls(&wave.id, &run, &place).await,
+                }
+            };
+            self.adopt_calls(&wave.id, &run, &place).await;
+            match self.settle_host(&wave.id, &run, ended, &place).await {
+                Some((next, next_hosted)) => {
+                    if let Some(stop) = self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&wave.id) {
+                        *stop = next_hosted.stop.clone();
+                    }
+                    (run, hosted) = (next, next_hosted);
+                }
+                None => break,
+            }
+        }
+        self.let_go_of_host(&wave.id);
+        (self.changed)(&wave.connection_id);
+    }
+
+    async fn summary(&self, run: &str) -> std::result::Result<Value, String> {
+        let on = self.harness.as_ref().ok_or("Gossamr has no harness.")?;
+        on.link.call(Op::Workflow { run: run.to_owned() }).await
+    }
+
+    /// Follows, as a run of the wave, each session the host opened that no run follows yet.
+    async fn adopt_calls(&self, wave_id: &str, run: &str, place: &Place) {
+        let (Ok(summary), Ok(Some(wave))) = (self.summary(run).await, self.core.wave_by_id(wave_id).await) else { return };
+        let config = AppConfig::load(&self.core.data_dir());
+        for mut call in wave_host::calls(&summary) {
+            let Some(session) = call.session.clone() else { continue };
+            call.runs_on = runs_on(&config, &summary, &call);
+            match self.core.adopt_wave_call(&wave, &session, &call, place.clone.clone(), &place.default_branch).await {
+                Ok(Some(_)) => {
+                    if let Some(on) = &self.harness {
+                        if let Err(e) = on.link.follow(&session, 0).await {
+                            eprintln!("couldn't follow session {session} of wave {wave_id}: {e}");
+                        }
+                    }
+                    (self.changed)(&wave.connection_id);
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("couldn't keep session {session} of wave {wave_id} as a run: {e}"),
+            }
+        }
+    }
+
+    /// What the end of `run` means for the wave: the next host to follow, after a prep whose choice passed, or none.
+    async fn settle_host(&self, wave_id: &str, run: &str, ended: std::result::Result<(), String>, place: &Place) -> Option<(String, Hosted)> {
+        let wave = self.core.wave_by_id(wave_id).await.ok().flatten()?;
+        let said = ended.err();
+        let summary = match self.summary(run).await {
+            Ok(summary) => summary,
+            Err(why) => {
+                let said = said.unwrap_or_else(|| format!("Gossamr couldn't read the workflow's journal: {why}"));
+                let _ = self.core.note_wave_end(wave_id, None, Some(&said), &[]).await;
+                return None;
+            }
+        };
+        let done = &summary["done"];
+        if done.is_null() {
+            let unsure = wave_host::unsure(&wave_host::calls(&summary));
+            let _ = self.core.note_wave_end(wave_id, None, said.as_deref(), &unsure).await;
+            return None;
+        }
+        if wave.prep.as_deref() == Some(run) && wave.workflow.is_none() {
+            return match self.after_prep(&wave, done, place).await {
+                Ok(next) => Some(next),
+                Err(why) => {
+                    let _ = self.core.note_wave_end(wave_id, Some(WaveState::Failed), Some(&format!("Gossamr refused the prep's choice: {why}")), &[]).await;
+                    None
+                }
+            };
+        }
+        let state = if wave_host::all_ready(done) { WaveState::Done } else { WaveState::Blocked };
+        let _ = self.core.note_wave_end(wave_id, Some(state), None, &[]).await;
+        None
+    }
+
+    /// Checks the prep's choice, notes it on the wave, and starts the wave workflow with it.
+    async fn after_prep(&self, wave: &Wave, done: &Value, place: &Place) -> std::result::Result<(String, Hosted), String> {
+        let checked = wave_host::checked_args(done, &wave.entries, &[place.default_branch.as_str()])?;
+        let taken = self.core.branches_taken(&wave.repo, &wave_host::branches(&checked)).await.map_err(|e| e.to_string())?;
+        if !taken.is_empty() {
+            return Err(format!("{} is already a branch of {}", taken.join(", "), wave.repo));
+        }
+        let mut args = wave_host::run_wave_args(&checked, &wave.repo, &wave.plan, &text(&place.root), &text(&place.folder.join("tmp")));
+        // The pipeline files feedback about itself in its own repo, which is no part of this wave.
+        args["feedback"] = false.into();
+        let workflow = run_name().map_err(|e| e.to_string())?;
+        self.core.note_wave_workflow(&wave.id, &workflow, &args).await.map_err(|e| e.to_string())?;
+        let mut words = vec!["run".into(), text(&place.root.join(RUN_WAVE)), "--args".into(), args.to_string(), "--run".into(), workflow.clone()];
+        // The pipeline's own role definitions, for a role on a provider that can't run one as Claude does.
+        words.extend(["--scripts".into(), text(&place.root.join("scripts")), "--roles".into(), text(&place.root.join("agents"))]);
+        if place.roles_on().is_file() {
+            words.extend(["--roles-on".into(), text(&place.roles_on())]);
+        }
+        words.extend(place.common(&wave.repo));
+        let hosted = place.launch.launch(words, place.cwd(), &place.env)?;
+        Ok((workflow, hosted))
+    }
+}
+
+/// The login a call runs on, as Settings names it, and its model when the roles-on file gave one.
+fn runs_on(config: &AppConfig, summary: &Value, call: &Call) -> Option<ModelChoice> {
+    let provider = call.provider.as_deref()?;
+    let instance = config.providers.iter().find(|p| p.driver.name() == provider && p.config.config_dir == call.login)?;
+    let roles = &summary["roles_on"];
+    let on = call.role.as_deref().and_then(|role| roles.get(role).or_else(|| roles.get(role.rsplit(':').next()?)));
+    let model = on.and_then(|on| on["model"].as_str()).unwrap_or(DEFAULT_MODEL);
+    Some(ModelChoice { instance_id: instance.id.clone(), model: model.into(), effort: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hosts_last_words_are_the_persons_without_the_harnesss_own_commands() {
+        let unsure = "harness: workflow wf-0123abcd stopped: the step Open PR (script io.sh) started in an earlier start of this run and did not finish, so it may already have written to GitHub. Check what it did; to run it again, `harness workflow resume wf-0123abcd --repeat pipeline-1 --token-stdin`";
+        assert_eq!(plain_said(unsure), "the step Open PR (script io.sh) started in an earlier start of this run and did not finish, so it may already have written to GitHub. Check what it did.");
+        assert_eq!(plain_said("harness: workflow wf-0123abcd failed: Error: no prs"), "Error: no prs.");
+        assert_eq!(plain_said("harness: the role reviewer's login is signed out"), "the role reviewer's login is signed out.");
+    }
+}

@@ -39,6 +39,10 @@ pub trait Connect: Send + Sync {
     }
     /// The calls agents wait on, on the harness they leave, were answered: the move can go on.
     fn left(&self) {}
+    /// What starts a wave's workflow host, beside this harness.
+    async fn host(&self) -> Result<Arc<dyn super::wave_host::Launch>, String> {
+        Err("This harness can't run a wave's workflow.".into())
+    }
 }
 
 /// Answers a run's call of a tool the app declared: the output, and whether it is an error.
@@ -415,6 +419,11 @@ impl Link {
                 }
             }
         });
+    }
+
+    /// What starts a wave's workflow host on the harness agents run on.
+    pub async fn host(&self) -> Result<Arc<dyn super::wave_host::Launch>, String> {
+        self.inner.connect.host().await
     }
 
     pub fn permissions(&self) -> AgentPermissions {

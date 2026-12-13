@@ -78,6 +78,25 @@ pub struct Wave {
     pub run_id: Option<String>,
     pub proposed_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
+    /// A wave on the workflow host: its prep's run, then its workflow's. A wave with neither runs as one agent.
+    pub prep: Option<String>,
+    pub workflow: Option<String>,
+    /// What the prep chose for the workflow, once checked, shown before the first build call.
+    pub args: Option<serde_json::Value>,
+    /// Why the wave was refused, failed or stopped, in the checks' or the host's words.
+    pub said: Option<String>,
+    /// The steps that started and didn't finish before its host stopped, so may have written to GitHub. Resume runs
+    /// them again, once you have checked them.
+    pub unsure: Vec<String>,
+    #[serde(skip)]
+    pub unsure_keys: Vec<String>,
+}
+
+impl Wave {
+    /// Whether it runs on the workflow host rather than as one agent.
+    pub fn on_host(&self) -> bool {
+        self.prep.is_some()
+    }
 }
 
 fn plain(text: &str, what: &str, limit: usize) -> Result<String, String> {

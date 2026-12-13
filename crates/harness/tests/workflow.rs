@@ -1084,6 +1084,18 @@ fn the_runs_own_login_goes_to_each_call_on_its_provider_that_names_none_and_is_c
 }
 
 #[test]
+fn a_run_takes_the_name_its_client_chose_once_and_only_a_run_name() {
+    let serving = serve(ANSWERS, &[]);
+    let out = serving.run("return 1", &["--run", "wf-0123abcd"]);
+    assert_eq!((run_name(&out), printed(&out)), ("wf-0123abcd".to_owned(), json!(1)));
+    for (name, said) in [("wf-0123abcd", "there is a workflow run wf-0123abcd already"), ("wf-../x", "--run must be wf- and 8 hex digits")] {
+        let out = serving.run("return 2", &["--run", name]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(said), "{name}: {out:?}");
+    }
+    assert_eq!(serving.journal("wf-0123abcd").iter().filter(|record| record.get("done").is_some()).count(), 1, "the first run's journal is untouched");
+}
+
+#[test]
 fn a_host_tied_to_its_stdin_stops_as_a_kill_stops_it_when_that_closes_and_the_resume_follows_its_agent() {
     let serving = serve(SLOW, &[]);
     let script = serving.write("workflow.js", "return await agent('slow')");

@@ -44,7 +44,7 @@ export function WaveRolesSection() {
 
   return (
     <div className="grid gap-3">
-      <p className="m-0 text-ws-ink2">Each role of a wave runs on the wave's own login unless you pick another here. Waves don't use these yet, so every role still runs on the wave's own login.</p>
+      <p className="m-0 text-ws-ink2">Each role of a wave runs on the wave's own login unless you pick another here. A role whose login is off runs on the wave's own; one that can't run where you put it stops the wave's start, and the wave says which.</p>
       <div data-wave-roles className="grid grid-cols-[136px_minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-1.5">
         {roles.map(({ role, choice, problem }) => (
           <div key={role} data-wave-role={role} className="col-span-4 grid grid-cols-subgrid items-center gap-y-1">

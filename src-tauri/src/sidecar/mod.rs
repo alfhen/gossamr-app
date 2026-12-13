@@ -317,17 +317,7 @@ impl Sidecar {
                 drop(inner);
                 return self.connect_away(away).await;
             }
-            match &inner.token {
-                Some(token) => token.clone(),
-                None => {
-                    let refused = |e: crate::error::Error| format!("The harness needs Gossamr's key from the Keychain, which couldn't be read: {e}");
-                    self.keep.reread().map_err(refused)?;
-                    let found = self.keep.load().map_err(refused)?;
-                    let token = found.as_deref().and_then(Token::parse).ok_or("Gossamr has no key for the harness yet. It makes one when it first starts the harness.")?;
-                    inner.token = Some(token.clone());
-                    token
-                }
-            }
+            self.local_token(&mut inner)?
         };
         let client = match self.retrying(|| Client::connect_any_protocol(&self.dir, &token, self.limits.prove_within)).await {
             Ok(client) => client,
@@ -452,6 +442,29 @@ impl Sidecar {
     }
 
     /// The chosen server, if any, with its token and the move it is of.
+    fn local_token(&self, inner: &mut Inner) -> Result<Token, String> {
+        if let Some(token) = &inner.token {
+            return Ok(token.clone());
+        }
+        let refused = |e: crate::error::Error| format!("The harness needs Gossamr's key from the Keychain, which couldn't be read: {e}");
+        self.keep.reread().map_err(refused)?;
+        let found = self.keep.load().map_err(refused)?;
+        let token = found.as_deref().and_then(Token::parse).ok_or("Gossamr has no key for the harness yet. It makes one when it first starts the harness.")?;
+        inner.token = Some(token.clone());
+        Ok(token)
+    }
+
+    /// What a wave's workflow host needs: the harness program, the data folder it serves and the client token. Refused
+    /// while agents run on your server: the host is a process on this Mac that reaches its harness through that
+    /// folder, so its agents would run here and not where Settings sends them.
+    pub async fn local_host(&self) -> Result<(PathBuf, PathBuf, Token), String> {
+        let mut inner = self.work.lock().await;
+        if let Some(away) = self.away(&mut inner) {
+            return Err(format!("Waves run on this Mac's harness only, and agents run on {} now. Move them back to this Mac in Settings > Harness first.", away.server.host));
+        }
+        Ok((self.program.clone(), self.dir.clone(), self.local_token(&mut inner)?))
+    }
+
     fn away(&self, inner: &mut Inner) -> Option<Away> {
         let server = inner.server.clone()?;
         let token = self.server_token(inner).and_then(|token| token.ok_or_else(|| format!("Gossamr has no token for the harness on {}. Give it in Settings > Harness.", server.host)));

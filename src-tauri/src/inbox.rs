@@ -300,6 +300,9 @@ pub struct Core {
     /// Held from the cap check to the end of a run's launch. Removing a provider instance takes it too, so a launch that
     /// has resolved its instance can't finish on one that was removed meanwhile. The run service shares this lock.
     pub(crate) launching: Arc<tokio::sync::Mutex<()>>,
+    /// The waves whose workflow host this app runs now, and what stops each: a wave on the host whose host isn't here
+    /// was cut.
+    pub(crate) hosting: Mutex<HashMap<String, Arc<Notify>>>,
     /// The window gained focus: sync if it has been a while and no failure is being waited out.
     pub focus: Notify,
     /// The harness's own copy of each open permission request, by run and request: what the page shows and an allow is
@@ -445,6 +448,7 @@ impl Core {
             sign_in: tokio::sync::Mutex::new(()),
             draft_gate: tokio::sync::Mutex::new(()),
             launching: Arc::default(),
+            hosting: Mutex::default(),
             focus: Notify::new(),
         }
     }

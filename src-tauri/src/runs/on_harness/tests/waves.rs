@@ -362,3 +362,157 @@ async fn a_waves_workflow_that_starts_after_its_turn_reopens_the_run_and_its_end
     assert_eq!(finished.loose_ends, Some(crate::domain::LooseEnds { unreported: true, ..Default::default() }), "the finish says what it left, as a turn's end does");
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Blocked, "a wave that gave no report can be resumed");
 }
+
+/// What the prep answers, and what each of the stand-in pipeline's agents answers too: the mock plays one script.
+const PREPARES: &str = r#"{"prompt": null}
+{"call": {"name": "result", "input": {"prs": [{"id": "T01", "title": "Add the cart", "branch": "feat/cart", "notes": "Build plan entry T01."}], "checks": ["cargo test"], "context": "A shop."}}}
+{"end": "done"}"#;
+
+/// A stand-in for agent-pr-pipeline: its wave workflow opens the pull request with a step that writes, builds with an
+/// agent, then waits on a slow step until the test lets it go. Each step counts its runs in the wave's temp folder.
+fn stand_in_pipeline(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join("workflows")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::create_dir_all(root.join("agents")).unwrap();
+    std::fs::write(root.join("agents/implementer.md"), "---\nname: implementer\n---\n\nYou build one plan entry.\n").unwrap();
+    std::fs::write(
+        root.join("workflows/run-wave.js"),
+        "const io = name => `PIPELINE_IO_TMP=${args.tmp} bash ${args.pluginRoot}/scripts/io.sh ${name}`\n\
+         await agentPrPipelineScript({ command: io('opened.sh'), label: 'Open PR' })\n\
+         await agent(`Build ${args.prs[0].id}`, { label: 'Implement', agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree' })\n\
+         await agentPrPipelineScript({ command: io('slow.sh'), label: 'Bot status' })\n\
+         return { prs: args.prs.map(pr => ({ id: pr.id, ready: true })) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/io.sh"),
+        "echo run >> \"$PIPELINE_IO_TMP/$1.count\"\n\
+         while [ \"$1\" = slow.sh ] && [ ! -e \"$PIPELINE_IO_TMP/release\" ]; do sleep 0.1; done\n\
+         echo ok\n",
+    )
+    .unwrap();
+}
+
+async fn until_wave(rig: &Rig, id: &str, what: &str, done: impl Fn(&Wave) -> bool) -> Wave {
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let wave = rig.fx.core.wave_in(&rig.fx.scope, id).await.unwrap();
+            if done(&wave) {
+                return wave;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    match waited {
+        Ok(wave) => wave,
+        Err(_) => panic!("the wave never {what}: {:?}", rig.fx.core.wave_in(&rig.fx.scope, id).await.map(|w| (w.state, w.said, w.workflow, w.unsure))),
+    }
+}
+
+fn runs_of(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+#[tokio::test]
+async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_without_repeating_a_step_that_ended() {
+    let (_repo, _, git) = bare_repo();
+    let mut served = Served::idle();
+    // The harness's own data folder, where the host keeps its journals, as the app's harness does.
+    let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
+    served.serve_on(PREPARES, 8, setup);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, MOCK, 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    repo_files(rig.fx.github_routes.as_ref().unwrap(), true, true);
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+
+    let tmp = rig.fx.core.data_dir().join("waves").join(&wave.id).join("tmp");
+    let running = until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    assert_eq!(running.state, WaveState::Running);
+    let args = running.args.clone().expect("what the prep chose is on the wave");
+    assert_eq!((&args["prs"][0]["branch"], &args["repo"], &args["feedback"]), (&serde_json::json!("feat/cart"), &serde_json::json!("acme/webshop"), &serde_json::json!(false)));
+    // Read from the journal every few seconds while the host runs.
+    let calls = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let calls = rig.fx.core.with_app_db(|db| db.wave_calls(&wave.id)).await.unwrap();
+            if calls.len() == 2 {
+                return calls;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+    let calls = calls.await.expect("the prep's agent and the build's, each followed as a run");
+    for (_, run) in &calls {
+        let run = rig.fx.core.run(run).await.unwrap().unwrap();
+        assert_eq!(run.spec.role.as_str(), crate::runs::consumer::WAVE_ROLE);
+        assert!(rig.fx.core.is_wave_run(&run.id).await, "Pip neither wakes for nor answers a wave's agent");
+        assert_eq!(rig.fx.core.wave_run(&run.id).await, None, "the guard lets it start no workflow, merge or push to the default branch");
+    }
+    let refused = rig.svc.cleanup(&calls[0].1).await.unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_CALL_CLEANUP);
+
+    // The app quits: its host goes with it.
+    let stop = rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap();
+    stop.notify_one();
+    let cut = until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted).await;
+    assert_eq!(cut.unsure, ["Bot status"], "only the step that started and did not end is put to you: {:?}", cut.said);
+
+    std::fs::write(tmp.join("release"), "").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    let done = until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+    assert!(done.unsure.is_empty());
+    assert_eq!(runs_of(&tmp.join("opened.sh.count")), 1, "the step that wrote and ended is replayed from the journal, not run again");
+    assert_eq!(runs_of(&tmp.join("slow.sh.count")), 2, "the unsure step runs again only on your Resume");
+    let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+}
+
+#[tokio::test]
+async fn a_prep_that_names_a_branch_the_repo_has_fails_the_wave_and_says_so_before_any_build() {
+    let (_repo, _, git) = bare_repo();
+    let mut served = Served::idle();
+    let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
+    served.serve_on(PREPARES, 8, setup);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, MOCK, 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    let routes = rig.fx.github_routes.clone().unwrap();
+    repo_files(&routes, true, true);
+    crate::codehost::github::testserver::add_route(&routes, "/repos/acme/webshop/branches/feat/cart", vec![crate::codehost::github::testserver::Reply::ok(r#"{"name": "feat/cart"}"#)]);
+    crate::codehost::github::testserver::add_route(&routes, "/repos/acme/webshop/contents/docs/goals.md?ref=refs%2Fheads%2Ffeat%2Fcart", vec![crate::codehost::github::testserver::file_reply("# Goals\n")]);
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let failed = until_wave(&rig, &wave.id, "failed", |w| w.state == WaveState::Failed).await;
+    assert_eq!(failed.said.as_deref(), Some("Gossamr refused the prep's choice: feat/cart is already a branch of acme/webshop"));
+    assert!(failed.workflow.is_none() && failed.args.is_none(), "no workflow started");
+    let tmp = rig.fx.core.data_dir().join("waves").join(&wave.id).join("tmp");
+    assert_eq!(runs_of(&tmp.join("opened.sh.count")), 0);
+}
+
+#[tokio::test]
+async fn a_role_that_cant_run_refuses_the_start_and_the_wave_says_which_and_why() {
+    let served = Served::new(PREPARES, 4);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, "claude", 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    repo_files(rig.fx.github_routes.as_ref().unwrap(), true, true);
+    crate::config::AppConfig::update(&rig.fx.core.data_dir(), |config| {
+        config.providers.push(crate::connections::ProviderInstance { id: "codex".into(), driver: crate::connections::Driver::Codex, display_name: "Codex".into(), ..crate::connections::default_claude() });
+        config.set_wave_role("reviewer", Some(&crate::model_choice::ModelChoice { instance_id: "codex".into(), model: "default".into(), effort: None })).unwrap();
+    })
+    .unwrap();
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap_err().to_string();
+    assert!(refused.starts_with("The role reviewer runs on Codex, which needs a model picked for it"), "{refused}");
+    let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!((wave.state, wave.said.as_deref()), (WaveState::Proposed, Some(refused.as_str())), "it stays proposed and says why");
+    assert!(sessions(&served).await.is_empty(), "nothing ran");
+}

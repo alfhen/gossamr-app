@@ -286,6 +286,51 @@ pub fn wave_roles(config: &AppConfig, found: &Found, standing: impl Fn(&Provider
     WAVE_ROLES.iter().map(|role| row(role)).collect()
 }
 
+/// A role of a wave that runs away from the wave's own login: its role, its login and its choice.
+#[derive(Clone, Debug)]
+pub struct RoleOn {
+    pub role: &'static str,
+    pub on: ProviderInstance,
+    pub choice: ModelChoice,
+}
+
+/// The roles a wave on `own` runs elsewhere, for its `--roles-on` file. A role whose login is off runs on the wave's own,
+/// as a run waits for none that is off. The error names the first role that can't run, and why. A role on another
+/// provider must name a model: the pipeline names Claude's, which go with a role on the wave's own provider only.
+pub fn roles_on(config: &AppConfig, found: &Found, standing: impl Fn(&ProviderInstance) -> Standing, own: Driver) -> Result<Vec<RoleOn>, String> {
+    let mut out = vec![];
+    for role in WAVE_ROLES {
+        let choice = match config.wave_role(role) {
+            None => continue,
+            Some(Err(())) => return Err(format!("Gossamr can't read the choice for the role {role}. Pick again in Settings > Wave roles.")),
+            Some(Ok(choice)) => choice,
+        };
+        let name = config.providers.iter().find(|p| p.id == choice.instance_id).map_or("That instance", |p| p.display_name.as_str());
+        let reason = match check_role_choice(config, &choice, found) {
+            Err(reason) => Some(reason),
+            Ok(_) => match resolve(config, Use::Agents, Some(&ModelChoice { effort: None, ..choice.clone() }), found, &standing) {
+                Resolution::Unavailable(reason) => Some(reason),
+                Resolution::Ready { .. } => None,
+            },
+        };
+        let words = match reason {
+            Some(Reason::Off) => continue,
+            Some(Reason::BadModel) => Some("pick a model for it".to_owned()),
+            Some(reason) => Some(reason.words(Use::Agents, name).trim_end_matches('.').to_owned()),
+            None => None,
+        };
+        if let Some(words) = words {
+            return Err(format!("The role {role} can't run: {words}. Change it in Settings > Wave roles."));
+        }
+        let on = config.providers.iter().find(|p| p.id == choice.instance_id).cloned().ok_or("an instance went")?;
+        if on.driver != own && choice.explicit_model().is_none() {
+            return Err(format!("The role {role} runs on {name}, which needs a model picked for it: the pipeline names Claude's models only. Pick one in Settings > Wave roles."));
+        }
+        out.push(RoleOn { role, on, choice });
+    }
+    Ok(out)
+}
+
 /// What the probes and the shell capture know about an instance. The resolver asks; it never spawns anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Standing {
@@ -668,6 +713,31 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_waves_roles_on_leave_out_a_role_whose_login_is_off_and_refuse_one_that_cant_run_or_names_no_model_away_from_claude() {
+        let mut config = config();
+        config.providers.push(codex("codex", &["gpt-7"]));
+        let set = |config: &mut AppConfig, role: &str, choice: ModelChoice| config.set_wave_role(role, Some(&choice)).unwrap();
+        set(&mut config, "reviewer", pick("codex", "gpt-7"));
+        set(&mut config, "tester", pick("claude_2", "default"));
+        let on = roles_on(&config, &Found::default(), |_| READY, Driver::Claude).unwrap();
+        let rows: Vec<_> = on.iter().map(|r| (r.role, r.on.id.as_str(), r.choice.model.as_str())).collect();
+        assert_eq!(rows, [("tester", "claude_2", "default"), ("reviewer", "codex", "gpt-7")], "in the pipeline's order, and Default is the login's own on Claude");
+
+        config.providers.iter_mut().find(|p| p.id == "codex").unwrap().enabled = false;
+        let on = roles_on(&config, &Found::default(), |_| READY, Driver::Claude).unwrap();
+        assert_eq!(on.iter().map(|r| r.role).collect::<Vec<_>>(), ["tester"], "a role on a login that is off runs on the wave's own");
+
+        config.providers.iter_mut().find(|p| p.id == "codex").unwrap().enabled = true;
+        let signed_out = roles_on(&config, &Found::default(), |p| Standing { signed_in: p.id != "codex", ..READY }, Driver::Claude).unwrap_err();
+        assert_eq!(signed_out, "The role reviewer can't run: Waits until Codex is signed in. Change it in Settings > Wave roles.");
+        set(&mut config, "reviewer", pick("codex", "default"));
+        let no_model = roles_on(&config, &Found::default(), |_| READY, Driver::Claude).unwrap_err();
+        assert!(no_model.starts_with("The role reviewer runs on Codex, which needs a model picked for it"), "{no_model}");
+        set(&mut config, "reviewer", pick("gone", "gpt-7"));
+        assert!(roles_on(&config, &Found::default(), |_| READY, Driver::Claude).unwrap_err().contains("The role reviewer can't run: That instance was removed"));
     }
 
     #[test]

@@ -387,6 +387,9 @@ const SIMULATED: [EventKind, string, keyof typeof P, string][] = [
 ];
 
 /** In-memory backend with sample data, used for `pnpm dev` in a browser and until a Jira site is connected. */
+/** As `WAVE_ENDED` in wave_host.rs. */
+const MOCK_WAVE_ENDED = "This wave's workflow ended. Ask Pip for a new wave for what is left.";
+
 export class MockBackend implements Backend {
   readonly kind = "mock" as const;
   private snap = sampleSnapshot();
@@ -1537,6 +1540,7 @@ export class MockBackend implements Backend {
     const wave = this.waves.find((w) => w.id === id);
     const from: readonly WaveState[] = action === "resume" ? ["interrupted", "blocked"] : ["proposed"];
     if (!wave || !from.includes(wave.state)) throw new Error(action === "resume" ? "Only a wave that was cut short or is blocked can be resumed." : "This wave was already started or declined.");
+    if (action === "resume" && wave.prep && wave.state === "blocked") throw new Error(MOCK_WAVE_ENDED);
     if (action === "start" && wave.base) throw new Error(WAVE_BASE_NOT_YET);
     if (action === "start") {
       const on = this.runs.choiceFor(wave.workstream)?.instanceId;
@@ -1545,6 +1549,14 @@ export class MockBackend implements Backend {
     }
     wave.state = action === "decline" ? "declined" : "running";
     wave.decidedAt ??= new Date().toISOString();
+    // As the desktop's host: a prep chooses each entry's branch and the checks, shown before the first build.
+    if (action === "start") {
+      wave.prep = "wf-0000a001";
+      wave.workflow = "wf-0000a002";
+      wave.args = { prs: wave.entries.map((e, n) => ({ id: `W${n + 1}`, title: e, branch: `feat/${e.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}` })), checks: ["pnpm test"] };
+      wave.said = null;
+    }
+    if (action === "resume") wave.unsure = [];
     this.workstreams.changed();
   }
 

@@ -120,7 +120,7 @@ fn name_in(file: &Path) -> Option<String> {
 }
 
 /// Where the plugin is, asked of `claude plugin list` rather than read from the login's own files.
-fn plugin_folder(plugin: &str, places: &Places) -> Result<PathBuf, String> {
+pub fn plugin_folder(plugin: &str, places: &Places) -> Result<PathBuf, String> {
     let listed = plugins(places).ok_or("`claude plugin list --json` did not say where its plugin is")?;
     let enabled = listed.iter().filter(|entry| entry["enabled"] == true && entry["id"].as_str().is_some_and(|id| id.split('@').next() == Some(plugin)));
     let mut folders: Vec<&str> = enabled.filter_map(|entry| entry["installPath"].as_str()).collect();

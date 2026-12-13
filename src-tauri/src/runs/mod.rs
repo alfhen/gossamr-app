@@ -25,6 +25,7 @@ pub mod service;
 mod terminal_open;
 pub mod toolchain;
 pub mod tracker;
+pub mod wave_host;
 pub mod waves;
 
 /// Clones, git, the shell environment and the provider logins belong to the harness; the app reaches them by these paths.

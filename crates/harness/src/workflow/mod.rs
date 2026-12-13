@@ -58,12 +58,12 @@ pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    Run { script: PathBuf, args: Value, provider: String, login: Option<String>, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf>, roles_on: Option<PathBuf>, tied: bool },
+    Run { script: PathBuf, args: Value, provider: String, login: Option<String>, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf>, roles_on: Option<PathBuf>, tied: bool, name: Option<String> },
     Resume { run: String, repeat: Vec<String>, forget: Vec<String>, tied: bool },
 }
 
 /// `workflow run <script> [--args <json>] [--provider <name>] [--login <folder>] [--permissions ask|auto] [--repo
-/// <owner/name>] [--roles <folder>] [--scripts <folder>] [--roles-on <file>]` or `workflow resume <run> [--repeat
+/// <owner/name>] [--roles <folder>] [--scripts <folder>] [--roles-on <file>] [--run <name>]` or `workflow resume <run> [--repeat
 /// <call>]... [--forget <call>]...`, each with `--data`, `--token-stdin` and `--until-stdin-closes`, which needs it.
 pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
     let (mut data, mut token_stdin, mut tied, mut flags, mut rest) = (None, false, false, vec![], vec![]);
@@ -86,7 +86,7 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
     };
     let command = match rest.as_slice() {
         _ if tied && !token_stdin => return None,
-        ["run", script] if known(&["--args", "--provider", "--login", "--permissions", "--repo", "--roles", "--scripts", "--roles-on"]) => Command::Run {
+        ["run", script] if known(&["--args", "--provider", "--login", "--permissions", "--repo", "--roles", "--scripts", "--roles-on", "--run"]) => Command::Run {
             script: script.into(),
             args: once("--args")?.map(serde_json::from_str).transpose().ok()?.unwrap_or(Value::Null),
             provider: once("--provider")?.unwrap_or("claude").to_owned(),
@@ -101,6 +101,7 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
             scripts: once("--scripts")?.map(PathBuf::from),
             roles_on: once("--roles-on")?.map(PathBuf::from),
             tied,
+            name: once("--run")?.map(str::to_owned),
         },
         ["resume", run] if known(&["--repeat", "--forget"]) => {
             let named = |name: &str| flags.iter().filter(|(flag, _)| *flag == name).map(|(_, call)| (*call).to_owned()).collect();
@@ -120,10 +121,6 @@ pub fn is_run_name(run: &str) -> bool {
 pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool) -> Result<bool> {
     let dir = data.or_else(crate::store::default_dir).ok_or_else(|| Error::Refused("no data folder: set HARNESS_DATA".into()))?;
     let token = crate::cli::read_token(token_stdin)?;
-    // The harness must be there and know the token before anything is written down.
-    let mut client = Client::connect(&dir, &token).await?;
-    let runs = dir.join(FOLDER);
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&runs)?;
     let gone = Arc::new(tokio::sync::Notify::new());
     if matches!(command, Command::Run { tied: true, .. } | Command::Resume { tied: true, .. }) {
         let gone = gone.clone();
@@ -133,16 +130,33 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
             gone.notify_one();
         });
     }
+    execute_in(command, &dir, token, &std::env::current_dir()?, gone).await
+}
+
+/// `execute` with what it would read from the process given: the data folder, the token, the folder a new run runs in,
+/// and what tells it to stop as a kill would.
+pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, gone: Arc<tokio::sync::Notify>) -> Result<bool> {
+    let dir = dir.to_owned();
+    // The harness must be there and know the token before anything is written down.
+    let mut client = Client::connect(&dir, &token).await?;
+    let runs = dir.join(FOLDER);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&runs)?;
     let (run, journal, repeat) = match command {
-        Command::Run { script, args, provider, login, permissions, repo, roles, scripts, roles_on, .. } => {
-            let cwd = std::env::current_dir()?;
+        Command::Run { script, args, provider, login, permissions, repo, roles, scripts, roles_on, name, .. } => {
+            if name.as_deref().is_some_and(|name| !is_run_name(name)) {
+                return Err(Error::Refused("--run must be wf- and 8 hex digits".into()));
+            }
+            let cwd = cwd.to_owned();
             let absolute = |path: PathBuf| cwd.join(path);
             let script = absolute(script).canonicalize().map_err(|e| Error::Refused(format!("the workflow script: {e}")))?;
             let roles_on = roles_on.map(|path| read_roles_on(&absolute(path))).transpose()?.unwrap_or_default();
             let header = Header { script, args, cwd: cwd.clone(), provider, login, permissions, repo, roles: roles.map(absolute), scripts: scripts.map(absolute), roles_on };
             check_logins(&mut client, &header).await?;
-            let run = format!("wf-{}", random_hex(8));
-            std::fs::DirBuilder::new().mode(0o700).create(runs.join(&run))?;
+            let run = name.unwrap_or_else(|| format!("wf-{}", random_hex(8)));
+            std::fs::DirBuilder::new().mode(0o700).create(runs.join(&run)).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Error::Refused(format!("there is a workflow run {run} already")),
+                _ => e.into(),
+            })?;
             (run.clone(), Journal::create(&runs.join(&run), header)?, HashSet::new())
         }
         Command::Resume { run, repeat, forget, .. } => {
@@ -1031,7 +1045,7 @@ mod tests {
     #[test]
     fn run_and_resume_take_their_flags_once_and_anything_else_is_refused() {
         let (command, data, token) = parse(&["run", "w.js", "--args", "{\"a\":1}", "--provider", "mock", "--login", "/l", "--scripts", "s", "--data", "d", "--token-stdin"]).unwrap();
-        let expected = Command::Run { script: "w.js".into(), args: json!({"a": 1}), provider: "mock".into(), login: Some("/l".into()), permissions: Permissions::Ask, repo: None, roles: None, scripts: Some("s".into()), roles_on: None, tied: false };
+        let expected = Command::Run { script: "w.js".into(), args: json!({"a": 1}), provider: "mock".into(), login: Some("/l".into()), permissions: Permissions::Ask, repo: None, roles: None, scripts: Some("s".into()), roles_on: None, tied: false, name: None };
         assert_eq!((command, data, token), (expected, Some("d".into()), true));
         let (command, ..) = parse(&["resume", "wf-0123abcd", "--repeat", "k-1", "--forget", "k-3", "--repeat", "k-2"]).unwrap();
         assert_eq!(command, Command::Resume { run: "wf-0123abcd".into(), repeat: vec!["k-1".into(), "k-2".into()], forget: vec!["k-3".into()], tied: false });
@@ -1040,7 +1054,7 @@ mod tests {
         let (command, ..) = parse(&["run", "w.js"]).unwrap();
         assert!(matches!(command, Command::Run { provider, args: Value::Null, .. } if provider == "claude"));
         assert!(matches!(parse(&["run", "w.js", "--permissions", "auto"]), Some((Command::Run { permissions: Permissions::Auto, .. }, ..))));
-        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"], &["run", "w.js", "--until-stdin-closes"], &["run", "w.js", "--login", "a", "--login", "b"]] {
+        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"], &["run", "w.js", "--until-stdin-closes"], &["run", "w.js", "--login", "a", "--login", "b"], &["resume", "wf-0123abcd", "--run", "wf-00000000"]] {
             assert_eq!(parse(wrong), None, "{wrong:?}");
         }
     }

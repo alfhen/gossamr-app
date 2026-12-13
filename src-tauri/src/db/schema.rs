@@ -598,7 +598,25 @@ const WAVE_BASE: &str = "
 ALTER TABLE waves ADD COLUMN base TEXT;
 ALTER TABLE waves ADD COLUMN default_branch TEXT;";
 
-const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS, WAVES, WAVE_BASE];
+/// A wave on the workflow host: its prep's run and its workflow's (`wf-` names), the checked arguments as JSON, why it
+/// was refused or stopped, how it ended (`done`, `blocked` or `failed`) once it has, and the steps its host left
+/// unfinished when it stopped, as a JSON list of `[key, label]`. `wave_calls` holds the run each of its sessions is
+/// followed as.
+const WAVE_HOST: &str = "
+ALTER TABLE waves ADD COLUMN prep TEXT;
+ALTER TABLE waves ADD COLUMN workflow TEXT;
+ALTER TABLE waves ADD COLUMN args TEXT;
+ALTER TABLE waves ADD COLUMN said TEXT;
+ALTER TABLE waves ADD COLUMN ended TEXT;
+ALTER TABLE waves ADD COLUMN unsure TEXT;
+CREATE TABLE wave_calls (
+  run_id TEXT PRIMARY KEY,
+  wave_id TEXT NOT NULL,
+  session TEXT NOT NULL UNIQUE
+);
+CREATE INDEX wave_calls_by_wave ON wave_calls(wave_id);";
+
+const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS, WAVES, WAVE_BASE, WAVE_HOST];
 
 const APP_TABLES: &[&str] = &["proposals", "runs", "run_events", "run_messages", "run_reports", "run_report_tokens", "pip_turns", "workstreams", "workstream_events"];
 
