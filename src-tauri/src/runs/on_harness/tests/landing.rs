@@ -358,3 +358,22 @@ async fn each_pull_request_is_listed_before_any_lands_and_each_outcome_as_it_com
     let done = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
     assert!(done.landing[0].merged && !done.landing[1].merged && done.landing[1].said != midway.landing[1].said, "{:?}", done.landing);
 }
+
+#[tokio::test]
+async fn a_github_connection_that_cant_be_opened_leaves_each_ready_pull_request_to_you_and_says_why() {
+    let (_served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(ANSWERS).await;
+    github(&rig, &Gh::default());
+    let connection = settings(&rig, LandingMode::AllFive, true).await;
+    let journal = json!({
+        "calls": Spec::default().calls.iter().enumerate().map(|(n, (label, role, answer))| json!({ "kind": "agent", "label": label, "role": format!("agent-pr-pipeline:{role}"), "session": format!("s-{n}"), "answer": answer })).collect::<Vec<_>>(),
+        "done": Spec::default().done,
+    });
+    let mut found = crate::domain::wave_landing::found(&json!({ "prs": [{ "id": "T01", "branch": "feat/cart" }] }), &journal);
+    found.push(crate::domain::wave_landing::Found { id: "T02".into(), branch: "feat/pay".into(), ready: true, number: Some(13), verified_sha: Some(SHA.into()), verdict: None, unverified: None });
+    rig.fx.core.break_code_host(&connection);
+    assert!(rig.fx.core.land_wave(&wave, Ok(found)).await.unwrap());
+    let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!(wave.landing.iter().map(|l| (l.pr.as_str(), l.number, l.merged)).collect::<Vec<_>>(), [("T01", Some(12), false), ("T02", Some(13), false)]);
+    assert!(wave.landing.iter().all(|l| l.said.starts_with("You merge it: Gossamr couldn't open its GitHub connection: ")), "{:?}", wave.landing);
+    assert!(merges(&rig).is_empty());
+}

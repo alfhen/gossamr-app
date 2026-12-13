@@ -383,7 +383,7 @@ impl Core {
         let host = match self.code_host(&connection_id).await {
             Ok(host) => host,
             Err(e) => {
-                let why = format!("Gossamr couldn't reach GitHub: {e}");
+                let why = format!("Gossamr couldn't open its GitHub connection: {e}");
                 let landing: Vec<PrLanding> = found.iter().map(|f| yours(&f.id, f.number, &why)).collect();
                 self.note_wave_landing(&wave.id, &landing).await?;
                 return Ok(true);
