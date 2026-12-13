@@ -8,8 +8,6 @@ use serde_json::Value;
 
 use crate::inbox::landing::Verdict;
 
-/// Roles whose calls push to a pull request's branch.
-const WRITERS: [&str; 5] = ["implementer", "fixer", "docs-writer", "bot-answerer", "land-fixer"];
 /// Roles whose answer says which head passed the checks.
 const CHECKERS: [&str; 2] = ["tester", "verifier"];
 const SAFETY: &str = "merge-safety";
@@ -70,24 +68,28 @@ fn role_of(call: &Value) -> &str {
 }
 
 /// Whether a test or verify call's answer passed, read as run-wave.js reads it: never by its own `pass`, but by its
-/// checks, at least one run and none failed. Stricter than the pipeline, a refused check or an eval that neither passed
-/// nor was left to CI fails it.
+/// checks, at least one run and none failed. Stricter than the pipeline, a refused check, a verifier's own `extra`
+/// check that failed or an eval that neither passed nor was left to CI fails it. It is still the agent's report: green
+/// CI on the same commit is what backs it.
 fn passed(answer: &Value) -> bool {
-    let checks = answer["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let evals = answer["evals"].as_array().map(Vec::as_slice).unwrap_or_default();
-    !checks.is_empty() && checks.iter().all(|check| check["pass"] == true && check["refused"] != true) && evals.iter().all(|e| e["result"] == "pass" || e["result"] == "ci")
+    let list = |key: &str| answer[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    let (checks, extra, evals) = (list("checks"), list("extra"), list("evals"));
+    !checks.is_empty()
+        && checks.iter().chain(extra).all(|check| check["pass"] == true && check["refused"] != true)
+        && evals.iter().all(|e| e["result"] == "pass" || e["result"] == "ci")
 }
 
 fn is_sha(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// `n:sha` or `n:sha:auto`, as run-wave.js gives a pull request it checked for landing.
-fn land_pair(value: &Value) -> Option<(u64, String)> {
-    let mut parts = value.as_str()?.split(':');
-    let number = parts.next()?.parse().ok()?;
-    let sha = parts.next().filter(|sha| is_sha(sha))?.to_owned();
-    Some((number, sha))
+/// run-wave.js's `land` value for a pull request it checked for landing: its number, the commit, and whether it said
+/// an agent may merge it (`n:sha:auto`). Anything after the commit but `auto`, or nothing, leaves it to you.
+fn land_pair(value: &Value) -> Option<(u64, String, bool)> {
+    let parts: Vec<&str> = value.as_str()?.split(':').collect();
+    let number = parts.first()?.parse().ok()?;
+    let sha = parts.get(1).filter(|sha| is_sha(sha))?.to_string();
+    Some((number, sha, parts.len() == 3 && parts[2] == "auto"))
 }
 
 /// Each pull request of `args` (the wave's checked arguments), as `summary`, the workflow's journal with each agent
@@ -110,12 +112,11 @@ pub fn found(args: &Value, summary: &Value) -> Vec<Found> {
             let answer = done["prs"].as_array().into_iter().flatten().find(|pr| pr["id"] == id);
             let ready = answer.is_some_and(|pr| pr["ready"] == true);
             let pair = answer.and_then(|pr| land_pair(&pr["land"]));
-            let last_writer = own.iter().rposition(|call| WRITERS.contains(&role_of(call)));
-            let checked = own.iter().enumerate().rev().find(|(_, call)| CHECKERS.contains(&role_of(call)));
+            // A push after it leaves the head it reported behind, which `land` finds: the head must be this one.
+            let checked = own.iter().rev().find(|call| CHECKERS.contains(&role_of(call)));
             let (verified_sha, unverified) = match checked {
                 None => (None, Some("no test or verify call checked it".to_owned())),
-                Some((at, _)) if last_writer.is_some_and(|w| w > at) => (None, Some("a change was pushed after its last check".to_owned())),
-                Some((_, call)) => match call["answer"]["headSha"].as_str().filter(|sha| is_sha(sha)) {
+                Some(call) => match call["answer"]["headSha"].as_str().filter(|sha| is_sha(sha)) {
                     Some(sha) if passed(&call["answer"]) => (Some(sha.to_owned()), None),
                     _ => (None, Some("its last check didn't pass on a full commit".to_owned())),
                 },
@@ -123,7 +124,7 @@ pub fn found(args: &Value, summary: &Value) -> Vec<Found> {
             let safety = own.iter().rposition(|call| role_of(call) == SAFETY);
             let every_session = own.iter().all(|call| call["session"].is_string());
             let verdict = match (safety, &pair) {
-                (Some(at), Some((_, sha))) if !unclear && every_session => {
+                (Some(at), Some((_, sha, true))) if !unclear && every_session => {
                     let safety = own[at];
                     let session = safety["session"].as_str().unwrap_or_default().to_owned();
                     let others = own.iter().enumerate().filter(|(i, _)| *i != at);
@@ -132,7 +133,7 @@ pub fn found(args: &Value, summary: &Value) -> Vec<Found> {
                 }
                 _ => None,
             };
-            Found { id: id.to_owned(), branch: branch.to_owned(), ready, number: pair.map(|(n, _)| n), verified_sha, verdict, unverified }
+            Found { id: id.to_owned(), branch: branch.to_owned(), ready, number: pair.map(|(n, _, _)| n), verified_sha, verdict, unverified }
         })
         .collect()
 }
@@ -193,10 +194,17 @@ mod tests {
     }
 
     #[test]
-    fn a_push_after_the_last_check_or_a_check_that_failed_verifies_nothing() {
+    fn a_writer_after_the_last_check_leaves_its_head_verified_for_land_to_compare_with_githubs() {
         let mut calls = built();
-        calls.insert(3, call("fix:T01#2", "fixer", "s-fix", json!({})));
-        assert_eq!(found(&args(), &summary(calls))[0].verified_sha, None);
+        calls.insert(3, call("docs:T01", "docs-writer", "s-docs", json!({ "changed": false })));
+        calls.insert(4, call("botanswer:T01#1", "bot-answerer", "s-bot", json!({ "codeChanged": false })));
+        let t01 = &found(&args(), &summary(calls))[0];
+        assert_eq!(t01.verified_sha.as_deref(), Some(SHA), "a later push shows as a head that moved, at land");
+        assert_eq!(t01.verdict.clone().unwrap().built_or_reviewed_by, ["s-build", "s-test", "s-review", "s-docs", "s-bot"]);
+    }
+
+    #[test]
+    fn a_check_that_failed_verifies_nothing() {
         let mut calls = built();
         calls[1] = call("test:T01#1", "tester", "s-test", json!({ "pass": true, "headSha": SHA, "checks": [{ "name": "unit", "pass": true }, { "name": "e2e", "pass": false }] }));
         assert_eq!(found(&args(), &summary(calls))[0].verified_sha, None);
@@ -211,6 +219,12 @@ mod tests {
         let mut calls = built();
         calls[1] = call("verify:T01#1", "verifier", "s-test", json!({ "headSha": SHA, "checks": [{ "name": "unit", "pass": true }], "evals": [{ "id": "E1", "result": "fail" }] }));
         assert_eq!(found(&args(), &summary(calls))[0].verified_sha, None, "an eval that failed");
+        let mut calls = built();
+        calls[1] = call("verify:T01#1", "verifier", "s-test", json!({ "headSha": SHA, "checks": [{ "name": "unit", "pass": true }], "extra": [{ "name": "own", "pass": false }] }));
+        assert_eq!(found(&args(), &summary(calls))[0].verified_sha, None, "a verifier's own check that failed");
+        let mut calls = built();
+        calls[1] = call("verify:T01#1", "verifier", "s-test", json!({ "headSha": SHA, "checks": [{ "name": "unit", "pass": true }], "extra": [{ "name": "own", "pass": true }], "evals": [{ "id": "E1", "result": "ci" }] }));
+        assert_eq!(found(&args(), &summary(calls))[0].verified_sha.as_deref(), Some(SHA));
     }
 
     #[test]
@@ -221,6 +235,12 @@ mod tests {
         let mut no_pair = summary(built());
         no_pair["done"]["prs"][0]["land"] = json!(null);
         assert_eq!(found(&args(), &no_pair)[0].verdict, None);
+        for land in [format!("12:{SHA}"), format!("12:{SHA}:person"), format!("12:{SHA}:auto:more")] {
+            let mut yours = summary(built());
+            yours["done"]["prs"][0]["land"] = json!(land);
+            let t01 = &found(&args(), &yours)[0];
+            assert_eq!((t01.number, &t01.verdict), (Some(12), &None), "the pipeline didn't say an agent may merge it: {land}");
+        }
         let mut calls = built();
         calls[2]["session"] = json!(null);
         assert_eq!(found(&args(), &summary(calls))[0].verdict, None, "a call whose session the journal doesn't name");

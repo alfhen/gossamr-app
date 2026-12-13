@@ -37,6 +37,9 @@ impl Default for Spec {
                 ("implement:T01", "implementer", json!({ "pushed": true })),
                 ("test:T01#1", "tester", json!({ "pass": true, "headSha": SHA, "checks": [{ "name": "ci", "pass": true }] })),
                 ("review:T01#1", "reviewer", json!({ "findings": [] })),
+                // As run-wave.js does for every code pull request: a docs pass and a bot answer, here changing nothing.
+                ("docs:T01", "docs-writer", json!({ "changed": false })),
+                ("botanswer:T01", "bot-answerer", json!({ "codeChanged": false, "threadsAddressed": 0 })),
                 ("safety:T01#land", "merge-safety", json!({ "verdict": "safe", "why": "A small change." })),
             ],
             done: json!({ "prs": [{ "id": "T01", "ready": true, "landMode": "auto", "land": format!("12:{SHA}:auto") }] }),
@@ -46,7 +49,7 @@ impl Default for Spec {
 }
 
 fn write_run_wave(root: &std::path::Path, spec: &Spec) {
-    for role in ["tester", "reviewer", "merge-safety", "fixer"] {
+    for role in ["tester", "reviewer", "merge-safety", "fixer", "docs-writer", "bot-answerer"] {
         std::fs::write(root.join(format!("agents/{role}.md")), format!("---\nname: {role}\n---\n\nYou are the {role}.\n")).unwrap();
     }
     let calls: Vec<Value> = spec.calls.iter().map(|(label, role, answer)| json!({ "label": label, "role": role, "answer": answer })).collect();
@@ -165,9 +168,9 @@ async fn a_host_wave_where_all_five_hold_merges_its_ready_pull_request_at_the_he
         let id = wave.id.clone();
         move |db| db.wave_calls(&id)
     });
-    assert_eq!(summary.await.unwrap().len(), 5, "the prep and the four calls, each a session of its own");
+    assert_eq!(summary.await.unwrap().len(), 7, "the prep and the six calls, each a session of its own");
     assert_eq!(candidate.verified_sha, SHA);
-    assert_eq!(verdict.built_or_reviewed_by.len(), 3, "the build, test and review sessions: {verdict:?}");
+    assert_eq!(verdict.built_or_reviewed_by.len(), 5, "the build, test, review, docs and bot answer sessions: {verdict:?}");
     assert!(!verdict.built_or_reviewed_by.contains(&verdict.session), "the merge-safety call ran in a session of its own");
 }
 
@@ -175,7 +178,9 @@ async fn a_host_wave_where_all_five_hold_merges_its_ready_pull_request_at_the_he
 async fn each_condition_failing_alone_through_a_wave_blocks_its_merge_and_leaves_it_to_you() {
     let other = "d00d000000000000000000000000000000000002";
     let mut unsafe_verdict = Spec::default();
-    unsafe_verdict.calls[3].2 = json!({ "verdict": "person", "why": "It touches payments." });
+    unsafe_verdict.calls[5].2 = json!({ "verdict": "person", "why": "It touches payments." });
+    let mut yours = Spec::default();
+    yours.done["prs"][0]["land"] = json!(format!("12:{SHA}"));
     let mut other_sha = Spec::default();
     other_sha.done["prs"][0]["land"] = json!(format!("12:{other}:auto"));
     let cases: Vec<(&str, Spec, Gh)> = vec![
@@ -190,6 +195,7 @@ async fn each_condition_failing_alone_through_a_wave_blocks_its_merge_and_leaves
         let (landing, merges) = landed(&spec, &gh).await;
         assert!(merges.is_empty(), "{condition}: {merges:?}");
         assert_eq!((landing.len(), landing[0].merged), (1, false));
+        ("the merge-safety verdict is safe", yours, Gh::default()),
         assert!(landing[0].said.starts_with("You merge it: ") && landing[0].said.contains(condition), "{condition}: {}", landing[0].said);
     }
 }
@@ -230,7 +236,7 @@ async fn a_verdict_from_a_session_that_built_or_reviewed_the_change_blocks_the_m
 #[tokio::test]
 async fn a_pull_request_whose_calls_cant_be_mapped_to_it_doesnt_merge() {
     let mut spec = Spec::default();
-    spec.calls.insert(3, ("review", "reviewer", json!({ "findings": [] })));
+    spec.calls.insert(5, ("review", "reviewer", json!({ "findings": [] })));
     let (landing, merges) = landed(&spec, &Gh::default()).await;
     assert!(merges.is_empty(), "{merges:?}");
     assert!(landing[0].said.contains("the merge-safety verdict is safe"), "no verdict was kept: {}", landing[0].said);
