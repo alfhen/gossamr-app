@@ -140,7 +140,9 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
             let script = absolute(script).canonicalize().map_err(|e| Error::Refused(format!("the workflow script: {e}")))?;
             let roles_on = roles_on.map(|path| read_roles_on(&absolute(path))).transpose()?.unwrap_or_default();
             let header = Header { script, args, cwd: cwd.clone(), provider, login, permissions, repo, roles: roles.map(absolute), scripts: scripts.map(absolute), roles_on };
-            check_logins(&mut client, &header).await?;
+            if !unless_gone(&gone, check_logins(&mut client, &header)).await? {
+                return Ok(false);
+            }
             let run = format!("wf-{}", random_hex(8));
             std::fs::DirBuilder::new().mode(0o700).create(runs.join(&run))?;
             (run.clone(), Journal::create(&runs.join(&run), header)?, HashSet::new())
@@ -150,7 +152,9 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
                 return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
             }
             let mut journal = Journal::open(&runs.join(&run)).map_err(|e| Error::Refused(format!("no journal of {run}: {e}")))?;
-            check_logins(&mut client, &journal.header).await?;
+            if !unless_gone(&gone, check_logins(&mut client, &journal.header)).await? {
+                return Ok(false);
+            }
             // All checked before any is written, so a mistyped key forgets none.
             if let Some(key) = forget.iter().find(|key| !journal.calls.get(*key).is_some_and(|call| call.started && call.end.is_none())) {
                 return Err(Error::Refused(format!("{key} is no call of {run} that started and did not end")));
@@ -185,6 +189,19 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
         gone,
     });
     host.run(&folder).await
+}
+
+/// Waits on the check of the logins, unless the stdin of a host tied to it closes first: then false, and the host stops
+/// before it writes a journal or starts its runner, since the app that started it is gone.
+async fn unless_gone(gone: &tokio::sync::Notify, check: impl std::future::Future<Output = Result<()>>) -> Result<bool> {
+    tokio::select! {
+        biased;
+        () = gone.notified() => {
+            eprintln!("harness: workflow stopped: its stdin closed before its logins were checked, so nothing of it started");
+            Ok(false)
+        }
+        checked = check => checked.map(|()| true),
+    }
 }
 
 struct Host {
@@ -495,17 +512,18 @@ impl Host {
     /// whether it is new.
     async fn open(&self, client: &mut Client, key: &str, request: &Value, place: &str) -> Result<(String, bool, bool)> {
         let (open, held) = self.open_op(client, request, place).await?;
-        let (provider, login) = match &open {
+        let asked = match &open {
             Op::Open { provider, login, .. } => (Some(provider.clone()), login.clone()),
             _ => (None, None),
         };
-        let (session, fresh) = match self.in_place(client, place, false).await? {
-            Some(session) => (session, false),
+        // A session found in the call's place is written down as it was opened, which a changed script may not ask now.
+        let (session, fresh, (provider, login)) = match self.in_place(client, place, false).await? {
+            Some(found) => (found.id, false, (Some(found.provider), found.login)),
             None => match client.call(open).await {
-                Ok(opened) => (opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned(), true),
+                Ok(opened) => (opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned(), true, asked),
                 // The killed host's open may have ended just before this one: its session runs and waits for a prompt.
                 Err(e) => match self.in_place(client, place, true).await? {
-                    Some(session) => (session, false),
+                    Some(found) => (found.id, false, (Some(found.provider), found.login)),
                     None => {
                         // Refused, so it never began, and nothing needs its place.
                         if matches!(e, Error::Said(_)) {
@@ -526,10 +544,11 @@ impl Host {
 
     /// The session opened in the worktree or role clone named `place` and not cleaned up, and with `running` only one
     /// whose agent runs.
-    async fn in_place(&self, client: &mut Client, place: &str, running: bool) -> Result<Option<String>> {
+    async fn in_place(&self, client: &mut Client, place: &str, running: bool) -> Result<Option<InPlace>> {
         let sessions = client.call(Op::Sessions).await?;
         let here = |row: &&Value| row["cleaned"] != true && (!running || row["running"] == true) && row["cwd"].as_str().is_some_and(|cwd| Path::new(cwd).file_name() == Some(place.as_ref()));
-        Ok(sessions.as_array().into_iter().flatten().find(here).and_then(|row| row["id"].as_str()).map(str::to_owned))
+        let text = |row: &Value, field: &str| row[field].as_str().map(str::to_owned);
+        Ok(sessions.as_array().into_iter().flatten().find(here).and_then(|row| Some(InPlace { id: text(row, "id")?, provider: text(row, "provider")?, login: text(row, "login") })))
     }
 
     /// Sends a fresh session its prompt and follows it. A session an earlier start opened is read from its first event:
@@ -857,7 +876,7 @@ async fn check_logins(client: &mut Client, header: &Header) -> Result<()> {
         let at = format!("{} ({})", on.provider, on.login.as_deref().unwrap_or("its usual login"));
         let refused = |why: &str| {
             let why = why.trim_start_matches("refused: ").trim_end_matches('.');
-            Err(Error::Refused(format!("{role} can't run on {at}: {why}. No call of this run started")))
+            Err(Error::Refused(format!("{role} can't run on {at}: {why}. This attempt started no new call")))
         };
         if !drivers.contains(&on.provider.as_str()) {
             return refused("this harness has no such provider");
@@ -875,6 +894,13 @@ async fn check_logins(client: &mut Client, header: &Header) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A session found in a call's place, with the provider and login it was opened on.
+struct InPlace {
+    id: String,
+    provider: String,
+    login: Option<String>,
 }
 
 fn what_it_does(request: &Value) -> Value {
