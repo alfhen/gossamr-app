@@ -674,6 +674,21 @@ async fn a_worktree_a_stopped_harness_made_for_a_workflows_call_and_no_session_n
     std::fs::write(rig.worktree(name).join("notes"), "not committed\n").unwrap();
     assert!(again(name, false).await.is_err(), "it holds a change");
     std::fs::remove_file(rig.worktree(name).join("notes")).unwrap();
+    // What the person's git settings hide from a status, and from an unforced removal, is still kept.
+    let at = rig.worktree(name);
+    rig.git(&at, &["config", "status.showUntrackedFiles", "no"]);
+    std::fs::write(at.join("notes"), "not committed\n").unwrap();
+    assert!(again(name, false).await.is_err() && at.join("notes").exists(), "it holds a hidden new file");
+    std::fs::remove_file(at.join("notes")).unwrap();
+    rig.git(&at, &["config", "--unset", "status.showUntrackedFiles"]);
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        rig.git(&at, &["update-index", flag, "README"]);
+        std::fs::write(at.join("README"), "changed\n").unwrap();
+        assert!(again(name, false).await.is_err(), "{flag}");
+        assert_eq!(std::fs::read_to_string(at.join("README")).unwrap(), "changed\n", "{flag}");
+        rig.git(&at, &["update-index", &flag.replace("--", "--no-"), "README"]);
+        rig.git(&at, &["checkout", "--quiet", "--", "README"]);
+    }
 
     let seed = seed(&rig);
     rig.git(&seed, &["commit", "--quiet", "--allow-empty", "-m", "later"]);
@@ -842,6 +857,34 @@ async fn a_role_clone_is_in_the_work_home_apart_from_the_clones_of_repos_and_pus
 }
 
 #[tokio::test]
+async fn a_role_clone_keeps_its_folders_remote_as_written_with_no_credential() {
+    let at = Cloning::new();
+    let seed = seed(&at.rig);
+    // A rewrite of the person's for all their repos that puts a token in, and a URL that holds one.
+    at.rig.git(&seed, &["config", "--global", "url.https://x-access-token:rewritten-secret@mirror.invalid/.insteadOf", "https://example.invalid/"]);
+    at.rig.git(&seed, &["remote", "set-url", "origin", "https://example.invalid/acme/webshop.git"]);
+    at.rig.git(&seed, &["remote", "set-url", "--push", "origin", "https::https://me:literal-secret@example.invalid/acme/webshop.git"]);
+    let clone = at.clone(1, false).await;
+    let config = std::fs::read_to_string(clone.join(".git/config")).unwrap();
+    assert!(!config.contains("secret"), "{config}");
+    let got = |key: &str| at.rig.git(&clone, &["config", "--get", key]);
+    assert_eq!((got("remote.origin.url"), got("remote.origin.pushurl")), ("https://example.invalid/acme/webshop.git".to_owned(), "https::https://example.invalid/acme/webshop.git".to_owned()));
+}
+
+#[tokio::test]
+async fn a_role_clone_reaches_the_remote_its_folder_names_through_a_rewrite_of_the_folders_own() {
+    let at = Cloning::new();
+    let seed = seed(&at.rig);
+    let bare = at.rig.git(&seed, &["config", "--get", "remote.origin.url"]);
+    let base = bare.strip_suffix("acme/webshop.git").unwrap();
+    at.rig.git(&seed, &["config", &format!("url.{base}.insteadOf"), "alias:"]);
+    at.rig.git(&seed, &["remote", "set-url", "origin", "alias:acme/webshop.git"]);
+    let clone = at.clone(1, false).await;
+    assert_eq!(at.rig.git(&clone, &["config", "--get", "remote.origin.url"]), bare);
+    assert!(at.rig.git(&clone, &["ls-remote", "origin", "main"]).ends_with("refs/heads/main"), "the clone reaches it");
+}
+
+#[tokio::test]
 async fn the_sweep_removes_a_role_clone_whose_call_ended_and_whose_work_if_any_was_pushed() {
     let at = Cloning::new();
     // What the run's folder had that no remote has, a tag and a detached HEAD included, is not the role's work.
@@ -947,6 +990,11 @@ async fn no_session_starts_in_a_role_clone_while_it_is_being_removed() {
 async fn the_sweep_keeps_a_role_clone_that_holds_work_of_its_own_and_so_does_a_clean_up() {
     let at = Cloning::new();
     let (changed, committed, detached, stashed, linked) = (at.clone(1, true).await, at.clone(2, true).await, at.clone(3, true).await, at.clone(4, true).await, at.clone(5, true).await);
+    let (assumed, skipped) = (at.clone(6, true).await, at.clone(7, true).await);
+    for (clone, flag) in [(&assumed, "--assume-unchanged"), (&skipped, "--skip-worktree")] {
+        at.rig.git(clone, &["update-index", flag, "README"]);
+        std::fs::write(clone.join("README"), "changed, and no status says so\n").unwrap();
+    }
     let id = at.session(&changed).await;
     at.close(&id).await;
     std::fs::write(changed.join("notes"), "not committed\n").unwrap();
@@ -963,7 +1011,7 @@ async fn the_sweep_keeps_a_role_clone_that_holds_work_of_its_own_and_so_does_a_c
     std::fs::create_dir(&strange).unwrap();
 
     at.harness.sweep_role_clones().await;
-    for (clone, why) in [(&changed, "changes"), (&committed, "a commit"), (&detached, "a commit on no branch"), (&stashed, "a stash"), (&linked, "a worktree"), (&strange, "a name that is no call's")] {
+    for (clone, why) in [(&changed, "changes"), (&committed, "a commit"), (&detached, "a commit on no branch"), (&stashed, "a stash"), (&linked, "a worktree"), (&assumed, "an assume-unchanged edit"), (&skipped, "a skip-worktree edit"), (&strange, "a name that is no call's")] {
         assert!(clone.exists(), "{why}");
     }
     let refused = at.harness.clean_up(&id).await.unwrap_err().to_string();

@@ -2,7 +2,7 @@
 //! written down before it starts and again when it ends, so a later start knows which calls finished, which started
 //! and may have done something, and which never began.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -33,6 +33,31 @@ pub struct Header {
     pub roles: Option<PathBuf>,
     #[serde(default)]
     pub scripts: Option<PathBuf>,
+    /// What each role runs on, from `--roles-on`, by its agent type or the name after its last `:`. Kept here, so a
+    /// resume runs each role where it first ran.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles_on: BTreeMap<String, RoleOn>,
+}
+
+impl Header {
+    /// What the role of this agent type runs on: its own entry, else that of the name after its last `:`.
+    pub fn role_on(&self, agent_type: &str) -> Option<&RoleOn> {
+        self.roles_on.get(agent_type).or_else(|| self.roles_on.get(agent_type.rsplit(':').next()?))
+    }
+}
+
+/// A role's provider and login, and the model and effort its calls run on when given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleOn {
+    pub provider: String,
+    /// A login folder of the provider, as `open` takes it; none is its usual setup.
+    #[serde(default)]
+    pub login: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,7 +194,7 @@ mod tests {
     use serde_json::json;
 
     fn header() -> Header {
-        Header { script: "/w.js".into(), args: json!({"a": 1}), cwd: "/c".into(), provider: "mock".into(), permissions: Default::default(), repo: None, roles: None, scripts: None }
+        Header { script: "/w.js".into(), args: json!({"a": 1}), cwd: "/c".into(), provider: "mock".into(), permissions: Default::default(), repo: None, roles: None, scripts: None, roles_on: BTreeMap::new() }
     }
 
     #[test]

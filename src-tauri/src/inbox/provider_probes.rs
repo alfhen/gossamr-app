@@ -51,7 +51,7 @@ impl Core {
         let asked = harness::providers::Asked { provider: driver.name().into(), folder: folder.map(str::to_owned) };
         let answer = match self.provider_probes.harness.get() {
             Some(connect) => match connect.connect().await {
-                Ok(mut client) => client.call(harness::api::Op::Providers { logins: vec![asked.clone()] }).await.map_err(|e| e.to_string()),
+                Ok(mut client) => client.call(harness::api::Op::Providers { logins: vec![asked.clone()], only_asked: false }).await.map_err(|e| e.to_string()),
                 Err(e) => Err(e),
             },
             None => Err("Gossamr has no harness".into()),
