@@ -41,9 +41,8 @@ impl Db {
         Ok(())
     }
 
-    /// Records that the person landed a wave in `repo` themself. The first time is kept. Test-only on purpose: until the
-    /// app records your own merge of a wave, nothing in it writes this, so every wave waits for you.
-    #[cfg(test)]
+    /// Records that the person landed a wave in `repo` themself. The first time is kept. Only your own Merge of a wave's
+    /// pull request in Gossamr writes this (`Core::merge_yourself`), once GitHub says it merged.
     pub fn record_person_landing(&self, connection_id: &str, repo: &str, at: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO landing_repos (connection_id, repo, mode, person_landed_at) VALUES (?1, lower(?2), 'person', ?3)

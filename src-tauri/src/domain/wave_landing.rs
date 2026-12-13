@@ -54,6 +54,9 @@ pub struct PrLanding {
     pub number: Option<u64>,
     pub merged: bool,
     pub said: String,
+    /// The head the wave verified and Gossamr kept for it: the only commit your own Merge merges at.
+    #[serde(default)]
+    pub sha: Option<String>,
 }
 
 /// The pull request id a call's label names: `review:T01#2` is T01's.

@@ -364,7 +364,7 @@ impl Core {
         if settings.await?.mode != LandingMode::AllFive {
             return Ok(false);
         }
-        let yours = |pr: &str, number: Option<u64>, why: &str| PrLanding { pr: pr.to_owned(), number, merged: false, said: format!("You merge it: {why}") };
+        let yours = |pr: &str, number: Option<u64>, why: &str| PrLanding { pr: pr.to_owned(), number, merged: false, said: format!("You merge it: {why}"), sha: None };
         let found = match found {
             Ok(found) => found.into_iter().filter(|f| f.ready).collect::<Vec<_>>(),
             Err(why) => {
@@ -378,7 +378,7 @@ impl Core {
             return Ok(false);
         }
         // Each is listed before any lands, and each outcome as it comes, so a stop between two merges leaves none unsaid.
-        let mut landing: Vec<PrLanding> = found.iter().map(|f| yours(&f.id, f.number, UNSURE_LANDING)).collect();
+        let landing: Vec<PrLanding> = found.iter().map(|f| yours(&f.id, f.number, UNSURE_LANDING)).collect();
         self.note_wave_landing(&wave.id, &landing).await?;
         let host = match self.code_host(&connection_id).await {
             Ok(host) => host,
@@ -389,9 +389,10 @@ impl Core {
                 return Ok(true);
             }
         };
-        for (at, f) in found.iter().enumerate() {
-            landing[at] = self.land_found(host.as_ref(), &connection_id, &repo, f).await;
-            self.note_wave_landing(&wave.id, &landing).await?;
+        for f in &found {
+            let landed = self.land_found(host.as_ref(), &connection_id, &repo, f).await;
+            let id = wave.id.clone();
+            self.with_app_db(move |db| db.note_pr_landing(&id, &landed)).await?;
         }
         Ok(true)
     }
@@ -404,7 +405,7 @@ impl Core {
     /// Records and lands one pull request of a wave, unless the journal or GitHub leaves it unclear which one it is or
     /// which commit was verified.
     async fn land_found(&self, host: &dyn CodeHost, connection_id: &str, repo: &str, f: &Found) -> PrLanding {
-        let wait = |number: Option<u64>, why: String| PrLanding { pr: f.id.clone(), number, merged: false, said: format!("You merge it: {why}") };
+        let wait = |number: Option<u64>, why: String| PrLanding { pr: f.id.clone(), number, merged: false, said: format!("You merge it: {why}"), sha: None };
         let (Some(number), Some(verified_sha)) = (f.number, f.verified_sha.clone()) else {
             return wait(f.number, f.unverified.clone().unwrap_or_else(|| "the wave didn't check it for landing.".into()));
         };
@@ -415,7 +416,7 @@ impl Core {
         if pull.head_branch != f.branch || !pull.head_repo.as_deref().is_some_and(|head| head.eq_ignore_ascii_case(repo)) {
             return wait(Some(number), format!("#{number} isn't the pull request of {} in {repo}.", f.branch));
         }
-        let c = Candidate { repo: repo.to_owned(), number, verified_sha, verdict: f.verdict.clone() };
+        let c = Candidate { repo: repo.to_owned(), number, verified_sha: verified_sha.clone(), verdict: f.verdict.clone() };
         let recorded = self.with_app_db({
             let connection_id = connection_id.to_owned();
             move |db| db.record_landing_candidate(&connection_id, &c)
@@ -423,14 +424,55 @@ impl Core {
         if let Err(e) = recorded.await {
             return wait(Some(number), format!("Gossamr couldn't keep what the wave verified: {e}"));
         }
-        match self.land(connection_id, repo, number).await {
-            Ok(Outcome::Merged { sha }) => PrLanding { pr: f.id.clone(), number: Some(number), merged: true, said: format!("Merged as {}.", &sha[..sha.len().min(7)]) },
+        let landed = match self.land(connection_id, repo, number).await {
+            Ok(Outcome::Merged { sha }) => PrLanding { pr: f.id.clone(), number: Some(number), merged: true, said: format!("Merged as {}.", &sha[..sha.len().min(7)]), sha: None },
             Ok(Outcome::Blocked { condition, why }) => wait(Some(number), format!("{condition} doesn't hold: {why}.")),
             Ok(Outcome::WaitsForYou(why)) => wait(Some(number), why),
             Ok(Outcome::Refused(why)) => wait(Some(number), format!("GitHub refused the merge: {why}")),
             Ok(Outcome::Unsure(why)) => wait(Some(number), format!("it may have merged, so check it on GitHub first: {why}")),
             Err(e) => wait(Some(number), e.to_string()),
+        };
+        PrLanding { sha: Some(verified_sha), ..landed }
+    }
+
+    /// Your own Merge of pull request `pr` of wave `wave_id`, from its card or Needs you, after you confirmed `sha`, the
+    /// head the wave verified. It merges through the same call as `land`, only while GitHub's head is that commit and the
+    /// pull request merges into the default branch. Only a merge that succeeds here records that you have landed a wave
+    /// in the repo, which "merge when all five hold" waits for: a merge seen on GitHub never counts, since every agent
+    /// holds `gh` as you. Pip and agents have no tool that reaches this.
+    pub async fn merge_yourself(&self, wave_id: &str, pr: &str, sha: &str) -> Result<PrLanding> {
+        let scope = self.wave_scope(wave_id).await?;
+        let wave = self.wave_in(&scope, wave_id).await?;
+        let entry = wave.landing.into_iter().find(|l| l.pr == pr && !l.merged).ok_or_else(|| Error::Input(format!("{pr} of this wave doesn't wait for your merge.")))?;
+        let (Some(number), Some(verified)) = (entry.number, entry.sha.clone()) else {
+            return Err(Error::Input(format!("Gossamr kept no verified head for {pr}, so merge it on GitHub if you want it. That doesn't count as landing a wave here.")));
+        };
+        if verified != sha {
+            return Err(Error::Input(format!("You confirmed {sha}, which isn't the verified head {verified}.")));
         }
+        let (connection_id, repo) = self.code_connection_for(&wave.repo)?;
+        let host = self.code_host(&connection_id).await?;
+        let refused = |why: String| Error::Input(format!("Gossamr didn't merge #{number}: {why}."));
+        let pull = host.pull_head(&repo, number).await.map_err(|e| refused(format!("it couldn't be read: {e}")))?;
+        head_holds(&pull, &verified).map_err(|(_, why)| refused(why))?;
+        let default_branch = host.default_branch_file(&repo, GATES_FILE).await.map_err(|e| refused(format!("the default branch couldn't be read: {e}")))?.branch;
+        if pull.base != default_branch {
+            return Err(refused(format!("it merges into {}, not the default branch {default_branch}", pull.base)));
+        }
+        let cleared = Cleared { repo: repo.clone(), number, sha: verified.clone() };
+        let entry = match host.merge(&cleared).await {
+            Ok(Merge::Merged(merged)) => {
+                let (id, repo, at_time) = (connection_id.clone(), repo.clone(), chrono::Utc::now().to_rfc3339());
+                self.with_app_db(move |db| db.record_person_landing(&id, &repo, &at_time)).await?;
+                PrLanding { merged: true, said: format!("You merged it as {}.", &merged[..merged.len().min(7)]), ..entry }
+            }
+            Ok(Merge::Unknown(why)) => PrLanding { said: format!("You merge it: it may have merged, so check it on GitHub first: {why}"), ..entry },
+            Err(Error::CodeHost { status: 409, message }) => return Err(refused(format!("its head moved: {message}"))),
+            Err(e) => return Err(refused(format!("GitHub refused the merge: {e}"))),
+        };
+        let (id, kept) = (wave_id.to_owned(), entry.clone());
+        self.with_app_db(move |db| db.note_pr_landing(&id, &kept)).await?;
+        Ok(entry)
     }
 
     /// The landing settings of the repos of GitHub connection `connection_id` that have any.
