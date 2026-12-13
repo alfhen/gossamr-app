@@ -603,6 +603,10 @@ impl Host {
                 followed.see(session, event, false);
             })
             .await?;
+        // Neither carried on nor asked again in a new session, even when it was stopped before its prompt came.
+        if followed.stopped {
+            return Err(Error::Said(format!("session {session} was stopped before its work ended, so it is not carried on")));
+        }
         // An agent that never named its session did nothing and cannot be resumed, as a role stopped for its definition.
         if !running && !started {
             return Ok(None);

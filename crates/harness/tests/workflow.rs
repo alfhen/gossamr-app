@@ -1360,5 +1360,21 @@ fn a_call_carried_over_from_an_earlier_start_whose_session_someone_stopped_is_ne
     assert!(!out.status.success() && stderr.contains("was stopped before its work ended, so it is not carried on"), "{stderr}");
     assert!(!serving.events(&session).iter().any(|event| event["type"] == "prompted" && event["text"] == "carry on"), "the stopped agent was not told to carry on");
     assert_eq!(serving.sessions()[0]["running"], false);
+    assert_eq!(serving.sessions().len(), 1, "nor asked again in a new session");
     assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some()));
+}
+
+#[test]
+fn a_call_whose_session_someone_stopped_before_its_prompt_is_not_asked_again_in_a_new_session() {
+    let slow = "{\"prompt\": null}\n{\"sleep\": 3000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let serving = serve(slow, &["--turn-limit", "1"]);
+    let (mut host, _, waiting) = one_running_one_waiting(&serving);
+    host.kill().unwrap();
+    let run = run_name(&finished(host));
+    serving.op(harness::api::Op::Close { session: waiting.clone() });
+
+    let out = serving.output(&["workflow", "resume", &run]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains(&format!("session {waiting} was stopped before its work ended, so it is not carried on")), "{stderr}");
+    assert_eq!(serving.sessions().len(), 2, "no session opened in its place");
 }
