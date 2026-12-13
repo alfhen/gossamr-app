@@ -1,4 +1,6 @@
-import type { ModelChoice, ModelDefaults, ModelOption } from "../types";
+import type { ConnectionInfo, ModelChoice, ModelDefaults, ModelOption } from "../types";
+import { providerKind } from "../lib/providerKinds";
+import WAVE_ROLES from "./waveRoles.json";
 import { DEFAULT_MODEL, EFFORTS, MODEL_ID_LIMIT, defaultModelDefaults, modelList, validModelId, type Driver } from "../lib/models";
 
 const NOT_A_PROVIDER = "This isn't a provider. Reopen Settings.";
@@ -8,6 +10,7 @@ const CUSTOM_MODEL_LIMIT = 20;
 export class MockModels {
   private custom = new Map<string, string[]>();
   private defaults: ModelDefaults = defaultModelDefaults();
+  private roles = new Map<string, ModelChoice>();
 
   constructor(private readonly driverOf: (instanceId: string) => Driver | null) {}
 
@@ -42,6 +45,20 @@ export class MockModels {
     this.check("this run", choice);
   }
 
+  role(role: string): ModelChoice | null {
+    return structuredClone(this.roles.get(role) ?? null);
+  }
+
+  /** A wave role's choice is an agent's, with an effort from the fixed list. A removed instance leaves it, as the desktop backend does. */
+  setRole(role: string, choice: ModelChoice | null) {
+    if (!WAVE_ROLES.includes(role)) throw new Error(`${role} isn't a role of a wave.`);
+    if (!choice) return void this.roles.delete(role);
+    const { effort, ...agents } = choice;
+    this.check("this run", agents);
+    if (effort != null && !(EFFORTS as readonly string[]).includes(effort)) throw new Error("Pick a model for this run.");
+    this.roles.set(role, structuredClone(choice));
+  }
+
   /** A removed instance takes the defaults that named it, and its added models. */
   forget(instanceId: string) {
     this.custom.delete(instanceId);
@@ -60,4 +77,14 @@ export class MockModels {
     if (!this.driverOf(choice.instanceId)) throw new Error(forPip ? "Pick which Claude Pip runs on." : "That instance was removed. Pick another.");
     if (!listed || !effortOk || (forPip && choice.model === DEFAULT_MODEL)) throw new Error(`Pick a model for ${what}.`);
   }
+}
+
+/** Why a wave role set to `choice` couldn't run now, in the desktop backend's words, from the provider rows. */
+export function waveRoleProblem(choice: ModelChoice, rows: readonly ConnectionInfo[]): string | null {
+  const row = rows.find((r) => r.kind === "provider" && r.instanceId === choice.instanceId);
+  if (!row) return "That instance was removed. Pick another.";
+  if (!row.enabled || row.status?.state === "off") return `Waits for ${row.displayName}, which is off.`;
+  if (row.status?.state === "notFound") return `\`${providerKind(row.driver)?.binary ?? row.driver}\` isn't installed.`;
+  if (row.status?.state === "notSignedIn") return `Waits until ${row.displayName} is signed in.`;
+  return null;
 }

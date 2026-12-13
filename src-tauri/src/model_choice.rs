@@ -225,6 +225,67 @@ impl Reason {
     }
 }
 
+/// The roles of agent-pr-pipeline's wave workflow, by their agent names, in about the order a wave reaches them.
+pub const WAVE_ROLES: [&str; 21] = [
+    "goals-preflight", "triager", "evals-writer", "implementer", "tester", "verifier", "reviewer", "qa", "arch-reviewer", "product-reviewer", "fixer",
+    "docs-writer", "docs-reviewer", "pr-opener", "bot-waiter", "bot-answerer", "land-fixer", "merge-safety", "pipeline-io", "evaluator", "feedback-redactor",
+];
+
+/// A wave role as Settings shows it. `choice` is `None` for the wave's own login; `problem` says why the role couldn't run
+/// where it is set now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveRole {
+    pub role: String,
+    pub choice: Option<ModelChoice>,
+    pub problem: Option<String>,
+}
+
+/// What the page sends to `wave_roles`: one role, and its choice or `null` for the wave's own login.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WaveRoleSet {
+    pub role: String,
+    #[serde(deserialize_with = "required")]
+    pub choice: Option<ModelChoice>,
+}
+
+/// A role's choice is an agent's, with an effort from the fixed list, which an agent's run doesn't take yet.
+pub fn check_role_choice(config: &AppConfig, choice: &ModelChoice, found: &Found) -> Result<ProviderInstance, Reason> {
+    let provider = check_choice(config, Use::Agents, &ModelChoice { effort: None, ..choice.clone() }, found)?;
+    match choice.effort.as_deref() {
+        Some(effort) if !EFFORTS.contains(&effort) => Err(Reason::BadModel),
+        _ => Ok(provider),
+    }
+}
+
+/// Every wave role, with where it runs and why it couldn't run there now. A login that is off counts, as it does for a run.
+pub fn wave_roles(config: &AppConfig, found: &Found, standing: impl Fn(&ProviderInstance) -> Standing) -> Vec<WaveRole> {
+    let row = |role: &str| {
+        let (choice, problem) = match config.wave_role(role) {
+            None => (None, None),
+            Some(Err(())) => (None, Some("Gossamr can't read this role's choice in config.json. Pick again.".to_string())),
+            Some(Ok(choice)) => {
+                let reason = match check_role_choice(config, &choice, found) {
+                    Err(reason) => Some(reason),
+                    Ok(_) => match resolve(config, Use::Agents, Some(&ModelChoice { effort: None, ..choice.clone() }), found, &standing) {
+                        Resolution::Unavailable(reason) => Some(reason),
+                        Resolution::Ready { .. } => None,
+                    },
+                };
+                let name = config.providers.iter().find(|p| p.id == choice.instance_id).map_or("That instance", |p| p.display_name.as_str());
+                let words = reason.map(|reason| match reason {
+                    Reason::BadModel => "Pick a model for this role.".to_string(),
+                    reason => reason.words(Use::Agents, name),
+                });
+                (Some(choice), words)
+            }
+        };
+        WaveRole { role: role.into(), choice, problem }
+    };
+    WAVE_ROLES.iter().map(|role| row(role)).collect()
+}
+
 /// What the probes and the shell capture know about an instance. The resolver asks; it never spawns anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Standing {
@@ -296,6 +357,12 @@ mod tests {
     use crate::connections::{default_claude, ProviderConfig};
 
     const READY: Standing = Standing { shell_readable: true, binary_found: true, signed_in: true };
+
+    #[test]
+    fn the_mocks_wave_roles_are_the_ones_settings_shows() {
+        let mock: Vec<String> = serde_json::from_str(include_str!("../../src/backend/waveRoles.json")).unwrap();
+        assert_eq!(mock, WAVE_ROLES, "src/backend/waveRoles.json");
+    }
 
     fn config() -> AppConfig {
         let personal = ProviderInstance { id: "claude_2".into(), display_name: "Claude personal".into(), config: ProviderConfig { custom_models: vec!["claude-opus-5-5[1m]".into()], ..Default::default() }, ..default_claude() };
