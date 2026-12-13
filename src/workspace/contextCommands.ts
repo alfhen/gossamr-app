@@ -53,6 +53,7 @@ const NEED_ENTRY: Record<NeedActionId, { label?: string; keywords: string; icon:
   edit: { label: "Edit", keywords: "edit change revise", icon: "✎" },
   retry: { label: "Retry", keywords: "retry again launch", icon: "↻" },
   resume: { label: "Resume", keywords: "resume continue carry on lift pause", icon: "▶" },
+  stop: { label: "Stop wave", keywords: "stop end wave cancel", icon: "■" },
   answer: { label: "Answer", keywords: "answer reply respond question", icon: "↩" },
   reply: { label: "Answer in Pip", keywords: "answer reply respond pip question conversation", icon: "↩" },
   open: { keywords: "open show look", icon: "→" },

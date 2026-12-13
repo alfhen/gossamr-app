@@ -1538,14 +1538,22 @@ export class MockBackend implements Backend {
 
   async wavesAct(id: string, action: WaveAction) {
     const wave = this.waves.find((w) => w.id === id);
-    const from: readonly WaveState[] = action === "resume" ? ["interrupted", "blocked"] : ["proposed"];
+    // As the desktop: a wave on the host is stopped or resumed by its host's state, and ended for good once stopped or done.
+    if (action === "stop") {
+      if (!wave?.prep) throw new Error("Stop this wave's agent from its run.");
+      if (!(wave.state === "running" || wave.state === "interrupted" || (wave.state === "failed" && wave.resumable))) throw new Error(MOCK_WAVE_ENDED);
+      Object.assign(wave, { state: "stopped", said: "You stopped this wave.", unsure: [], forget: [], resumable: false });
+      return this.workstreams.changed();
+    }
+    if (action === "resume" && wave?.prep && !wave.resumable) throw new Error(MOCK_WAVE_ENDED);
+    const from: readonly WaveState[] = action === "resume" ? ["interrupted", "blocked", ...(wave?.prep ? (["failed"] as const) : [])] : ["proposed"];
     if (!wave || !from.includes(wave.state)) throw new Error(action === "resume" ? "Only a wave that was cut short or is blocked can be resumed." : "This wave was already started or declined.");
-    if (action === "resume" && wave.prep && wave.state === "blocked") throw new Error(MOCK_WAVE_ENDED);
     if (action === "start" && wave.base) throw new Error(WAVE_BASE_NOT_YET);
     if (action === "start") {
       const on = this.runs.choiceFor(wave.workstream)?.instanceId;
       const login = this.providers.rows().find((r) => r.instanceId === on);
-      if (login && login.driver !== "claude") throw new Error(`Waves run on Claude, and this workstream's agents run on ${login.displayName}. Pick a Claude login for this workstream's agents, then start the wave.`);
+      // As the desktop's refusal, kept on the wave so it says why.
+      if (login && login.driver !== "claude") throw new Error((wave.said = `Waves run on Claude, and this workstream's agents run on ${login.displayName}. Pick a Claude login for this workstream's agents, then start the wave.`));
     }
     wave.state = action === "decline" ? "declined" : "running";
     wave.decidedAt ??= new Date().toISOString();
@@ -1556,7 +1564,8 @@ export class MockBackend implements Backend {
       wave.args = { prs: wave.entries.map((e, n) => ({ id: `W${n + 1}`, title: e, branch: `feat/${e.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}` })), checks: ["pnpm test"] };
       wave.said = null;
     }
-    if (action === "resume") wave.unsure = [];
+    if (action === "start") wave.resumable = false;
+    if (action === "resume") Object.assign(wave, { unsure: [], forget: [], said: null, resumable: false });
     this.workstreams.changed();
   }
 

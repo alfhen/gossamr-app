@@ -1366,7 +1366,7 @@ export type LandingMode = "person" | "allFive";
 
 /** A wave: agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Pip proposes; only you start one. */
 export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "stopped" | "blocked" | "done" | "failed";
-export type WaveAction = "start" | "decline" | "resume";
+export type WaveAction = "start" | "decline" | "resume" | "stop";
 
 export interface Wave {
   id: string;
@@ -1392,6 +1392,10 @@ export interface Wave {
   said: string | null;
   /** Steps its host left unfinished, which may have written to GitHub. Resume runs them again. */
   unsure: string[];
+  /** Calls that started but its changed workflow no longer asks for. Resume goes on without them. */
+  forget: string[];
+  /** Whether Resume wave can pick it up: a wave on the host that hasn't ended for good and whose host isn't running. */
+  resumable: boolean;
 }
 
 export interface WaveArgs {

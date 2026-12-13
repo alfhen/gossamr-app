@@ -38,7 +38,7 @@ export type NeedKind =
   | "waveCut";
 
 /** What the person can do about a need, as the keys and the pane's buttons name it. */
-export type NeedActionId = "approve" | "dismiss" | "edit" | "retry" | "resume" | "answer" | "reply" | "open";
+export type NeedActionId = "approve" | "dismiss" | "edit" | "retry" | "resume" | "stop" | "answer" | "reply" | "open";
 
 export interface ActionSpec {
   id: NeedActionId;
@@ -546,7 +546,9 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
   }
 
   for (const w of waves) {
-    if (w.state !== "proposed" && w.state !== "interrupted" && w.state !== "blocked") continue;
+    // A wave on the host that failed and can still be resumed waits on you as a cut one does.
+    const failed = w.state === "failed" && !!w.prep && w.resumable;
+    if (w.state !== "proposed" && w.state !== "interrupted" && w.state !== "blocked" && !failed) continue;
     // A blocked wave on the host has ended: there is nothing to resume, and its card says what is left.
     if (w.state === "blocked" && w.prep) continue;
     const run = w.runId ? runs.find((r) => r.id === w.runId) : undefined;
@@ -563,7 +565,9 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
           : { ...base, group: "decide", kind: "wave", title: "Pip proposes a wave", why: `Build ${what}, up to open pull requests: ${clip(w.why, 140)}`, ifYouWait: `Nothing runs until you start it. It goes as far as open pull requests; Gossamr stops a merge or a push to ${waveGuarded(w.base)} it sees, and only branch protection makes that certain.`, at: w.proposedAt, primary: action("approve", "Start wave"), secondary: [action("dismiss", "Decline")] }
         : w.state === "blocked"
           ? { ...base, ...(run ? { runId: run.id } : {}), group: "unblock", kind: "waveCut", title: "A wave is blocked", why: `The wave building ${what} ${waveBlockedSaid(run)}`, ifYouWait: "Nothing is sent to it until you resume it; it stays here until you resume or dismiss it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: run ? [action("dismiss", "Dismiss")] : [] }
-          : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.${w.prep ? " Its agents may still be running." : ""}${w.said ? ` ${clip(w.said, 200)}` : ""}`, ifYouWait: waveCutWait(w), at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave") },
+          : failed
+            ? { ...base, group: "unblock", kind: "waveCut", title: "A wave failed", why: `The wave building ${what} failed.${w.said ? ` ${clip(w.said, 200)}` : ""}`, ifYouWait: `Nothing runs until you resume it. Resume runs its workflow again from what finished; Stop wave ends it for good.${waveForget(w)}`, at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: [action("stop", "Stop wave")] }
+            : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.${w.prep ? " Its agents may still be running." : ""}${w.said ? ` ${clip(w.said, 200)}` : ""}`, ifYouWait: waveCutWait(w), at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: w.prep ? [action("stop", "Stop wave")] : [] },
     );
   }
 
@@ -575,7 +579,12 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
 function waveCutWait(w: Wave): string {
   if (!w.prep) return "Nothing is sent to it until you resume it.";
   const unsure = w.unsure.length ? ` These steps may have written to GitHub before it stopped: ${w.unsure.join(", ")}. Check them there first: Resume runs them again.` : "";
-  return `Nothing watches or answers its agents until you resume it.${unsure}`;
+  return `Nothing watches or answers its agents until you resume it.${unsure}${waveForget(w)}`;
+}
+
+/** The steps a changed workflow no longer asks for, which Resume drops. */
+function waveForget(w: Wave): string {
+  return w.forget.length ? ` Its workflow changed and no longer asks for these steps that started: ${w.forget.join(", ")}. Resume goes on without them.` : "";
 }
 
 export function waveBlockedSaid(run: Pick<Run, "looseEnds"> | undefined): string {

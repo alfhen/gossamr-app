@@ -9,7 +9,7 @@ import { AgentsScreen, type AgentsActions } from "./AgentsView";
 import { contextDeps } from "./contextActions";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
-import { blockedText, cutText, HOST_BLOCKED, prepText, WaveRows } from "./WaveList";
+import { actionsOf, blockedText, cutText, HOST_BLOCKED, HOST_FAILED, prepText, WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 
 const base = new MockBackend().runs.list()[0];
@@ -32,6 +32,8 @@ const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
   args: null,
   said: null,
   unsure: [],
+  forget: [],
+  resumable: false,
   ...over,
 });
 const of = (waves: Wave[], runs: Run[] = []) => needs({ workstreams: [VIEW], runs, proposals: [], dismissed: new Set(), waves });
@@ -194,7 +196,7 @@ describe("the wave list", () => {
     b.waves = ["a", "b", "c"].map((id) => wave("proposed", { id, workstream: ws.id }));
     await on(codex);
     await expect(b.wavesAct("a", "start")).rejects.toThrow("Waves run on Claude, and this workstream's agents run on Codex work. Pick a Claude login for this workstream's agents, then start the wave.");
-    expect((await b.wavesList())[0]).toMatchObject({ state: "proposed", decidedAt: null });
+    expect((await b.wavesList())[0]).toMatchObject({ state: "proposed", decidedAt: null, said: expect.stringContaining("Waves run on Claude") });
     await on(claude);
     await b.wavesAct("a", "start");
     await b.workstreamsSetModel(ws.id, null);
@@ -309,5 +311,46 @@ describe("a waiting wave in the Work list", () => {
     await b.wavesAct("w-proposed", "start");
     const started = (await b.wavesList()).find((w) => w.id === "w-proposed");
     expect(started?.args?.prs?.map((pr) => pr.branch)).toEqual(["feat/h1-cart", "feat/h2-pay"]);
+  });
+
+  it("offers Stop wave on a wave on the host while it runs, is cut or failed and can resume, and none once it ended for good", () => {
+    const host = { prep: "wf-0123abcd", workflow: "wf-0123abce" };
+    const offered = (w: Wave) => actionsOf(w)?.map(([action]) => action) ?? [];
+    expect(offered(wave("running", host))).toEqual(["stop"]);
+    expect(offered(wave("interrupted", { ...host, resumable: true }))).toEqual(["resume", "stop"]);
+    expect(offered(wave("failed", { ...host, resumable: true }))).toEqual(["resume", "stop"]);
+    for (const ended of [wave("failed", host), wave("stopped", host), wave("done", host), wave("blocked", host)]) expect(offered(ended)).toEqual([]);
+    expect(offered(wave("running")), "a wave started as one agent is stopped from its run").toEqual([]);
+  });
+
+  it("puts a failed wave on the host that can resume in Needs you with Resume and Stop, and says what its changed workflow dropped", () => {
+    const failed = wave("failed", { prep: "wf-0123abcd", workflow: "wf-0123abce", resumable: true, said: "Its workflow failed: no prs to build", forget: ["Bot status"] });
+    const [need] = of([failed]);
+    expect(need).toMatchObject({ title: "A wave failed", primary: { id: "resume" }, secondary: [{ id: "stop", label: "Stop wave" }] });
+    expect(need.why).toContain("no prs to build");
+    expect(need.ifYouWait).toContain("no longer asks for these steps that started: Bot status. Resume goes on without them.");
+    expect(of([{ ...failed, resumable: false }])).toEqual([]);
+    const html = renderToStaticMarkup(<WaveRows waves={[failed]} onAct={vi.fn()} />);
+    for (const said of [HOST_FAILED, "Resume wave", "Stop wave", "Bot status"]) expect(html).toContain(said.replace("'", "&#x27;"));
+    const [cut] = of([wave("interrupted", { prep: "wf-0123abcd", resumable: true })]);
+    expect(cut.secondary).toEqual([{ id: "stop", label: "Stop wave" }]);
+  });
+
+  it("stops a wave from its need's Stop wave, and the mock ends it for good and refuses its Resume as the desktop does", async () => {
+    const act = vi.spyOn(useWorkstreams.getState(), "actOnWave").mockResolvedValue(true);
+    const [need] = of([wave("interrupted", { prep: "wf-0123abcd", resumable: true })]);
+    contextDeps.needAct(need, "stop");
+    expect(act).toHaveBeenCalledWith("w-interrupted", "stop");
+    act.mockRestore();
+    const b = new MockBackend();
+    b.waves = [wave("running", { prep: "wf-0123abcd" }), wave("failed", { id: "f", prep: "wf-0123abcd", resumable: true }), wave("failed", { id: "g", prep: "wf-0123abcd" }), wave("running", { id: "r" })];
+    await b.wavesAct("w-running", "stop");
+    expect((await b.wavesList())[0]).toMatchObject({ state: "stopped", said: "You stopped this wave.", resumable: false });
+    await expect(b.wavesAct("w-running", "resume")).rejects.toThrow("This wave's workflow ended");
+    await expect(b.wavesAct("w-running", "stop")).rejects.toThrow("This wave's workflow ended");
+    await expect(b.wavesAct("g", "resume")).rejects.toThrow("This wave's workflow ended");
+    await expect(b.wavesAct("r", "stop")).rejects.toThrow("Stop this wave's agent from its run.");
+    await b.wavesAct("f", "resume");
+    expect((await b.wavesList())[1]).toMatchObject({ state: "running", resumable: false });
   });
 });
