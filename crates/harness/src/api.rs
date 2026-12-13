@@ -162,6 +162,12 @@ pub enum Op {
         #[serde(default)]
         agent: Option<String>,
     },
+    /// Clones the folder `from` for a role of a workflow run, and answers `{"cwd": path}`: the clone, in the harness's
+    /// work home (`~/Gossamr/role-clones`), which pushes where `from` does. `name` is the run's name and 8 hex digits;
+    /// a name asked again gets the clone already there. The harness removes it once its run's journal no longer needs
+    /// it, no session works in it, and it holds nothing that was not committed and pushed; `clean_up` of its session
+    /// asks only the last.
+    RoleClone { from: PathBuf, name: String },
     /// Opens a locked session for this connection alone, as Pip's turns are: the provider's locked profile, in `cwd`,
     /// with the client's `tools` and none of the harness's own (no `result`, no `ask`), ended when this connection
     /// ends and never resumed. Only this connection may send it a prompt, cancel it, answer it, post a tool result,

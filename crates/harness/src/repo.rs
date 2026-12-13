@@ -97,11 +97,11 @@ impl Git {
     }
 
     /// Like `out`, but says why it failed: git couldn't start, ran past the limit, or exited with this last stderr line.
-    async fn out_or_why(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
+    pub(crate) async fn out_or_why(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
         self.out_or_why_within(dir, args, self.read_limit).await
     }
 
-    async fn out_or_why_within(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    pub(crate) async fn out_or_why_within(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
         let mut cmd = Command::new(&self.program);
         cmd.args(PINNED).arg("-C").arg(dir).arg("--no-optional-locks").args(args);
         self.env.apply(cmd.as_std_mut());

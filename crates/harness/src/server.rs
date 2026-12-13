@@ -547,18 +547,18 @@ impl Client {
                 harness.check_open(&provider, login.as_deref(), effort.as_deref())?;
                 harness.check_agent(&provider, locked, agent.as_deref())?;
                 crate::tools::check_tools(&tools, result_schema.as_ref())?;
-                let (cwd, work, notices) = match (cwd, repo) {
+                let (cwd, made, notices) = match (cwd, repo) {
                     (Some(cwd), None) if base.is_none() && branch.is_none() => (cwd, None, vec![]),
                     (Some(_), None) => return Err(Error::Refused("base and branch go with repo".into())),
                     (None, Some(repo)) => {
                         let branch = branch.unwrap_or_else(|| format!("harness-{}", random_hex(4)));
                         check_work(&repo, base.as_deref(), &branch)?;
-                        let (work, worktree, note) = harness.setup().prepare(&repo, base.as_deref(), &branch).await?;
-                        (worktree, Some(work), note.into_iter().collect())
+                        let made = harness.setup().prepare(&repo, base.as_deref(), &branch, |work| harness.names_worktree(work)).await?;
+                        (made.worktree, Some((made.work, made.lock)), made.note.into_iter().collect())
                     }
                     _ => return Err(Error::Refused("give cwd or repo, and not both".into())),
                 };
-                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: work.clone(), notices, tools, result_schema, agent, ..Open::default() };
+                let spec = Open { provider, cwd: cwd.clone(), locked, model, ends_with_client, login, effort, permissions, work: made.as_ref().map(|(work, _)| work.clone()), notices, tools, result_schema, agent, ..Open::default() };
                 // A clone can take minutes, and the token may have been revoked meanwhile. The clone stays, as the
                 // harness's own, for the next session; the worktree goes, and no session is made.
                 let opened = match harness.client_tokens().map(|tokens| tokens.iter().any(|token| token.stored_key == self.key)) {
@@ -569,17 +569,22 @@ impl Client {
                 let (id, _, events) = match opened {
                     Ok(opened) => opened,
                     Err(e) => {
-                        if let Some(work) = work {
-                            harness.setup().discard(&work, &cwd).await;
+                        if let Some((work, lock)) = made {
+                            harness.setup().discard(&work, &cwd, lock).await;
                         }
                         return Err(e);
                     }
                 };
+                drop(made);
                 if ends_with_client {
                     self.ends_with_it.push(id.clone());
                 }
                 self.watch(id.clone(), (vec![], false, 0), Some(events), 0);
                 Ok(json!({ "session": id }))
+            }
+            Op::RoleClone { from, name } => {
+                self.captured().await;
+                Ok(json!({ "cwd": harness.setup().clone_for_role(&from, &name).await? }))
             }
             Op::OpenLocked { provider, cwd, model, login, effort, tools, system, images, continues } => {
                 self.captured().await;

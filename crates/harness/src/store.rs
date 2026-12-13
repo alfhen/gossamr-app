@@ -519,6 +519,12 @@ impl Store {
         Ok(holders.iter().find(|id| is_live(id)).or(holders.first()).cloned())
     }
 
+    /// The sessions opened in `cwd` and not cleaned up.
+    pub fn sessions_in(&self, cwd: &Path) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM sessions WHERE cwd = ?1 AND cleaned_ms IS NULL")?;
+        Ok(stmt.query_map([cwd.as_os_str().as_bytes()], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Keeps that the agent asked question `id`, open until it is closed.
     pub fn ask(&self, session: &str, id: &str, ms: i64) -> Result<()> {
         self.conn.execute("INSERT INTO questions (session, id, asked_ms) VALUES (?1, ?2, ?3)", params![session, id, ms])?;
