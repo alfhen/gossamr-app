@@ -296,11 +296,14 @@ pub enum Op {
     /// is the text `resume` refuses with; each of those calls checks again first.
     Sessions,
     /// Answers `{"drivers": [...], "logins": [...]}`: each driver's name and capabilities, and how each login stands
-    /// (`providers::Standing`): the usual setup of every provider of the table, then each of `logins`. A login is
-    /// checked with its CLI's own status command and the shell this connection captured.
+    /// (`providers::Standing`): the usual setup of every provider of the table, then each of `logins`; with
+    /// `only_asked`, `logins` alone. A login is checked with its CLI's own status command and the shell this connection
+    /// captured.
     Providers {
         #[serde(default)]
         logins: Vec<crate::providers::Asked>,
+        #[serde(default)]
+        only_asked: bool,
     },
     /// Answers the capabilities of `provider`'s driver, as `providers` lists them, without checking any login.
     Capabilities { provider: String },

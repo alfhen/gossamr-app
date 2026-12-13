@@ -302,7 +302,7 @@ impl Sidecar {
     /// Whether the running harness offers `provider`, as its `providers` says.
     pub async fn serves(&self, provider: &str) -> bool {
         let Ok(mut client) = self.client().await else { return false };
-        let Ok(offered) = client.call(Op::Providers { logins: Vec::new() }).await else { return false };
+        let Ok(offered) = client.call(Op::Providers { logins: Vec::new(), only_asked: false }).await else { return false };
         offers(&offered, provider)
     }
 

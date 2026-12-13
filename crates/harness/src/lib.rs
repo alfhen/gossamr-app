@@ -54,11 +54,18 @@ pub const BUILD_ID: &str = env!("HARNESS_BUILD_ID");
 /// The providers `harness serve` offers: the mock when a script is given, and Claude, Codex and Gemini, whose CLIs each
 /// open looks for in `places`.
 pub fn serve_drivers(script: Option<mock::Script>, places: &binary::CliPlaces) -> Vec<(String, std::sync::Arc<dyn driver::Driver>)> {
-    let mock = script.map(|script| ("mock".to_owned(), std::sync::Arc::new(mock::Mock::new(script)) as std::sync::Arc<dyn driver::Driver>));
+    let mut mocks = vec![];
+    if let Some(script) = script {
+        for (name, capabilities) in &script.also_as {
+            let also = mock::Script { capabilities: *capabilities, also_as: vec![], ..script.clone() };
+            mocks.push((name.clone(), std::sync::Arc::new(mock::Mock::new(also)) as std::sync::Arc<dyn driver::Driver>));
+        }
+        mocks.insert(0, ("mock".to_owned(), std::sync::Arc::new(mock::Mock::new(script)) as std::sync::Arc<dyn driver::Driver>));
+    }
     let claude = ("claude".to_owned(), std::sync::Arc::new(claude::driver::ClaudeDriver::found(places.clone())) as std::sync::Arc<dyn driver::Driver>);
     let codex = ("codex".to_owned(), std::sync::Arc::new(codex::driver::CodexDriver::found(places.clone())) as std::sync::Arc<dyn driver::Driver>);
     let gemini = ("gemini".to_owned(), std::sync::Arc::new(gemini::driver::GeminiDriver::found(places.clone())) as std::sync::Arc<dyn driver::Driver>);
-    mock.into_iter().chain([claude, codex, gemini]).collect()
+    mocks.into_iter().chain([claude, codex, gemini]).collect()
 }
 
 /// The runtime `harness serve` runs on. A driver's open starts a process and can block, so it takes several threads:

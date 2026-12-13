@@ -249,7 +249,7 @@ async fn events_a_client_that_reconnects_after_n_gets_exactly_what_it_missed() {
 async fn requests_each_request_of_the_api_works_against_the_mock() {
     let served = serve(SCRIPT);
     let mut client = connect(&served).await;
-    let providers = client.call(Op::Providers { logins: vec![] }).await.unwrap();
+    let providers = client.call(Op::Providers { logins: vec![], only_asked: false }).await.unwrap();
     assert_eq!(providers["drivers"][0]["name"], "mock");
     assert_eq!(providers["drivers"].as_array().unwrap().len(), 1);
     let id = open(&mut client).await;
@@ -1361,7 +1361,7 @@ async fn claude_a_client_opens_a_claude_session_through_the_socket_with_the_clau
     let server = Server::bind_with(&dir, move || Some(first), drivers, settings(4), setup).unwrap();
     let task = tokio::spawn(server.run());
     let mut client = Client::connect(&dir, &token).await.unwrap();
-    let providers = client.call(Op::Providers { logins: vec![] }).await.unwrap();
+    let providers = client.call(Op::Providers { logins: vec![], only_asked: false }).await.unwrap();
     let names: Vec<&str> = providers["drivers"].as_array().unwrap().iter().filter_map(|driver| driver["name"].as_str()).collect();
     assert_eq!(names, ["claude", "codex", "gemini"], "no mock with no script");
     // The login check ran the same `claude` the session will, which the replay reports as a short read; only the

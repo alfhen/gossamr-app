@@ -87,6 +87,9 @@ pub struct Script {
     /// How long the agent takes to go after a Stop, from a `{"stops_after_ms": n}` line, as a slow agent does. A Kill
     /// ends it at once.
     pub stops_after_ms: u64,
+    /// More providers this mock is served as, each with its own capabilities, from an `{"also_as": {name: caps}}`
+    /// line: a test's workflow can run one role on another provider than the next.
+    pub also_as: Vec<(String, Capabilities)>,
 }
 
 /// The largest script or recording read. H0's largest recording is 200 KB.
@@ -136,6 +139,20 @@ impl Script {
         // script says it does not.
         let mut script = Script { capabilities: Capabilities { runs_locked_profile: true, ..Capabilities::default() }, ..Script::default() };
         for (n, line) in lines {
+            if let Some(also) = line.get("also_as") {
+                let named: std::collections::BTreeMap<String, Value> = serde_json::from_value(also.clone()).map_err(|e| bad(n, e))?;
+                for (name, mut caps) in named {
+                    let taken = ["mock", "claude", "codex", "gemini"].contains(&name.as_str()) || script.also_as.iter().any(|(other, _)| *other == name);
+                    if taken || name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                        return Err(format!("{n}: also_as names a provider that is taken or not a lowercase name"));
+                    }
+                    if let Some(fields) = caps.as_object_mut() {
+                        fields.entry("runs_locked_profile").or_insert(Value::Bool(true));
+                    }
+                    script.also_as.push((name, serde_json::from_value(caps).map_err(|e| bad(n, e))?));
+                }
+                continue;
+            }
             if let Some(ms) = line.get("stops_after_ms") {
                 script.stops_after_ms = ms.as_u64().ok_or_else(|| format!("{n}: stops_after_ms is a number of milliseconds"))?;
                 continue;

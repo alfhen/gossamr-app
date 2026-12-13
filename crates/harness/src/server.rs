@@ -643,13 +643,14 @@ impl Client {
                 let found = harness.providers().into_iter().find(|(name, _)| *name == provider);
                 Ok(serde_json::to_value(found.ok_or_else(|| Error::Refused(format!("no driver for the provider {provider}")))?.1)?)
             }
-            Op::Providers { logins } => {
+            Op::Providers { logins, only_asked } => {
                 if logins.len() > MAX_LOGINS_ASKED {
                     return Err(Error::Refused(format!("one call checks at most {MAX_LOGINS_ASKED} logins besides the usual ones")));
                 }
                 self.captured().await;
                 let drivers: Vec<Value> = harness.providers().into_iter().map(|(name, capabilities)| json!({ "name": name, "capabilities": capabilities })).collect();
-                let logins = check(harness.setup(), harness.setup().places(), &with_usual(logins)).await;
+                let asked = if only_asked { logins } else { with_usual(logins) };
+                let logins = check(harness.setup(), harness.setup().places(), &asked).await;
                 Ok(json!({ "drivers": drivers, "logins": logins }))
             }
             Op::Events { session, after } => {
