@@ -1186,6 +1186,13 @@ fn a_role_on_a_login_that_is_signed_out_missing_or_unknown_refuses_the_whole_run
         assert!(!out.status.success() && stderr.contains("the role reviewer can't run on") && stderr.contains(said), "{on}: {stderr}");
         assert_eq!(std::fs::read_dir(serving.dir.join("workflows")).unwrap().count(), 0, "{on}: no run was written down");
     }
+    for (on, said) in [(r#"{"reviewer": {"provider": "mock", "model": "--dangerously"}}"#, "the model of reviewer"), (r#"{"reviewer": {"provider": "mock", "effort": "Lots"}}"#, "the effort of reviewer"), (r#"{"": {"provider": "mock"}}"#, "is not a role's name"), (r#"{"reviewer": {"provider": "mock", "tools": "all"}}"#, "unknown field")] {
+        let file = serving.write("roles-on.json", on);
+        let out = serving.run(workflow, &["--roles", &roles, "--roles-on", file.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("the --roles-on file") && stderr.contains(said), "{on}: {stderr}");
+    }
+    assert_eq!(std::fs::read_dir(serving.dir.join("workflows")).unwrap().count(), 0, "no run was written down");
     assert!(serving.sessions().is_empty(), "no call started");
 
     let file = serving.write("roles-on.json", r#"{"implementer": {"provider": "claude", "login": "~/.claude-in"}}"#);

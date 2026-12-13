@@ -791,6 +791,9 @@ fn read_roles_on(path: &Path) -> Result<BTreeMap<String, RoleOn>> {
         if role.is_empty() || !role.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')) {
             return Err(refused(format!("{role} is not a role's name")));
         }
+        if on.model.as_deref().is_some_and(|model| !crate::provider::valid_model_id(model)) {
+            return Err(refused(format!("the model of {role} is not a model id")));
+        }
         if on.effort.as_deref().is_some_and(|effort| !crate::work::valid_effort(effort)) {
             return Err(refused(format!("the effort of {role} is not a lowercase word of at most 16 letters")));
         }
