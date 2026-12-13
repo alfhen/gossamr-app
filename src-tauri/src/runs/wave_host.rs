@@ -444,8 +444,8 @@ impl RunService {
         on.link.call(Op::Workflow { run: run.to_owned() }).await
     }
 
-    /// Follows, as a run of the wave, each session the host opened that no run follows yet, notes the calls that
-    /// ended and cleans up their worktrees, and stops the wave once its workstream is paused.
+    /// Follows, as a run of the wave, each session the host opened that no run follows yet, lists the calls on the
+    /// wave, notes the calls that ended and cleans up their worktrees, and stops the wave once its workstream is paused.
     async fn adopt_calls(&self, wave_id: &str, run: &str, place: &Place, tried: &mut std::collections::HashSet<String>) {
         let (Ok(summary), Ok(Some(wave))) = (self.summary(run).await, self.core.wave_by_id(wave_id).await) else { return };
         let config = AppConfig::load(&self.core.data_dir());
@@ -468,6 +468,10 @@ impl RunService {
         }
         let ended: Vec<String> = calls.iter().filter(|call| call.ended).filter_map(|call| call.session.clone()).collect();
         if let Ok(true) = self.core.note_wave_calls_ended(ended).await {
+            (self.changed)(&wave.connection_id);
+        }
+        let runs = self.core.wave_call_runs(wave_id).await.unwrap_or_default();
+        if let Ok(true) = self.core.note_wave_calls(wave_id, run, wave_host::listed(run, &calls, &config.providers, &runs)).await {
             (self.changed)(&wave.connection_id);
         }
         self.clean_up_ended(wave_id, tried).await;

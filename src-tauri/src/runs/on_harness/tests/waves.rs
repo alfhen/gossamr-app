@@ -434,6 +434,7 @@ async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_witho
     let tmp = rig.fx.core.data_dir().join("waves").join(&wave.id).join("tmp");
     let running = until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
     assert_eq!(running.state, WaveState::Running);
+    let prep = running.prep.clone().unwrap();
     let args = running.args.clone().expect("what the prep chose is on the wave");
     assert_eq!((&args["prs"][0]["branch"], &args["repo"], &args["feedback"]), (&serde_json::json!("feat/cart"), &serde_json::json!("acme/webshop"), &serde_json::json!(false)));
     // Read from the journal every few seconds while the host runs.
@@ -477,6 +478,22 @@ async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_witho
     assert_eq!(runs_of(&tmp.join("slow.sh.count")), 2, "the unsure step runs again only on your Resume");
     let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err();
     assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+
+    let listed: Vec<_> = done.calls.iter().map(|c| (c.run == prep, c.kind.as_str(), c.label.as_deref(), c.role.as_deref(), c.provider.as_deref(), c.login.as_deref(), c.limits_not_enforced, c.ended)).collect();
+    assert_eq!(
+        listed,
+        [
+            (true, "agent", Some("Prepare the wave"), None, Some("mock"), Some("its usual login"), false, true),
+            (false, "pipeline", Some("Open PR"), None, None, None, false, true),
+            (false, "agent", Some("Implement"), Some("agent-pr-pipeline:implementer"), Some("mock"), Some("its usual login"), true, true),
+            (false, "pipeline", Some("Bot status"), None, None, None, false, true),
+        ],
+        "each call of the prep and the workflow, from their journals"
+    );
+    let calls = rig.fx.core.wave_call_runs(&wave.id).await.unwrap();
+    for call in done.calls.iter().filter(|c| c.kind == "agent") {
+        assert!(calls.iter().any(|(session, run)| Some(session) == call.session.as_ref() && Some(run) == call.run_id.as_ref()), "{call:?} names the run that follows it");
+    }
 }
 
 #[tokio::test]

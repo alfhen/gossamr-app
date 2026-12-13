@@ -84,6 +84,7 @@ impl Core {
             forget: vec![],
             forget_keys: vec![],
             resumable: false,
+            calls: vec![],
         };
         let connection_id = scope.connection_id.clone();
         self.with_app_db_atomically_for(scope, |db| {
@@ -291,6 +292,22 @@ impl Core {
             None => None,
         }));
         read.await
+    }
+
+    /// Keeps the calls of `run`, the prep's or the workflow's, as the wave lists them, beside the other run's. False
+    /// when nothing changed.
+    pub async fn note_wave_calls(&self, id: &str, run: &str, calls: Vec<crate::domain::wave_host::WaveCall>) -> Result<bool> {
+        self.with_app_db(|db| {
+            let Some(wave) = db.wave(id)? else { return Ok(false) };
+            let mut all: Vec<_> = wave.calls.iter().filter(|call| call.run != run).cloned().collect();
+            all.extend(calls);
+            if all == wave.calls {
+                return Ok(false);
+            }
+            db.note_wave_calls(id, &all)?;
+            Ok(true)
+        })
+        .await
     }
 
     /// The runs that follow the wave's calls, by session.

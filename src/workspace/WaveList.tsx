@@ -1,7 +1,7 @@
 import { Button } from "../components/Button";
 import type { Need } from "../lib/needs";
 import { WAVE_BASE_NOT_YET, waveGuarded } from "../lib/waveBase";
-import type { Run, Wave, WaveAction, WaveState } from "../types";
+import type { Run, Wave, WaveAction, WaveCall, WaveState } from "../types";
 import { openNeed } from "./needsActions";
 import { useRuns } from "./runsStore";
 import { useNeedsYou } from "./useNeeds";
@@ -46,6 +46,46 @@ export function cutText(w: Wave): string {
   if (!w.prep) return "Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.";
   const unsure = w.unsure.length ? ` These steps may have written to GitHub before it stopped: ${w.unsure.join(", ")}. Check them there: Resume runs them again.` : "";
   return `Interrupted. Its agents may still be running, and nothing watches or answers them until you resume it. Resume picks the wave up where it stopped.${unsure}${forgetText(w)}`;
+}
+
+/** A role without its plugin's name: `agent-pr-pipeline:reviewer` reads `reviewer`. */
+const roleName = (role: string) => role.slice(role.indexOf(":") + 1);
+
+/** What a call is and where it runs, in a line: "Review (reviewer), on Codex, Work". */
+export function callText(c: WaveCall): string {
+  const what = c.label && c.role ? `${c.label} (${roleName(c.role)})` : (c.label ?? (c.role ? roleName(c.role) : c.key));
+  if (c.kind !== "agent") return `${what}, a step`;
+  return [what, c.provider && `on ${c.provider}`, c.login].filter(Boolean).join(", ");
+}
+
+const LIMITS = "Its provider can't hold it to its role's tools, so it works in a worktree of its own.";
+
+/** Each call of a wave on the host, from the journals: its role, provider and login, and its agent's run. */
+function WaveCalls({ calls }: { calls: readonly WaveCall[] }) {
+  if (!calls.length) return null;
+  return (
+    <details data-wave-calls className="text-xs text-ws-ink3">
+      <summary className="cursor-default">Agents and steps ({calls.length})</summary>
+      <ul className="m-0 mt-1 grid list-none gap-0.5 p-0">
+        {calls.map((c) => (
+          <li key={`${c.run}:${c.key}`} data-wave-call={c.key} className="flex flex-wrap items-baseline gap-x-1.5">
+            <span className="text-ws-ink2">{callText(c)}</span>
+            {c.limitsNotEnforced && (
+              <span data-limits-not-enforced title={LIMITS} className="rounded border border-ws-sep px-1">
+                limits not enforced
+              </span>
+            )}
+            <span>{c.ended ? "ended" : "running"}</span>
+            {c.runId && (
+              <button type="button" data-wave-call-run={c.runId} onClick={() => useRuns.getState().openRun(c.runId!)} className="text-ws-ink2 underline decoration-ws-sep2 underline-offset-2 hover:bg-ws-hover">
+                Open agent
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
 }
 
 /** The calls a changed workflow no longer asks for, which Resume drops. */
@@ -102,6 +142,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                 )}{" "}
                 · <span className="text-ws-ink3">{STATE[w.state]}</span>
               </span>
+              <WaveCalls calls={w.calls} />
               {need ? (
                 <span>
                   {notYet && <span className="block text-xs text-ws-ink3">{notYet}</span>}
