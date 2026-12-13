@@ -217,7 +217,7 @@ impl Setup {
     /// `origin/<base>`, the remote's default branch when `base` is None. Nothing is forced, and a folder or branch
     /// that is already there is refused (`Git::add_worktree`), but for one of a workflow's call whose open a stopped
     /// harness cut short: its journal names it and no session does (`named`), so git removes it, unforced, and it is
-    /// made again.
+    /// made again, unless it holds anything (`role_clones::unsaved`).
     pub async fn prepare(&self, repo: &str, base: Option<&str>, branch: &str, named: impl Fn(&Work) -> Result<bool>) -> Result<Prepared> {
         let home = self.work_root_home().ok_or_else(|| Error::Refused("the harness doesn't know the home folder, so it has no work root".into()))?;
         let git = self.git();
@@ -246,7 +246,9 @@ impl Setup {
         // `add_worktree` takes back an untouched worktree of an earlier try; a session never shares one.
         if worktree.symlink_metadata().is_ok() || git.branch_exists(&work.clone, branch).await.map_err(Error::Refused)? {
             let cut_short = role_clones::run_of(branch).is_some() && self.run_needs(&worktree) && !named(&work)?;
-            if !cut_short || !matches!(remove_with_git(&git, Some(home), work.at(&worktree)).await, Ok(None)) {
+            // An unforced removal still takes what the person's git settings hide from it.
+            let holds_nothing = cut_short && (worktree.symlink_metadata().is_err() || matches!(role_clones::unsaved(&git, &worktree).await, Ok(None)));
+            if !holds_nothing || !matches!(remove_with_git(&git, Some(home), work.at(&worktree)).await, Ok(None)) {
                 return Err(Error::Refused(format!("the branch {branch} or its worktree is already there")));
             }
         }
