@@ -69,6 +69,11 @@ fn rig(fixture: &Path, extra: &[(&str, &str)]) -> Rig {
 
 /// As `rig`, on the data folder `data` when one is given, so a second harness opens the first one's store.
 fn rig_on(fixture: &Path, extra: &[(&str, &str)], data: Option<&Path>, store: Option<Store>) -> Rig {
+    rig_with(REPLAY.into(), fixture, extra, data, store)
+}
+
+/// As `rig_on`, with `claude` the program that runs the replay.
+fn rig_with(claude: PathBuf, fixture: &Path, extra: &[(&str, &str)], data: Option<&Path>, store: Option<Store>) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("out");
     let data = data.map_or_else(|| tmp.path().join("data"), Path::to_path_buf);
@@ -96,7 +101,7 @@ fn rig_on(fixture: &Path, extra: &[(&str, &str)], data: Option<&Path>, store: Op
         }
     });
     let setup = Setup::new(None, data.clone()).with_shell_env(RunEnv::from_pairs(env));
-    let driver = ClaudeDriver::new(REPLAY.into()).with_graces(Duration::from_millis(300), Duration::from_millis(1_500));
+    let driver = ClaudeDriver::new(claude).with_graces(Duration::from_millis(300), Duration::from_millis(1_500));
     let store = store.unwrap_or_else(|| Store::open(&data).unwrap());
     let harness = Harness::with_setup(store, vec![("claude".into(), Arc::new(driver))], settings(4), Arc::new(setup));
     Rig { tmp, out, harness, written }
@@ -1027,34 +1032,121 @@ async fn claude_auto_starts_in_auto_mode_and_a_resume_after_a_restart_starts_in_
     assert_eq!(second.report(), "");
 }
 
-#[tokio::test]
-async fn claude_a_role_runs_as_the_persons_agent_definition_on_its_start_and_again_on_a_resume_after_a_restart() {
-    let (_tmp, data) = data_dir();
-    let fixture = native().join("2-permission.jsonl");
-    let first = rig_on(&fixture, &[], Some(&data), None);
+/// A `claude` for a role's session in `dir`: `plugin list` names one plugin, agent-pr-pipeline, whose `reviewer` has
+/// `front` in its front matter, and anything else is the replay.
+fn claude_with_a_plugin(dir: &Path, front: &str) -> PathBuf {
+    let (plugin, listed) = (dir.join("plugin"), dir.join("plugins.json"));
+    std::fs::create_dir_all(plugin.join("agents")).unwrap();
+    std::fs::write(plugin.join("agents/reviewer.md"), format!("---\nname: reviewer\ndescription: Reviews.\n{front}\n---\nYou review.\n")).unwrap();
+    std::fs::write(&listed, json!([{"id": "agent-pr-pipeline@market", "enabled": true, "installPath": plugin}]).to_string()).unwrap();
+    harness::testing::fake_cli(&dir.join("claude"), &format!("[ \"$1\" = plugin ] && exec cat '{}'\nexec '{REPLAY}' \"$@\"", listed.display()))
+}
+
+/// The recording `name`, which gives a server `spike` with two tools, as one whose server serves `result` and `ask`.
+fn with_own_tools(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(format!("own-{name}"));
+    let text = std::fs::read_to_string(native().join(name)).unwrap();
+    std::fs::write(&path, text.replace("mcp__spike__hold", "mcp__spike__result").replace("mcp__spike__ping", "mcp__spike__ask")).unwrap();
+    path
+}
+
+const REVIEWER: &str = "agent-pr-pipeline:reviewer";
+
+/// The argv of a role's first start and, after a harness restart, of its resume, with each start's endpoint name.
+async fn a_roles_argv(front: &str) -> [(Vec<String>, String); 2] {
+    let (tmp, data) = data_dir();
+    let program = claude_with_a_plugin(tmp.path(), front);
+    let fixture = with_own_tools(tmp.path(), "5-mcp.jsonl");
+    let first = rig_with(program.clone(), &fixture, &[], Some(&data), None);
     let (acts, results) = recorded_client(&lines_of(&fixture));
-    let spec = Open { provider: "claude".into(), cwd: first.tmp.path().to_path_buf(), agent: Some("agent-pr-pipeline:reviewer".into()), ..Open::default() };
+    let spec = Open { provider: "claude".into(), cwd: first.tmp.path().to_path_buf(), agent: Some(REVIEWER.into()), ..Open::default() };
     let (id, mut events) = first.harness.open(spec).await.unwrap();
     let (seen, _) = play_turns(&first, &id, &mut events, acts, results).await;
-    let mut want: Vec<String> = harness::claude::driver::STREAM.iter().map(|flag| (*flag).to_owned()).collect();
-    want.extend(["--permission-mode".into(), "default".into(), "--allowedTools".into(), allowed_for(&endpoint(&first).0)]);
-    want.extend(["--agent=agent-pr-pipeline:reviewer".into()]);
-    want.extend(["--append-system-prompt".into(), harness::driver::guard(&OWN.iter().map(|tool| (*tool).to_owned()).collect::<Vec<_>>())]);
-    assert_eq!(first.argv(), want);
     let session = provider_session(&seen);
     assert_eq!(first.harness.shutdown().await, Vec::<String>::new());
-    // The next harness has only the store to go by.
-    let resume = native().join("4-resume.jsonl");
-    let second = rig_after(&resume, &[], &data).await;
+    // The next harness has only the store and the definition to go by.
+    let resume = with_own_tools(tmp.path(), "4-resume-mcp.jsonl");
+    let second = rig_with(program, &resume, &[], Some(&data), Some(common::reopen(&data).await));
     let mut events = second.harness.resume_with(&id, Some(prompts(&resume).remove(0))).await.unwrap();
     until(&mut events, |body| body.ends_turn()).await;
-    let argv = second.argv();
-    assert_eq!(resumes(&argv), [session]);
-    let agents: Vec<&String> = argv.iter().filter(|arg| arg.starts_with("--agent")).collect();
-    assert_eq!(agents, ["--agent=agent-pr-pipeline:reviewer"], "{argv:?}");
+    assert_eq!(resumes(&second.argv()), [session]);
     second.harness.close(&id).unwrap();
     until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
     assert_eq!(second.report(), "");
+    [(first.argv(), endpoint(&first).0), (second.argv(), endpoint(&second).0)]
+}
+
+/// The normal profile's argv for a session on the endpoint `name`, with `role` where a role's flags go.
+fn normal_argv(name: &str, role: &[String]) -> Vec<String> {
+    let mut want: Vec<String> = harness::claude::driver::STREAM.iter().map(|flag| (*flag).to_owned()).collect();
+    want.extend(["--permission-mode".into(), "default".into(), "--allowedTools".into(), allowed_for(name)]);
+    want.extend(role.iter().cloned());
+    want.extend(["--append-system-prompt".into(), harness::driver::guard(&OWN.iter().map(|tool| (*tool).to_owned()).collect::<Vec<_>>())]);
+    want
+}
+
+#[tokio::test]
+async fn claude_a_role_runs_as_the_persons_agent_definition_on_its_start_and_again_on_a_resume_after_a_restart() {
+    for (argv, name) in a_roles_argv("disallowedTools: Agent").await {
+        let argv: Vec<String> = argv.into_iter().filter(|arg| !arg.starts_with("--resume=")).collect();
+        assert_eq!(argv, normal_argv(&name, &[format!("--agent={REVIEWER}")]), "its name alone: without a list of tools it has the endpoint's");
+    }
+}
+
+#[tokio::test]
+async fn claude_a_role_that_lists_its_tools_is_given_its_definition_with_the_sessions_own_tools_added_on_its_start_and_on_a_resume() {
+    for (argv, name) in a_roles_argv("model: opus\ntools: Read, Grep").await {
+        let (agents, argv): (Vec<String>, Vec<String>) = argv.into_iter().filter(|arg| !arg.starts_with("--resume=")).partition(|arg| arg.starts_with("--agents="));
+        assert_eq!(argv, normal_argv(&name, &[format!("--agent={REVIEWER}")]));
+        let given: Value = serde_json::from_str(agents[0].strip_prefix("--agents=").unwrap()).unwrap();
+        let tools = ["Read".into(), "Grep".into(), format!("mcp__{name}__result"), format!("mcp__{name}__ask")];
+        assert_eq!(given, json!({REVIEWER: {"description": "Reviews.", "model": "opus", "tools": tools, "prompt": "You review."}}));
+        assert_eq!(agents.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn claude_a_role_whose_definition_is_missing_or_cannot_be_passed_on_is_refused_before_claude_starts() {
+    for (role, front, why) in [(REVIEWER, "tools: Read\nhooks:\n  Stop: []", "`hooks`"), ("agent-pr-pipeline:gone", "tools: Read", "every tool"), ("gone:reviewer", "tools: Read", "no plugin named gone")] {
+        let (tmp, data) = data_dir();
+        let rig = rig_with(claude_with_a_plugin(tmp.path(), front), &native().join("5-mcp.jsonl"), &[], Some(&data), None);
+        let spec = Open { provider: "claude".into(), cwd: rig.tmp.path().to_path_buf(), agent: Some(role.into()), ..Open::default() };
+        let refused = rig.harness.open(spec).await.expect_err("refused").to_string();
+        assert!(refused.contains(&format!("the role {role} can't run: ")) && refused.contains(why), "{refused}");
+        assert!(!rig.out.join("argv.json").exists(), "Claude never started");
+    }
+}
+
+/// What a role's session fails with on `fixture`, and how many prompts Claude got.
+async fn a_roles_failure(fixture: &Path, role: &str) -> (String, usize) {
+    let (tmp, data) = data_dir();
+    let program = claude_with_a_plugin(tmp.path(), "disallowedTools: mcp__*");
+    std::fs::copy(tmp.path().join("plugin/agents/reviewer.md"), tmp.path().join("plugin/agents/other.md")).unwrap();
+    let other = std::fs::read_to_string(tmp.path().join("plugin/agents/other.md")).unwrap().replace("name: reviewer", "name: other");
+    std::fs::write(tmp.path().join("plugin/agents/other.md"), other).unwrap();
+    let rig = rig_with(program, fixture, &[], Some(&data), None);
+    let spec = Open { provider: "claude".into(), cwd: rig.tmp.path().to_path_buf(), agent: Some(role.into()), ..Open::default() };
+    let (id, mut events) = rig.harness.open(spec).await.unwrap();
+    rig.harness.send(&id, prompts(fixture).remove(0)).unwrap();
+    let seen = until(&mut events, |body| matches!(body, Body::Closed { .. })).await;
+    let failed: Vec<&String> = seen.iter().filter_map(|event| match &event.body { Body::Failed { reason, .. } => Some(reason), _ => None }).collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(!seen.iter().any(|event| matches!(event.body, Body::ToolCall { .. })), "nothing it did is passed on");
+    (failed[0].clone(), rig.sent().iter().filter(|line| line["type"] == "user").count())
+}
+
+#[tokio::test]
+async fn claude_a_role_that_claude_offers_no_result_tool_fails_and_says_so() {
+    // The recording's server serves `hold` and `ping`, so its `init` names no `result`.
+    let (why, _) = a_roles_failure(&native().join("5-mcp.jsonl"), REVIEWER).await;
+    assert!(why.contains("did not offer the role agent-pr-pipeline:reviewer its `result` tool"), "{why}");
+}
+
+#[tokio::test]
+async fn claude_a_role_that_claude_did_not_load_fails_before_its_prompt_is_sent() {
+    let (why, prompts) = a_roles_failure(&native().join("5-mcp.jsonl"), "agent-pr-pipeline:other").await;
+    assert!(why.contains("did not load the role agent-pr-pipeline:other"), "{why}");
+    assert_eq!(prompts, 0);
 }
 
 #[tokio::test]
