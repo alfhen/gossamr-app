@@ -1352,10 +1352,22 @@ fn a_runner_that_dies_stops_the_workflow_as_failed_in_its_journal_and_a_resume_g
 fn a_call_carried_over_from_an_earlier_start_whose_session_someone_stopped_is_never_resumed() {
     let long = "{\"prompt\": null}\n{\"sleep\": 8000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
     let serving = serve(long, &[]);
-    let run = cut(&serving, "return await agent('slow')", &[]);
-    let session = serving.sessions()[0]["id"].as_str().unwrap().to_owned();
+    let script = serving.write("workflow.js", "return await agent('slow')");
+    let mut host = serving.spawn(&["workflow", "run", script.to_str().unwrap(), "--provider", "mock"]);
+    let session = serving.prompted();
+    host.kill().unwrap();
+    let run = run_name(&finished(host));
+
+    // The resume follows the session, whose turn still runs, and then someone stops it.
+    let resumed = serving.spawn(&["workflow", "resume", &run]);
+    let started = Instant::now();
+    while !serving.journal(&run).contains(&json!("resumed")) {
+        assert!(started.elapsed() < Duration::from_secs(60), "the host never resumed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
     serving.op(harness::api::Op::Close { session: session.clone() });
-    let out = serving.output(&["workflow", "resume", &run]);
+    let out = finished(resumed);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stderr.contains("was stopped before its work ended, so it is not carried on"), "{stderr}");
     assert!(!serving.events(&session).iter().any(|event| event["type"] == "prompted" && event["text"] == "carry on"), "the stopped agent was not told to carry on");
