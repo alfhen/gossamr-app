@@ -476,6 +476,7 @@ export class MockBackend implements Backend {
     this.workstreams.ticketOf = (key) => this.connector.item(itemRef(key));
     // GitHub alone keeps a workstream with no ticket in GitHub's scope until a project is added, as the desktop does.
     this.workstreams.homeConnection = () => (this.githubOnly ? ([...this.projects.values()].find((p) => p.enabled)?.connectionId ?? GITHUB_CONNECTION) : MOCK_CONNECTION);
+    if (options.waves === "landing") this.waves = [landedWave(this.workstreams.open(null, "Release 2").id)];
     // What the person just wrote is the workstream's basis now, so the supervisor doesn't take an approved write for a change.
     this.proposals.onWritten = (p) => {
       const ws = workstreamOf(p);
@@ -1576,12 +1577,14 @@ export class MockBackend implements Backend {
     if (!wave || !entry) throw new Error(`${pr} of this wave doesn't wait for your merge.`);
     if (!entry.number || !entry.sha) throw new Error(`Gossamr kept no verified head for ${pr}, so merge it on GitHub if you want it. That doesn't count as landing a wave here.`);
     if (entry.sha !== sha) throw new Error(`You confirmed ${sha}, which isn't the verified head ${entry.sha}.`);
-    Object.assign(entry, { merged: true, said: `You merged it as ${sha.slice(0, 7)}.` });
+    // As GitHub's squash merge: a new commit on the default branch, not the head.
+    const commit = [...sha].reverse().join("");
+    Object.assign(entry, { merged: true, said: `You merged it as ${commit.slice(0, 7)}.`, blocked: null });
     const key = wave.repo.toLowerCase();
-    const rows = this.landing.get(wave.connectionId) ?? [];
+    const rows = this.landing.get(GITHUB_CONNECTION) ?? [];
     const was = rows.find((r) => r.repo === key);
     const at = new Date().toISOString();
-    this.landing.set(wave.connectionId, [...rows.filter((r) => r.repo !== key), { repo: key, mode: was?.mode ?? "person", reviewBot: was?.reviewBot ?? null, personLandedAt: was?.personLandedAt ?? at }]);
+    this.landing.set(GITHUB_CONNECTION, [...rows.filter((r) => r.repo !== key), { repo: key, mode: was?.mode ?? "person", reviewBot: was?.reviewBot ?? null, personLandedAt: was?.personLandedAt ?? at }]);
     this.workstreams.changed();
     return { ...entry };
   }
@@ -1790,4 +1793,35 @@ export class MockBackend implements Backend {
   onHarnessChanged(listener: () => void) {
     return this.harness.onChanged(listener);
   }
+}
+
+/** A wave on the host that ended: one pull request merged, one left to you with its verified head, one Gossamr couldn't check. */
+function landedWave(workstream: string): Wave {
+  const at = new Date(Date.now() - 40 * 60_000).toISOString();
+  return {
+    id: "w-landed",
+    connectionId: "mock",
+    workstream,
+    repo: "acme/webshop",
+    plan: "docs/plan.md",
+    entries: ["H1. Cart", "H2. Pay", "H3. Receipts"],
+    base: null,
+    why: "The three entries are planned and independent.",
+    state: "done",
+    runId: null,
+    proposedAt: at,
+    decidedAt: at,
+    prep: "wf-0000b001",
+    workflow: "wf-0000b002",
+    args: null,
+    said: null,
+    unsure: [],
+    forget: [],
+    resumable: false,
+    landing: [
+      { pr: "H1", number: 41, merged: true, said: "Merged as 5a5a5a5.", sha: null, blocked: null },
+      { pr: "H2", number: 42, merged: false, said: "You merge it: CI is green doesn't hold: e2e failed.", sha: "c0ffee0000000000000000000000000000000042", blocked: "CI is green" },
+      { pr: "H3", number: 43, merged: false, said: "You merge it: the wave didn't check it for landing.", sha: null, blocked: null },
+    ],
+  };
 }

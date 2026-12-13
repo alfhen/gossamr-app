@@ -7,6 +7,8 @@ import type { ScriptedFinish } from "./mockRunResult";
 import type { MockLaunch } from "./mockRuns";
 
 export interface MockOptions {
+  /** "landing": a wave that ended with one pull request merged and two left to you, one with a Merge, as in `?mockWaves=landing`. */
+  waves?: "landing";
   /** How many projects the catalog lists, at least the four that hold sample items. Above 12 the choice of what to watch starts unset. */
   catalogSize?: number;
   /** When set, a GitHub connection is already signed in with this many repositories (at least the five sample ones). Without it the sign-in commands connect one with 14. */
@@ -348,6 +350,7 @@ export function mockOptionsFromUrl(): MockOptions {
   const pace = count("pipPace");
   if (pace) options.pipPace = pace;
   if (params.get("mockReviewAccess") === "none") options.reviewAccess = "none";
+  if (params.get("mockWaves") === "landing") options.waves = "landing";
   if (params.get("mockProjectScope") === "read") options.projectScope = "read";
   const harness = params.get("mockHarness");
   if (harness === "older" || harness === "failed" || harness === "unreachable" || harness === "refuses") options.harness = harness;

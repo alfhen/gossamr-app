@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Button } from "../components/Button";
-import type { Need } from "../lib/needs";
+import { mergeable, type Need } from "../lib/needs";
 import { WAVE_BASE_NOT_YET, waveGuarded } from "../lib/waveBase";
 import type { PrLanding, Run, Wave, WaveAction, WaveState } from "../types";
 import { openNeed } from "./needsActions";
@@ -165,7 +165,7 @@ export interface LandingRowViewProps {
  */
 export function LandingRowView({ landing: l, asking, busy, onAsk, onCancel, onConfirm }: LandingRowViewProps) {
   const name = l.number ? `#${l.number}` : l.pr;
-  const sha = !l.merged && l.number ? l.sha : null;
+  const sha = mergeable(l) ? l.sha : null;
   return (
     <li data-landed={l.merged} className={`grid gap-1 [overflow-wrap:anywhere] ${l.merged ? "text-ws-ink2" : "text-ws-ink3"}`}>
       <span className="selectable">
@@ -175,12 +175,20 @@ export function LandingRowView({ landing: l, asking, busy, onAsk, onCancel, onCo
         (asking ? (
           <span role="group" aria-label={`Merge ${name}`} data-esc-local className="flex flex-wrap items-center gap-2" onKeyDown={(ev) => ev.key === "Escape" && (ev.stopPropagation(), onCancel())}>
             <span className="text-ws-ink2">
-              Merge {name} at <code className="selectable font-mono">{sha.slice(0, 7)}</code>, the head the wave verified? Gossamr merges it only while that is still its head.
+              Merge {name} at <code className="selectable font-mono">{sha.slice(0, 7)}</code>, the head its test agent reported as passing?
+              {l.blocked && (
+                <>
+                  {" "}
+                  <strong data-merge-blocked className="font-semibold">“{l.blocked}” doesn't hold for it.</strong>
+                </>
+              )}{" "}
+              Gossamr squash-merges it only while that is still its head and it merges into the default branch.
             </span>
-            <Button size="sm" variant="primary" autoFocus disabled={busy} onClick={() => onConfirm(sha)}>
+            {/* Cancel takes the focus, and a held key never confirms: the merge is for good. */}
+            <Button size="sm" variant="plain" disabled={busy} onKeyDown={(ev) => ev.repeat && ev.preventDefault()} onClick={() => onConfirm(sha)}>
               {busy ? "Merging…" : `Yes, merge ${name}`}
             </Button>
-            <Button size="sm" variant="plain" disabled={busy} onClick={onCancel}>
+            <Button size="sm" variant="plain" autoFocus disabled={busy} onClick={onCancel}>
               Cancel
             </Button>
           </span>
