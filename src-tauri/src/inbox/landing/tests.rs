@@ -155,7 +155,7 @@ async fn landing_waits_for_you_in_a_repo_where_you_have_landed_no_wave_even_when
 async fn landing_waits_for_you_in_a_repo_set_to_i_merge_even_when_all_five_hold() {
     let settings = RepoLanding { mode: LandingMode::Person, ..landed_before() };
     let (outcome, server) = run(&Fake::default(), &settings, &candidate()).await;
-    assert!(matches!(&outcome, Outcome::WaitsForYou(why) if why.contains("You merge")), "{outcome:?}");
+    assert!(matches!(&outcome, Outcome::WaitsForYou(why) if why.contains("is set to “I merge”")), "{outcome:?}");
     assert_eq!(merges_sent(&server), 0);
 }
 
@@ -392,8 +392,8 @@ fn landing_settings_store_each_repo_and_read_an_unknown_mode_as_i_merge() {
     let db = Db::in_memory().unwrap();
     assert_eq!(db.repo_landing("github:ann", REPO).unwrap(), RepoLanding { repo: REPO.into(), ..RepoLanding::default() }, "I merge by default");
     db.set_landing_settings("github:ann", "Acme/Webshop", LandingMode::AllFive, Some(BOT)).unwrap();
-    db.record_person_landing("github:ann", REPO, "2026-12-01T00:00:00Z").unwrap();
-    db.record_person_landing("github:ann", REPO, "2026-12-02T00:00:00Z").unwrap();
+    db.record_person_landing("github:ann", &Landed::earlier(REPO), "2026-12-01T00:00:00Z").unwrap();
+    db.record_person_landing("github:ann", &Landed::earlier(REPO), "2026-12-02T00:00:00Z").unwrap();
     assert_eq!(db.repo_landing("github:ann", REPO).unwrap(), landed_before_on("2026-12-01T00:00:00Z"));
     assert_eq!(db.landing_settings("github:bob").unwrap(), [], "settings are per connection");
     db.execute_batch("UPDATE landing_repos SET mode = 'yolo'").unwrap();
@@ -441,12 +441,14 @@ fn landing_is_reached_only_through_core_land_which_reads_what_it_trusts_itself()
         assert!(!source.contains(public), "{public}");
     }
     assert!(source.contains("pub async fn land(&self, connection_id: &str, repo: &str, number: u64)"), "Core::land takes no settings, login or verdict");
-    for item in ["pub struct RepoLanding", "pub struct Candidate", "pub struct Verdict", "pub struct Cleared"] {
+    for item in ["pub struct RepoLanding", "pub struct Candidate", "pub struct Verdict", "pub struct Cleared", "pub struct Landed"] {
         assert!(!attributes_of(source, item).contains("Deserialize"), "{item} can't come from the page or a tool");
     }
     assert_eq!(source.matches("Cleared { repo").count(), 2, "Core::land and your own Merge make a Cleared, and nothing else");
     let yours = &source[source.find("pub async fn merge_yourself(").unwrap()..];
     assert!(yours[..yours.find("\n    }\n").unwrap()].contains("Cleared { repo"), "the second is your Merge's");
+    assert_eq!(source.matches("Landed { repo").count(), 1, "only your Merge makes proof of a landing");
+    assert!(yours[..yours.find("\n    }\n").unwrap()].contains("Landed { repo"));
 }
 
 /// Every source file of the app outside its tests, with its path under `src`.
@@ -496,7 +498,7 @@ async fn landing_from_the_app_reads_the_settings_and_the_verdict_from_its_own_st
     assert!(matches!(&outcome, Outcome::Blocked { condition: Condition::Head, why } if why.contains("no wave verified")), "{outcome:?}");
     core.with_app_db(|db| {
         db.set_landing_settings("github:ann", REPO, LandingMode::AllFive, Some(BOT))?;
-        db.record_person_landing("github:ann", REPO, "2026-11-30T09:00:00Z")?;
+        db.record_person_landing("github:ann", &Landed::earlier(REPO), "2026-11-30T09:00:00Z")?;
         db.record_landing_candidate("github:ann", &Candidate { verdict: Some(Verdict { safe: false, ..safe().unwrap() }), ..candidate() })
     })
     .await

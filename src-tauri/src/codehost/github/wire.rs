@@ -87,6 +87,8 @@ pub struct Pull {
     pub head: Branch,
     pub base: Branch,
     #[serde(default)]
+    pub merge_commit_sha: Option<String>,
+    #[serde(default)]
     pub requested_reviewers: Vec<Owner>,
     pub additions: Option<u64>,
     pub deletions: Option<u64>,

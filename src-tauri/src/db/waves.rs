@@ -172,6 +172,8 @@ impl Db {
         let kept: Option<String> = self.conn.query_row("SELECT landing FROM waves WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
         let mut landing: Vec<crate::domain::wave_landing::PrLanding> = kept.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         match landing.iter_mut().find(|l| l.pr == entry.pr) {
+            // A merge is for good: an outcome written from an older read never undoes it.
+            Some(kept) if kept.merged && !entry.merged => {}
             Some(kept) => *kept = entry.clone(),
             None => landing.push(entry.clone()),
         }

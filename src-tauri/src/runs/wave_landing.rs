@@ -1,6 +1,6 @@
 //! After a wave on the host ends done or blocked, each pull request it made ready is landed through `Core::land`, with
-//! what its workflow's journal says of it, in a repo you set to "merge when all five hold". A wave that stopped, failed
-//! or was cut lands nothing.
+//! what its workflow's journal says of it: merged in a repo you set to "merge when all five hold", and only checked, its
+//! verified head kept for your own Merge, in one you merge in. A wave that stopped, failed or was cut lands nothing.
 
 use harness::api::Op;
 

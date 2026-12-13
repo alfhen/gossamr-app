@@ -126,6 +126,9 @@ pub struct PullHead {
     /// The branch it merges from, and the repository that branch is in: none when that repository is gone.
     pub head_branch: String,
     pub head_repo: Option<String>,
+    /// Merged, and the commit it merged as when GitHub says.
+    pub merged: bool,
+    pub merge_commit: Option<String>,
 }
 
 /// What came of a merge request that GitHub didn't refuse.
