@@ -560,7 +560,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         kind: "waveLand",
         title: one ? `Merge ${one.number ? `#${one.number}` : one.pr} yourself` : `Merge ${yours.length} pull requests yourself`,
         why: clip(yours.map((l) => `${l.number ? `#${l.number}` : l.pr}: ${l.said.replace(/^You merge it: /, "")}`).join(" "), 300),
-        ifYouWait: `Gossamr merges none of them. Merge each on GitHub when you're ready, then dismiss this.`,
+        ifYouWait: `Gossamr merges none of them. Merge each here at the head the wave verified: only a merge here counts as you landing a wave in ${w.repo}.`,
         at: w.decidedAt ?? w.proposedAt,
         primary: action("dismiss", "Dismiss"),
         secondary: [],

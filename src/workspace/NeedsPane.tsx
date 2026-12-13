@@ -374,7 +374,7 @@ function Decision({ need }: { need: Need }) {
         <div className="grid gap-2">
           <WaveRows waves={[wave]} onAct={(id, action) => void useWorkstreams.getState().actOnWave(id, action)} />
           <div>
-            <Btn tone="plain" icon="x" onClick={() => useRuns.getState().dismiss(need.key)} title="Takes this out of Needs you once you have merged them. Gossamr merges none of them.">
+            <Btn tone="plain" icon="x" onClick={() => useRuns.getState().dismiss(need.key)} title="Takes this out of Needs you. Gossamr merges none of them until you press Merge.">
               Dismiss
             </Btn>
           </div>

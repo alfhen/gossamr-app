@@ -60,13 +60,21 @@ export interface LandingFormProps {
   onClose(): void;
 }
 
+/** Whether you have landed a wave in the repo yourself, which "Merge when all five hold" waits for. */
+export function landedText(saved: RepoLanding | null): string | null {
+  if (!saved) return null;
+  if (saved.personLandedAt) return `You landed a wave here yourself on ${saved.personLandedAt.slice(0, 10)}, so “Merge when all five hold” is live when you choose it.`;
+  return "You haven't landed a wave here yourself yet, so every wave waits for you. Press Merge on one of a wave's pull requests in Gossamr to land one. A merge on GitHub doesn't count, since agents use gh as you.";
+}
+
 export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onSave, onClose }: LandingFormProps) {
-  // Nothing in the app calls `Core::land` yet, so whatever was saved, you merge.
-  const mode: LandingMode = "person";
+  const [mode, setMode] = useState<LandingMode>(saved?.mode ?? "person");
   const [bot, setBot] = useState(saved?.reviewBot ?? "");
   useEffect(() => {
+    setMode(saved?.mode ?? "person");
     setBot(saved?.reviewBot ?? "");
   }, [saved]);
+  const landed = landedText(saved);
   const typed = bot.trim();
   const local = landingFormProblem(mode, typed);
   const failed = problem && problem.mode === mode && problem.bot === typed ? problem.text : null;
@@ -82,22 +90,26 @@ export function LandingForm({ repo, saved, busy, problem, loadFailed = null, onS
         if (!local) onSave(mode, typed);
       }}
     >
-      <Segmented
+      <Segmented<LandingMode>
         kind="radio"
         label="Who merges a wave's pull requests"
         value={mode}
-        onChange={() => undefined}
+        onChange={setMode}
         options={[
           { value: "person", label: "I merge", disabled: locked },
-          { value: "allFive", label: "Merge when all five hold", disabled: true, title: "Not available yet" },
+          { value: "allFive", label: "Merge when all five hold", disabled: locked },
         ]}
       />
       <p className="m-0 text-ws-ink3">
-        Gossamr doesn't merge by itself yet. You merge each wave's pull requests.{saved?.mode === "allFive" && " You chose “Merge when all five hold” here before. It isn't on, and Save puts this repo on “I merge”."}
+        {mode === "person"
+          ? "You merge each wave's pull requests, with Merge on the wave or on GitHub."
+          : "Gossamr merges a wave's pull request by itself only when all five hold: the head is the commit that was verified, the changed paths pass the gates on the default branch, CI is green, the review bot approved that commit, and the merge-safety verdict is safe. Anything it can't read counts as failed."}
       </p>
-      <p className="m-0 text-ws-ink3">
-        Once Gossamr can merge, all five must hold: the head is the commit that was verified, the changed paths pass the gates on the default branch, CI is green, the review bot approved that commit, and the merge-safety verdict is safe. Until you have merged a wave here yourself, every wave will wait for you.
-      </p>
+      {landed && (
+        <p data-person-landed={!!saved?.personLandedAt} className="m-0 text-ws-ink2">
+          {landed}
+        </p>
+      )}
       <input aria-label="Review bot" placeholder="Review bot, like coderabbitai[bot]" value={bot} {...VERBATIM} disabled={locked} onChange={(e) => setBot(e.target.value)} className={FIELD} />
       {shown && (
         <p className="m-0 text-ws-blocked" role="alert">

@@ -11,14 +11,13 @@ const form = (saved: RepoLanding | null, problem: SaveProblem | null = null) =>
 const saveDisabled = (html: string) => /<button type="submit"[^>]*disabled=""/.test(html);
 
 describe("a repo's landing settings", () => {
-  it("start on I merge, as one choice of two, and say that Gossamr doesn't merge by itself yet", () => {
+  it("start on I merge, as one choice of two, and say that every wave waits for you until you have landed one here yourself", () => {
     const html = form(SAVED);
     expect(html).toContain('role="radiogroup"');
     expect(html).toMatch(/role="radio" aria-checked="true"[^>]*>I merge</);
-    expect(html).toContain("Gossamr doesn&#x27;t merge by itself yet. You merge each wave&#x27;s pull requests.");
-    expect(html).toContain("Once Gossamr can merge, all five must hold");
-    expect(html).toContain("the merge-safety verdict is safe");
-    expect(html).toContain("Until you have merged a wave here yourself, every wave will wait for you.");
+    expect(html).toContain("You merge each wave&#x27;s pull requests, with Merge on the wave or on GitHub.");
+    expect(html).toContain('data-person-landed="false"');
+    expect(html).toContain("You haven&#x27;t landed a wave here yourself yet, so every wave waits for you. Press Merge on one of a wave&#x27;s pull requests in Gossamr to land one. A merge on GitHub doesn&#x27;t count");
     expect(html).toContain("Branch protection that applies to admins");
   });
 
@@ -32,13 +31,16 @@ describe("a repo's landing settings", () => {
     expect(loaded).toMatch(/role="radio" aria-checked="true"(?![^>]*disabled)[^>]*>I merge</);
   });
 
-  it("offer no merging by itself, and show a repo saved with it earlier as one you merge, saying so", () => {
-    expect(form(SAVED)).toMatch(/role="radio" aria-checked="false"[^>]*disabled=""[^>]*>Merge when all five hold</);
-    const earlier = form({ ...SAVED, mode: "allFive", reviewBot: "coderabbitai[bot]" });
-    expect(earlier).toMatch(/role="radio" aria-checked="true"[^>]*>I merge</);
-    expect(earlier).toMatch(/role="radio" aria-checked="false"[^>]*disabled=""[^>]*>Merge when all five hold</);
-    expect(earlier).toContain("You chose “Merge when all five hold” here before. It isn&#x27;t on");
-    expect(form(SAVED)).not.toContain("here before");
+  it("offer merging by itself, with the five conditions, and say when you landed a wave here, which makes it live", () => {
+    expect(form(SAVED)).toMatch(/role="radio" aria-checked="false"(?![^>]*disabled)[^>]*>Merge when all five hold</);
+    const five = form({ ...SAVED, mode: "allFive", reviewBot: "coderabbitai[bot]" });
+    expect(five).toMatch(/role="radio" aria-checked="true"[^>]*>Merge when all five hold</);
+    expect(five).toContain("only when all five hold: the head is the commit that was verified");
+    expect(five).toContain("the merge-safety verdict is safe. Anything it can&#x27;t read counts as failed.");
+    const live = form({ ...SAVED, mode: "allFive", reviewBot: "coderabbitai[bot]", personLandedAt: "2026-12-12T09:00:00Z" });
+    expect(live).toContain('data-person-landed="true"');
+    expect(live).toContain("You landed a wave here yourself on 2026-12-12, so “Merge when all five hold” is live when you choose it.");
+    expect(form(null)).not.toContain("data-person-landed");
   });
 
   it("take only an app's login as the review bot, and never github-actions[bot]", () => {

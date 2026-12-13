@@ -1569,6 +1569,23 @@ export class MockBackend implements Backend {
     this.workstreams.changed();
   }
 
+  /** As the desktop: merges only at the head the wave verified, and only that success records your landing in the repo. */
+  async waveMerge(id: string, pr: string, sha: string) {
+    const wave = this.waves.find((w) => w.id === id);
+    const entry = wave?.landing.find((l) => l.pr === pr && !l.merged);
+    if (!wave || !entry) throw new Error(`${pr} of this wave doesn't wait for your merge.`);
+    if (!entry.number || !entry.sha) throw new Error(`Gossamr kept no verified head for ${pr}, so merge it on GitHub if you want it. That doesn't count as landing a wave here.`);
+    if (entry.sha !== sha) throw new Error(`You confirmed ${sha}, which isn't the verified head ${entry.sha}.`);
+    Object.assign(entry, { merged: true, said: `You merged it as ${sha.slice(0, 7)}.` });
+    const key = wave.repo.toLowerCase();
+    const rows = this.landing.get(wave.connectionId) ?? [];
+    const was = rows.find((r) => r.repo === key);
+    const at = new Date().toISOString();
+    this.landing.set(wave.connectionId, [...rows.filter((r) => r.repo !== key), { repo: key, mode: was?.mode ?? "person", reviewBot: was?.reviewBot ?? null, personLandedAt: was?.personLandedAt ?? at }]);
+    this.workstreams.changed();
+    return { ...entry };
+  }
+
   async landingSettings(connectionId: string) {
     return (this.landing.get(connectionId) ?? []).map((r) => ({ ...r }));
   }

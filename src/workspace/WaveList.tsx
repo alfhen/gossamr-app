@@ -1,7 +1,8 @@
+import { useState } from "react";
 import { Button } from "../components/Button";
 import type { Need } from "../lib/needs";
 import { WAVE_BASE_NOT_YET, waveGuarded } from "../lib/waveBase";
-import type { Run, Wave, WaveAction, WaveState } from "../types";
+import type { PrLanding, Run, Wave, WaveAction, WaveState } from "../types";
 import { openNeed } from "./needsActions";
 import { useRuns } from "./runsStore";
 import { useNeedsYou } from "./useNeeds";
@@ -120,9 +121,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                   {w.landing.length > 0 && (
                     <ul data-wave-landing className="m-0 grid list-none gap-0.5 p-0 text-xs">
                       {w.landing.map((l) => (
-                        <li key={l.pr} data-landed={l.merged} className={`selectable [overflow-wrap:anywhere] ${l.merged ? "text-ws-ink2" : "text-ws-ink3"}`}>
-                          {l.number ? `#${l.number}` : l.pr}: {l.said}
-                        </li>
+                        <LandingRow key={l.pr} wave={w.id} landing={l} />
                       ))}
                     </ul>
                   )}
@@ -147,6 +146,65 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
       </ul>
     </section>
   );
+}
+
+export interface LandingRowViewProps {
+  landing: PrLanding;
+  /** Whether you pressed Merge and Gossamr asks you to confirm the head. */
+  asking: boolean;
+  busy: boolean;
+  onAsk(): void;
+  onCancel(): void;
+  onConfirm(sha: string): void;
+}
+
+/**
+ * A pull request a wave made ready, and your own Merge of it at the head the wave verified, once you confirm that head.
+ * Only that merge, through Gossamr, counts as you landing a wave in the repo: one seen on GitHub never does, since every
+ * agent holds `gh` as you.
+ */
+export function LandingRowView({ landing: l, asking, busy, onAsk, onCancel, onConfirm }: LandingRowViewProps) {
+  const name = l.number ? `#${l.number}` : l.pr;
+  const sha = !l.merged && l.number ? l.sha : null;
+  return (
+    <li data-landed={l.merged} className={`grid gap-1 [overflow-wrap:anywhere] ${l.merged ? "text-ws-ink2" : "text-ws-ink3"}`}>
+      <span className="selectable">
+        {name}: {l.said}
+      </span>
+      {sha &&
+        (asking ? (
+          <span role="group" aria-label={`Merge ${name}`} data-esc-local className="flex flex-wrap items-center gap-2" onKeyDown={(ev) => ev.key === "Escape" && (ev.stopPropagation(), onCancel())}>
+            <span className="text-ws-ink2">
+              Merge {name} at <code className="selectable font-mono">{sha.slice(0, 7)}</code>, the head the wave verified? Gossamr merges it only while that is still its head.
+            </span>
+            <Button size="sm" variant="primary" autoFocus disabled={busy} onClick={() => onConfirm(sha)}>
+              {busy ? "Merging…" : `Yes, merge ${name}`}
+            </Button>
+            <Button size="sm" variant="plain" disabled={busy} onClick={onCancel}>
+              Cancel
+            </Button>
+          </span>
+        ) : (
+          <span>
+            <Button size="sm" variant="plain" data-wave-merge={l.pr} onClick={onAsk} title="Merges it at the head the wave verified. A merge here records that you have landed a wave in this repo; one on GitHub doesn't.">
+              Merge {name}
+            </Button>
+          </span>
+        ))}
+    </li>
+  );
+}
+
+export function LandingRow({ wave, landing }: { wave: string; landing: PrLanding }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const confirm = async (sha: string) => {
+    setBusy(true);
+    await useWorkstreams.getState().mergeWavePr(wave, landing.pr, sha);
+    setBusy(false);
+    setAsking(false);
+  };
+  return <LandingRowView landing={landing} asking={asking} busy={busy} onAsk={() => setAsking(true)} onCancel={() => setAsking(false)} onConfirm={(sha) => void confirm(sha)} />;
 }
 
 /** The waves of workstream `id`, newest first. */

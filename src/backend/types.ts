@@ -1,6 +1,6 @@
 import type { AuthStatus, TokenSignIn } from "./auth";
 import type { Driver } from "../lib/models";
-import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, RepoLanding, Wave, WaveAction, WorktreeInfo } from "../types";
+import type { ClearFilter, ClearPreview, DeleteResult, LandingMode, PrLanding, RepoLanding, Wave, WaveAction, WorktreeInfo } from "../types";
 import type {
   Adoptable,
   AssignedElsewhere,
@@ -117,6 +117,8 @@ export interface Backend {
   wavesList(): Promise<Wave[]>;
   /** You start or decline a wave Pip proposed, or resume one that was cut short. Pip has no way to start one. */
   wavesAct(id: string, action: WaveAction): Promise<void>;
+  /** Your own Merge of wave `id`'s pull request `pr` at `sha`, the head the wave verified, which you confirmed. Only its success records that you have landed a wave in the repo. Pip and agents have no way to call it. */
+  waveMerge(id: string, pr: string, sha: string): Promise<PrLanding>;
   /** Sets who merges in `repo` and the review bot whose approval counts. Writes nothing to GitHub. */
   setLandingSettings(connectionId: string, repo: string, mode: LandingMode, reviewBot: string | null): Promise<void>;
   /** The logins `gh` holds on github.com, asked of `gh` each time. */

@@ -1407,6 +1407,8 @@ export interface PrLanding {
   number: number | null;
   merged: boolean;
   said: string;
+  /** The head the wave verified, kept for your own Merge: the only commit it merges at. Null when none was kept. */
+  sha: string | null;
 }
 
 export interface WaveArgs {
