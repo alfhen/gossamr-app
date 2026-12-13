@@ -602,6 +602,7 @@ async fn stopping_a_host_wave_or_its_workstream_stops_its_host_and_its_calls_and
             crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
             crate::runs::wave_host::YOU_STOPPED
         };
+        assert!(!hosted(&rig, &wave.id), "Stop returns once the host let go, so no run it stops next can be asked again");
         let stopped = until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped).await;
         assert_eq!((stopped.said.as_deref(), stopped.resumable), (Some(said), false));
         until_state(&rig, &building, RunState::Stopped).await;
@@ -726,6 +727,7 @@ async fn a_stop_while_the_prep_hands_over_to_the_workflow_starts_no_workflow() {
     assert_eq!(stopped.said.as_deref(), Some(crate::runs::wave_host::YOU_STOPPED));
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     assert_eq!(runs_of(&tmp.join("opened.sh.count")), 0, "the workflow never ran");
+    assert_eq!(stopped.workflow, None, "nor was it started");
     assert_eq!(sessions(&served).await.len(), 1, "only the prep's agent ran");
 }
 
@@ -848,4 +850,50 @@ async fn a_second_start_at_the_same_time_changes_nothing_of_the_wave_the_first_s
     let now = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
     assert_eq!((now.state, now.said), (WaveState::Running, None));
     assert!(hosted(&rig, &wave.id), "its host goes on");
+}
+
+#[tokio::test]
+async fn a_wave_that_ends_for_good_while_its_host_runs_stops_the_host_without_being_told() {
+    let (_served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    // As a Stop that told a host that had already given way to the next: only the wave says so.
+    rig.fx.core.note_wave_end(&wave.id, Some(crate::domain::wave::HostEnd::Stopped), Some(crate::runs::wave_host::YOU_STOPPED), &[], &[]).await.unwrap();
+    let stopped = until_wave(&rig, &wave.id, "let go", |w| !hosted(&rig, &w.id)).await;
+    assert_eq!((stopped.state, stopped.said.as_deref()), (WaveState::Stopped, Some(crate::runs::wave_host::YOU_STOPPED)));
+}
+
+#[tokio::test]
+async fn a_stop_while_a_resume_finds_its_place_starts_no_host() {
+    let (_served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted && !hosted(&rig, &w.id)).await;
+
+    // The app's git answers late while the resume finds the wave's place, and the Stop comes then.
+    let bin = rig.fx.dir.join("bin");
+    std::fs::rename(bin.join("git"), bin.join("git.real")).unwrap();
+    let late = "#!/bin/sh\nhere=$(dirname \"$FAKE_GIT_LOG\")\nif [ -f \"$here/.late\" ]; then touch \"$here/.asked\"; sleep 2; fi\nexec \"$(dirname \"$0\")/git.real\" \"$@\"\n";
+    std::fs::write(bin.join("git"), late).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    harness::repo::testing::wait_until_executable(&bin.join("git"));
+    std::fs::write(rig.fx.dir.join(".late"), "").unwrap();
+    let resume = tokio::spawn({
+        let (core, svc, id) = (rig.fx.core.clone(), rig.svc.clone(), wave.id.clone());
+        async move { crate::runs::waves::act(&core, &svc, &id, WaveAction::Resume).await }
+    });
+    let asked = async {
+        while !rig.fx.dir.join(".asked").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), asked).await.expect("the resume asked git");
+    std::fs::remove_file(rig.fx.dir.join(".late")).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+
+    let refused = resume.await.unwrap().unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+    let stopped = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!((stopped.state, stopped.said.as_deref(), hosted(&rig, &wave.id)), (WaveState::Stopped, Some(crate::runs::wave_host::YOU_STOPPED), false));
 }
