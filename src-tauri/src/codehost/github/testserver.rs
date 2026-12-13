@@ -133,7 +133,6 @@ pub async fn serve(routes: Vec<(&str, Vec<Reply>)>) -> Server {
                 })
             }
             .unwrap_or_else(|| Reply::status(404, "{\"message\":\"Not Found\"}"));
-            tokio::time::sleep(reply.delay).await;
             if reply.status == 0 {
                 continue;
             }
@@ -143,7 +142,11 @@ pub async fn serve(routes: Vec<(&str, Vec<Reply>)>) -> Server {
             }
             response.push_str("\r\n");
             response.push_str(&reply.body);
-            let _ = stream.write_all(response.as_bytes()).await;
+            // A late reply holds up only its own request.
+            tokio::spawn(async move {
+                tokio::time::sleep(reply.delay).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
         }
     });
     Server { base, seen, routes }

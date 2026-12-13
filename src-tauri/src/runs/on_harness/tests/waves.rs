@@ -747,3 +747,88 @@ async fn a_pause_gossamr_made_cuts_a_host_wave_for_you_to_resume_and_your_own_pa
         assert_eq!((held.state, held.said.as_deref().unwrap_or_default(), held.resumable), expected, "by you {by_you}");
     }
 }
+
+#[tokio::test]
+async fn a_host_whose_runner_dies_ends_the_wave_failed_and_your_resume_goes_on() {
+    let (_served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    let run_wave = std::fs::read_to_string(root.join("workflows/run-wave.js")).unwrap();
+    std::fs::write(root.join("workflows/run-wave.js"), format!("if ((await import('node:fs')).existsSync(`${{args.tmp}}/die`)) process.exit(3)\n{run_wave}")).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("die"), "").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let failed = until_wave(&rig, &wave.id, "failed", |w| w.state == WaveState::Failed && !hosted(&rig, &w.id)).await;
+    assert!(failed.said.as_deref().is_some_and(|said| said.contains("runner stopped before the workflow ended")), "{:?}", failed.said);
+    assert!(failed.resumable, "a runner that died runs again from what finished on your Resume");
+
+    std::fs::remove_file(tmp.join("die")).unwrap();
+    std::fs::write(tmp.join("release"), "").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+}
+
+#[tokio::test]
+async fn a_wave_whose_unfinished_steps_file_changed_puts_it_to_you_to_go_on_without() {
+    let (_served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted && !hosted(&rig, &w.id)).await;
+
+    let io = std::fs::read_to_string(root.join("scripts/io.sh")).unwrap();
+    std::fs::write(root.join("scripts/io.sh"), format!("{io}# changed\n")).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    let asked = until_wave(&rig, &wave.id, "asked to forget", |w| !w.forget.is_empty() && !hosted(&rig, &w.id)).await;
+    assert_eq!((asked.state, asked.forget.as_slice(), asked.resumable), (WaveState::Interrupted, ["Bot status".to_owned()].as_slice(), true));
+    assert!(asked.said.as_deref().is_some_and(|said| said.contains("changed since it started")), "{:?}", asked.said);
+    assert_eq!(runs_of(&tmp.join("slow.sh.count")), 1, "the changed step did not run");
+}
+
+#[tokio::test]
+async fn clean_up_waits_for_a_waves_call_to_end_and_never_removes_a_worktree_with_work_in_it() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(PREPARES_SLOWLY).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+    let building = until_state(&rig, &building, RunState::Working).await;
+    let refused = rig.svc.cleanup(&building.id).await.unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_CALL_CLEANUP);
+
+    let session = building.harness_session.clone().unwrap();
+    let listed = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    let worktree = std::path::PathBuf::from(listed["cwd"].as_str().unwrap());
+    std::fs::write(worktree.join("notes.txt"), "not committed\n").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+    until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped && !hosted(&rig, &w.id)).await;
+    until_state(&rig, &building, RunState::Stopped).await;
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(worktree.join("notes.txt").exists(), "the worktree with work in it stays");
+    assert_eq!(rig.svc.load(&building.id).await.unwrap().worktree_removed_at, None);
+    // Once the wave ended for good, Clean up takes it, and refuses as git would.
+    match rig.svc.cleanup(&building.id).await.unwrap() {
+        crate::runs::cleanup::Cleanup::Refused { .. } => {}
+        other => panic!("cleaned up a worktree with work in it: {other:?}"),
+    }
+    assert!(worktree.join("notes.txt").exists());
+}
+
+#[tokio::test]
+async fn a_second_start_at_the_same_time_changes_nothing_of_the_wave_the_first_started() {
+    let (_served, rig, _pipeline, root, wave, _tmp, _repo) = host_wave(PREPARES_SLOWLY).await;
+    // One Start's check of the goals document is answered a second late. By then the other started the wave, and the
+    // pipeline lost a script: a Start that went on that far would say so on the wave the other started.
+    use crate::codehost::github::testserver::{add_route, file_reply};
+    let late = file_reply("# Goals\n").after(std::time::Duration::from_secs(1));
+    add_route(rig.fx.github_routes.as_ref().unwrap(), "/repos/acme/webshop/contents/docs/goals.md?ref=refs%2Fheads%2Fmain", vec![file_reply("# Goals\n"), late]);
+    let lose_a_script = async {
+        until_wave(&rig, &wave.id, "started", |w| w.state == WaveState::Running).await;
+        std::fs::rename(root.join("scripts/io.sh"), root.join("scripts/io.sh.kept")).unwrap();
+    };
+    let (first, second, ()) = tokio::join!(
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start),
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start),
+        lose_a_script
+    );
+    assert_eq!((first.is_ok() as u8) + (second.is_ok() as u8), 1, "one Start starts it: {first:?} {second:?}");
+    let now = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!((now.state, now.said), (WaveState::Running, None));
+    assert!(hosted(&rig, &wave.id), "its host goes on");
+}

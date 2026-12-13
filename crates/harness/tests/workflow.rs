@@ -336,6 +336,8 @@ fn a_host_stopped_between_a_scripts_effect_and_its_journal_entry_does_not_repeat
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("the file of the step post the comment (script comment.sh) changed since it started"));
     assert_eq!(serving.effects(), 1, "a changed file is not the step that started");
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], &stopped["forget"]), (&json!(false), &json!([key])), "the journal says which call to go on without: {stopped}");
 
     serving.script("comment.sh", &format!("echo posted >> effects\n{KILL_ONCE}"));
     serving.write("workflow.js", "return (await script('comment.sh', ['43'], { label: 'post the comment' })).exitCode");
@@ -1329,6 +1331,21 @@ fn a_workflow_that_fails_says_so_in_its_journal_and_a_resume_clears_it() {
     assert_eq!(printed(&out), json!("went on"));
     let summary = serving.workflow(&run).unwrap();
     assert_eq!((&summary["stopped"], &summary["done"]), (&json!(null), &json!("went on")));
+}
+
+#[test]
+fn a_runner_that_dies_stops_the_workflow_as_failed_in_its_journal_and_a_resume_goes_on() {
+    let serving = serve(ANSWERS, &[]);
+    std::fs::write(serving.work().join("gate"), "").unwrap();
+    let out = serving.run("const fs = await import('node:fs'); if (fs.existsSync('gate')) process.exit(3); return 'went on'", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let run = run_name(&out);
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], stopped["why"].as_str().is_some_and(|why| why.contains("runner stopped before the workflow ended"))), (&json!(true), true), "{stopped}");
+
+    std::fs::remove_file(serving.work().join("gate")).unwrap();
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!("went on"));
 }
 
 #[test]
