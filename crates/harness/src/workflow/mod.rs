@@ -31,7 +31,7 @@ use crate::auth::Token;
 use crate::client::{Client, Push};
 use crate::driver::Permissions;
 use crate::error::{Error, Result};
-use crate::event::{BackgroundKind, Body, Event, FailKind, TurnEnd};
+use crate::event::{BackgroundKind, Body, ClosedBy, Event, FailKind, TurnEnd};
 use crate::provider::Provider;
 use crate::providers::{Asked, Standing};
 use crate::repo::random_hex;
@@ -167,10 +167,12 @@ pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, 
                 return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
             }
             let mut journal = Journal::open(&runs.join(&run)).map_err(|e| Error::Refused(format!("no journal of {run}: {e}")))?;
-            check_logins(&mut client, &journal.header).await?;
+            if let Err(e) = check_logins(&mut client, &journal.header).await {
+                return Err(journal.refused(e));
+            }
             // All checked before any is written, so a mistyped key forgets none.
             if let Some(key) = forget.iter().find(|key| !journal.calls.get(*key).is_some_and(|call| call.started && call.end.is_none())) {
-                return Err(Error::Refused(format!("{key} is no call of {run} that started and did not end")));
+                return Err(journal.refused(Error::Refused(format!("{key} is no call of {run} that started and did not end"))));
             }
             for key in forget.into_iter().collect::<std::collections::BTreeSet<_>>() {
                 journal.write(&Record::Forget { key: key.clone() })?;
@@ -284,6 +286,8 @@ impl Host {
         let back = Back { replies, stops, finished };
         let _ = back.replies.send(json!({ "args": self.journal.header.args, "nonce": self.nonce }));
         let outcome = self.drive(&mut lines, &back, &mut stopped, &mut ended).await;
+        // Once the workflow ends or stops, a call still waiting for its slot, or about to open, opens nothing.
+        self.agents.close();
         if let Err(e) = &outcome {
             let _ = self.journal.write(&Record::Stopped { why: e.to_string(), failed: true, forget: vec![] });
         }
@@ -530,6 +534,9 @@ impl Host {
     /// whether it is new.
     async fn open(&self, client: &mut Client, key: &str, request: &Value, place: &str) -> Result<(String, bool, bool)> {
         let (open, held) = self.open_op(client, request, place).await?;
+        if self.agents.is_closed() {
+            return Err(Error::ShutDown);
+        }
         let (provider, login) = match &open {
             Op::Open { provider, login, .. } => (Some(provider.clone()), login.clone()),
             _ => (None, None),
@@ -962,6 +969,8 @@ struct Followed {
     failed: Option<String>,
     /// Someone cancelled the turn: no answer, and no "carry on", which would undo the cancel.
     cancelled: bool,
+    /// Someone stopped the session or took it to Terminal: it is never resumed, which would undo that.
+    stopped: bool,
     seen: u64,
 }
 
@@ -999,7 +1008,9 @@ impl Followed {
                     self.failed = Some(format!("{reason} ({kind:?})"));
                 }
             }
-            Body::Started { .. } | Body::Prompted { .. } | Body::TurnStarted => (self.ended, self.failed, self.cancelled) = (false, None, false),
+            Body::Closed { by: ClosedBy::Stop | ClosedBy::HandOver } => self.stopped = true,
+            Body::Started { .. } => (self.ended, self.failed, self.cancelled, self.stopped) = (false, None, false, false),
+            Body::Prompted { .. } | Body::TurnStarted => (self.ended, self.failed, self.cancelled) = (false, None, false),
             _ => {}
         }
     }
@@ -1008,7 +1019,7 @@ impl Followed {
 /// Follows the session's events until a turn the agent ended has settled with no question open and no background task
 /// running, and answers the last `result`, or null. A turn the provider failed or the harness cut (a stop, a shutdown,
 /// a killed agent) is no end: the call fails unanswered. `resumable`: the session was prompted in an earlier start; if
-/// it no longer runs and has not ended, it is resumed once with "carry on".
+/// it no longer runs and has not ended, it is resumed once with "carry on", unless someone stopped it.
 async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut resumable: bool) -> Result<Value> {
     let mut refused = String::new();
     loop {
@@ -1017,6 +1028,9 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
         }
         if followed.cancelled {
             return Err(Error::Said(format!("the turn of session {session} was cancelled; to go on, send it what to do with `harness send {session} <text> --token-stdin`")));
+        }
+        if followed.stopped {
+            return Err(Error::Said(format!("session {session} was stopped before its work ended, so it is not carried on")));
         }
         let settled = followed.ended && !followed.asks.values().any(|(question, _)| *question) && !followed.background;
         let push = if settled {
