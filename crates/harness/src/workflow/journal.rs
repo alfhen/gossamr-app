@@ -98,6 +98,18 @@ pub enum Record {
     /// The person said to go on without what the journal knew of a call that started and did not end (`--forget`).
     Forget { key: String },
     Done { value: Value },
+    /// Why a start of the host stopped before the workflow ended: `failed` when the workflow itself failed, and
+    /// `forget`, the calls it can go on only without (`--forget`). Not written for a stop from outside (a kill, a
+    /// closed stdin), which a resume simply goes on from.
+    Stopped {
+        why: String,
+        #[serde(default)]
+        failed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        forget: Vec<String>,
+    },
+    /// A later start of the host: what the last one stopped on no longer holds.
+    Resumed,
 }
 
 /// What the journal says of one call.
@@ -165,7 +177,7 @@ impl Journal {
 fn read(bytes: &[u8]) -> Option<Read> {
     let mut records = bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Record>(line).ok());
     let Some(Record::Run(header)) = records.next() else { return None };
-    let (mut calls, mut done, mut order) = (HashMap::<String, Call>::new(), None, vec![]);
+    let (mut calls, mut done, mut order, mut stopped) = (HashMap::<String, Call>::new(), None, vec![], None);
     for record in records {
         match record {
             Record::Run(_) => {}
@@ -183,10 +195,12 @@ fn read(bytes: &[u8]) -> Option<Read> {
             Record::End { key, value } => calls.entry(key).or_default().end = Some(value),
             Record::Forget { key } => drop(calls.remove(&key)),
             Record::Done { value } => done = Some(value),
+            Record::Stopped { why, failed, forget } => stopped = Some(serde_json::json!({ "why": why, "failed": failed, "forget": forget })),
+            Record::Resumed => stopped = None,
         }
     }
     order.retain(|key| calls.contains_key(key));
-    Some(Read { header, calls, done, order })
+    Some(Read { header, calls, done, order, stopped })
 }
 
 struct Read {
@@ -194,6 +208,7 @@ struct Read {
     calls: HashMap<String, Call>,
     done: Option<Value>,
     order: Vec<String>,
+    stopped: Option<Value>,
 }
 
 /// What a client is told of the run in `dir`: its provider, login, repo and roles, each call in the order it started
@@ -203,7 +218,7 @@ struct Read {
 pub fn summary(dir: &Path) -> Result<Value> {
     let path = dir.join(FILE);
     let bytes = std::fs::read(&path)?;
-    let Read { header, mut calls, done, order } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
+    let Read { header, mut calls, done, order, stopped } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
     let calls: Vec<Value> = order
         .into_iter()
         .filter_map(|key| {
@@ -221,6 +236,7 @@ pub fn summary(dir: &Path) -> Result<Value> {
         "roles_on": header.roles_on,
         "calls": calls,
         "done": done,
+        "stopped": stopped,
     }))
 }
 

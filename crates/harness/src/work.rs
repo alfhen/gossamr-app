@@ -285,7 +285,7 @@ impl Setup {
             return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
         }
         crate::workflow::journal::summary(&self.data_dir.join(crate::workflow::FOLDER).join(run)).map_err(|e| match e {
-            Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::Refused(format!("no workflow run {run} here")),
+            Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::Refused(format!("{} {run} here", crate::workflow::NO_RUN)),
             e => e,
         })
     }

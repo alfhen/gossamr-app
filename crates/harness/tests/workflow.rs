@@ -565,12 +565,15 @@ fn a_call_whose_label_changed_after_a_kill_is_still_the_step_that_started_and_on
     serving.write("workflow.js", "return (await script('comment.sh', ['43'], { label: 'post the comment' })).exitCode");
 
     let key = stderr.split("it no longer asks post comment (").nth(1).and_then(|rest| rest.split(')').next()).unwrap().to_owned();
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], &stopped["forget"]), (&json!(false), &json!([key])), "a client reads which call to forget: {stopped}");
     let out = serving.output(&["workflow", "resume", &run, "--forget", &key, "--forget", "0000000000000000-1"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("0000000000000000-1 is no call of"));
     assert!(!serving.journal(&run).iter().any(|record| record.get("forget").is_some()), "a mistyped key forgets none of them");
     let out = serving.output(&["workflow", "resume", &run, "--forget", &key]);
     assert_eq!(printed(&out), json!(0));
+    assert_eq!(serving.workflow(&run).unwrap()["stopped"], json!(null), "the start that went on clears it");
     assert_eq!(std::fs::read_to_string(serving.work().join("effects")).unwrap(), "posted 42\nposted 43\n", "on the person's word it goes on without it");
 }
 
@@ -1303,4 +1306,21 @@ fn a_resume_runs_each_role_on_the_provider_it_first_ran_on_whatever_the_file_say
     assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
     let providers: Vec<Value> = serving.sessions().iter().map(|row| row["provider"].clone()).collect();
     assert_eq!(providers, [json!("mock-b"), json!("mock-b")]);
+}
+
+#[test]
+fn a_workflow_that_fails_says_so_in_its_journal_and_a_resume_clears_it() {
+    let serving = serve(ANSWERS, &[]);
+    std::fs::write(serving.work().join("gate"), "").unwrap();
+    let out = serving.run("const fs = await import('node:fs'); if (fs.existsSync('gate')) throw new Error('no prs'); return 'went on'", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let run = run_name(&out);
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], stopped["why"].as_str().is_some_and(|why| why.contains("no prs"))), (&json!(true), true), "{stopped}");
+
+    std::fs::remove_file(serving.work().join("gate")).unwrap();
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!("went on"));
+    let summary = serving.workflow(&run).unwrap();
+    assert_eq!((&summary["stopped"], &summary["done"]), (&json!(null), &json!("went on")));
 }

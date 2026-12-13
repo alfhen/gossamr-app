@@ -170,7 +170,8 @@ pub enum Op {
     RoleClone { from: PathBuf, name: String },
     /// Answers what the journal of the workflow run `run` (`wf-` and 8 hex digits) in this harness's data folder says:
     /// its provider, login, repo and roles, each call in the order it started (`key`, `kind`, `label`, `role`, `place`,
-    /// `session`, `provider`, `login`, `limits_not_enforced`, `ended`), and `done`, the workflow's answer once it ended.
+    /// `session`, `provider`, `login`, `limits_not_enforced`, `ended`), `done`, the workflow's answer once it ended, and
+    /// `stopped`, why its last start stopped before that, when the host said (`why`, `failed`, `forget`), else null.
     /// No call's own answer. For a client that follows a run it started with `harness workflow run`.
     Workflow { run: String },
     /// Opens a locked session for this connection alone, as Pip's turns are: the provider's locked profile, in `cwd`,
