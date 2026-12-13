@@ -156,7 +156,7 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
         }
         Command::Run { provider, answers, prompt, ends_with_client } => run(&mut client, provider, answers, prompt, ends_with_client).await,
         Command::Providers { logins } => {
-            let answer = client.call(Op::Providers { logins }).await?;
+            let answer = client.call(Op::Providers { logins, only_asked: false }).await?;
             let logins: Vec<Standing> = serde_json::from_value(answer["logins"].clone())?;
             logins.iter().for_each(|standing| println!("{}", line(standing)));
             Ok(true)

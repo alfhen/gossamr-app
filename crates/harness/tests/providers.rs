@@ -143,7 +143,7 @@ async fn providers_one_call_names_at_most_sixteen_logins() {
     let server = Server::bind_with(&rig.data, move || Some(first), drivers, settings(4), rig.setup()).unwrap();
     let task = tokio::spawn(server.run());
     let mut client = harness::client::Client::connect(&rig.data, &token).await.unwrap();
-    let asked = |n: usize| harness::api::Op::Providers { logins: vec![scratch(); n] };
+    let asked = |n: usize| harness::api::Op::Providers { logins: vec![scratch(); n], only_asked: false };
     assert!(client.call(asked(harness::server::MAX_LOGINS_ASKED + 1)).await.is_err(), "one more is refused before any CLI runs");
     let answer = client.call(asked(harness::server::MAX_LOGINS_ASKED)).await.unwrap();
     assert_eq!(answer["logins"].as_array().unwrap().len(), 3 + harness::server::MAX_LOGINS_ASKED);
