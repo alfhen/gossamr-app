@@ -79,22 +79,43 @@ async fn fill(git: &Git, from: &Path, into: &Path) -> Result<(), String> {
     if git.out(into, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.is_some() {
         git.out_or_why(into, &["update-ref", &format!("{START}head"), "HEAD"]).await?;
     }
-    // As the folder's config says them, not as `insteadOf` rewrites them, which can put a token in: a rewrite the
-    // person set for all their repos still applies in the clone.
-    let url = git.out(from, &["config", "--get", "remote.origin.url"]).await.filter(|url| !url.is_empty());
+    let (url, push) = remote_urls(git, from).await;
     let Some(url) = url else { return git.out_or_why(into, &["remote", "remove", "origin"]).await.map(drop) };
     git.out_or_why(into, &["remote", "set-url", "origin", &without_credentials(&url)]).await?;
     // A push URL of its own, as SSH beside an HTTPS fetch.
-    match git.out(from, &["config", "--get", "remote.origin.pushurl"]).await {
-        Some(push) if !push.is_empty() => git.out_or_why(into, &["remote", "set-url", "--push", "origin", &without_credentials(&push)]).await.map(drop),
-        _ => Ok(()),
+    match push {
+        Some(push) => git.out_or_why(into, &["remote", "set-url", "--push", "origin", &without_credentials(&push)]).await.map(drop),
+        None => Ok(()),
     }
+}
+
+/// The folder's origin URL and its push URL of its own, if any, for its clone. As the folder's config says them, so a
+/// rewrite the person set for all their repos, which can put a token in, still applies in the clone and is not written
+/// there; but as rewritten when the folder has `insteadOf` rules of its own, which the clone does not get. The caller
+/// takes any credential out of either.
+async fn remote_urls(git: &Git, from: &Path) -> (Option<String>, Option<String>) {
+    let rewrites = r"^url\..*\.(pushinsteadof|insteadof)$";
+    let own_rewrites = git.out(from, &["config", "--local", "--get-regexp", rewrites]).await.is_some_and(|found| !found.is_empty());
+    let read = async |args: &[&str]| git.out(from, args).await.filter(|url| !url.is_empty());
+    if !own_rewrites {
+        return (read(&["config", "--get", "remote.origin.url"]).await, read(&["config", "--get", "remote.origin.pushurl"]).await);
+    }
+    let url = read(&["remote", "get-url", "origin"]).await;
+    let push = read(&["remote", "get-url", "--push", "origin"]).await.filter(|push| Some(push) != url.as_ref());
+    (url, push)
 }
 
 /// `url` with no credential in it, since a kept clone keeps its config on disk: an http or https URL loses its user
 /// part, which is often a token, and any other URL loses a password. An scp-like `user@host:path` names only a user.
 /// git's credential helper or SSH key then signs in, as it does for the person's own clones.
 pub(crate) fn without_credentials(url: &str) -> String {
+    // A remote helper's `<transport>::<address>`, whose address can be a URL of its own.
+    if let Some((helper, address)) = url.split_once("::")
+        && !helper.is_empty()
+        && helper.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return format!("{helper}::{}", without_credentials(address));
+    }
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let Some(at) = rest[..end].rfind('@') else { return url.to_owned() };
@@ -185,6 +206,10 @@ mod tests {
             ("git@github.com:acme/webshop.git", "git@github.com:acme/webshop.git"),
             ("https://github.com/acme/webshop.git", "https://github.com/acme/webshop.git"),
             ("/a/local/folder", "/a/local/folder"),
+            ("https::https://secret@example.invalid/repo", "https::https://example.invalid/repo"),
+            ("persistent-https::https://me:secret@example.invalid/repo", "persistent-https::https://example.invalid/repo"),
+            ("ext::ssh -i key host %S repo", "ext::ssh -i key host %S repo"),
+            ("https://[::1]/repo", "https://[::1]/repo"),
         ] {
             assert_eq!(without_credentials(url), kept, "{url}");
         }

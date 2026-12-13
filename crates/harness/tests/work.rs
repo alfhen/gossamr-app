@@ -860,15 +860,28 @@ async fn a_role_clone_is_in_the_work_home_apart_from_the_clones_of_repos_and_pus
 async fn a_role_clone_keeps_its_folders_remote_as_written_with_no_credential() {
     let at = Cloning::new();
     let seed = seed(&at.rig);
-    // A rewrite that puts a token in, and a URL that holds one.
-    at.rig.git(&seed, &["config", "url.https://x-access-token:rewritten-secret@mirror.invalid/.insteadOf", "https://example.invalid/"]);
+    // A rewrite of the person's for all their repos that puts a token in, and a URL that holds one.
+    at.rig.git(&seed, &["config", "--global", "url.https://x-access-token:rewritten-secret@mirror.invalid/.insteadOf", "https://example.invalid/"]);
     at.rig.git(&seed, &["remote", "set-url", "origin", "https://example.invalid/acme/webshop.git"]);
-    at.rig.git(&seed, &["remote", "set-url", "--push", "origin", "https://me:literal-secret@example.invalid/acme/webshop.git"]);
+    at.rig.git(&seed, &["remote", "set-url", "--push", "origin", "https::https://me:literal-secret@example.invalid/acme/webshop.git"]);
     let clone = at.clone(1, false).await;
     let config = std::fs::read_to_string(clone.join(".git/config")).unwrap();
     assert!(!config.contains("secret"), "{config}");
     let got = |key: &str| at.rig.git(&clone, &["config", "--get", key]);
-    assert_eq!((got("remote.origin.url"), got("remote.origin.pushurl")), ("https://example.invalid/acme/webshop.git".to_owned(), "https://example.invalid/acme/webshop.git".to_owned()));
+    assert_eq!((got("remote.origin.url"), got("remote.origin.pushurl")), ("https://example.invalid/acme/webshop.git".to_owned(), "https::https://example.invalid/acme/webshop.git".to_owned()));
+}
+
+#[tokio::test]
+async fn a_role_clone_reaches_the_remote_its_folder_names_through_a_rewrite_of_the_folders_own() {
+    let at = Cloning::new();
+    let seed = seed(&at.rig);
+    let bare = at.rig.git(&seed, &["config", "--get", "remote.origin.url"]);
+    let base = bare.strip_suffix("acme/webshop.git").unwrap();
+    at.rig.git(&seed, &["config", &format!("url.{base}.insteadOf"), "alias:"]);
+    at.rig.git(&seed, &["remote", "set-url", "origin", "alias:acme/webshop.git"]);
+    let clone = at.clone(1, false).await;
+    assert_eq!(at.rig.git(&clone, &["config", "--get", "remote.origin.url"]), bare);
+    assert!(at.rig.git(&clone, &["ls-remote", "origin", "main"]).ends_with("refs/heads/main"), "the clone reaches it");
 }
 
 #[tokio::test]
