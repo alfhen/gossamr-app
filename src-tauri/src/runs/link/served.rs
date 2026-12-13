@@ -190,7 +190,7 @@ impl crate::runs::wave_host::Launch for InProcess {
             });
         });
         let ended = tokio::spawn(async move { says.await.unwrap_or_else(|_| Err("The workflow host went.".to_owned())) });
-        Ok(crate::runs::wave_host::Hosted { ended, stop })
+        Ok(crate::runs::wave_host::Hosted { ended, stop, data: self.dir.clone() })
     }
 }
 

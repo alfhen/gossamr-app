@@ -90,6 +90,54 @@ pub struct Wave {
     pub unsure: Vec<String>,
     #[serde(skip)]
     pub unsure_keys: Vec<String>,
+    /// Calls that started and that the workflow no longer asks: Resume goes on without them.
+    pub forget: Vec<String>,
+    #[serde(skip)]
+    pub forget_keys: Vec<String>,
+    /// A wave on the host that was cut, or whose workflow failed, which Resume takes up again.
+    pub resumable: bool,
+}
+
+/// How a wave on the host ended, as the `ended` column keeps it. All but `HostFailed` are final.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostEnd {
+    Done,
+    Blocked,
+    /// Gossamr refused it, or its host could not start a run at all.
+    Failed,
+    /// You or the guard stopped it.
+    Stopped,
+    /// Its workflow failed. Resume runs it again from what finished.
+    HostFailed,
+}
+
+impl HostEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::HostFailed => "host_failed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<HostEnd> {
+        [Self::Done, Self::Blocked, Self::Failed, Self::Stopped, Self::HostFailed].into_iter().find(|end| end.as_str() == text)
+    }
+
+    pub fn state(self) -> WaveState {
+        match self {
+            Self::Done => WaveState::Done,
+            Self::Blocked => WaveState::Blocked,
+            Self::Failed | Self::HostFailed => WaveState::Failed,
+            Self::Stopped => WaveState::Stopped,
+        }
+    }
+
+    pub fn is_final(self) -> bool {
+        self != Self::HostFailed
+    }
 }
 
 impl Wave {

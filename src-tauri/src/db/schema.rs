@@ -609,10 +609,12 @@ ALTER TABLE waves ADD COLUMN args TEXT;
 ALTER TABLE waves ADD COLUMN said TEXT;
 ALTER TABLE waves ADD COLUMN ended TEXT;
 ALTER TABLE waves ADD COLUMN unsure TEXT;
+ALTER TABLE waves ADD COLUMN forget TEXT;
 CREATE TABLE wave_calls (
   run_id TEXT PRIMARY KEY,
   wave_id TEXT NOT NULL,
-  session TEXT NOT NULL UNIQUE
+  session TEXT NOT NULL UNIQUE,
+  ended INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX wave_calls_by_wave ON wave_calls(wave_id);";
 

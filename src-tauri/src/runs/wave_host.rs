@@ -23,25 +23,34 @@ use crate::agent::AgentDriver;
 use crate::auth::Scope;
 use crate::config::AppConfig;
 use crate::connections::Driver;
-use crate::domain::wave::{Wave, WaveState};
+use crate::domain::wave::{HostEnd, Wave, WaveState};
 use crate::domain::wave_host::{self, Call, PIPELINE, PREP_SCRIPT, RUN_WAVE};
 use crate::error::{Error, Result};
 use crate::model_choice::{AgentPermissions, ModelChoice, DEFAULT_MODEL};
 
-/// How often a running host's journal is read for the sessions it opened.
+/// How often a running host's journal is looked at, so a session is followed, and guarded, just after the host
+/// writes it down, before its prompt is sent; and how often it is read whatever it looks like.
+const WATCH_EVERY: Duration = Duration::from_millis(100);
 const ADOPT_EVERY: Duration = Duration::from_secs(2);
+/// How long an ended wave waits for its calls' runs to hear that their agents stopped, before it cleans up.
+const CALLS_SETTLE: Duration = Duration::from_secs(10);
 /// How many of a host's last lines are kept to say why it stopped.
 const SAID_LINES: usize = 40;
 
 pub const WAVE_RUNS: &str = "This wave runs now.";
 pub const WAVE_ENDED: &str = "This wave's workflow ended. Ask Pip for a new wave for what is left.";
-pub const WAVE_CALL_CLEANUP: &str = "This agent is one of a wave's: the wave's workflow cleans up its worktree.";
+pub const WAVE_CALL_CLEANUP: &str = "This agent is one of a wave's, and its call hasn't ended: Gossamr cleans up its worktree once it has.";
+pub const YOU_STOPPED: &str = "You stopped this wave.";
+pub const WORKSTREAM_STOPPED: &str = "You stopped its workstream, so the wave stopped too.";
+pub const WORKSTREAM_PAUSED: &str = "Its workstream is paused, so the wave stopped.";
+const NO_JOURNAL: &str = "Its workflow never started, so there is nothing to resume. Ask Pip for a new wave.";
 
-/// A host started for a wave: its end, `Err` with what it said last when it stopped before the workflow ended, and
-/// what stops it as a kill would.
+/// A host started for a wave: its end, `Err` with what it said last when it stopped before the workflow ended, what
+/// stops it as a kill would, and the harness's data folder, which holds its journal.
 pub struct Hosted {
     pub ended: tokio::task::JoinHandle<std::result::Result<(), String>>,
     pub stop: Arc<Notify>,
+    pub data: PathBuf,
 }
 
 /// Starts `harness workflow <args>` in `cwd`.
@@ -90,7 +99,7 @@ impl Launch for Spawned {
                 Err(e) => Err(format!("Gossamr lost the workflow host: {e}")),
             }
         });
-        Ok(Hosted { ended, stop })
+        Ok(Hosted { ended, stop, data: self.dir.clone() })
     }
 }
 
@@ -182,18 +191,27 @@ impl RunService {
     /// The person's Start: the wave's own login and each role's checked, then its prep started on the host. What
     /// refuses the start is kept on the wave too, so it says which role and why.
     pub async fn start_wave_on_host(self: &Arc<Self>, scope: &Scope, wave: &Wave) -> Result<()> {
+        // Claimed first, so a second Start can't note its refusal over what the first one did.
+        if !self.claim_host(&wave.id) {
+            return Err(Error::Proposal(WAVE_RUNS.into()));
+        }
+        if !matches!(self.core.wave_by_id(&wave.id).await, Ok(Some(now)) if now.state == WaveState::Proposed) {
+            self.let_go_of_host(&wave.id);
+            return Err(Error::Proposal("This wave was already started or declined.".into()));
+        }
         let place = match self.wave_place(scope, wave).await {
             Ok(place) => place,
             Err(why) => {
-                let _ = self.core.note_wave_end(&wave.id, None, Some(&why), &[]).await;
+                self.let_go_of_host(&wave.id);
+                let _ = self.core.note_wave_end(&wave.id, None, Some(&why), &[], &[]).await;
                 return Err(Error::Proposal(why));
             }
         };
         let prep = run_name()?;
         let script = place.folder.join("prep.js");
-        std::fs::write(&script, PREP_SCRIPT)?;
-        if !self.claim_host(&wave.id) {
-            return Err(Error::Proposal(WAVE_RUNS.into()));
+        if let Err(e) = std::fs::write(&script, PREP_SCRIPT) {
+            self.let_go_of_host(&wave.id);
+            return Err(e.into());
         }
         if let Err(e) = self.core.start_wave_on_host(scope, wave, &prep, &place.default_branch).await {
             self.let_go_of_host(&wave.id);
@@ -206,16 +224,85 @@ impl RunService {
             Ok(hosted) => drop(tokio::spawn(self.clone().host(wave.clone(), prep, hosted, place))),
             Err(why) => {
                 self.let_go_of_host(&wave.id);
-                let _ = self.core.note_wave_end(&wave.id, Some(WaveState::Failed), Some(&why), &[]).await;
+                let _ = self.core.note_wave_end(&wave.id, Some(HostEnd::Failed), Some(&why), &[], &[]).await;
             }
         }
         Ok(())
     }
 
+    /// The person's Stop of a wave on the host, running, cut or failed: it ends for good, its host stops here, and each
+    /// of its calls that still runs is stopped, so none is started again.
+    pub async fn stop_wave_on_host(&self, wave: &Wave, said: &str) -> Result<()> {
+        if !self.core.stop_hosted_wave(&wave.id, said).await? {
+            return Err(Error::Proposal(WAVE_ENDED.into()));
+        }
+        // A host here stops its calls once it has let go; with none, they are stopped now.
+        if !self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&wave.id) {
+            self.stop_wave_calls(&wave.id).await;
+            self.clean_up_calls(&wave.id).await;
+        }
+        (self.changed)(&wave.connection_id);
+        Ok(())
+    }
+
+    /// Stops each call of the wave whose run can still be stopped.
+    async fn stop_wave_calls(&self, wave_id: &str) {
+        for (_, run_id) in self.core.wave_call_runs(wave_id).await.unwrap_or_default() {
+            if matches!(self.load(&run_id).await, Ok(run) if super::control::can_stop(run.state)) {
+                if let Err(e) = self.stop(&run_id).await {
+                    eprintln!("couldn't stop run {run_id} of wave {wave_id}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Removes the worktree of each call of the wave whose journal says it ended, as Clean up does: never by force, so
+    /// one that holds work not pushed, or whose agent hasn't stopped, stays. `tried` keeps each one asked once.
+    async fn clean_up_ended(&self, wave_id: &str, tried: &mut std::collections::HashSet<String>) {
+        for (_, run_id) in self.core.wave_call_runs(wave_id).await.unwrap_or_default() {
+            if tried.contains(&run_id) || self.core.is_wave_call_unended(&run_id).await {
+                continue;
+            }
+            let Ok(run) = self.load(&run_id).await else { continue };
+            if run.worktree_removed_at.is_some() {
+                tried.insert(run_id);
+                continue;
+            }
+            // Its run hears its agent stop a moment after the journal says the call ended.
+            if !super::cleanup::cleanable(&run) {
+                continue;
+            }
+            tried.insert(run_id.clone());
+            match self.cleanup(&run_id).await {
+                Ok(super::cleanup::Cleanup::Removed) => {}
+                Ok(super::cleanup::Cleanup::Refused { message }) => eprintln!("kept the worktree of run {run_id} of wave {wave_id}: {message}"),
+                Err(e) => eprintln!("kept the worktree of run {run_id} of wave {wave_id}: {e}"),
+            }
+        }
+    }
+
+    /// At a wave's end: each ended call's worktree, waiting a moment for runs that haven't heard their agent stop.
+    async fn clean_up_calls(&self, wave_id: &str) {
+        let mut tried = std::collections::HashSet::new();
+        let deadline = tokio::time::Instant::now() + CALLS_SETTLE;
+        loop {
+            self.clean_up_ended(wave_id, &mut tried).await;
+            let calls = self.core.wave_call_runs(wave_id).await.unwrap_or_default();
+            let mut left = false;
+            for (_, run_id) in calls.iter().filter(|(_, run)| !tried.contains(run)) {
+                left |= !self.core.is_wave_call_unended(run_id).await;
+            }
+            if !left || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     /// The person's Resume of a wave on the host that was cut: its prep's or its workflow's own resume, which follows
     /// the sessions it had open. The steps it left unfinished, which the wave listed for the person to check, run again.
     pub async fn resume_wave_on_host(self: &Arc<Self>, scope: &Scope, wave: &Wave) -> Result<()> {
-        if self.core.with_app_db(|db| db.wave_ended(&wave.id)).await?.is_some() {
+        if self.core.wave_ended(&wave.id).await?.is_some_and(HostEnd::is_final) {
             return Err(Error::Proposal(WAVE_ENDED.into()));
         }
         let run = wave.workflow.clone().or_else(|| wave.prep.clone()).ok_or_else(|| Error::Proposal(WAVE_ENDED.into()))?;
@@ -227,9 +314,13 @@ impl RunService {
         for key in &wave.unsure_keys {
             words.extend(["--repeat".into(), key.clone()]);
         }
+        // The calls the workflow no longer asks, which the wave put to the person: Resume goes on without them.
+        for key in &wave.forget_keys {
+            words.extend(["--forget".into(), key.clone()]);
+        }
         match place.launch.launch(words, place.cwd(), &place.env) {
             Ok(hosted) => {
-                let _ = self.core.note_wave_end(&wave.id, None, None, &[]).await;
+                let _ = self.core.note_wave_end(&wave.id, None, None, &[], &[]).await;
                 drop(tokio::spawn(self.clone().host(wave.clone(), run, hosted, place)));
                 Ok(())
             }
@@ -305,22 +396,30 @@ impl RunService {
         Ok(root)
     }
 
-    /// Follows a host to its end, adopting each session it opens, then settles the wave: after the prep, its checked
-    /// choice starts the wave workflow.
+    /// Follows a host to its end, adopting each session it opens as soon as the journal says, then settles the wave:
+    /// after the prep, its checked choice starts the wave workflow.
     async fn host(self: Arc<Self>, wave: Wave, mut run: String, mut hosted: Hosted, place: Place) {
         if let Some(stop) = self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&wave.id) {
             *stop = hosted.stop.clone();
         }
         (self.changed)(&wave.connection_id);
+        let mut tried = std::collections::HashSet::new();
         loop {
-            let mut tick = tokio::time::interval(ADOPT_EVERY);
+            let journal = hosted.data.join(harness::workflow::FOLDER).join(&run).join("journal.jsonl");
+            let (mut watch, mut seen, mut read_at) = (tokio::time::interval(WATCH_EVERY), None, tokio::time::Instant::now());
             let ended = loop {
                 tokio::select! {
                     ended = &mut hosted.ended => break ended.unwrap_or_else(|e| Err(e.to_string())),
-                    _ = tick.tick() => self.adopt_calls(&wave.id, &run, &place).await,
+                    _ = watch.tick() => {
+                        let now = std::fs::metadata(&journal).ok().map(|m| (m.len(), m.modified().ok()));
+                        if now != seen || read_at.elapsed() >= ADOPT_EVERY {
+                            (seen, read_at) = (now, tokio::time::Instant::now());
+                            self.adopt_calls(&wave.id, &run, &place, &mut tried).await;
+                        }
+                    }
                 }
             };
-            self.adopt_calls(&wave.id, &run, &place).await;
+            self.adopt_calls(&wave.id, &run, &place, &mut tried).await;
             match self.settle_host(&wave.id, &run, ended, &place).await {
                 Some((next, next_hosted)) => {
                     if let Some(stop) = self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&wave.id) {
@@ -332,6 +431,11 @@ impl RunService {
             }
         }
         self.let_go_of_host(&wave.id);
+        // Stopped here, by you or the guard, or ended: what still runs of it is stopped, and nothing starts it again.
+        if self.core.wave_ended(&wave.id).await.ok().flatten().is_some_and(HostEnd::is_final) {
+            self.stop_wave_calls(&wave.id).await;
+            self.clean_up_calls(&wave.id).await;
+        }
         (self.changed)(&wave.connection_id);
     }
 
@@ -340,11 +444,13 @@ impl RunService {
         on.link.call(Op::Workflow { run: run.to_owned() }).await
     }
 
-    /// Follows, as a run of the wave, each session the host opened that no run follows yet.
-    async fn adopt_calls(&self, wave_id: &str, run: &str, place: &Place) {
+    /// Follows, as a run of the wave, each session the host opened that no run follows yet, notes the calls that
+    /// ended and cleans up their worktrees, and stops the wave once its workstream is paused.
+    async fn adopt_calls(&self, wave_id: &str, run: &str, place: &Place, tried: &mut std::collections::HashSet<String>) {
         let (Ok(summary), Ok(Some(wave))) = (self.summary(run).await, self.core.wave_by_id(wave_id).await) else { return };
         let config = AppConfig::load(&self.core.data_dir());
-        for mut call in wave_host::calls(&summary) {
+        let calls = wave_host::calls(&summary);
+        for mut call in calls.clone() {
             let Some(session) = call.session.clone() else { continue };
             call.runs_on = runs_on(&config, &summary, &call);
             match self.core.adopt_wave_call(&wave, &session, &call, place.clone.clone(), &place.default_branch).await {
@@ -360,37 +466,67 @@ impl RunService {
                 Err(e) => eprintln!("couldn't keep session {session} of wave {wave_id} as a run: {e}"),
             }
         }
+        let ended: Vec<String> = calls.iter().filter(|call| call.ended).filter_map(|call| call.session.clone()).collect();
+        if let Ok(true) = self.core.note_wave_calls_ended(ended).await {
+            (self.changed)(&wave.connection_id);
+        }
+        self.clean_up_ended(wave_id, tried).await;
+        // Adopted all the same, so what it already started is followed, then stopped with the rest.
+        if self.core.workstream_paused(&wave.connection_id, &wave.workstream).await {
+            let _ = self.core.stop_hosted_wave(wave_id, WORKSTREAM_PAUSED).await;
+        }
     }
 
     /// What the end of `run` means for the wave: the next host to follow, after a prep whose choice passed, or none.
     async fn settle_host(&self, wave_id: &str, run: &str, ended: std::result::Result<(), String>, place: &Place) -> Option<(String, Hosted)> {
         let wave = self.core.wave_by_id(wave_id).await.ok().flatten()?;
+        if self.core.wave_ended(wave_id).await.ok().flatten().is_some_and(HostEnd::is_final) {
+            return None;
+        }
         let said = ended.err();
         let summary = match self.summary(run).await {
             Ok(summary) => summary,
+            // Its host stopped before it made the run: no resume can find it.
+            Err(why) if why.contains(harness::workflow::NO_RUN) => {
+                let said = said.map_or_else(|| NO_JOURNAL.to_owned(), |said| format!("{said} {NO_JOURNAL}"));
+                let _ = self.core.note_wave_end(wave_id, Some(HostEnd::Failed), Some(&said), &[], &[]).await;
+                return None;
+            }
             Err(why) => {
                 let said = said.unwrap_or_else(|| format!("Gossamr couldn't read the workflow's journal: {why}"));
-                let _ = self.core.note_wave_end(wave_id, None, Some(&said), &[]).await;
+                let _ = self.core.note_wave_end(wave_id, None, Some(&said), &[], &[]).await;
                 return None;
             }
         };
         let done = &summary["done"];
         if done.is_null() {
-            let unsure = wave_host::unsure(&wave_host::calls(&summary));
-            let _ = self.core.note_wave_end(wave_id, None, said.as_deref(), &unsure).await;
+            let calls = wave_host::calls(&summary);
+            let stopped = &summary["stopped"];
+            let why = stopped["why"].as_str().map(plain_said).or(said);
+            let forget: Vec<(String, String)> = stopped["forget"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|key| (key.to_owned(), calls.iter().find(|call| call.key == key).and_then(|call| call.label.clone().or_else(|| call.role.clone())).unwrap_or_else(|| key.to_owned())))
+                .collect();
+            let end = (stopped["failed"] == true).then_some(HostEnd::HostFailed);
+            // A call to forget is put to you as that, not as a step to run again.
+            let unsure: Vec<_> = wave_host::unsure(&calls).into_iter().filter(|(key, _)| !forget.iter().any(|(gone, _)| gone == key)).collect();
+            let _ = self.core.note_wave_end(wave_id, end, why.as_deref(), &unsure, &forget).await;
             return None;
         }
         if wave.prep.as_deref() == Some(run) && wave.workflow.is_none() {
             return match self.after_prep(&wave, done, place).await {
                 Ok(next) => Some(next),
                 Err(why) => {
-                    let _ = self.core.note_wave_end(wave_id, Some(WaveState::Failed), Some(&format!("Gossamr refused the prep's choice: {why}")), &[]).await;
+                    let _ = self.core.note_wave_end(wave_id, Some(HostEnd::Failed), Some(&format!("Gossamr refused the prep's choice: {why}")), &[], &[]).await;
                     None
                 }
             };
         }
-        let state = if wave_host::all_ready(done) { WaveState::Done } else { WaveState::Blocked };
-        let _ = self.core.note_wave_end(wave_id, Some(state), None, &[]).await;
+        let end = if wave_host::all_ready(done) { HostEnd::Done } else { HostEnd::Blocked };
+        let _ = self.core.note_wave_end(wave_id, Some(end), None, &[], &[]).await;
         None
     }
 

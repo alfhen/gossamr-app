@@ -7,7 +7,7 @@ use chrono::Utc;
 use super::landing::GATES_FILE;
 use super::Core;
 use crate::auth::Scope;
-use crate::domain::wave::{checked_base, checked_plan, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
+use crate::domain::wave::{checked_base, checked_plan, HostEnd, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
 use crate::domain::{Actor, Role, Run, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::proposals;
@@ -81,6 +81,9 @@ impl Core {
             said: None,
             unsure: vec![],
             unsure_keys: vec![],
+            forget: vec![],
+            forget_keys: vec![],
+            resumable: false,
         };
         let connection_id = scope.connection_id.clone();
         self.with_app_db_atomically_for(scope, |db| {
@@ -101,11 +104,14 @@ impl Core {
                 if w.on_host() {
                     // A wave on the host runs while this app hosts it; one with no host here and no end was cut.
                     let hosted = self.hosting.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&w.id);
-                    w.state = match db.wave_ended(&w.id)? {
-                        Some(ended) => ended,
-                        None if hosted => WaveState::Running,
+                    let ended = db.wave_ended(&w.id)?;
+                    w.state = match ended {
+                        Some(end) if end.is_final() => end.state(),
+                        _ if hosted => WaveState::Running,
+                        Some(end) => end.state(),
                         None => WaveState::Interrupted,
                     };
+                    w.resumable = !hosted && ended.is_none_or(|end| !end.is_final());
                     continue;
                 }
                 let run = match &w.run_id {
@@ -240,8 +246,68 @@ impl Core {
         self.with_app_db(|db| db.note_wave_workflow(id, workflow, args)).await
     }
 
-    pub async fn note_wave_end(&self, id: &str, state: Option<WaveState>, said: Option<&str>, unsure: &[(String, String)]) -> Result<()> {
-        self.with_app_db(|db| db.note_wave_end(id, state, said, unsure)).await
+    pub async fn note_wave_end(&self, id: &str, end: Option<HostEnd>, said: Option<&str>, unsure: &[(String, String)], forget: &[(String, String)]) -> Result<()> {
+        self.with_app_db(|db| db.note_wave_end(id, end, said, unsure, forget)).await
+    }
+
+    pub async fn wave_ended(&self, id: &str) -> Result<Option<HostEnd>> {
+        self.with_app_db(|db| db.wave_ended(id)).await
+    }
+
+    /// Ends a wave on the host for good as stopped, saying why, and stops its host here: the host lets go of its calls,
+    /// so none is started again. The host's follower stops the calls still running. False when it had ended already.
+    pub async fn stop_hosted_wave(&self, id: &str, said: &str) -> Result<bool> {
+        let stopped = self
+            .with_app_db(|db| {
+                if db.wave_ended(id)?.is_some_and(HostEnd::is_final) {
+                    return Ok(false);
+                }
+                db.note_wave_end(id, Some(HostEnd::Stopped), Some(said), &[], &[])?;
+                Ok(true)
+            })
+            .await?;
+        if let Some(stop) = self.hosting.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+            stop.notify_one();
+        }
+        Ok(stopped)
+    }
+
+    /// Whether workstream `ws` is paused: nothing of it is started or carried on. One that can't be read counts as paused.
+    pub async fn workstream_paused(&self, connection_id: &str, ws: &str) -> bool {
+        let Ok(scope) = self.scope_of(connection_id).await else { return true };
+        self.with_app_db_for(&scope, |db| Ok(db.workstream(ws)?.is_none_or(|w| w.paused_reason.is_some()))).await.unwrap_or(true)
+    }
+
+    /// The waves of workstream `ws` that run on the host and have not ended for good.
+    pub async fn live_host_waves(&self, scope: &Scope, ws: &str) -> Result<Vec<Wave>> {
+        let waves = self.waves_in(scope).await?;
+        Ok(waves.into_iter().filter(|w| w.workstream == ws && w.on_host() && matches!(w.state, WaveState::Running | WaveState::Interrupted) || w.workstream == ws && w.resumable).collect())
+    }
+
+    /// The wave on the host whose call session `session` is, if any.
+    pub async fn wave_of_session(&self, session: &str) -> Result<Option<String>> {
+        let read = self.with_app_db(|db| Ok(match db.session_run(session)? {
+            Some((run, _)) => db.wave_of_call(&run)?,
+            None => None,
+        }));
+        read.await
+    }
+
+    /// The runs that follow the wave's calls, by session.
+    pub async fn wave_call_runs(&self, id: &str) -> Result<Vec<(String, String)>> {
+        self.with_app_db(|db| db.wave_calls(id)).await
+    }
+
+    /// Notes each call of a wave whose journal says it ended; true when one had not been noted before.
+    pub async fn note_wave_calls_ended(&self, sessions: Vec<String>) -> Result<bool> {
+        self.with_app_db(move |db| {
+            let mut any = false;
+            for session in &sessions {
+                any |= db.note_wave_call_ended(session)?;
+            }
+            Ok(any)
+        })
+        .await
     }
 
     /// Stores a run that follows `session`, a call of wave `wave`'s workflow host, in the wave's workstream, unless one
@@ -349,9 +415,10 @@ impl Core {
         read.await.ok().flatten()
     }
 
-    /// Whether run `run_id` follows a call of a wave's workflow host, which the host cleans up.
-    pub async fn is_wave_call(&self, run_id: &str) -> bool {
-        self.with_app_db(|db| db.wave_of_call(run_id)).await.map_or(true, |wave| wave.is_some())
+    /// Whether run `run_id` follows a call of a wave's workflow host that its journal doesn't say ended, whose worktree
+    /// a resume may still need. One that can't be told counts as one.
+    pub async fn is_wave_call_unended(&self, run_id: &str) -> bool {
+        self.with_app_db(|db| db.wave_call_ended(run_id)).await.map_or(true, |ended| ended == Some(false))
     }
 }
 
