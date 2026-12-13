@@ -1318,9 +1318,30 @@ fn a_workflow_that_fails_says_so_in_its_journal_and_a_resume_clears_it() {
     let stopped = &serving.workflow(&run).unwrap()["stopped"];
     assert_eq!((&stopped["failed"], stopped["why"].as_str().is_some_and(|why| why.contains("no prs"))), (&json!(true), true), "{stopped}");
 
+    // A resume refused before it began says why in the journal, and the run is still one that failed.
+    let refused = serving.output(&["workflow", "resume", &run, "--forget", "agent-9"]);
+    assert!(!refused.status.success());
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], stopped["why"].as_str().is_some_and(|why| why.contains("agent-9 is no call"))), (&json!(true), true), "{stopped}");
+
     std::fs::remove_file(serving.work().join("gate")).unwrap();
     let out = serving.output(&["workflow", "resume", &run]);
     assert_eq!(printed(&out), json!("went on"));
     let summary = serving.workflow(&run).unwrap();
     assert_eq!((&summary["stopped"], &summary["done"]), (&json!(null), &json!("went on")));
+}
+
+#[test]
+fn a_call_carried_over_from_an_earlier_start_whose_session_someone_stopped_is_never_resumed() {
+    let long = "{\"prompt\": null}\n{\"sleep\": 8000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let serving = serve(long, &[]);
+    let run = cut(&serving, "return await agent('slow')", &[]);
+    let session = serving.sessions()[0]["id"].as_str().unwrap().to_owned();
+    serving.op(harness::api::Op::Close { session: session.clone() });
+    let out = serving.output(&["workflow", "resume", &run]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("was stopped before its work ended, so it is not carried on"), "{stderr}");
+    assert!(!serving.events(&session).iter().any(|event| event["type"] == "prompted" && event["text"] == "carry on"), "the stopped agent was not told to carry on");
+    assert_eq!(serving.sessions()[0]["running"], false);
+    assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some()));
 }

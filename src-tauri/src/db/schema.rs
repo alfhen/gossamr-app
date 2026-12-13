@@ -599,8 +599,9 @@ ALTER TABLE waves ADD COLUMN base TEXT;
 ALTER TABLE waves ADD COLUMN default_branch TEXT;";
 
 /// A wave on the workflow host: its prep's run and its workflow's (`wf-` names), the checked arguments as JSON, why it
-/// was refused or stopped, how it ended (`done`, `blocked` or `failed`) once it has, and the steps its host left
-/// unfinished when it stopped, as a JSON list of `[key, label]`. `wave_calls` holds the run each of its sessions is
+/// was refused or stopped, how it ended (`done`, `blocked`, `failed` or `stopped`, all for good) once it has, or
+/// `host_failed` while its workflow failed and can still be resumed, and the steps its host left unfinished when it
+/// stopped and the calls it can go on only without, each a JSON list of `[key, label]`. `wave_calls` holds the run each of its sessions is
 /// followed as.
 const WAVE_HOST: &str = "
 ALTER TABLE waves ADD COLUMN prep TEXT;

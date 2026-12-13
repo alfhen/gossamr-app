@@ -363,7 +363,7 @@ describe("a waiting wave in the Work list", () => {
     const b = new MockBackend();
     b.waves = [wave("running", { prep: "wf-0123abcd" }), wave("failed", { id: "f", prep: "wf-0123abcd", resumable: true }), wave("failed", { id: "g", prep: "wf-0123abcd" }), wave("running", { id: "r" })];
     await b.wavesAct("w-running", "stop");
-    expect((await b.wavesList())[0]).toMatchObject({ state: "stopped", said: "You stopped this wave.", resumable: false });
+    expect((await b.wavesList())[0]).toMatchObject({ state: "stopped", said: "You stopped this wave. A script step it had started runs to its end.", resumable: false });
     await expect(b.wavesAct("w-running", "resume")).rejects.toThrow("This wave's workflow ended");
     await expect(b.wavesAct("w-running", "stop")).rejects.toThrow("This wave's workflow ended");
     await expect(b.wavesAct("g", "resume")).rejects.toThrow("This wave's workflow ended");

@@ -11,15 +11,22 @@ pub struct Reply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// How long the server waits before it answers: it answers nothing else meanwhile.
+    pub delay: std::time::Duration,
 }
 
 impl Reply {
     pub fn ok(body: &str) -> Self {
-        Self { status: 200, headers: vec![], body: body.into() }
+        Self { status: 200, headers: vec![], body: body.into(), delay: std::time::Duration::ZERO }
     }
 
     pub fn status(status: u16, body: &str) -> Self {
-        Self { status, headers: vec![], body: body.into() }
+        Self { status, headers: vec![], body: body.into(), delay: std::time::Duration::ZERO }
+    }
+
+    pub fn after(mut self, delay: std::time::Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     /// Closes the connection after reading the request, answering nothing.
@@ -126,6 +133,7 @@ pub async fn serve(routes: Vec<(&str, Vec<Reply>)>) -> Server {
                 })
             }
             .unwrap_or_else(|| Reply::status(404, "{\"message\":\"Not Found\"}"));
+            tokio::time::sleep(reply.delay).await;
             if reply.status == 0 {
                 continue;
             }

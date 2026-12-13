@@ -136,12 +136,14 @@ pub struct Journal {
     pub header: Header,
     pub calls: HashMap<String, Call>,
     pub done: Option<Value>,
+    /// Whether the last start stopped as failed, and the calls it can go on only without.
+    stopped: Option<(bool, Vec<String>)>,
 }
 
 impl Journal {
     pub fn create(dir: &Path, header: Header) -> Result<Journal> {
         let file = locked(OpenOptions::new().create_new(true).append(true).mode(0o600).open(dir.join(FILE))?)?;
-        let journal = Journal { file: Mutex::new(file), header: header.clone(), calls: HashMap::new(), done: None };
+        let journal = Journal { file: Mutex::new(file), header: header.clone(), calls: HashMap::new(), done: None, stopped: None };
         journal.write(&Record::Run(header))?;
         Ok(journal)
     }
@@ -153,13 +155,22 @@ impl Journal {
         // Read under the lock, so a host that held it until now has written all it will.
         let file = locked(OpenOptions::new().append(true).open(&path)?)?;
         let bytes = std::fs::read(&path)?;
-        let Some(Read { header, calls, done, .. }) = read(&bytes) else {
+        let Some(Read { header, calls, done, stopped, .. }) = read(&bytes) else {
             return Err(crate::error::Error::Refused(format!("{} does not start with its run", path.display())));
         };
         if bytes.last().is_some_and(|last| *last != b'\n') {
             (&file).write_all(b"\n")?;
         }
-        Ok(Journal { file: Mutex::new(file), header, calls, done })
+        let stopped = stopped.map(|stopped| (stopped["failed"] == true, stopped["forget"].as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_owned)).collect()));
+        Ok(Journal { file: Mutex::new(file), header, calls, done, stopped })
+    }
+
+    /// Writes down why a resume was refused before it began, so the journal says this, not why the last start
+    /// stopped; what that start left, failed or with calls to forget, still holds. Answers the refusal.
+    pub fn refused(&self, e: crate::error::Error) -> crate::error::Error {
+        let (failed, forget) = self.stopped.clone().unwrap_or_default();
+        let _ = self.write(&Record::Stopped { why: e.to_string(), failed, forget });
+        e
     }
 
     pub fn write(&self, record: &Record) -> Result<()> {

@@ -1542,7 +1542,7 @@ export class MockBackend implements Backend {
     if (action === "stop") {
       if (!wave?.prep) throw new Error("Stop this wave's agent from its run.");
       if (!(wave.state === "running" || wave.state === "interrupted" || (wave.state === "failed" && wave.resumable))) throw new Error(MOCK_WAVE_ENDED);
-      Object.assign(wave, { state: "stopped", said: "You stopped this wave.", unsure: [], forget: [], resumable: false });
+      Object.assign(wave, { state: "stopped", said: "You stopped this wave. A script step it had started runs to its end.", unsure: [], forget: [], resumable: false });
       return this.workstreams.changed();
     }
     if (action === "resume" && wave?.prep && !wave.resumable) throw new Error(MOCK_WAVE_ENDED);
