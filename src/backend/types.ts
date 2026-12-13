@@ -26,6 +26,7 @@ import type {
   WorkFolderGit,
   ModelChoice,
   ModelDefaults,
+  WaveRole,
   ModelOption,
   ProviderKind,
   CleanupResult,
@@ -223,6 +224,10 @@ export interface Backend {
   modelDefaults(): Promise<ModelDefaults>;
   /** Saves the defaults, each checked as a run's choice would be, and returns what was saved. A `null` clears one. */
   modelSetDefaults(defaults: ModelDefaults): Promise<ModelDefaults>;
+  /** Each wave role's login, model and effort, for Settings. Waves don't read them yet. */
+  waveRoles(): Promise<WaveRole[]>;
+  /** Saves one role's choice, checked as an agent's would be, with an effort from the fixed list. `null` puts the role back on the wave's own login. */
+  waveRolesSet(role: string, choice: ModelChoice | null): Promise<WaveRole[]>;
   /** Sets the Dock badge from the same Needs you list the page shows. */
   setNeedsBadge(count: number): Promise<void>;
   /** Whether macOS Reduce transparency is on, which WebKit doesn't report to the page. */

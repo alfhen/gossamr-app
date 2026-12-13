@@ -9,7 +9,7 @@ use super::Core;
 use crate::config::AppConfig;
 use crate::connections::{self, Driver, ProviderInstance};
 use crate::error::{Error, Result};
-use crate::model_choice::{self, Found, ModelChoice, ModelDefaults, ModelOption, Reason, Resolution, Standing, Use};
+use crate::model_choice::{self, Found, ModelChoice, ModelDefaults, ModelOption, Reason, Resolution, Standing, Use, WaveRole, WaveRoleSet};
 use crate::probe::State;
 use crate::runs::codex_models;
 use crate::runs::provider_env::ProviderState;
@@ -144,6 +144,38 @@ impl Core {
             true
         })?;
         refusal.map_or(Ok(set), Err)
+    }
+
+    /// Each wave role's login and model, and why it couldn't run there now. With `set`, saves that role's choice first,
+    /// checked as an agent's would be; `None` puts the role back on the wave's own login.
+    pub fn wave_roles(&self, set: Option<WaveRoleSet>) -> Result<Vec<WaveRole>> {
+        let found = self.codex_models.found();
+        if let Some(set) = set {
+            if !model_choice::WAVE_ROLES.contains(&set.role.as_str()) {
+                return Err(Error::Input(format!("{} isn't a role of a wave.", set.role)));
+            }
+            let mut refusal = None;
+            AppConfig::update_if(&self.data_dir, |config| {
+                let checked = match &set.choice {
+                    Some(choice) => model_choice::check_role_choice(config, choice, &found).map(drop).map_err(|reason| {
+                        let name = config.providers.iter().find(|p| p.id == choice.instance_id).map_or("That instance", |p| p.display_name.as_str());
+                        reason.words(Use::Agents, name)
+                    }),
+                    None => Ok(()),
+                };
+                match checked.and_then(|()| config.set_wave_role(&set.role, set.choice.as_ref())) {
+                    Ok(()) => true,
+                    Err(problem) => {
+                        refusal = Some(Error::Input(problem));
+                        false
+                    }
+                }
+            })?;
+            if let Some(refusal) = refusal {
+                return Err(refusal);
+            }
+        }
+        Ok(model_choice::wave_roles(&AppConfig::load(&self.data_dir), &found, |p| self.agents_standing(p)))
     }
 }
 
@@ -309,6 +341,55 @@ mod tests {
         fx.core.model_defaults(Some(ModelDefaults { pip: Some(pick("claude_2", "opus")), agents: Some(pick("claude", "default")) })).unwrap();
         fx.core.provider_remove("claude_2").await.unwrap();
         assert_eq!(fx.core.model_defaults(None).unwrap(), ModelDefaults { pip: None, agents: Some(pick("claude", "default")) });
+    }
+
+    fn role<'a>(roles: &'a [WaveRole], name: &str) -> &'a WaveRole {
+        roles.iter().find(|r| r.role == name).unwrap()
+    }
+
+    fn set(role: &str, choice: Option<ModelChoice>) -> Option<WaveRoleSet> {
+        Some(WaveRoleSet { role: role.into(), choice })
+    }
+
+    #[tokio::test]
+    async fn every_wave_role_starts_on_the_waves_own_login_and_a_role_set_apart_is_read_back_until_put_back() {
+        let fx = crate::inbox::testing::fixture().await;
+        second_claude(&fx);
+        let roles = fx.core.wave_roles(None).unwrap();
+        assert_eq!(roles.len(), model_choice::WAVE_ROLES.len());
+        assert!(roles.iter().all(|r| r.choice.is_none() && r.problem.is_none()), "{roles:?}");
+        let chosen = ModelChoice { effort: Some("high".into()), ..pick("claude_2", "opus") };
+        let roles = fx.core.wave_roles(set("reviewer", Some(chosen.clone()))).unwrap();
+        assert_eq!((role(&roles, "reviewer").choice.as_ref(), role(&roles, "implementer").choice.as_ref()), (Some(&chosen), None));
+        assert_eq!(role(&fx.core.wave_roles(None).unwrap(), "reviewer").choice, Some(chosen));
+        let roles = fx.core.wave_roles(set("reviewer", None)).unwrap();
+        assert!(roles.iter().all(|r| r.choice.is_none()));
+        assert_eq!(fx.core.model_defaults(None).unwrap(), ModelDefaults::default(), "the defaults are apart");
+    }
+
+    #[tokio::test]
+    async fn a_wave_role_that_could_not_run_is_refused_and_the_old_choice_stays() {
+        let fx = crate::inbox::testing::fixture().await;
+        fx.core.wave_roles(set("tester", Some(pick("claude", "haiku")))).unwrap();
+        for (name, choice) in [("tester", pick("gone", "sonnet")), ("tester", pick("claude", "--model")), ("tester", ModelChoice { effort: Some("huge".into()), ..pick("claude", "opus") }), ("lander", pick("claude", "opus"))] {
+            let refused = fx.core.wave_roles(set(name, Some(choice.clone())));
+            assert!(matches!(refused, Err(Error::Input(_))), "{name} {choice:?}: {refused:?}");
+        }
+        assert_eq!(role(&fx.core.wave_roles(None).unwrap(), "tester").choice, Some(pick("claude", "haiku")));
+    }
+
+    #[tokio::test]
+    async fn a_wave_role_on_a_login_that_is_turned_off_or_removed_says_so_and_keeps_its_choice() {
+        let fx = crate::inbox::testing::fixture().await;
+        second_claude(&fx);
+        fx.core.wave_roles(set("reviewer", Some(pick("claude_2", "opus")))).unwrap();
+        AppConfig::update(&fx.core.data_dir(), |config| config.providers.iter_mut().filter(|p| p.id == "claude_2").for_each(|p| p.enabled = false)).unwrap();
+        let roles = fx.core.wave_roles(None).unwrap();
+        assert_eq!(role(&roles, "reviewer").problem.as_deref(), Some("Waits for Claude personal, which is off."));
+        assert_eq!(role(&roles, "implementer").problem, None);
+        fx.core.provider_remove("claude_2").await.unwrap();
+        let reviewer = role(&fx.core.wave_roles(None).unwrap(), "reviewer").clone();
+        assert_eq!((reviewer.choice, reviewer.problem.as_deref()), (Some(pick("claude_2", "opus")), Some("That instance was removed. Pick another.")), "never moved to another login");
     }
 
     #[tokio::test]

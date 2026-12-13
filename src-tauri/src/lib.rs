@@ -688,6 +688,12 @@ fn model_defaults(app: AppHandle, core: State<'_, CoreState>, set: Option<model_
     Ok(defaults)
 }
 
+/// Each wave role's login and model, for Settings. With `set`, saves one role's first. Waves don't read them yet.
+#[tauri::command]
+fn wave_roles(core: State<'_, CoreState>, set: Option<model_choice::WaveRoleSet>) -> Result<Vec<model_choice::WaveRole>> {
+    core.wave_roles(set)
+}
+
 /// Removes a finished run's worktree, never forcing it.
 #[tauri::command]
 async fn runs_cleanup(runs: State<'_, RunsState>, id: String) -> Result<runs::cleanup::Cleanup> {
@@ -1278,6 +1284,7 @@ pub fn run() {
             provider_models,
             provider_add_model,
             model_defaults,
+            wave_roles,
             runs_cleanup,
             runs_archive,
             runs_clear_preview,

@@ -1,5 +1,6 @@
 import { reviewText, SAMPLE_REVIEW_COMMENTS, SAMPLE_REVIEW_SUMMARY } from "./mockReviewDraft";
 import PROVIDER_KINDS from "./providerKinds.json";
+import WAVE_ROLES from "./waveRoles.json";
 import type { ClearFilter, LandingMode, RepoLanding, Wave, WaveAction, WaveState } from "../types";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -37,6 +38,7 @@ import type {
   HarnessServer,
   ModelChoice,
   ModelDefaults,
+  WaveRole,
   Snapshot,
   Status,
   Ticket,
@@ -88,7 +90,7 @@ const dismissKey = (connectionId: string, containerId: string) => `${connectionI
 /** Where the sample backend keeps the drafts Pip made in its conversations. */
 const KEPT_DRAFTS = "gossamr-mock-pip-drafts";
 import { MockRuns, STOPPABLE } from "./mockRuns";
-import { MockModels } from "./mockModels";
+import { MockModels, waveRoleProblem } from "./mockModels";
 import { seedDrafts } from "./mockDrafts";
 import { exposeMockClock, type MockOptions, type TicketEdit } from "./mockWatch";
 import { GITHUB_CONNECTION, GITHUB_LOGIN, MockGithub } from "./mockGithub";
@@ -1300,6 +1302,19 @@ export class MockBackend implements Backend {
     const saved = this.models.set(defaults);
     this.connectionsListeners.forEach((l) => l());
     return saved;
+  }
+
+  async waveRoles(): Promise<WaveRole[]> {
+    const rows = this.providers.rows();
+    return WAVE_ROLES.map((role) => {
+      const choice = this.models.role(role);
+      return { role, choice, problem: choice && waveRoleProblem(choice, rows) };
+    });
+  }
+
+  async waveRolesSet(role: string, choice: ModelChoice | null) {
+    this.models.setRole(role, choice);
+    return this.waveRoles();
   }
 
   async providerAdd(driver: Driver, displayName: string, configDir?: string) {

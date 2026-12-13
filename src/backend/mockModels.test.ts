@@ -64,4 +64,17 @@ describe("the mock model lists and defaults", () => {
     expect(models.add("codex", "GPT-5.5")).toHaveLength(6);
     expect(models.list("claude").map((m) => m.id)).not.toContain("gpt-next");
   });
+
+  it("keeps a wave role's choice as the desktop backend does: checked, kept when its instance goes, and back on the wave's login with null", async () => {
+    const b = new MockBackend({ runs: { seed: "empty" } });
+    expect((await b.waveRoles()).every((r) => r.choice === null && r.problem === null)).toBe(true);
+    const chosen: ModelChoice = { instanceId: "claude", model: "opus", effort: "high" };
+    expect((await b.waveRolesSet("reviewer", chosen)).find((r) => r.role === "reviewer")).toEqual({ role: "reviewer", choice: chosen, problem: null });
+    await expect(b.waveRolesSet("lander", chosen)).rejects.toThrow("isn't a role of a wave");
+    await expect(b.waveRolesSet("reviewer", { ...chosen, effort: "huge" })).rejects.toThrow("Pick a model");
+    await expect(b.waveRolesSet("reviewer", { instanceId: "gone", model: "opus" })).rejects.toThrow("was removed");
+    await b.connectionRemove("claude");
+    expect((await b.waveRoles()).find((r) => r.role === "reviewer")).toEqual({ role: "reviewer", choice: chosen, problem: "That instance was removed. Pick another." });
+    expect((await b.waveRolesSet("reviewer", null)).find((r) => r.role === "reviewer")?.choice).toBeNull();
+  });
 });

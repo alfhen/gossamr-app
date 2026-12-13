@@ -27,6 +27,7 @@ import type {
   WorkFolderGit,
   ModelChoice,
   ModelDefaults,
+  WaveRole,
   ModelOption,
   ProviderKind,
   CleanupResult,
@@ -344,6 +345,14 @@ export class JiraBackend implements Backend {
 
   modelSetDefaults(defaults: ModelDefaults) {
     return invoke<ModelDefaults>("model_defaults", { set: defaults });
+  }
+
+  waveRoles() {
+    return invoke<WaveRole[]>("wave_roles", { set: null });
+  }
+
+  waveRolesSet(role: string, choice: ModelChoice | null) {
+    return invoke<WaveRole[]>("wave_roles", { set: { role, choice } });
   }
 
   reduceTransparency() {
