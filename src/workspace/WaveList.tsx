@@ -60,8 +60,15 @@ export function callText(c: WaveCall): string {
 
 const LIMITS = "Its provider can't hold it to its role's tools, so it works in a worktree of its own.";
 
+/** Where a call stands: one that didn't end runs only while its wave does. */
+export function callState(c: Pick<WaveCall, "ended">, wave: WaveState): string {
+  if (c.ended) return "ended";
+  if (wave === "running") return "running";
+  return wave === "stopped" ? "stopped" : "didn't end";
+}
+
 /** Each call of a wave on the host, from the journals: its role, provider and login, and its agent's run. */
-function WaveCalls({ calls }: { calls: readonly WaveCall[] }) {
+function WaveCalls({ calls, state }: { calls: readonly WaveCall[]; state: WaveState }) {
   if (!calls.length) return null;
   return (
     <details data-wave-calls className="text-xs text-ws-ink3">
@@ -71,11 +78,11 @@ function WaveCalls({ calls }: { calls: readonly WaveCall[] }) {
           <li key={`${c.run}:${c.key}`} data-wave-call={c.key} className="flex flex-wrap items-baseline gap-x-1.5">
             <span className="text-ws-ink2">{callText(c)}</span>
             {c.limitsNotEnforced && (
-              <span data-limits-not-enforced title={LIMITS} className="rounded border border-ws-sep px-1">
-                limits not enforced
+              <span data-limits-not-enforced title={LIMITS} className="rounded-full border border-ws-sep px-1.5">
+                Limits not enforced
               </span>
             )}
-            <span>{c.ended ? "ended" : "running"}</span>
+            <span>{callState(c, state)}</span>
             {c.runId && (
               <button type="button" data-wave-call-run={c.runId} onClick={() => useRuns.getState().openRun(c.runId!)} className="text-ws-ink2 underline decoration-ws-sep2 underline-offset-2 hover:bg-ws-hover">
                 Open agent
@@ -142,7 +149,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                 )}{" "}
                 · <span className="text-ws-ink3">{STATE[w.state]}</span>
               </span>
-              <WaveCalls calls={w.calls} />
+              <WaveCalls calls={w.calls} state={w.state} />
               {need ? (
                 <span>
                   {notYet && <span className="block text-xs text-ws-ink3">{notYet}</span>}

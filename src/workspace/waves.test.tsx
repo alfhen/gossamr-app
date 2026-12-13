@@ -9,7 +9,7 @@ import { AgentsScreen, type AgentsActions } from "./AgentsView";
 import { contextDeps } from "./contextActions";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
-import { actionsOf, blockedText, callText, cutText, HOST_BLOCKED, HOST_FAILED, prepText, WaveRows } from "./WaveList";
+import { actionsOf, blockedText, callState, callText, cutText, HOST_BLOCKED, HOST_FAILED, prepText, WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 
 const base = new MockBackend().runs.list()[0];
@@ -327,7 +327,12 @@ describe("a waiting wave in the Work list", () => {
       expect(html).toContain("Agents and steps (2)");
       expect(html.match(/data-limits-not-enforced/g)).toHaveLength(1);
       expect(html).toContain('data-wave-call-run="r-7"');
+      expect(html).toContain("Limits not enforced");
+      expect(html).toContain("didn&#x27;t end");
+      expect(html).not.toContain(">running<");
     }
+    expect([wave("running"), wave("stopped"), wave("failed"), wave("interrupted")].map((w) => callState({ ended: false }, w.state))).toEqual(["running", "stopped", "didn't end", "didn't end"]);
+    expect(callState({ ended: true }, "running")).toBe("ended");
     expect(renderToStaticMarkup(<WaveRows waves={[wave("running")]} onAct={vi.fn()} />)).not.toContain("Agents and steps");
   });
 
