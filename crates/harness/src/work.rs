@@ -279,6 +279,17 @@ impl Setup {
         crate::role_clones::run_of(&name).is_none_or(|run| crate::workflow::journal::needs(&self.data_dir.join(crate::workflow::FOLDER).join(run), &name))
     }
 
+    /// What the journal of workflow run `run` says (`workflow::journal::summary`).
+    pub(crate) fn workflow(&self, run: &str) -> Result<serde_json::Value> {
+        if !crate::workflow::is_run_name(run) {
+            return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
+        }
+        crate::workflow::journal::summary(&self.data_dir.join(crate::workflow::FOLDER).join(run)).map_err(|e| match e {
+            Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::Refused(format!("no workflow run {run} here")),
+            e => e,
+        })
+    }
+
     /// Removes a role clone that holds nothing of its own, or says what it holds.
     pub(crate) async fn remove_role_clone(&self, clone: &Path) -> Result<()> {
         role_clones::remove(&self.git(), clone).await.map_err(|why| Error::Refused(self.masked(&why)))
