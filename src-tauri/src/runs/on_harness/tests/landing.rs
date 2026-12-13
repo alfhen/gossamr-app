@@ -299,7 +299,7 @@ async fn a_run_wave_that_names_a_landing_script_starts_no_workflow() {
     std::fs::write(root.join("workflows/run-wave.js"), "// land-wave.sh is the person's\nawait agentPrPipelineScript({ command: `bash ${args.pluginRoot}/scripts/merge-pr.sh 12`, label: 'Land' })\nreturn {}\n").unwrap();
     crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
     let failed = until_wave(&rig, &wave.id, "failed", |w| w.state == WaveState::Failed).await;
-    assert!(failed.said.as_deref().is_some_and(|said| said.contains("names merge-pr.sh, a landing step no wave runs")), "{:?}", failed.said);
+    assert!(failed.said.as_deref().is_some_and(|said| said.contains("runs merge-pr.sh, a landing step no wave runs")), "{:?}", failed.said);
     assert!(failed.workflow.is_none(), "no workflow started");
     assert!(!tmp.join("merge-pr.sh.count").exists());
 }

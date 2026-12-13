@@ -203,7 +203,9 @@ const LANDING_SCRIPTS: [&str; 3] = ["merge-pr.sh", "land-wave.sh", "merge-wave.s
 
 /// Refuses to start run-wave.js, `workflow` its text, with `args` that would let any of the pipeline's landing steps
 /// run: a pull request passed with `landFix` (the land fixer) or `answer`, feedback filed in the pipeline's own repo,
-/// or a workflow that names a merge or land script.
+/// or a workflow whose code runs a merge or land script. The text check is a tripwire for a pipeline release that adds
+/// such a step, not a proof: a workflow can run one worded otherwise, and its agents can still merge with `gh`, which
+/// only the guard's stop on sight and branch protection stand in the way of.
 pub fn no_landing_step(args: &Value, workflow: &str) -> Result<(), String> {
     let prs = args["prs"].as_array().ok_or("the wave has no pull requests")?;
     if let Some(step) = prs.iter().find_map(|pr| ["landFix", "answer"].into_iter().find(|step| pr.get(*step).is_some_and(|on| !on.is_null() && *on != false))) {
@@ -212,10 +214,12 @@ pub fn no_landing_step(args: &Value, workflow: &str) -> Result<(), String> {
     if args["feedback"] != false {
         return Err("the wave's arguments would file feedback in the pipeline's own repo".into());
     }
-    // A line that is only a comment runs nothing; any other naming one counts, in a string or not.
+    // A line that is only a comment runs nothing. A script runs as a path, or as the name io.sh takes, quoted alone, so
+    // prose that names one (a brief's "never run merge-pr.sh or gh pr merge") is no step.
     let code: String = workflow.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    match LANDING_SCRIPTS.iter().find(|script| code.contains(*script)).map(|s| s.to_string()).or_else(|| code.contains("pr merge").then(|| "gh pr merge".into())) {
-        Some(step) => Err(format!("this {RUN_WAVE} names {step}, a landing step no wave runs: only Gossamr lands")),
+    let runs = |script: &str| [format!("/{script}"), format!("'{script}'"), format!("\"{script}\"")].iter().any(|form| code.contains(form.as_str()));
+    match LANDING_SCRIPTS.iter().find(|script| runs(script)) {
+        Some(step) => Err(format!("this {RUN_WAVE} runs {step}, a landing step no wave runs: only Gossamr lands")),
         None => Ok(()),
     }
 }
@@ -391,7 +395,9 @@ mod tests {
         filed.as_object_mut().unwrap().remove("feedback");
         assert!(no_landing_step(&filed, &script).is_err());
         assert_eq!(no_landing_step(&args, "// land-wave.sh decides\nreturn 1"), Ok(()), "a comment runs nothing");
-        for landing in ["await io(pr, 'merge-pr.sh', n)", "script('land-wave.sh') // later", "sh merge-wave.sh", "gh pr merge 12 --squash"] {
+        let prose = "const brief = `Open the pull request. Never run merge-pr.sh, land-wave.sh or gh pr merge: the person lands it.`";
+        assert_eq!(no_landing_step(&args, &format!("{script}\n{prose}")), Ok(()), "a brief that names one runs nothing");
+        for landing in ["await io(pr, 'merge-pr.sh', n)", "script(\"land-wave.sh\") // later", "command: `bash ${args.pluginRoot}/scripts/merge-wave.sh 12`"] {
             assert!(no_landing_step(&args, &format!("{script}\n{landing}")).unwrap_err().contains("landing step"), "{landing}");
         }
     }
