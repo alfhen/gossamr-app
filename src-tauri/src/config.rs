@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::connections::{self, Instance, ProviderInstance, VERSION};
 use crate::error::Result;
-use crate::model_choice::{AgentPermissions, ModelDefaults};
+use crate::model_choice::{AgentPermissions, ModelChoice, ModelDefaults};
 use crate::runs::notices::NoticeMode;
 
 const FILE: &str = "config.json";
@@ -18,6 +18,7 @@ const CONNECTION_KEYS: [&str; 3] = ["version", "connections", "retiredIds"];
 
 const PROVIDERS_KEY: &str = "providers";
 const MODELS_KEY: &str = "models";
+const WAVE_ROLES_KEY: &str = "waveRoles";
 
 static WRITER: Mutex<()> = Mutex::new(());
 
@@ -99,6 +100,13 @@ pub struct AppConfig {
     unreadable_models: Option<Value>,
     #[serde(skip)]
     unreadable_providers: Option<Value>,
+    /// Each wave role's login and model, by role, as the file holds them, so an entry this build can't read is saved back
+    /// as it was. No entry is the wave's own login.
+    #[serde(skip_deserializing, skip_serializing_if = "Map::is_empty")]
+    wave_roles: Map<String, Value>,
+    /// The whole `waveRoles` value, when it isn't an object. It is saved back as it was, and no role can be set.
+    #[serde(skip)]
+    unreadable_wave_roles: Option<Value>,
     /// The file has no `providers` key and the retired ids that decide the default instance couldn't be read, so the key is left out of what is saved.
     #[serde(skip)]
     providers_withheld: bool,
@@ -140,6 +148,11 @@ impl AppConfig {
         // over an Ask the file holds.
         config.agents.permissions = crate::model_choice::agent_permissions_of(file.get("agents").and_then(|agents| agents.get("permissions")));
         (config.models, config.unreadable_models) = ModelDefaults::from_file(file.get(MODELS_KEY));
+        match file.get(WAVE_ROLES_KEY) {
+            Some(Value::Object(roles)) => config.wave_roles = roles.clone(),
+            Some(raw) => config.unreadable_wave_roles = Some(raw.clone()),
+            None => {}
+        }
         let block: Map<String, Value> = CONNECTION_KEYS.iter().filter_map(|k| Some((k.to_string(), file.get(*k)?.clone()))).collect();
         let problem = match serde_json::from_value::<Roster>(Value::Object(block.clone())) {
             Ok(roster) if roster.version <= VERSION => {
@@ -210,6 +223,26 @@ impl AppConfig {
         self.unreadable_models = None;
     }
 
+    /// The login and model the file names for a wave role: `None` for the wave's own, an error when it can't be read.
+    pub fn wave_role(&self, role: &str) -> Option<std::result::Result<ModelChoice, ()>> {
+        if self.unreadable_wave_roles.is_some() {
+            return Some(Err(()));
+        }
+        Some(serde_json::from_value(self.wave_roles.get(role)?.clone()).map_err(drop))
+    }
+
+    /// Sets a wave role's choice; `None` puts it back on the wave's own login.
+    pub fn set_wave_role(&mut self, role: &str, choice: Option<&ModelChoice>) -> std::result::Result<(), String> {
+        if self.unreadable_wave_roles.is_some() {
+            return Err(format!("The wave roles in {FILE} can't be read. Fix the file first."));
+        }
+        match choice {
+            Some(choice) => self.wave_roles.insert(role.into(), serde_json::to_value(choice).map_err(|e| e.to_string())?),
+            None => self.wave_roles.remove(role),
+        };
+        Ok(())
+    }
+
     /// Drops the unreadable stored defaults that name `instance_id`, so a removed instance is not written back.
     pub fn forget_unreadable_models(&mut self, instance_id: &str) {
         if let Some(Value::Object(kept)) = &mut self.unreadable_models {
@@ -265,6 +298,9 @@ impl AppConfig {
             (Some(Value::Object(kept)), Some(Value::Object(models))) => models.extend(kept.clone()),
             (Some(raw), Some(models)) => *models = raw.clone(),
             _ => {}
+        }
+        if let (Some(raw), Value::Object(map)) = (&self.unreadable_wave_roles, &mut value) {
+            map.insert(WAVE_ROLES_KEY.into(), raw.clone());
         }
         if let Value::Object(map) = &mut value {
             match &self.unreadable_providers {
@@ -376,6 +412,33 @@ mod tests {
         assert_eq!((loaded.agents.max_runs, loaded.models.pip.clone(), loaded.models.agents.clone()), (2, None, None));
         loaded.save(&dir).unwrap();
         assert_eq!(AppConfig::load(&dir), loaded, "a cleared default stays cleared");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_wave_role_this_build_cannot_read_is_saved_back_as_it_was_and_shown_as_unreadable() {
+        let newer = r#"{"instanceId":"claude","model":{"id":"opus"}}"#;
+        let dir = models_scratch("wave-roles", &format!(r#"{{"agents":{{"maxRuns":2}},"waveRoles":{{"qa":{newer}}}}}"#));
+        let mut loaded = AppConfig::load(&dir);
+        assert_eq!((loaded.agents.max_runs, loaded.wave_role("qa"), loaded.wave_role("tester")), (2, Some(Err(())), None));
+        let chosen = ModelChoice { instance_id: "claude".into(), model: "haiku".into(), effort: None };
+        loaded.set_wave_role("tester", Some(&chosen)).unwrap();
+        loaded.save(&dir).unwrap();
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
+        assert_eq!(file["waveRoles"]["qa"], serde_json::from_str::<Value>(newer).unwrap());
+        assert_eq!(AppConfig::load(&dir).wave_role("tester"), Some(Ok(chosen)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wave_roles_that_are_not_an_object_are_saved_back_and_no_role_can_be_set_over_them() {
+        let dir = models_scratch("wave-roles-raw", r#"{"waveRoles":["reviewer"]}"#);
+        let mut loaded = AppConfig::load(&dir);
+        assert_eq!(loaded.wave_role("reviewer"), Some(Err(())));
+        assert!(loaded.set_wave_role("reviewer", None).is_err());
+        loaded.save(&dir).unwrap();
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
+        assert_eq!(file["waveRoles"], serde_json::json!(["reviewer"]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

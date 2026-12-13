@@ -1010,6 +1010,13 @@ export interface ProviderKind {
   agents: string;
 }
 
+/** A role of a wave, as Settings shows it. Mirrors `WaveRole` in model_choice.rs. `choice` is null for the wave's own login; `problem` says why the role couldn't run where it is set now. */
+export interface WaveRole {
+  role: string;
+  choice: ModelChoice | null;
+  problem: string | null;
+}
+
 /** What Pip and new agents use when nothing narrower says. A default is `null` after its instance was removed. */
 export interface ModelDefaults {
   pip: ModelChoice | null;

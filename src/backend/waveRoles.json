@@ -1,0 +1,23 @@
+[
+  "goals-preflight",
+  "triager",
+  "evals-writer",
+  "implementer",
+  "tester",
+  "verifier",
+  "reviewer",
+  "qa",
+  "arch-reviewer",
+  "product-reviewer",
+  "fixer",
+  "docs-writer",
+  "docs-reviewer",
+  "pr-opener",
+  "bot-waiter",
+  "bot-answerer",
+  "land-fixer",
+  "merge-safety",
+  "pipeline-io",
+  "evaluator",
+  "feedback-redactor"
+]

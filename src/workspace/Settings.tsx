@@ -9,6 +9,7 @@ import { syncLine } from "./connectionsLogic";
 import { ConnectionsSection } from "./Connections";
 import { WatchingSection } from "./WatchSettings";
 import { HarnessSection } from "./HarnessSettings";
+import { WaveRolesSection } from "./WaveRolesSection";
 import { useEscBack } from "./escBack";
 import { Segmented } from "../components/Segmented";
 
@@ -71,6 +72,10 @@ export function Settings() {
 
         <Section title="Connections" id="settings-connections">
           <ConnectionsSection now={now} onDefaults={setDefaults} />
+        </Section>
+
+        <Section title="Wave roles" id="settings-wave-roles">
+          <WaveRolesSection />
         </Section>
 
         <Section title="Watching" id="settings-watching">
