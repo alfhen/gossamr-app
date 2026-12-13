@@ -123,6 +123,9 @@ pub struct PullHead {
     pub draft: bool,
     /// How many files GitHub says the pull request changes.
     pub changed_files: Option<u64>,
+    /// The branch it merges from, and the repository that branch is in: none when that repository is gone.
+    pub head_branch: String,
+    pub head_repo: Option<String>,
 }
 
 /// What came of a merge request that GitHub didn't refuse.

@@ -172,8 +172,13 @@ pub enum Op {
     /// its provider, login, repo and roles, each call in the order it started (`key`, `kind`, `label`, `role`, `place`,
     /// `session`, `provider`, `login`, `limits_not_enforced`, `ended`), `done`, the workflow's answer once it ended, and
     /// `stopped`, why its last start stopped before that, when the host said (`why`, `failed`, `forget`), else null.
-    /// No call's own answer. For a client that follows a run it started with `harness workflow run`.
-    Workflow { run: String },
+    /// No call's own answer, unless `answers`: then each agent call's (`answer`), never a script step's, whose output
+    /// may hold what it printed. For a client that follows a run it started with `harness workflow run`.
+    Workflow {
+        run: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answers: bool,
+    },
     /// Opens a locked session for this connection alone, as Pip's turns are: the provider's locked profile, in `cwd`,
     /// with the client's `tools` and none of the harness's own (no `result`, no `ask`), ended when this connection
     /// ends and never resumed. Only this connection may send it a prompt, cancel it, answer it, post a tool result,

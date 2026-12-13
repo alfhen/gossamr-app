@@ -117,6 +117,15 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                     </span>
                   )}
                   {w.said && <span data-wave-said className="selectable text-xs text-ws-ink2 [overflow-wrap:anywhere]">{w.said}</span>}
+                  {w.landing.length > 0 && (
+                    <ul data-wave-landing className="m-0 grid list-none gap-0.5 p-0 text-xs">
+                      {w.landing.map((l) => (
+                        <li key={l.pr} data-landed={l.merged} className={`selectable [overflow-wrap:anywhere] ${l.merged ? "text-ws-ink2" : "text-ws-ink3"}`}>
+                          {l.number ? `#${l.number}` : l.pr}: {l.said}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {prepText(w.args) && <span data-wave-prep className="selectable text-xs text-ws-ink3 [overflow-wrap:anywhere]">{prepText(w.args)}</span>}
                   {w.state === "interrupted" && <span className="text-xs text-ws-ink3">{cutText(w)}</span>}
                   {w.state === "failed" && w.prep && w.resumable && <span className="text-xs text-ws-ink3">{HOST_FAILED}{forgetText(w)}</span>}

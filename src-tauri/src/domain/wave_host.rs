@@ -198,6 +198,28 @@ pub fn branches(args: &Map<String, Value>) -> Vec<String> {
     args["prs"].as_array().into_iter().flatten().filter_map(|pr| pr["branch"].as_str().map(str::to_owned)).collect()
 }
 
+/// The pipeline's scripts that merge or land, which no wave on the host may run: Gossamr alone lands, through `land`.
+const LANDING_SCRIPTS: [&str; 3] = ["merge-pr.sh", "land-wave.sh", "merge-wave.sh"];
+
+/// Refuses to start run-wave.js, `workflow` its text, with `args` that would let any of the pipeline's landing steps
+/// run: a pull request passed with `landFix` (the land fixer) or `answer`, feedback filed in the pipeline's own repo,
+/// or a workflow that names a merge or land script.
+pub fn no_landing_step(args: &Value, workflow: &str) -> Result<(), String> {
+    let prs = args["prs"].as_array().ok_or("the wave has no pull requests")?;
+    if let Some(step) = prs.iter().find_map(|pr| ["landFix", "answer"].into_iter().find(|step| pr.get(*step).is_some_and(|on| !on.is_null() && *on != false))) {
+        return Err(format!("the wave's arguments would run the pipeline's {step} step, which no wave runs"));
+    }
+    if args["feedback"] != false {
+        return Err("the wave's arguments would file feedback in the pipeline's own repo".into());
+    }
+    // A line that is only a comment runs nothing; any other naming one counts, in a string or not.
+    let code: String = workflow.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    match LANDING_SCRIPTS.iter().find(|script| code.contains(*script)).map(|s| s.to_string()).or_else(|| code.contains("pr merge").then(|| "gh pr merge".into())) {
+        Some(step) => Err(format!("this {RUN_WAVE} names {step}, a landing step no wave runs: only Gossamr lands")),
+        None => Ok(()),
+    }
+}
+
 /// `run-wave.js`'s arguments: the checked ones, with what only Gossamr sets put over them.
 pub fn run_wave_args(checked: &Map<String, Value>, repo: &str, plan: &str, plugin_root: &str, tmp: &str) -> Value {
     let mut args = checked.clone();
@@ -343,6 +365,35 @@ mod tests {
         let mut base = good();
         base["prs"][1]["branch"] = json!("feat/release");
         assert!(checked_args(&base, &entries(), &["main", "feat/release"]).unwrap_err().contains("the wave's base"));
+    }
+
+    #[test]
+    fn the_pipelines_run_wave_with_a_waves_arguments_runs_no_landing_step_and_arguments_that_would_run_one_are_refused() {
+        let pipeline = concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/harness/tests/agent-pr-pipeline/");
+        let script = std::fs::read_to_string(format!("{pipeline}{RUN_WAVE}")).unwrap();
+        let checked = checked_args(&good(), &entries(), &["main"]).unwrap();
+        let mut args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w");
+        args["feedback"] = false.into();
+        assert_eq!(no_landing_step(&args, &script), Ok(()));
+        for script in LANDING_SCRIPTS {
+            assert!(std::path::Path::new(&format!("{pipeline}scripts/{script}")).is_file(), "{script} is still the pipeline's");
+        }
+
+        for (step, on) in [("landFix", json!(true)), ("landFix", json!({ "reason": "conflict" })), ("answer", json!(true))] {
+            let mut given = args.clone();
+            given["prs"][1][step] = on;
+            assert!(no_landing_step(&given, &script).unwrap_err().contains(step), "{step}");
+            let mut prep = good();
+            prep["prs"][1][step] = json!(true);
+            assert!(checked_args(&prep, &entries(), &["main"]).is_err(), "the prep can't ask for {step}");
+        }
+        let mut filed = args.clone();
+        filed.as_object_mut().unwrap().remove("feedback");
+        assert!(no_landing_step(&filed, &script).is_err());
+        assert_eq!(no_landing_step(&args, "// land-wave.sh decides\nreturn 1"), Ok(()), "a comment runs nothing");
+        for landing in ["await io(pr, 'merge-pr.sh', n)", "script('land-wave.sh') // later", "sh merge-wave.sh", "gh pr merge 12 --squash"] {
+            assert!(no_landing_step(&args, &format!("{script}\n{landing}")).unwrap_err().contains("landing step"), "{landing}");
+        }
     }
 
     #[test]

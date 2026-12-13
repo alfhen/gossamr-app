@@ -1396,6 +1396,17 @@ export interface Wave {
   forget: string[];
   /** Whether Resume wave can pick it up: a wave on the host that hasn't ended for good and whose host isn't running. */
   resumable: boolean;
+  /** How each pull request it made ready landed, in a repo set to "merge when all five hold", or why you merge it. */
+  landing: PrLanding[];
+}
+
+/** A pull request a wave made ready: merged by Gossamr, or left to you and why. */
+export interface PrLanding {
+  /** The plan entry's id. */
+  pr: string;
+  number: number | null;
+  merged: boolean;
+  said: string;
 }
 
 export interface WaveArgs {

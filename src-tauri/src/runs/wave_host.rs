@@ -504,12 +504,13 @@ impl RunService {
             self.stop_wave_calls(&wave.id).await;
             self.clean_up_calls(&wave.id).await;
         }
+        self.land_wave(&wave.id, &run).await;
         (self.changed)(&wave.connection_id);
     }
 
     async fn summary(&self, run: &str) -> std::result::Result<Value, String> {
         let on = self.harness.as_ref().ok_or("Gossamr has no harness.")?;
-        on.link.call(Op::Workflow { run: run.to_owned() }).await
+        on.link.call(Op::Workflow { run: run.to_owned(), answers: false }).await
     }
 
     /// Follows, as a run of the wave, each session the host opened that no run follows yet, and notes the calls that
@@ -617,6 +618,8 @@ impl RunService {
         let mut args = wave_host::run_wave_args(&checked, &wave.repo, &wave.plan, &text(&place.root), &text(&place.folder.join("tmp")));
         // The pipeline files feedback about itself in its own repo, which is no part of this wave.
         args["feedback"] = false.into();
+        let script = tokio::fs::read_to_string(place.root.join(RUN_WAVE)).await.map_err(|e| format!("Gossamr couldn't read {RUN_WAVE}: {e}"))?;
+        wave_host::no_landing_step(&args, &script)?;
         let workflow = run_name().map_err(|e| e.to_string())?;
         self.core.note_wave_workflow(&wave.id, &workflow, &args).await.map_err(|e| e.to_string())?;
         let mut words = vec!["run".into(), text(&place.root.join(RUN_WAVE)), "--args".into(), args.to_string(), "--run".into(), workflow.clone()];

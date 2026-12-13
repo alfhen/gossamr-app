@@ -84,6 +84,7 @@ impl Core {
             forget: vec![],
             forget_keys: vec![],
             resumable: false,
+            landing: vec![],
         };
         let connection_id = scope.connection_id.clone();
         self.with_app_db_atomically_for(scope, |db| {

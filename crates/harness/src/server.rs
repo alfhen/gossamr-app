@@ -639,7 +639,7 @@ impl Client {
             }
             Op::CleanUp { session } => done(harness.clean_up(&session).await),
             Op::Sessions => Ok(serde_json::to_value(harness.sessions()?)?),
-            Op::Workflow { run } => harness.setup().workflow(&run),
+            Op::Workflow { run, answers } => harness.setup().workflow(&run, answers),
             Op::Capabilities { provider } => {
                 let found = harness.providers().into_iter().find(|(name, _)| *name == provider);
                 Ok(serde_json::to_value(found.ok_or_else(|| Error::Refused(format!("no driver for the provider {provider}")))?.1)?)

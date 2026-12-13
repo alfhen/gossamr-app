@@ -224,9 +224,10 @@ struct Read {
 
 /// What a client is told of the run in `dir`: its provider, login, repo and roles, each call in the order it started
 /// with its role, session, provider, login, whether its role's limits are not enforced and whether it ended, the
-/// workflow's answer once it is done. No call's answer: a script step's output may hold what it printed. Read without
-/// the lock, as its host may be writing, and never taking it, which would refuse a host that starts the same moment.
-pub fn summary(dir: &Path) -> Result<Value> {
+/// workflow's answer once it is done. No call's answer but, with `answers`, an agent call's: a script step's output may
+/// hold what it printed. Read without the lock, as its host may be writing, and never taking it, which would refuse a
+/// host that starts the same moment.
+pub fn summary(dir: &Path, answers: bool) -> Result<Value> {
     let path = dir.join(FILE);
     let bytes = std::fs::read(&path)?;
     let Read { header, mut calls, done, order, stopped } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
@@ -237,6 +238,9 @@ pub fn summary(dir: &Path) -> Result<Value> {
             let mut row = serde_json::to_value(&call).ok()?;
             row["key"] = key.into();
             row["ended"] = call.end.is_some().into();
+            if answers && call.kind == "agent" {
+                row["answer"] = call.end.clone().unwrap_or(Value::Null);
+            }
             Some(row)
         })
         .collect();

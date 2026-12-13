@@ -1,0 +1,299 @@
+//! H22d: a wave on the host lands what it made ready, through `land`, in a repo set to "merge when all five hold", on
+//! the mock provider and the fake GitHub. A stand-in run-wave.js makes the calls the real one does, by its labels and
+//! roles, and each agent answers what its prompt says after `<<answer>>`. No real merge is made.
+
+use serde_json::{json, Value};
+
+use super::waves::{host_wave, until_wave};
+use super::*;
+use crate::codehost::github::testserver::{add_route, file_reply, Reply};
+use crate::domain::wave::{Wave, WaveState};
+use crate::domain::wave_landing::PrLanding;
+use crate::inbox::landing::LandingMode;
+use crate::runs::waves::WaveAction;
+
+const SHA: &str = "c0ffee0000000000000000000000000000000001";
+const BOT: &str = "review-bot[bot]";
+
+/// The prep's answer, then whatever the call's prompt says it answers: the last result is the call's.
+const ANSWERS: &str = r#"{"prompt": null}
+{"call": {"name": "result", "input": {"prs": [{"id": "T01", "title": "Add the cart", "branch": "feat/cart", "notes": "Build plan entry T01."}], "checks": ["cargo test"], "context": "A shop."}}}
+{"result_from_prompt": "<<answer>>"}
+{"end": "done"}"#;
+
+/// What a stand-in run-wave.js calls, in order, and what it returns.
+#[derive(Clone)]
+struct Spec {
+    calls: Vec<(&'static str, &'static str, Value)>,
+    done: Value,
+    /// Waits on a slow step after its calls, until the test lets it go.
+    hold: bool,
+}
+
+impl Default for Spec {
+    fn default() -> Self {
+        Self {
+            calls: vec![
+                ("implement:T01", "implementer", json!({ "pushed": true })),
+                ("test:T01#1", "tester", json!({ "pass": true, "headSha": SHA, "checks": [{ "name": "ci", "pass": true }] })),
+                ("review:T01#1", "reviewer", json!({ "findings": [] })),
+                ("safety:T01#land", "merge-safety", json!({ "verdict": "safe", "why": "A small change." })),
+            ],
+            done: json!({ "prs": [{ "id": "T01", "ready": true, "landMode": "auto", "land": format!("12:{SHA}:auto") }] }),
+            hold: false,
+        }
+    }
+}
+
+fn write_run_wave(root: &std::path::Path, spec: &Spec) {
+    for role in ["tester", "reviewer", "merge-safety", "fixer"] {
+        std::fs::write(root.join(format!("agents/{role}.md")), format!("---\nname: {role}\n---\n\nYou are the {role}.\n")).unwrap();
+    }
+    let calls: Vec<Value> = spec.calls.iter().map(|(label, role, answer)| json!({ "label": label, "role": role, "answer": answer })).collect();
+    let script = format!(
+        "const spec = {}\n\
+         for (const c of spec.calls) await agent(`${{c.label}} <<answer>>${{JSON.stringify(c.answer)}}`, {{ label: c.label, agentType: 'agent-pr-pipeline:' + c.role }})\n\
+         if (spec.hold) await agentPrPipelineScript({{ command: `PIPELINE_IO_TMP=${{args.tmp}} bash ${{args.pluginRoot}}/scripts/io.sh slow.sh`, label: 'Bot status' }})\n\
+         return spec.done\n",
+        json!({ "calls": calls, "done": spec.done, "hold": spec.hold })
+    );
+    std::fs::write(root.join("workflows/run-wave.js"), script).unwrap();
+}
+
+/// What GitHub says of pull request 12. Each test breaks what it is about.
+#[derive(Clone)]
+struct Gh {
+    head: &'static str,
+    branch: &'static str,
+    head_repo: &'static str,
+    files: Vec<&'static str>,
+    runs: Reply,
+    reviews: Reply,
+}
+
+impl Default for Gh {
+    fn default() -> Self {
+        Self {
+            head: SHA,
+            branch: "feat/cart",
+            head_repo: "acme/webshop",
+            files: vec!["src/cart.rs"],
+            runs: Reply::ok(r#"{"total_count": 1, "check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}"#),
+            reviews: reviews(BOT, "APPROVED"),
+        }
+    }
+}
+
+fn reviews(who: &str, state: &str) -> Reply {
+    Reply::ok(&json!([{ "id": 1, "user": { "login": who }, "state": state, "commit_id": SHA, "submitted_at": "2026-12-01T10:00:00Z" }]).to_string())
+}
+
+fn github(rig: &Rig, gh: &Gh) {
+    let routes = rig.fx.github_routes.as_ref().unwrap();
+    let pull = json!({
+        "number": 12, "state": "open", "draft": false, "title": "Add the cart", "body": null,
+        "created_at": "2026-12-01T08:00:00Z", "updated_at": "2026-12-01T09:00:00Z", "merged_at": null,
+        "html_url": "https://github.com/acme/webshop/pull/12", "user": { "login": "ann" },
+        "head": { "ref": gh.branch, "sha": gh.head, "repo": { "full_name": gh.head_repo } }, "base": { "ref": "main", "sha": "bbb" },
+        "changed_files": gh.files.len(),
+    });
+    let files: Vec<Value> = gh.files.iter().map(|path| json!({ "filename": path, "status": "modified" })).collect();
+    add_route(routes, "/repos/acme/webshop/pulls/12", vec![Reply::ok(&pull.to_string())]);
+    add_route(routes, "/repos/acme/webshop/contents/.github/pipeline.json?ref=refs%2Fheads%2Fmain", vec![file_reply(r#"{"gates": ["**/migrations/**"], "ciChecks": ["ci"]}"#)]);
+    add_route(routes, "/repos/acme/webshop/pulls/12/files", vec![Reply::ok(&Value::Array(files).to_string())]);
+    add_route(routes, &format!("/repos/acme/webshop/commits/{SHA}/check-runs"), vec![gh.runs.clone()]);
+    add_route(routes, &format!("/repos/acme/webshop/commits/{SHA}/status"), vec![Reply::ok(r#"{"state": "pending", "total_count": 0, "statuses": []}"#)]);
+    add_route(routes, "/repos/acme/webshop/pulls/12/reviews", vec![gh.reviews.clone()]);
+    add_route(routes, "PUT /repos/acme/webshop/pulls/12/merge", vec![Reply::ok(r#"{"sha": "5a5a5a", "merged": true, "message": "Pull Request successfully merged"}"#)]);
+}
+
+/// The repo set to `mode`, with a wave landed there by you before when `landed`.
+async fn settings(rig: &Rig, mode: LandingMode, landed: bool) -> String {
+    let (connection, repo) = rig.fx.core.code_connection_for("acme/webshop").unwrap();
+    let id = connection.clone();
+    rig.fx
+        .core
+        .with_app_db(move |db| {
+            if landed {
+                db.record_person_landing(&id, &repo, "2026-11-30T09:00:00Z")?;
+            }
+            db.set_landing_settings(&id, &repo, mode, Some(BOT))
+        })
+        .await
+        .unwrap();
+    connection
+}
+
+fn merges(rig: &Rig) -> Vec<Value> {
+    let seen = rig.fx.github.as_ref().unwrap().lock().unwrap();
+    seen.iter().filter(|s| s.method == "PUT").map(|s| serde_json::from_str(&s.body).unwrap()).collect()
+}
+
+/// A wave on the host whose stand-in pipeline runs `spec`, on a GitHub that says `gh`, in a repo set to `mode`.
+async fn wave_with(spec: &Spec, gh: &Gh, mode: LandingMode, landed: bool) -> (Served, Rig, tempfile::TempDir, Wave, std::path::PathBuf, tempfile::TempDir, String) {
+    let (served, rig, pipeline, root, wave, tmp, repo) = host_wave(ANSWERS).await;
+    write_run_wave(&root, spec);
+    github(&rig, gh);
+    let connection = settings(&rig, mode, landed).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    (served, rig, pipeline, wave, tmp, repo, connection)
+}
+
+/// The wave's pull requests once it has landed them, or why each is left to you.
+async fn landed(spec: &Spec, gh: &Gh) -> (Vec<PrLanding>, Vec<Value>) {
+    let (_served, rig, _pipeline, wave, _tmp, _repo, _) = wave_with(spec, gh, LandingMode::AllFive, true).await;
+    let wave = until_wave(&rig, &wave.id, "landed", |w| !w.landing.is_empty()).await;
+    (wave.landing, merges(&rig))
+}
+
+#[tokio::test]
+async fn a_host_wave_where_all_five_hold_merges_its_ready_pull_request_at_the_head_its_test_verified() {
+    let (_served, rig, _pipeline, wave, _tmp, _repo, connection) = wave_with(&Spec::default(), &Gh::default(), LandingMode::AllFive, true).await;
+    let wave = until_wave(&rig, &wave.id, "landed", |w| !w.landing.is_empty()).await;
+    assert_eq!(wave.state, WaveState::Done);
+    assert_eq!(wave.landing, [PrLanding { pr: "T01".into(), number: Some(12), merged: true, said: "Merged as 5a5a5a.".into() }]);
+    let merges = merges(&rig);
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    assert_eq!((merges[0]["sha"].as_str(), merges[0]["merge_method"].as_str()), (Some(SHA), Some("squash")), "at the verified head");
+    rig.svc.land_wave(&wave.id, wave.workflow.as_deref().unwrap()).await;
+    let again = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!((again.landing, self::merges(&rig).len()), (wave.landing.clone(), 1), "a second settle of the same end lands nothing again");
+
+    let candidate = rig.fx.core.with_app_db(move |db| db.landing_candidate(&connection, "acme/webshop", 12)).await.unwrap().unwrap();
+    let verdict = candidate.verdict.unwrap();
+    let summary = rig.fx.core.with_app_db({
+        let id = wave.id.clone();
+        move |db| db.wave_calls(&id)
+    });
+    assert_eq!(summary.await.unwrap().len(), 5, "the prep and the four calls, each a session of its own");
+    assert_eq!(candidate.verified_sha, SHA);
+    assert_eq!(verdict.built_or_reviewed_by.len(), 3, "the build, test and review sessions: {verdict:?}");
+    assert!(!verdict.built_or_reviewed_by.contains(&verdict.session), "the merge-safety call ran in a session of its own");
+}
+
+#[tokio::test]
+async fn each_condition_failing_alone_through_a_wave_blocks_its_merge_and_leaves_it_to_you() {
+    let other = "d00d000000000000000000000000000000000002";
+    let mut unsafe_verdict = Spec::default();
+    unsafe_verdict.calls[3].2 = json!({ "verdict": "person", "why": "It touches payments." });
+    let mut other_sha = Spec::default();
+    other_sha.done["prs"][0]["land"] = json!(format!("12:{other}:auto"));
+    let cases: Vec<(&str, Spec, Gh)> = vec![
+        ("the head commit is the one that was verified", Spec::default(), Gh { head: other, ..Gh::default() }),
+        ("CI is green", Spec::default(), Gh { runs: Reply::ok(r#"{"total_count": 1, "check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}"#), ..Gh::default() }),
+        ("the named review bot approved this commit", Spec::default(), Gh { reviews: reviews("other-bot[bot]", "APPROVED"), ..Gh::default() }),
+        ("the changed paths pass the gates", Spec::default(), Gh { files: vec!["src/cart.rs", "db/migrations/0042.sql"], ..Gh::default() }),
+        ("the merge-safety verdict is safe", unsafe_verdict, Gh::default()),
+        ("the merge-safety verdict is safe", other_sha, Gh::default()),
+    ];
+    for (condition, spec, gh) in cases {
+        let (landing, merges) = landed(&spec, &gh).await;
+        assert!(merges.is_empty(), "{condition}: {merges:?}");
+        assert_eq!((landing.len(), landing[0].merged), (1, false));
+        assert!(landing[0].said.starts_with("You merge it: ") && landing[0].said.contains(condition), "{condition}: {}", landing[0].said);
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_number_whose_branch_on_github_isnt_the_waves_is_not_landed() {
+    for gh in [Gh { branch: "feat/other", ..Gh::default() }, Gh { head_repo: "someone/webshop", ..Gh::default() }] {
+        let (landing, merges) = landed(&Spec::default(), &gh).await;
+        assert!(merges.is_empty(), "{merges:?}");
+        assert_eq!(landing[0].said, "You merge it: #12 isn't the pull request of feat/cart in acme/webshop.");
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_from_a_session_that_built_or_reviewed_the_change_blocks_the_merge() {
+    // On the host every call has a session of its own, so roles sharing one is put to `land_wave` as the journal would say it.
+    let (_served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(ANSWERS).await;
+    github(&rig, &Gh::default());
+    settings(&rig, LandingMode::AllFive, true).await;
+    let args = json!({ "prs": [{ "id": "T01", "branch": "feat/cart" }, { "id": "T02", "branch": "feat/pay" }] });
+    let call = |label: &str, role: &str, session: &str, answer: Value| json!({ "kind": "agent", "label": label, "role": format!("agent-pr-pipeline:{role}"), "session": session, "answer": answer });
+    let summary = json!({
+        "calls": [
+            call("implement:T01", "implementer", "s-1", json!({})),
+            call("test:T01#1", "tester", "s-2", json!({ "headSha": SHA, "checks": [{ "name": "ci", "pass": true }] })),
+            call("safety:T01#land", "merge-safety", "s-1", json!({ "verdict": "safe" })),
+        ],
+        "done": { "prs": [{ "id": "T01", "ready": true, "land": format!("12:{SHA}:auto") }, { "id": "T02", "ready": false, "land": format!("12:{SHA}:auto") }] },
+    });
+    let found = crate::domain::wave_landing::found(&args, &summary);
+    assert!(rig.fx.core.land_wave(&wave, found).await.unwrap());
+    let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!(wave.landing.iter().map(|l| l.pr.as_str()).collect::<Vec<_>>(), ["T01"], "a pull request the wave didn't make ready is not landed");
+    assert!(wave.landing[0].said.contains("the merge-safety verdict is safe"), "{}", wave.landing[0].said);
+    assert!(merges(&rig).is_empty());
+}
+
+#[tokio::test]
+async fn a_pull_request_whose_calls_cant_be_mapped_to_it_doesnt_merge() {
+    let mut spec = Spec::default();
+    spec.calls.insert(3, ("review", "reviewer", json!({ "findings": [] })));
+    let (landing, merges) = landed(&spec, &Gh::default()).await;
+    assert!(merges.is_empty(), "{merges:?}");
+    assert!(landing[0].said.contains("the merge-safety verdict is safe"), "no verdict was kept: {}", landing[0].said);
+}
+
+#[tokio::test]
+async fn every_wave_waits_for_you_until_you_have_landed_one_there_and_a_repo_you_merge_in_records_nothing() {
+    let (_served, rig, _pipeline, wave, _tmp, _repo, _) = wave_with(&Spec::default(), &Gh::default(), LandingMode::AllFive, false).await;
+    let wave = until_wave(&rig, &wave.id, "landed", |w| !w.landing.is_empty()).await;
+    assert!(!wave.landing[0].merged && wave.landing[0].said.starts_with("You merge it: "), "{}", wave.landing[0].said);
+    assert!(merges(&rig).is_empty());
+
+    let (_served, rig, _pipeline, wave, _tmp, _repo, connection) = wave_with(&Spec::default(), &Gh::default(), LandingMode::Person, true).await;
+    let wave = until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+    // As the host does once it lets go, so the check doesn't wait on when that is.
+    rig.svc.land_wave(&wave.id, wave.workflow.as_deref().unwrap()).await;
+    let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert!(wave.landing.is_empty() && merges(&rig).is_empty(), "{:?}", wave.landing);
+    assert!(rig.fx.core.with_app_db(move |db| db.landing_candidate(&connection, "acme/webshop", 12)).await.unwrap().is_none(), "no candidate kept");
+}
+
+#[tokio::test]
+async fn a_wave_you_stopped_or_that_was_cut_lands_nothing() {
+    for stop in [true, false] {
+        let spec = Spec { hold: true, ..Spec::default() };
+        let (_served, rig, _pipeline, wave, tmp, _repo, connection) = wave_with(&spec, &Gh::default(), LandingMode::AllFive, true).await;
+        until_wave(&rig, &wave.id, "reached its slow step", |_| super::waves::runs_of(&tmp.join("slow.sh.count")) == 1).await;
+        let ended = if stop {
+            crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+            until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped).await
+        } else {
+            rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+            until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted).await
+        };
+        std::fs::write(tmp.join("release"), "").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let wave = rig.fx.core.wave_in(&rig.fx.scope, &ended.id).await.unwrap();
+        assert!(wave.landing.is_empty() && merges(&rig).is_empty(), "stopped {stop}: {:?}", wave.landing);
+        assert!(rig.fx.core.with_app_db(move |db| db.landing_candidate(&connection, "acme/webshop", 12)).await.unwrap().is_none(), "no candidate kept");
+    }
+}
+
+#[tokio::test]
+async fn a_wave_that_ended_stopped_lands_nothing_though_its_journal_says_its_workflow_finished() {
+    // You pressed Stop as its workflow returned: the journal holds its answer, and the wave is stopped for good.
+    let (_served, rig, _pipeline, wave, _tmp, _repo, connection) = wave_with(&Spec::default(), &Gh::default(), LandingMode::Person, true).await;
+    let wave = until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+    let id = wave.id.clone();
+    rig.fx.core.with_app_db(move |db| db.force_wave_end(&id, crate::domain::wave::HostEnd::Stopped)).await.unwrap();
+    settings(&rig, LandingMode::AllFive, true).await;
+    rig.svc.land_wave(&wave.id, wave.workflow.as_deref().unwrap()).await;
+    let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert!(wave.landing.is_empty() && merges(&rig).is_empty(), "{:?}", wave.landing);
+    assert!(rig.fx.core.with_app_db(move |db| db.landing_candidate(&connection, "acme/webshop", 12)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_run_wave_that_names_a_landing_script_starts_no_workflow() {
+    let (_served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(ANSWERS).await;
+    std::fs::write(root.join("workflows/run-wave.js"), "// land-wave.sh is the person's\nawait agentPrPipelineScript({ command: `bash ${args.pluginRoot}/scripts/merge-pr.sh 12`, label: 'Land' })\nreturn {}\n").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let failed = until_wave(&rig, &wave.id, "failed", |w| w.state == WaveState::Failed).await;
+    assert!(failed.said.as_deref().is_some_and(|said| said.contains("names merge-pr.sh, a landing step no wave runs")), "{:?}", failed.said);
+    assert!(failed.workflow.is_none(), "no workflow started");
+    assert!(!tmp.join("merge-pr.sh.count").exists());
+}

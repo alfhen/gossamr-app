@@ -73,8 +73,7 @@ impl Db {
         Ok(Some(Candidate { repo: repo.to_lowercase(), number, verified_sha, verdict }))
     }
 
-    /// Records the pull request a wave asks to land. The wave view and the merge-safety session write this in H20 and H22.
-    #[cfg(test)]
+    /// Records the pull request a wave asks to land, as its workflow's journal says.
     pub fn record_landing_candidate(&self, connection_id: &str, c: &Candidate) -> Result<()> {
         let v = c.verdict.as_ref();
         self.conn.execute(

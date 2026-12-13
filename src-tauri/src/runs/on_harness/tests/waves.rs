@@ -370,7 +370,7 @@ const PREPARES: &str = r#"{"prompt": null}
 
 /// A stand-in for agent-pr-pipeline: its wave workflow opens the pull request with a step that writes, builds with an
 /// agent, then waits on a slow step until the test lets it go. Each step counts its runs in the wave's temp folder.
-fn stand_in_pipeline(root: &std::path::Path) {
+pub(super) fn stand_in_pipeline(root: &std::path::Path) {
     std::fs::create_dir_all(root.join("workflows")).unwrap();
     std::fs::create_dir_all(root.join("scripts")).unwrap();
     std::fs::create_dir_all(root.join("agents")).unwrap();
@@ -394,7 +394,7 @@ fn stand_in_pipeline(root: &std::path::Path) {
     .unwrap();
 }
 
-async fn until_wave(rig: &Rig, id: &str, what: &str, done: impl Fn(&Wave) -> bool) -> Wave {
+pub(super) async fn until_wave(rig: &Rig, id: &str, what: &str, done: impl Fn(&Wave) -> bool) -> Wave {
     let waited = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let wave = rig.fx.core.wave_in(&rig.fx.scope, id).await.unwrap();
@@ -411,7 +411,7 @@ async fn until_wave(rig: &Rig, id: &str, what: &str, done: impl Fn(&Wave) -> boo
     }
 }
 
-fn runs_of(path: &std::path::Path) -> usize {
+pub(super) fn runs_of(path: &std::path::Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
 }
 
@@ -526,7 +526,7 @@ async fn a_role_that_cant_run_refuses_the_start_and_the_wave_says_which_and_why(
 }
 
 /// A wave on the host on the mock and the fake GitHub, with the stand-in pipeline at its root, proposed.
-async fn host_wave(script: &str) -> (Served, Rig, tempfile::TempDir, std::path::PathBuf, Wave, std::path::PathBuf, tempfile::TempDir) {
+pub(super) async fn host_wave(script: &str) -> (Served, Rig, tempfile::TempDir, std::path::PathBuf, Wave, std::path::PathBuf, tempfile::TempDir) {
     let (repo, _, git) = bare_repo();
     let mut served = Served::idle();
     let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));

@@ -35,7 +35,8 @@ export type NeedKind =
   | "review"
   | "pipAsk"
   | "wave"
-  | "waveCut";
+  | "waveCut"
+  | "waveLand";
 
 /** What the person can do about a need, as the keys and the pane's buttons name it. */
 export type NeedActionId = "approve" | "dismiss" | "edit" | "retry" | "resume" | "stop" | "answer" | "reply" | "open";
@@ -546,6 +547,26 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
   }
 
   for (const w of waves) {
+    // A wave on the host that landed only some of what it made ready leaves you the rest, until you dismiss it.
+    const yours = w.landing.filter((l) => !l.merged);
+    if (yours.length && !dismissed.has(landKey(w))) {
+      const id = byId.has(w.workstream) ? w.workstream : null;
+      const one = yours.length === 1 ? yours[0] : null;
+      out.push({
+        key: landKey(w),
+        ...where(id, null),
+        target: { type: "wave", id: w.id },
+        group: "decide",
+        kind: "waveLand",
+        title: one ? `Merge ${one.number ? `#${one.number}` : one.pr} yourself` : `Merge ${yours.length} pull requests yourself`,
+        why: clip(yours.map((l) => `${l.number ? `#${l.number}` : l.pr}: ${l.said.replace(/^You merge it: /, "")}`).join(" "), 300),
+        ifYouWait: `Gossamr merges none of them. Merge each on GitHub when you're ready, then dismiss this.`,
+        at: w.decidedAt ?? w.proposedAt,
+        primary: action("dismiss", "Dismiss"),
+        secondary: [],
+        batchable: false,
+      });
+    }
     // A wave on the host that failed and can still be resumed waits on you as a cut one does.
     const failed = w.state === "failed" && !!w.prep && w.resumable;
     if (w.state !== "proposed" && w.state !== "interrupted" && w.state !== "blocked" && !failed) continue;
@@ -573,6 +594,9 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
 
   return out.sort(byRank);
 }
+
+/** The need of a wave's pull requests left to you; Dismiss keeps it out of Needs you. */
+export const landKey = (w: Pick<Wave, "id">) => `land:${w.id}`;
 
 /** Why a blocked wave stopped, by its run's loose ends: a report that says blocked, or none. */
 /** What waits on a cut wave's Resume: on the host, its agents' questions and the steps that may have written. */

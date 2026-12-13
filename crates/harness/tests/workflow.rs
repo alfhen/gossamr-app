@@ -144,10 +144,15 @@ impl Serving {
 
     /// What the harness says of workflow run `run`, or why it refused.
     fn workflow(&self, run: &str) -> Result<Value, String> {
+        self.workflow_with(run, false)
+    }
+
+    /// The same, with each agent call's answer when `answers`.
+    fn workflow_with(&self, run: &str, answers: bool) -> Result<Value, String> {
         let token = harness::auth::Token::parse(&self.token).unwrap();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let mut client = harness::client::Client::connect(&self.dir, &token).await.unwrap();
-            client.call(harness::api::Op::Workflow { run: run.into() }).await.map_err(|e| e.to_string())
+            client.call(harness::api::Op::Workflow { run: run.into(), answers }).await.map_err(|e| e.to_string())
         })
     }
 
@@ -1053,7 +1058,10 @@ fn in_a_run_with_a_repo_a_call_that_asks_for_no_worktree_gets_one_of_its_own_too
     sessions.sort_by_key(Value::to_string);
     listed.sort_by_key(Value::to_string);
     assert_eq!(sessions, listed);
-    assert!(calls.iter().all(|call| call.get("end").is_none() && call.get("digest").is_none()), "no call's answer: {calls:?}");
+    assert!(calls.iter().all(|call| call.get("end").is_none() && call.get("answer").is_none() && call.get("digest").is_none()), "no call's answer: {calls:?}");
+    let answered = serving.workflow_with(&run, true).unwrap();
+    let answers: Vec<&Value> = answered["calls"].as_array().unwrap().iter().map(|call| &call["answer"]).collect();
+    assert_eq!(answers, [&json!({ "ok": true }), &json!({ "ok": true })], "each agent call's answer, when asked");
     assert!(serving.workflow("wf-0000000g").unwrap_err().contains("is not a workflow run's name"));
     assert!(serving.workflow("wf-00000000").unwrap_err().contains("no workflow run wf-00000000 here"));
 }
@@ -1389,4 +1397,17 @@ fn a_call_whose_session_someone_stopped_before_its_prompt_is_not_asked_again_in_
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && stderr.contains(&format!("session {waiting} was stopped before its work ended, so it is not carried on")), "{stderr}");
     assert_eq!(serving.sessions().len(), 2, "no session opened in its place");
+}
+
+#[test]
+fn a_summary_with_answers_gives_each_agent_calls_answer_and_never_a_script_steps_output() {
+    let serving = serve(ANSWERS, &[]);
+    serving.script("say.sh", "echo printed");
+    let out = serving.run("await script('say.sh', [], { label: 'say' }); return await agent('a', { label: 'ask' })", &[]);
+    let run = run_name(&out);
+    let summary = serving.workflow_with(&run, true).unwrap();
+    let calls = summary["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls.iter().any(|call| call["kind"] == "agent" && call["answer"] == json!({ "ok": true })), "{calls:?}");
+    assert!(calls.iter().filter(|call| call["kind"] != "agent").all(|call| call.get("answer").is_none()), "{calls:?}");
 }

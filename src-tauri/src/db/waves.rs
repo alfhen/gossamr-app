@@ -50,10 +50,11 @@ fn wave(r: &Row<'_>) -> rusqlite::Result<Wave> {
         forget: forget.iter().map(|(_, label)| label.clone()).collect(),
         forget_keys: forget.into_iter().map(|(key, _)| key).collect(),
         resumable: false,
+        landing: r.get::<_, Option<String>>(18)?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
     })
 }
 
-const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base, prep, workflow, args, said, unsure, forget";
+const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base, prep, workflow, args, said, unsure, forget, landing";
 
 impl Db {
     pub fn insert_wave(&self, w: &Wave) -> Result<()> {
@@ -149,6 +150,19 @@ impl Db {
             "UPDATE waves SET ended = ?2, said = ?3, unsure = ?4, forget = ?5 WHERE id = ?1 AND (ended IS NULL OR ended = 'host_failed')",
             params![id, end.map(HostEnd::as_str), said, unsure, forget],
         )?;
+        Ok(())
+    }
+
+    /// Sets how the wave ended, over any end it had, for a test of an end that raced another.
+    #[cfg(test)]
+    pub fn force_wave_end(&self, id: &str, end: HostEnd) -> Result<()> {
+        self.conn.execute("UPDATE waves SET ended = ?2 WHERE id = ?1", params![id, end.as_str()])?;
+        Ok(())
+    }
+
+    /// How each pull request of the wave landed.
+    pub fn note_wave_landing(&self, id: &str, landing: &[crate::domain::wave_landing::PrLanding]) -> Result<()> {
+        self.conn.execute("UPDATE waves SET landing = ?2 WHERE id = ?1", params![id, serde_json::to_string(landing)?])?;
         Ok(())
     }
 
