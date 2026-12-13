@@ -286,6 +286,16 @@ impl RunService {
     /// hasn't launched, waiting for a slot or not, has no session yet, so it is withdrawn: marked stopped before it
     /// started, without asking the harness anything (the person's Cancel).
     pub async fn stop(&self, run_id: &str) -> Result<Run> {
+        // A call of a wave on the host is stopped with its wave: alone, its workflow would ask it, or another, again.
+        if let Some(wave) = self.core.live_wave_of_call(run_id).await {
+            if let Err(e) = self.stop_wave_on_host(&wave, super::wave_host::ONE_AGENT_STOPPED).await {
+                eprintln!("couldn't stop wave {} of run {run_id}: {e}", wave.id);
+            }
+            let run = self.load(run_id).await?;
+            if !can_stop(run.state) {
+                return Ok(run);
+            }
+        }
         self.stop_as(run_id, Actor::Person).await
     }
 

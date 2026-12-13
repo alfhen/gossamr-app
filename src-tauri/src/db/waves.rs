@@ -133,7 +133,11 @@ impl Db {
 
     /// Notes the wave workflow's run, and the checked arguments it was started with.
     pub fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<()> {
-        self.conn.execute("UPDATE waves SET workflow = ?2, args = ?3, said = NULL WHERE id = ?1", params![id, workflow, args.to_string()])?;
+        // A Stop that came just before keeps saying why.
+        self.conn.execute(
+            "UPDATE waves SET workflow = ?2, args = ?3, said = CASE WHEN ended IS NULL OR ended = 'host_failed' THEN NULL ELSE said END WHERE id = ?1",
+            params![id, workflow, args.to_string()],
+        )?;
         Ok(())
     }
 

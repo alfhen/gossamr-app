@@ -272,10 +272,11 @@ impl Core {
         Ok(stopped)
     }
 
-    /// Whether workstream `ws` is paused: nothing of it is started or carried on. One that can't be read counts as paused.
-    pub async fn workstream_paused(&self, connection_id: &str, ws: &str) -> bool {
-        let Ok(scope) = self.scope_of(connection_id).await else { return true };
-        self.with_app_db_for(&scope, |db| Ok(db.workstream(ws)?.is_none_or(|w| w.paused_reason.is_some()))).await.unwrap_or(true)
+    /// Why workstream `ws` is paused, if it is. One that is gone is an error.
+    pub async fn workstream_pause(&self, connection_id: &str, ws: &str) -> Result<Option<crate::domain::workstream::PauseReason>> {
+        let scope = self.scope_of(connection_id).await?;
+        let read = self.with_app_db_for(&scope, |db| db.workstream(ws)?.map(|w| w.paused_reason).ok_or_else(|| Error::Proposal("The wave's workstream is gone.".into())));
+        read.await
     }
 
     /// The waves of workstream `ws` that run on the host and have not ended for good.
@@ -291,6 +292,18 @@ impl Core {
             None => None,
         }));
         read.await
+    }
+
+    /// The wave on the host that run `run_id` follows a call of, while it hasn't ended for good.
+    pub async fn live_wave_of_call(&self, run_id: &str) -> Option<Wave> {
+        let read = self.with_app_db(|db| {
+            let Some(id) = db.wave_of_call(run_id)? else { return Ok(None) };
+            if db.wave_ended(&id)?.is_some_and(HostEnd::is_final) {
+                return Ok(None);
+            }
+            db.wave(&id)
+        });
+        read.await.ok().flatten()
     }
 
     /// The runs that follow the wave's calls, by session.
@@ -416,9 +429,17 @@ impl Core {
     }
 
     /// Whether run `run_id` follows a call of a wave's workflow host that its journal doesn't say ended, whose worktree
-    /// a resume may still need. One that can't be told counts as one.
+    /// a resume may still need. Once the wave ends for good no resume comes, so none is. One that can't be told counts
+    /// as one.
     pub async fn is_wave_call_unended(&self, run_id: &str) -> bool {
-        self.with_app_db(|db| db.wave_call_ended(run_id)).await.map_or(true, |ended| ended == Some(false))
+        let read = self.with_app_db(|db| {
+            if db.wave_call_ended(run_id)? != Some(false) {
+                return Ok(false);
+            }
+            let Some(wave) = db.wave_of_call(run_id)? else { return Ok(true) };
+            Ok(!db.wave_ended(&wave)?.is_some_and(HostEnd::is_final))
+        });
+        read.await.unwrap_or(true)
     }
 }
 
