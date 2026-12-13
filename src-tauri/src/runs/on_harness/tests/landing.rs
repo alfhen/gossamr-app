@@ -142,17 +142,22 @@ async fn wave_with(spec: &Spec, gh: &Gh, mode: LandingMode, landed: bool) -> (Se
     (served, rig, pipeline, wave, tmp, repo, connection)
 }
 
+/// Whether Gossamr has landed each of the wave's pull requests, or left it to you, and is done.
+fn landed_all(wave: &Wave) -> bool {
+    !wave.landing.is_empty() && wave.landing.iter().all(|l| !l.said.contains(crate::inbox::landing::UNSURE_LANDING))
+}
+
 /// The wave's pull requests once it has landed them, or why each is left to you.
 async fn landed(spec: &Spec, gh: &Gh) -> (Vec<PrLanding>, Vec<Value>) {
     let (_served, rig, _pipeline, wave, _tmp, _repo, _) = wave_with(spec, gh, LandingMode::AllFive, true).await;
-    let wave = until_wave(&rig, &wave.id, "landed", |w| !w.landing.is_empty()).await;
+    let wave = until_wave(&rig, &wave.id, "landed", landed_all).await;
     (wave.landing, merges(&rig))
 }
 
 #[tokio::test]
 async fn a_host_wave_where_all_five_hold_merges_its_ready_pull_request_at_the_head_its_test_verified() {
     let (_served, rig, _pipeline, wave, _tmp, _repo, connection) = wave_with(&Spec::default(), &Gh::default(), LandingMode::AllFive, true).await;
-    let wave = until_wave(&rig, &wave.id, "landed", |w| !w.landing.is_empty()).await;
+    let wave = until_wave(&rig, &wave.id, "landed", landed_all).await;
     assert_eq!(wave.state, WaveState::Done);
     assert_eq!(wave.landing, [PrLanding { pr: "T01".into(), number: Some(12), merged: true, said: "Merged as 5a5a5a.".into() }]);
     let merges = merges(&rig);
@@ -190,12 +195,12 @@ async fn each_condition_failing_alone_through_a_wave_blocks_its_merge_and_leaves
         ("the changed paths pass the gates", Spec::default(), Gh { files: vec!["src/cart.rs", "db/migrations/0042.sql"], ..Gh::default() }),
         ("the merge-safety verdict is safe", unsafe_verdict, Gh::default()),
         ("the merge-safety verdict is safe", other_sha, Gh::default()),
+        ("the merge-safety verdict is safe", yours, Gh::default()),
     ];
     for (condition, spec, gh) in cases {
         let (landing, merges) = landed(&spec, &gh).await;
         assert!(merges.is_empty(), "{condition}: {merges:?}");
         assert_eq!((landing.len(), landing[0].merged), (1, false));
-        ("the merge-safety verdict is safe", yours, Gh::default()),
         assert!(landing[0].said.starts_with("You merge it: ") && landing[0].said.contains(condition), "{condition}: {}", landing[0].said);
     }
 }
@@ -226,7 +231,7 @@ async fn a_verdict_from_a_session_that_built_or_reviewed_the_change_blocks_the_m
         "done": { "prs": [{ "id": "T01", "ready": true, "land": format!("12:{SHA}:auto") }, { "id": "T02", "ready": false, "land": format!("12:{SHA}:auto") }] },
     });
     let found = crate::domain::wave_landing::found(&args, &summary);
-    assert!(rig.fx.core.land_wave(&wave, found).await.unwrap());
+    assert!(rig.fx.core.land_wave(&wave, Ok(found)).await.unwrap());
     let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
     assert_eq!(wave.landing.iter().map(|l| l.pr.as_str()).collect::<Vec<_>>(), ["T01"], "a pull request the wave didn't make ready is not landed");
     assert!(wave.landing[0].said.contains("the merge-safety verdict is safe"), "{}", wave.landing[0].said);
@@ -245,7 +250,7 @@ async fn a_pull_request_whose_calls_cant_be_mapped_to_it_doesnt_merge() {
 #[tokio::test]
 async fn every_wave_waits_for_you_until_you_have_landed_one_there_and_a_repo_you_merge_in_records_nothing() {
     let (_served, rig, _pipeline, wave, _tmp, _repo, _) = wave_with(&Spec::default(), &Gh::default(), LandingMode::AllFive, false).await;
-    let wave = until_wave(&rig, &wave.id, "landed", |w| !w.landing.is_empty()).await;
+    let wave = until_wave(&rig, &wave.id, "landed", landed_all).await;
     assert!(!wave.landing[0].merged && wave.landing[0].said.starts_with("You merge it: "), "{}", wave.landing[0].said);
     assert!(merges(&rig).is_empty());
 
@@ -302,4 +307,54 @@ async fn a_run_wave_that_names_a_landing_script_starts_no_workflow() {
     assert!(failed.said.as_deref().is_some_and(|said| said.contains("runs merge-pr.sh, a landing step no wave runs")), "{:?}", failed.said);
     assert!(failed.workflow.is_none(), "no workflow started");
     assert!(!tmp.join("merge-pr.sh.count").exists());
+}
+
+#[tokio::test]
+async fn a_wave_whose_journal_cant_be_read_leaves_each_pull_request_to_you_and_says_why() {
+    let (_served, rig, _pipeline, wave, _tmp, _repo, _) = wave_with(&Spec::default(), &Gh::default(), LandingMode::Person, true).await;
+    let wave = until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+    settings(&rig, LandingMode::AllFive, true).await;
+    rig.svc.land_wave(&wave.id, "wf-00000000").await;
+    let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!(wave.landing.len(), 1, "{:?}", wave.landing);
+    assert_eq!((wave.landing[0].pr.as_str(), wave.landing[0].merged), ("T01", false));
+    assert!(wave.landing[0].said.starts_with("You merge it: Gossamr couldn't read what the wave did: "), "{}", wave.landing[0].said);
+    assert!(merges(&rig).is_empty());
+}
+
+#[tokio::test]
+async fn each_pull_request_is_listed_before_any_lands_and_each_outcome_as_it_comes() {
+    let (_served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(ANSWERS).await;
+    github(&rig, &Gh::default());
+    let slow = json!({
+        "number": 13, "state": "open", "draft": false, "title": "Pay", "body": null,
+        "created_at": "2026-12-01T08:00:00Z", "updated_at": "2026-12-01T09:00:00Z", "merged_at": null,
+        "html_url": "https://github.com/acme/webshop/pull/13", "user": { "login": "ann" },
+        "head": { "ref": "feat/pay", "sha": SHA, "repo": { "full_name": "acme/webshop" } }, "base": { "ref": "main", "sha": "bbb" }, "changed_files": 1,
+    });
+    add_route(rig.fx.github_routes.as_ref().unwrap(), "/repos/acme/webshop/pulls/13", vec![Reply::ok(&slow.to_string()).after(std::time::Duration::from_secs(3))]);
+    let mut first = serde_json::from_str::<Value>(&slow.to_string()).unwrap();
+    (first["number"], first["head"]["ref"]) = (json!(12), json!("feat/cart"));
+    add_route(rig.fx.github_routes.as_ref().unwrap(), "/repos/acme/webshop/pulls/12", vec![Reply::ok(&first.to_string()).after(std::time::Duration::from_secs(1))]);
+    settings(&rig, LandingMode::AllFive, true).await;
+    let journal = json!({
+        "calls": Spec::default().calls.iter().enumerate().map(|(n, (label, role, answer))| json!({ "kind": "agent", "label": label, "role": format!("agent-pr-pipeline:{role}"), "session": format!("s-{n}"), "answer": answer })).collect::<Vec<_>>(),
+        "done": Spec::default().done,
+    });
+    let mut found = crate::domain::wave_landing::found(&json!({ "prs": [{ "id": "T01", "branch": "feat/cart" }] }), &journal);
+    found.push(crate::domain::wave_landing::Found { id: "T02".into(), branch: "feat/pay".into(), ready: true, number: Some(13), verified_sha: Some(SHA.into()), verdict: None, unverified: None });
+    let core = rig.fx.core.clone();
+    let landing = tokio::spawn({
+        let wave = wave.clone();
+        async move { core.land_wave(&wave, Ok(found)).await.unwrap() }
+    });
+    let pending = format!("You merge it: {}", crate::inbox::landing::UNSURE_LANDING);
+    let listed = until_wave(&rig, &wave.id, "listed both", |w| w.landing.len() == 2).await;
+    assert!(listed.landing.iter().all(|l| l.said == pending && !l.merged), "both listed before the first lands: {:?}", listed.landing);
+    let midway = until_wave(&rig, &wave.id, "landed its first", |w| w.landing.first().is_some_and(|l| l.merged)).await;
+    assert!(!landing.is_finished(), "the second is still being read");
+    assert_eq!(midway.landing[1].said, pending, "the first's outcome is kept before the second lands");
+    assert!(landing.await.unwrap());
+    let done = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert!(done.landing[0].merged && !done.landing[1].merged && done.landing[1].said != midway.landing[1].said, "{:?}", done.landing);
 }

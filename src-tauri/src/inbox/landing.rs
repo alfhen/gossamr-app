@@ -19,6 +19,9 @@ use crate::domain::wave::Wave;
 use crate::domain::wave_landing::{Found, PrLanding};
 use crate::error::{Error, Result};
 
+/// What a pull request of a wave says while Gossamr lands the wave, and still says if the app stops before it is done.
+pub const UNSURE_LANDING: &str = "Gossamr stopped while it was landing the wave, so it may have merged. Check it on GitHub first.";
+
 /// The gates on a repo's default branch: the paths only the person may merge.
 pub const GATES_FILE: &str = ".github/pipeline.json";
 
@@ -348,10 +351,12 @@ impl Core {
     }
 
     /// In a repo set to "merge when all five hold", records for each pull request `wave` made ready the head its journal
-    /// verified and the merge-safety verdict, lands it through `land`, and keeps on the wave how each went. False when
-    /// there was nothing to land.
-    pub async fn land_wave(&self, wave: &Wave, found: Vec<Found>) -> Result<bool> {
-        let (connection_id, repo) = self.code_connection_for(&wave.repo)?;
+    /// verified and the merge-safety verdict, lands it through `land`, and keeps on the wave how each went. `found` is
+    /// what its journal says, or why it couldn't be read, which every pull request of the wave is left to you with.
+    /// False when there was nothing to land.
+    pub async fn land_wave(&self, wave: &Wave, found: std::result::Result<Vec<Found>, String>) -> Result<bool> {
+        // No GitHub connection for the repo: no repo of one is set to "all five".
+        let Ok((connection_id, repo)) = self.code_connection_for(&wave.repo) else { return Ok(false) };
         let settings = self.with_app_db({
             let (connection_id, repo) = (connection_id.clone(), repo.clone());
             move |db| db.repo_landing(&connection_id, &repo)
@@ -359,17 +364,41 @@ impl Core {
         if settings.await?.mode != LandingMode::AllFive {
             return Ok(false);
         }
-        let host = self.code_host(&connection_id).await?;
-        let mut landed = Vec::new();
-        for f in found.iter().filter(|f| f.ready) {
-            landed.push(self.land_found(host.as_ref(), &connection_id, &repo, f).await);
-        }
-        if landed.is_empty() {
+        let yours = |pr: &str, number: Option<u64>, why: &str| PrLanding { pr: pr.to_owned(), number, merged: false, said: format!("You merge it: {why}") };
+        let found = match found {
+            Ok(found) => found.into_iter().filter(|f| f.ready).collect::<Vec<_>>(),
+            Err(why) => {
+                let ids = wave.args.as_ref().and_then(|args| args["prs"].as_array().cloned()).unwrap_or_default();
+                let landing: Vec<PrLanding> = ids.iter().filter_map(|pr| pr["id"].as_str()).map(|id| yours(id, None, &why)).collect();
+                self.note_wave_landing(&wave.id, &landing).await?;
+                return Ok(!landing.is_empty());
+            }
+        };
+        if found.is_empty() {
             return Ok(false);
         }
-        let id = wave.id.clone();
-        self.with_app_db(move |db| db.note_wave_landing(&id, &landed)).await?;
+        // Each is listed before any lands, and each outcome as it comes, so a stop between two merges leaves none unsaid.
+        let mut landing: Vec<PrLanding> = found.iter().map(|f| yours(&f.id, f.number, UNSURE_LANDING)).collect();
+        self.note_wave_landing(&wave.id, &landing).await?;
+        let host = match self.code_host(&connection_id).await {
+            Ok(host) => host,
+            Err(e) => {
+                let why = format!("Gossamr couldn't reach GitHub: {e}");
+                let landing: Vec<PrLanding> = found.iter().map(|f| yours(&f.id, f.number, &why)).collect();
+                self.note_wave_landing(&wave.id, &landing).await?;
+                return Ok(true);
+            }
+        };
+        for (at, f) in found.iter().enumerate() {
+            landing[at] = self.land_found(host.as_ref(), &connection_id, &repo, f).await;
+            self.note_wave_landing(&wave.id, &landing).await?;
+        }
         Ok(true)
+    }
+
+    async fn note_wave_landing(&self, id: &str, landing: &[PrLanding]) -> Result<()> {
+        let (id, landing) = (id.to_owned(), landing.to_vec());
+        self.with_app_db(move |db| db.note_wave_landing(&id, &landing)).await
     }
 
     /// Records and lands one pull request of a wave, unless the journal or GitHub leaves it unclear which one it is or

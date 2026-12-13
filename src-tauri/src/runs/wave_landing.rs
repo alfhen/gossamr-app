@@ -22,14 +22,9 @@ impl RunService {
         }
         let Some(args) = wave.args.clone() else { return };
         let Some(on) = self.harness.as_ref() else { return };
-        let summary = match on.link.call(Op::Workflow { run: run.to_owned(), answers: true }).await {
-            Ok(summary) => summary,
-            Err(why) => {
-                eprintln!("couldn't read the journal of wave {wave_id} to land it: {why}");
-                return;
-            }
-        };
-        let found = wave_landing::found(&args, &summary);
+        // A journal it can't read, one over the size of a reply among them, is put to you on the wave, not dropped.
+        let summary = on.link.call(Op::Workflow { run: run.to_owned(), answers: true }).await;
+        let found = summary.map(|summary| wave_landing::found(&args, &summary)).map_err(|why| format!("Gossamr couldn't read what the wave did: {why}"));
         match self.core.land_wave(&wave, found).await {
             Ok(true) => (self.changed)(&wave.connection_id),
             Ok(false) => {}
