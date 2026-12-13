@@ -24,6 +24,9 @@ pub struct Header {
     pub args: Value,
     pub cwd: PathBuf,
     pub provider: String,
+    /// The run's own login (`--login`), for a call on its provider that names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
     /// Who settles each session's permission prompts first, as `open` takes it.
     #[serde(default)]
     pub permissions: crate::driver::Permissions,
@@ -67,9 +70,30 @@ pub enum Record {
     /// `digest`: a script step's file, so a step run again is the one that started.
     /// `place`: what an agent call's worktree or clone is named, drawn before either is made, so a resume finds the
     /// session that works in it even when the host was killed before it wrote that session down.
-    Start { key: String, kind: String, #[serde(default)] label: Option<String>, #[serde(default)] digest: Option<String>, #[serde(default)] place: Option<String> },
-    /// The session an agent call opened, before its prompt is sent.
-    Session { key: String, id: String, #[serde(default)] limits_not_enforced: bool },
+    /// `role`: an agent call's agent type.
+    Start {
+        key: String,
+        kind: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        digest: Option<String>,
+        #[serde(default)]
+        place: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    /// The session an agent call opened, before its prompt is sent, and the provider and login it runs on.
+    Session {
+        key: String,
+        id: String,
+        #[serde(default)]
+        limits_not_enforced: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+    },
     End { key: String, value: Value },
     /// The person said to go on without what the journal knew of a call that started and did not end (`--forget`).
     Forget { key: String },
@@ -77,14 +101,21 @@ pub enum Record {
 }
 
 /// What the journal says of one call.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Call {
+    #[serde(skip)]
     pub started: bool,
+    pub kind: String,
     pub label: Option<String>,
+    pub role: Option<String>,
+    #[serde(skip)]
     pub digest: Option<String>,
     pub place: Option<String>,
     pub session: Option<String>,
+    pub provider: Option<String>,
+    pub login: Option<String>,
     pub limits_not_enforced: bool,
+    #[serde(skip)]
     pub end: Option<Value>,
 }
 
@@ -110,7 +141,7 @@ impl Journal {
         // Read under the lock, so a host that held it until now has written all it will.
         let file = locked(OpenOptions::new().append(true).open(&path)?)?;
         let bytes = std::fs::read(&path)?;
-        let Some((header, calls, done)) = read(&bytes) else {
+        let Some(Read { header, calls, done, .. }) = read(&bytes) else {
             return Err(crate::error::Error::Refused(format!("{} does not start with its run", path.display())));
         };
         if bytes.last().is_some_and(|last| *last != b'\n') {
@@ -129,28 +160,68 @@ impl Journal {
     }
 }
 
-/// What the journal's lines say, or None when they do not start with their run.
-fn read(bytes: &[u8]) -> Option<(Header, HashMap<String, Call>, Option<Value>)> {
+/// What the journal's lines say, and the keys of its calls in the order they first started, or None when they do not
+/// start with their run.
+fn read(bytes: &[u8]) -> Option<Read> {
     let mut records = bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Record>(line).ok());
     let Some(Record::Run(header)) = records.next() else { return None };
-    let (mut calls, mut done) = (HashMap::<String, Call>::new(), None);
+    let (mut calls, mut done, mut order) = (HashMap::<String, Call>::new(), None, vec![]);
     for record in records {
         match record {
             Record::Run(_) => {}
-            Record::Start { key, label, digest, place, .. } => {
+            Record::Start { key, kind, label, digest, place, role } => {
+                if !calls.contains_key(&key) {
+                    order.push(key.clone());
+                }
                 let call = calls.entry(key).or_default();
-                (call.started, call.label, call.digest, call.place) = (true, label, digest, place);
+                (call.started, call.kind, call.label, call.digest, call.place, call.role) = (true, kind, label, digest, place, role);
             }
-            Record::Session { key, id, limits_not_enforced } => {
+            Record::Session { key, id, limits_not_enforced, provider, login } => {
                 let call = calls.entry(key).or_default();
-                (call.session, call.limits_not_enforced) = (Some(id), limits_not_enforced);
+                (call.session, call.limits_not_enforced, call.provider, call.login) = (Some(id), limits_not_enforced, provider, login);
             }
             Record::End { key, value } => calls.entry(key).or_default().end = Some(value),
             Record::Forget { key } => drop(calls.remove(&key)),
             Record::Done { value } => done = Some(value),
         }
     }
-    Some((header, calls, done))
+    order.retain(|key| calls.contains_key(key));
+    Some(Read { header, calls, done, order })
+}
+
+struct Read {
+    header: Header,
+    calls: HashMap<String, Call>,
+    done: Option<Value>,
+    order: Vec<String>,
+}
+
+/// What a client is told of the run in `dir`: its provider, login, repo and roles, each call in the order it started
+/// with its role, session, provider, login, whether its role's limits are not enforced and whether it ended, the
+/// workflow's answer once it is done. No call's answer: a script step's output may hold what it printed. Read without
+/// the lock, as its host may be writing, and never taking it, which would refuse a host that starts the same moment.
+pub fn summary(dir: &Path) -> Result<Value> {
+    let path = dir.join(FILE);
+    let bytes = std::fs::read(&path)?;
+    let Read { header, mut calls, done, order } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
+    let calls: Vec<Value> = order
+        .into_iter()
+        .filter_map(|key| {
+            let call = calls.remove(&key)?;
+            let mut row = serde_json::to_value(&call).ok()?;
+            row["key"] = key.into();
+            row["ended"] = call.end.is_some().into();
+            Some(row)
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "provider": header.provider,
+        "login": header.login,
+        "repo": header.repo,
+        "roles_on": header.roles_on,
+        "calls": calls,
+        "done": done,
+    }))
 }
 
 /// Whether the run in `dir` still needs `place`: a call that works there began and has not ended, so a resume follows
@@ -158,7 +229,7 @@ fn read(bytes: &[u8]) -> Option<(Header, HashMap<String, Call>, Option<Value>)> 
 /// lock, as its host may be writing: a line half written is one not written yet.
 pub fn needs(dir: &Path, place: &str) -> bool {
     match std::fs::read(dir.join(FILE)) {
-        Ok(bytes) => read(&bytes).is_none_or(|(_, calls, _)| calls.values().any(|call| call.place.as_deref() == Some(place) && call.end.is_none())),
+        Ok(bytes) => read(&bytes).is_none_or(|Read { calls, .. }| calls.values().any(|call| call.place.as_deref() == Some(place) && call.end.is_none())),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
@@ -194,7 +265,7 @@ mod tests {
     use serde_json::json;
 
     fn header() -> Header {
-        Header { script: "/w.js".into(), args: json!({"a": 1}), cwd: "/c".into(), provider: "mock".into(), permissions: Default::default(), repo: None, roles: None, scripts: None, roles_on: BTreeMap::new() }
+        Header { script: "/w.js".into(), args: json!({"a": 1}), cwd: "/c".into(), provider: "mock".into(), login: None, permissions: Default::default(), repo: None, roles: None, scripts: None, roles_on: BTreeMap::new() }
     }
 
     #[test]
@@ -223,10 +294,10 @@ mod tests {
     fn a_journal_read_back_knows_each_calls_start_session_and_end_and_ignores_a_line_cut_short() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::create(dir.path(), header()).unwrap();
-        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: Some("a".into()), digest: None, place: None }).unwrap();
-        journal.write(&Record::Session { key: "k-1".into(), id: "s1".into(), limits_not_enforced: false }).unwrap();
-        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: Some("d".into()), place: None }).unwrap();
-        journal.write(&Record::Start { key: "k-3".into(), kind: "script".into(), label: None, digest: None, place: None }).unwrap();
+        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: Some("a".into()), digest: None, place: None, role: None }).unwrap();
+        journal.write(&Record::Session { key: "k-1".into(), id: "s1".into(), limits_not_enforced: false, provider: None, login: None }).unwrap();
+        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: Some("d".into()), place: None, role: None }).unwrap();
+        journal.write(&Record::Start { key: "k-3".into(), kind: "script".into(), label: None, digest: None, place: None, role: None }).unwrap();
         journal.write(&Record::Forget { key: "k-3".into() }).unwrap();
         journal.write(&Record::End { key: "k-2".into(), value: json!({"exitCode": 0}) }).unwrap();
         drop(journal);
@@ -235,7 +306,7 @@ mod tests {
         OpenOptions::new().append(true).open(dir.path().join(FILE)).unwrap().write_all(&cut[..cut.len() - 1]).unwrap();
         let read = reopened(dir.path());
         assert_eq!(read.header, header());
-        let k1 = Call { started: true, label: Some("a".into()), session: Some("s1".into()), ..Call::default() };
+        let k1 = Call { started: true, kind: "agent".into(), label: Some("a".into()), session: Some("s1".into()), ..Call::default() };
         assert_eq!(read.calls["k-1"], k1);
         assert_eq!((read.calls["k-2"].end.clone(), read.calls["k-2"].digest.as_deref()), (Some(json!({"exitCode": 0})), Some("d")));
         assert!(!read.calls.contains_key("k-3"), "a forgotten call is as if it never started");

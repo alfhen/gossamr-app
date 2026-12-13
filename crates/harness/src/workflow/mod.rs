@@ -5,7 +5,9 @@
 //! that had started in its own session, and runs a script step that had started but not ended again only if the
 //! workflow marked it safe to repeat (`safeToRepeat`) or the person says so (`--repeat`): such a step may already have
 //! written to GitHub. With `--repo` every agent works in a worktree of the harness's own clone, never in the run's
-//! folder. With `--roles-on` each role runs on the provider and login a file names, all checked before the first call.
+//! folder, whether or not its call asks for one. `--login` is the run's own login, for a call that names none. With
+//! `--roles-on` each role runs on the provider and login a file names, all checked before the first call. With
+//! `--until-stdin-closes` the host stops, as a kill stops it, once its stdin closes: the app that started it is gone.
 //! The workflow and its scripts are the person's own code, run with their credentials: `--scripts` keeps the journal's
 //! script steps to known files and is no boundary.
 
@@ -56,19 +58,20 @@ pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    Run { script: PathBuf, args: Value, provider: String, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf>, roles_on: Option<PathBuf> },
-    Resume { run: String, repeat: Vec<String>, forget: Vec<String> },
+    Run { script: PathBuf, args: Value, provider: String, login: Option<String>, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf>, roles_on: Option<PathBuf>, tied: bool },
+    Resume { run: String, repeat: Vec<String>, forget: Vec<String>, tied: bool },
 }
 
-/// `workflow run <script> [--args <json>] [--provider <name>] [--permissions ask|auto] [--repo <owner/name>] [--roles
-/// <folder>] [--scripts <folder>] [--roles-on <file>]` or `workflow resume <run> [--repeat <call>]... [--forget <call>]...`, each with `--data`
-/// and `--token-stdin`.
+/// `workflow run <script> [--args <json>] [--provider <name>] [--login <folder>] [--permissions ask|auto] [--repo
+/// <owner/name>] [--roles <folder>] [--scripts <folder>] [--roles-on <file>]` or `workflow resume <run> [--repeat
+/// <call>]... [--forget <call>]...`, each with `--data`, `--token-stdin` and `--until-stdin-closes`, which needs it.
 pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
-    let (mut data, mut token_stdin, mut flags, mut rest) = (None, false, vec![], vec![]);
+    let (mut data, mut token_stdin, mut tied, mut flags, mut rest) = (None, false, false, vec![], vec![]);
     let mut words = words.iter().copied();
     while let Some(word) = words.next() {
         match word {
             "--token-stdin" => token_stdin = true,
+            "--until-stdin-closes" => tied = true,
             "--data" => data = Some(words.next()?.into()),
             flag if flag.starts_with("--") => flags.push((flag, words.next()?)),
             word => rest.push(word),
@@ -82,10 +85,12 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
         given.next().is_none().then_some(first)
     };
     let command = match rest.as_slice() {
-        ["run", script] if known(&["--args", "--provider", "--permissions", "--repo", "--roles", "--scripts", "--roles-on"]) => Command::Run {
+        _ if tied && !token_stdin => return None,
+        ["run", script] if known(&["--args", "--provider", "--login", "--permissions", "--repo", "--roles", "--scripts", "--roles-on"]) => Command::Run {
             script: script.into(),
             args: once("--args")?.map(serde_json::from_str).transpose().ok()?.unwrap_or(Value::Null),
             provider: once("--provider")?.unwrap_or("claude").to_owned(),
+            login: once("--login")?.map(str::to_owned),
             permissions: match once("--permissions")? {
                 None | Some("ask") => Permissions::Ask,
                 Some("auto") => Permissions::Auto,
@@ -95,14 +100,20 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
             roles: once("--roles")?.map(PathBuf::from),
             scripts: once("--scripts")?.map(PathBuf::from),
             roles_on: once("--roles-on")?.map(PathBuf::from),
+            tied,
         },
         ["resume", run] if known(&["--repeat", "--forget"]) => {
             let named = |name: &str| flags.iter().filter(|(flag, _)| *flag == name).map(|(_, call)| (*call).to_owned()).collect();
-            Command::Resume { run: (*run).to_owned(), repeat: named("--repeat"), forget: named("--forget") }
+            Command::Resume { run: (*run).to_owned(), repeat: named("--repeat"), forget: named("--forget"), tied }
         }
         _ => return None,
     };
     Some((command, data, token_stdin))
+}
+
+/// Whether `run` is a workflow run's name: wf- and 8 hex digits.
+pub fn is_run_name(run: &str) -> bool {
+    run.strip_prefix("wf-").is_some_and(|hex| hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// Runs the workflow to its end and prints what it returned. False when it failed or stopped to ask.
@@ -113,24 +124,37 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
     let mut client = Client::connect(&dir, &token).await?;
     let runs = dir.join(FOLDER);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&runs)?;
+    let gone = Arc::new(tokio::sync::Notify::new());
+    if matches!(command, Command::Run { tied: true, .. } | Command::Resume { tied: true, .. }) {
+        let gone = gone.clone();
+        // The token's line is read: what follows is only waited on, till the end.
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            gone.notify_one();
+        });
+    }
     let (run, journal, repeat) = match command {
-        Command::Run { script, args, provider, permissions, repo, roles, scripts, roles_on } => {
+        Command::Run { script, args, provider, login, permissions, repo, roles, scripts, roles_on, .. } => {
             let cwd = std::env::current_dir()?;
             let absolute = |path: PathBuf| cwd.join(path);
             let script = absolute(script).canonicalize().map_err(|e| Error::Refused(format!("the workflow script: {e}")))?;
             let roles_on = roles_on.map(|path| read_roles_on(&absolute(path))).transpose()?.unwrap_or_default();
-            check_roles_on(&mut client, &roles_on).await?;
-            let header = Header { script, args, cwd: cwd.clone(), provider, permissions, repo, roles: roles.map(absolute), scripts: scripts.map(absolute), roles_on };
+            let header = Header { script, args, cwd: cwd.clone(), provider, login, permissions, repo, roles: roles.map(absolute), scripts: scripts.map(absolute), roles_on };
+            if !unless_gone(&gone, check_logins(&mut client, &header)).await? {
+                return Ok(false);
+            }
             let run = format!("wf-{}", random_hex(8));
             std::fs::DirBuilder::new().mode(0o700).create(runs.join(&run))?;
             (run.clone(), Journal::create(&runs.join(&run), header)?, HashSet::new())
         }
-        Command::Resume { run, repeat, forget } => {
-            if !run.strip_prefix("wf-").is_some_and(|hex| hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit())) {
+        Command::Resume { run, repeat, forget, .. } => {
+            if !is_run_name(&run) {
                 return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
             }
             let mut journal = Journal::open(&runs.join(&run)).map_err(|e| Error::Refused(format!("no journal of {run}: {e}")))?;
-            check_roles_on(&mut client, &journal.header.roles_on).await?;
+            if !unless_gone(&gone, check_logins(&mut client, &journal.header)).await? {
+                return Ok(false);
+            }
             // All checked before any is written, so a mistyped key forgets none.
             if let Some(key) = forget.iter().find(|key| !journal.calls.get(*key).is_some_and(|call| call.started && call.end.is_none())) {
                 return Err(Error::Refused(format!("{key} is no call of {run} that started and did not end")));
@@ -162,8 +186,22 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
         clients: std::sync::Mutex::new(vec![]),
         holds_roles: std::sync::Mutex::new(BTreeMap::new()),
         replayed: AtomicUsize::new(0),
+        gone,
     });
     host.run(&folder).await
+}
+
+/// Waits on the check of the logins, unless the stdin of a host tied to it closes first: then false, and the host stops
+/// before it writes a journal or starts its runner, since the app that started it is gone.
+async fn unless_gone(gone: &tokio::sync::Notify, check: impl std::future::Future<Output = Result<()>>) -> Result<bool> {
+    tokio::select! {
+        biased;
+        () = gone.notified() => {
+            eprintln!("harness: workflow stopped: its stdin closed before its logins were checked, so nothing of it started");
+            Ok(false)
+        }
+        checked = check => checked.map(|()| true),
+    }
 }
 
 struct Host {
@@ -183,6 +221,8 @@ struct Host {
     /// Whether each provider's driver can run a role as the person's own agent definition, as the harness said.
     holds_roles: std::sync::Mutex<BTreeMap<String, bool>>,
     replayed: AtomicUsize,
+    /// Told once the stdin of a host started with `--until-stdin-closes` has closed.
+    gone: Arc<tokio::sync::Notify>,
 }
 
 enum Answer {
@@ -318,6 +358,11 @@ impl Host {
                     eprintln!("harness: workflow {} stopped: {why}", self.run);
                     return Ok(false);
                 }
+                // As a kill: each agent's session goes on in the harness, and a resume follows it.
+                () = self.gone.notified() => {
+                    eprintln!("harness: workflow {} stopped: its stdin closed; `harness workflow resume {}` goes on from here", self.run, self.run);
+                    return Ok(false);
+                }
                 // Nothing is being answered and the runner has said nothing for a while: it waits on a call that waits.
                 () = tokio::time::sleep_until(quiet), if waiting => return Ok(self.unasked(&unmatched)),
             }
@@ -363,12 +408,10 @@ impl Host {
         }
         let opts = &request["opts"];
         let label = opts["label"].as_str().map(str::to_owned);
-        let start = |kind: &str, digest: Option<String>, place: Option<String>| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest, place });
+        let role = (request["kind"] == "agent").then(|| opts["agentType"].as_str().map(str::to_owned)).flatten();
+        let start = |kind: &str, digest: Option<String>, place: Option<String>| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest, place, role: role.clone() });
         match request["kind"].as_str() {
             Some("agent") => {
-                if self.journal.header.repo.is_some() && !isolated(request) {
-                    return Err(Error::Refused("in a run with --repo every agent works in a worktree of its own, so the call must ask for `isolation: 'worktree'`".into()));
-                }
                 self.agent(key, request, known, |place| start("agent", None, Some(place.to_owned()))).await
             }
             kind @ (Some("script") | Some("pipeline")) => {
@@ -469,13 +512,18 @@ impl Host {
     /// whether it is new.
     async fn open(&self, client: &mut Client, key: &str, request: &Value, place: &str) -> Result<(String, bool, bool)> {
         let (open, held) = self.open_op(client, request, place).await?;
-        let (session, fresh) = match self.in_place(client, place, false).await? {
-            Some(session) => (session, false),
+        let asked = match &open {
+            Op::Open { provider, login, .. } => (Some(provider.clone()), login.clone()),
+            _ => (None, None),
+        };
+        // A session found in the call's place is written down as it was opened, which a changed script may not ask now.
+        let (session, fresh, (provider, login)) = match self.in_place(client, place, false).await? {
+            Some(found) => (found.id, false, (Some(found.provider), found.login)),
             None => match client.call(open).await {
-                Ok(opened) => (opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned(), true),
+                Ok(opened) => (opened["session"].as_str().ok_or_else(|| Error::Protocol("`open` named no session".into()))?.to_owned(), true, asked),
                 // The killed host's open may have ended just before this one: its session runs and waits for a prompt.
                 Err(e) => match self.in_place(client, place, true).await? {
-                    Some(session) => (session, false),
+                    Some(found) => (found.id, false, (Some(found.provider), found.login)),
                     None => {
                         // Refused, so it never began, and nothing needs its place.
                         if matches!(e, Error::Said(_)) {
@@ -487,7 +535,7 @@ impl Host {
             },
         };
         let limits = request["opts"]["agentType"].is_string() && !held;
-        self.journal.write(&Record::Session { key: key.to_owned(), id: session.clone(), limits_not_enforced: limits })?;
+        self.journal.write(&Record::Session { key: key.to_owned(), id: session.clone(), limits_not_enforced: limits, provider, login })?;
         if limits {
             limits_not_enforced(&session);
         }
@@ -496,10 +544,11 @@ impl Host {
 
     /// The session opened in the worktree or role clone named `place` and not cleaned up, and with `running` only one
     /// whose agent runs.
-    async fn in_place(&self, client: &mut Client, place: &str, running: bool) -> Result<Option<String>> {
+    async fn in_place(&self, client: &mut Client, place: &str, running: bool) -> Result<Option<InPlace>> {
         let sessions = client.call(Op::Sessions).await?;
         let here = |row: &&Value| row["cleaned"] != true && (!running || row["running"] == true) && row["cwd"].as_str().is_some_and(|cwd| Path::new(cwd).file_name() == Some(place.as_ref()));
-        Ok(sessions.as_array().into_iter().flatten().find(here).and_then(|row| row["id"].as_str()).map(str::to_owned))
+        let text = |row: &Value, field: &str| row[field].as_str().map(str::to_owned);
+        Ok(sessions.as_array().into_iter().flatten().find(here).and_then(|row| Some(InPlace { id: text(row, "id")?, provider: text(row, "provider")?, login: text(row, "login") })))
     }
 
     /// Sends a fresh session its prompt and follows it. A session an earlier start opened is read from its first event:
@@ -582,7 +631,7 @@ impl Host {
         let scripts = |name: &str| text(name).filter(|_| provider == header.provider);
         let (login, model, effort) = match on {
             Some(on) => (on.login.clone(), on.model.clone().or_else(|| scripts("model")), on.effort.clone().or_else(|| scripts("effort"))),
-            None => (text("login"), text("model"), text("effort")),
+            None => (text("login").or_else(|| header.login.clone().filter(|_| provider == header.provider)), text("model"), text("effort")),
         };
         let held = match &role {
             // The definition holds the session to the role's tools, so it works where a call with no role would.
@@ -801,14 +850,17 @@ fn read_roles_on(path: &Path) -> Result<BTreeMap<String, RoleOn>> {
     Ok(roles)
 }
 
-/// Refuses the run before anything of it starts when a role's provider has no driver here, or its login is not one its
-/// CLI's own status command says is signed in. A provider outside the table, as the mock, has no logins.
-async fn check_roles_on(client: &mut Client, roles: &BTreeMap<String, RoleOn>) -> Result<()> {
+/// Refuses the run before anything of it starts when a role's provider has no driver here, or its login, or the run's
+/// own `--login`, is not one its CLI's own status command says is signed in. A provider outside the table, as the
+/// mock, has no logins.
+async fn check_logins(client: &mut Client, header: &Header) -> Result<()> {
+    let own = header.login.as_ref().map(|login| ("the run's own login".to_owned(), RoleOn { provider: header.provider.clone(), login: Some(login.clone()), model: None, effort: None }));
+    let roles: Vec<(String, RoleOn)> = own.into_iter().chain(header.roles_on.iter().map(|(role, on)| (format!("the role {role}"), on.clone()))).collect();
     if roles.is_empty() {
         return Ok(());
     }
     let mut asked: Vec<Asked> = vec![];
-    for on in roles.values().filter(|on| Provider::named(&on.provider).is_some()) {
+    for (_, on) in roles.iter().filter(|(_, on)| Provider::named(&on.provider).is_some()) {
         let login = Asked { provider: on.provider.clone(), folder: on.login.clone() };
         if !asked.contains(&login) {
             asked.push(login);
@@ -820,11 +872,11 @@ async fn check_roles_on(client: &mut Client, roles: &BTreeMap<String, RoleOn>) -
     let answer = client.call(Op::Providers { logins: asked, only_asked: true }).await?;
     let drivers: Vec<&str> = answer["drivers"].as_array().into_iter().flatten().filter_map(|driver| driver["name"].as_str()).collect();
     let logins: Vec<Standing> = serde_json::from_value(answer["logins"].clone())?;
-    for (role, on) in roles {
+    for (role, on) in &roles {
         let at = format!("{} ({})", on.provider, on.login.as_deref().unwrap_or("its usual login"));
         let refused = |why: &str| {
             let why = why.trim_start_matches("refused: ").trim_end_matches('.');
-            Err(Error::Refused(format!("the role {role} can't run on {at}: {why}. No call of this run started")))
+            Err(Error::Refused(format!("{role} can't run on {at}: {why}. This attempt started no new call")))
         };
         if !drivers.contains(&on.provider.as_str()) {
             return refused("this harness has no such provider");
@@ -842,6 +894,13 @@ async fn check_roles_on(client: &mut Client, roles: &BTreeMap<String, RoleOn>) -
         }
     }
     Ok(())
+}
+
+/// A session found in a call's place, with the provider and login it was opened on.
+struct InPlace {
+    id: String,
+    provider: String,
+    login: Option<String>,
 }
 
 fn what_it_does(request: &Value) -> Value {
@@ -997,15 +1056,17 @@ mod tests {
 
     #[test]
     fn run_and_resume_take_their_flags_once_and_anything_else_is_refused() {
-        let (command, data, token) = parse(&["run", "w.js", "--args", "{\"a\":1}", "--provider", "mock", "--scripts", "s", "--data", "d", "--token-stdin"]).unwrap();
-        let expected = Command::Run { script: "w.js".into(), args: json!({"a": 1}), provider: "mock".into(), permissions: Permissions::Ask, repo: None, roles: None, scripts: Some("s".into()), roles_on: None };
+        let (command, data, token) = parse(&["run", "w.js", "--args", "{\"a\":1}", "--provider", "mock", "--login", "/l", "--scripts", "s", "--data", "d", "--token-stdin"]).unwrap();
+        let expected = Command::Run { script: "w.js".into(), args: json!({"a": 1}), provider: "mock".into(), login: Some("/l".into()), permissions: Permissions::Ask, repo: None, roles: None, scripts: Some("s".into()), roles_on: None, tied: false };
         assert_eq!((command, data, token), (expected, Some("d".into()), true));
         let (command, ..) = parse(&["resume", "wf-0123abcd", "--repeat", "k-1", "--forget", "k-3", "--repeat", "k-2"]).unwrap();
-        assert_eq!(command, Command::Resume { run: "wf-0123abcd".into(), repeat: vec!["k-1".into(), "k-2".into()], forget: vec!["k-3".into()] });
+        assert_eq!(command, Command::Resume { run: "wf-0123abcd".into(), repeat: vec!["k-1".into(), "k-2".into()], forget: vec!["k-3".into()], tied: false });
+        assert!(matches!(parse(&["run", "w.js", "--until-stdin-closes", "--token-stdin"]), Some((Command::Run { tied: true, .. }, None, true))));
+        assert!(matches!(parse(&["resume", "wf-0123abcd", "--token-stdin", "--until-stdin-closes"]), Some((Command::Resume { tied: true, .. }, None, true))));
         let (command, ..) = parse(&["run", "w.js"]).unwrap();
         assert!(matches!(command, Command::Run { provider, args: Value::Null, .. } if provider == "claude"));
         assert!(matches!(parse(&["run", "w.js", "--permissions", "auto"]), Some((Command::Run { permissions: Permissions::Auto, .. }, ..))));
-        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"]] {
+        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"], &["run", "w.js", "--until-stdin-closes"], &["run", "w.js", "--login", "a", "--login", "b"]] {
             assert_eq!(parse(wrong), None, "{wrong:?}");
         }
     }

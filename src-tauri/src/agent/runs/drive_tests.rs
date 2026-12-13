@@ -252,6 +252,8 @@ async fn a_run_in_a_workstream_with_no_ticket_takes_a_watched_repository_and_the
     assert!(prompt.starts_with("You are working as an investigator on the task below.") && !prompt.contains("<<<TICKET"), "{prompt}");
 
     let planned = d.ok("g", "start_agent", args(json!({ "role": "planner", "repo": "acme/webshop", "brief": "Plan the cache." }))).await;
+    // Under load the first run may still be starting, and the planner then waits behind it.
+    let planned = planned.strip_suffix(&format!(" {}.", crate::runs::service::BEHIND_A_START)).unwrap_or(&planned);
     assert!(planned.ends_with("planner in acme/webshop with no ticket."), "{planned}");
     assert!(d.err("g", "start_agent", args(json!({ "brief": "q" }))).await.contains("repo is required with no ticket"));
     assert!(d.err("g", "start_agent", args(json!({ "repo": "acme/webshop" }))).await.contains("brief is required"));

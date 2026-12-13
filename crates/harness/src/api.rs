@@ -168,6 +168,11 @@ pub enum Op {
     /// it, no session works in it, and it holds nothing that was not committed and pushed; `clean_up` of its session
     /// asks only the last.
     RoleClone { from: PathBuf, name: String },
+    /// Answers what the journal of the workflow run `run` (`wf-` and 8 hex digits) in this harness's data folder says:
+    /// its provider, login, repo and roles, each call in the order it started (`key`, `kind`, `label`, `role`, `place`,
+    /// `session`, `provider`, `login`, `limits_not_enforced`, `ended`), and `done`, the workflow's answer once it ended.
+    /// No call's own answer. For a client that follows a run it started with `harness workflow run`.
+    Workflow { run: String },
     /// Opens a locked session for this connection alone, as Pip's turns are: the provider's locked profile, in `cwd`,
     /// with the client's `tools` and none of the harness's own (no `result`, no `ask`), ended when this connection
     /// ends and never resumed. Only this connection may send it a prompt, cancel it, answer it, post a tool result,

@@ -142,6 +142,15 @@ impl Serving {
         text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 
+    /// What the harness says of workflow run `run`, or why it refused.
+    fn workflow(&self, run: &str) -> Result<Value, String> {
+        let token = harness::auth::Token::parse(&self.token).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut client = harness::client::Client::connect(&self.dir, &token).await.unwrap();
+            client.call(harness::api::Op::Workflow { run: run.into() }).await.map_err(|e| e.to_string())
+        })
+    }
+
     fn sessions(&self) -> Vec<Value> {
         let out = self.output(&["sessions"]);
         assert!(out.status.success(), "{out:?}");
@@ -1014,18 +1023,120 @@ fn in_a_run_with_a_repo_every_agent_works_in_a_worktree_of_its_own_in_the_work_h
 }
 
 #[test]
-fn a_call_with_no_isolation_in_a_run_with_a_repo_is_refused_before_it_starts() {
+fn in_a_run_with_a_repo_a_call_that_asks_for_no_worktree_gets_one_of_its_own_too_and_the_journal_says_who_ran_each_call() {
     let serving = serve(ANSWERS, &[]);
     serving.github();
     let roles = serving.roles();
-    let workflow = "return await parallel([() => agent('a', { label: 'plain' }), () => agent('b', { agentType: 'reviewer' })])";
+    let workflow = "const a = await agent('a', { label: 'plain' }); return [a, await agent('b', { agentType: 'reviewer' })]";
     let out = serving.run(workflow, &["--repo", "acme/webshop", "--roles", &roles]);
-    assert_eq!(printed(&out), json!([null, null]));
-    let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(said.contains("the call plain did not run: refused: in a run with --repo") && said.contains("the call reviewer did not run"), "{said}");
+    assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }]), "{}", String::from_utf8_lossy(&out.stderr));
+    let (run, folders) = (run_name(&out), serving.folders());
+    assert!(folders.len() == 2 && folders[0] != folders[1], "{folders:?}");
+    for folder in &folders {
+        assert_eq!(folder.parent().unwrap(), serving.worktrees(), "no call works outside the work home");
+        assert!(folder.file_name().unwrap().to_str().unwrap().starts_with(&run) && folder.join(".git").is_file(), "{folder:?}");
+    }
+    assert!(!serving.role_clones().exists(), "the run's folder is not cloned");
+
+    let summary = serving.workflow(&run).unwrap();
+    assert_eq!((&summary["provider"], &summary["repo"], &summary["done"]), (&json!("mock"), &json!("acme/webshop"), &json!([{ "ok": true }, { "ok": true }])));
+    let calls = summary["calls"].as_array().unwrap();
+    let seen: Vec<Value> = calls.iter().map(|call| json!([call["kind"], call["label"], call["role"], call["provider"], call["limits_not_enforced"], call["ended"]])).collect();
+    assert_eq!(seen, [json!(["agent", "plain", null, "mock", false, true]), json!(["agent", null, "reviewer", "mock", true, true])], "in the order they started");
+    let mut sessions: Vec<Value> = calls.iter().map(|call| call["session"].clone()).collect();
+    let mut listed: Vec<Value> = serving.sessions().iter().map(|row| row["id"].clone()).collect();
+    sessions.sort_by_key(Value::to_string);
+    listed.sort_by_key(Value::to_string);
+    assert_eq!(sessions, listed);
+    assert!(calls.iter().all(|call| call.get("end").is_none() && call.get("digest").is_none()), "no call's answer: {calls:?}");
+    assert!(serving.workflow("wf-0000000g").unwrap_err().contains("is not a workflow run's name"));
+    assert!(serving.workflow("wf-00000000").unwrap_err().contains("no workflow run wf-00000000 here"));
+}
+
+#[test]
+fn the_runs_own_login_goes_to_each_call_on_its_provider_that_names_none_and_is_checked_before_the_first_call() {
+    let serving = serve(ANSWERS, &[]);
+    let home = serving.tmp.path().join("home");
+    harness::testing::fake_cli(
+        &home.join(".local/bin/claude"),
+        "[ \"$1\" = --version ] && { echo '2.1.332 (Claude Code)'; exit 0; }\n\
+         if [ -e \"$CLAUDE_CONFIG_DIR/signed-in\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"someone@example.invalid\"}'; else echo '{\"loggedIn\":false}'; exit 1; fi",
+    );
+    for folder in [".claude-out", ".claude-in"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    std::fs::write(home.join(".claude-in/signed-in"), "").unwrap();
+    let roles = serving.roles();
+    let on = serving.write("roles-on.json", r#"{"reviewer": {"provider": "mock"}}"#);
+    let script = serving.write("workflow.js", "await agent('b', { agentType: 'reviewer' }); return await agent('a')");
+    let mut args = vec!["workflow", "run", script.to_str().unwrap(), "--provider", "claude", "--roles", &roles, "--roles-on", on.to_str().unwrap(), "--login"];
+    for (login, said) in [("~/.claude-out", "the run's own login can't run on claude (~/.claude-out)"), ("~/.claude-gone", "the folder isn't there")] {
+        let out = serving.output(&[&args[..], &[login]].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(said), "{login}: {stderr}");
+    }
+    assert_eq!(std::fs::read_dir(serving.dir.join("workflows")).unwrap().count(), 0, "no run was written down");
+
+    args.push("~/.claude-in");
+    let out = serving.output(&args);
+    let run = run_name(&out);
+    let ran: Vec<Value> = serving.journal(&run).into_iter().filter_map(|record| record.get("session").map(|session| json!([session["provider"], session["login"]]))).collect();
+    assert_eq!(ran, [json!(["mock", null]), json!(["claude", "~/.claude-in"])], "{}", String::from_utf8_lossy(&out.stderr));
+
+    std::fs::remove_file(home.join(".claude-in/signed-in")).unwrap();
+    let out = serving.output(&["workflow", "resume", &run]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("can't run on claude (~/.claude-in)") && stderr.contains("This attempt started no new call"), "a resume's calls started before: {stderr}");
+}
+
+#[test]
+fn a_tied_host_whose_stdin_closes_while_its_logins_are_checked_writes_and_starts_nothing() {
+    let serving = serve(ANSWERS, &[]);
+    let home = serving.tmp.path().join("home");
+    harness::testing::fake_cli(
+        &home.join(".local/bin/claude"),
+        "[ \"$1\" = --version ] && { echo '2.1.332 (Claude Code)'; exit 0; }\n\
+         sleep 30\n\
+         echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"someone@example.invalid\"}'",
+    );
+    std::fs::create_dir_all(home.join(".claude-in")).unwrap();
+    let script = serving.write("workflow.js", "return await agent('a')");
+    let mut host = serving.command(&["workflow", "run", script.to_str().unwrap(), "--provider", "claude", "--login", "~/.claude-in", "--until-stdin-closes"]).spawn().unwrap();
+    let mut stdin = host.stdin.take().unwrap();
+    writeln!(stdin, "{}", serving.token).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let closed = Instant::now();
+    drop(stdin);
+    let out = finished(host);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(closed.elapsed() < Duration::from_secs(10), "it stopped without waiting for the check: {stderr}");
+    assert!(!out.status.success() && stderr.contains("its stdin closed before its logins were checked"), "{stderr}");
+    assert_eq!(std::fs::read_dir(serving.dir.join("workflows")).map_or(0, Iterator::count), 0, "no run was written down");
     assert!(serving.sessions().is_empty());
-    assert!(!serving.journal(&run_name(&out)).iter().any(|record| record.get("start").is_some()), "nothing of it is written down as begun");
-    assert!(!serving.worktrees().parent().unwrap().exists(), "and nothing is cloned");
+}
+
+#[test]
+fn a_host_tied_to_its_stdin_stops_as_a_kill_stops_it_when_that_closes_and_the_resume_follows_its_agent() {
+    let serving = serve(SLOW, &[]);
+    let script = serving.write("workflow.js", "return await agent('slow')");
+    let mut host = serving.command(&["workflow", "run", script.to_str().unwrap(), "--provider", "mock", "--until-stdin-closes"]).spawn().unwrap();
+    let mut stdin = host.stdin.take().unwrap();
+    writeln!(stdin, "{}", serving.token).unwrap();
+    let started = Instant::now();
+    while !std::fs::read_dir(serving.dir.join("workflows")).into_iter().flatten().flatten().any(|run| std::fs::read_to_string(run.path().join("journal.jsonl")).is_ok_and(|text| text.contains("{\"session\":"))) {
+        assert!(started.elapsed() < Duration::from_secs(60), "the host wrote no session");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(stdin);
+    let out = finished(host);
+    let run = run_name(&out);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("stopped: its stdin closed"), "{out:?}");
+    assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some()), "stopped before the call ended");
+
+    assert_eq!(serving.sessions()[0]["running"], true, "its agent goes on");
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serving.sessions().len(), 1, "followed, not opened again");
 }
 
 /// Runs `workflow` until a session is written down, kills the host, and answers the run's name.
@@ -1063,6 +1174,21 @@ fn a_resume_goes_on_in_the_worktree_the_call_had_and_makes_no_second_one_even_wh
         assert_eq!(serving.sessions().len(), 1, "the same session");
         assert_eq!(std::fs::read_dir(serving.worktrees()).unwrap().count(), 1, "the same worktree");
     }
+}
+
+#[test]
+fn a_session_found_in_its_calls_place_is_written_down_with_the_login_it_was_opened_on() {
+    let serving = serve(SLOW, &[]);
+    serving.github();
+    let run = cut(&serving, "return await agent('a', { isolation: 'worktree' })", &["--repo", "acme/webshop"]);
+    unwritten(&serving, &run);
+    // As if it was opened on another login than the one this open asks for, which the script no longer names.
+    let store = rusqlite::Connection::open(serving.dir.join("harness.sqlite")).unwrap();
+    assert_eq!(store.execute("UPDATE sessions SET login = '~/.opened-on'", []).unwrap(), 1);
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    let written: Vec<Value> = serving.journal(&run).into_iter().filter_map(|record| record.get("session").map(|session| json!([session["provider"], session["login"]]))).collect();
+    assert_eq!(written, [json!(["mock", "~/.opened-on"])], "the found session's, not what this open asked for");
 }
 
 #[test]
