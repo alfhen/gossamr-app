@@ -1132,3 +1132,84 @@ fn a_call_the_harness_refused_to_open_leaves_no_clone_behind_and_needs_no_forget
     assert_eq!(printed(&serving.run("return await agent('b')", &[])), json!({ "ok": true }));
     gone(&left);
 }
+
+/// A second mock provider, `mock-b`, which holds a role to its tools where `mock` does not.
+fn two_providers(script: &str) -> String {
+    format!("{{\"also_as\": {{\"mock-b\": {{\"holds_roles\": true}}}}}}\n{script}")
+}
+
+#[test]
+fn with_roles_on_review_runs_on_another_provider_than_build_and_the_scripts_model_goes_only_with_a_role_on_the_runs_own() {
+    let serving = serve(&two_providers(ANSWERS), &[]);
+    let roles = serving.roles();
+    serving.write("roles/implementer.md", "---\nname: implementer\n---\n\nYou build.\n");
+    let on = serving.write("roles-on.json", r#"{"agent-pr-pipeline:reviewer": {"provider": "mock-b", "effort": "low"}, "implementer": {"provider": "mock"}}"#);
+    let workflow = "return await parallel([\
+        () => agent('build', { agentType: 'agent-pr-pipeline:implementer', model: 'sonnet', effort: 'medium' }),\
+        () => agent('review', { agentType: 'agent-pr-pipeline:reviewer', model: 'opus', provider: 'mock' })])";
+    let out = serving.run(workflow, &["--roles", &roles, "--roles-on", on.to_str().unwrap()]);
+    assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }]), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut ran: Vec<Value> = serving.sessions().iter().map(|row| json!([row["provider"], row["model"], row["effort"]])).collect();
+    ran.sort_by_key(Value::to_string);
+    assert_eq!(ran, [json!(["mock", "sonnet", "medium"]), json!(["mock-b", null, "low"])]);
+    let journal = serving.journal(&run_name(&out));
+    assert_eq!(journal[0]["run"]["roles_on"]["agent-pr-pipeline:reviewer"]["provider"], "mock-b", "kept for a resume");
+    let marked: Vec<bool> = journal.iter().filter_map(|record| record["session"]["limits_not_enforced"].as_bool()).collect();
+    assert_eq!(marked.iter().filter(|marked| **marked).count(), 1, "only the role mock can't hold: {marked:?}");
+}
+
+#[test]
+fn a_role_on_a_login_that_is_signed_out_missing_or_unknown_refuses_the_whole_run_before_its_first_call() {
+    let serving = serve(ANSWERS, &[]);
+    let home = serving.tmp.path().join("home");
+    // Found before the machine's own: where installers put it in the home folder.
+    harness::testing::fake_cli(
+        &home.join(".local/bin/claude"),
+        "[ \"$1\" = --version ] && { echo '2.1.332 (Claude Code)'; exit 0; }\n\
+         if [ -e \"$CLAUDE_CONFIG_DIR/signed-in\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"someone@example.invalid\"}'; else echo '{\"loggedIn\":false}'; exit 1; fi",
+    );
+    for folder in [".claude-out", ".claude-in"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    std::fs::write(home.join(".claude-in/signed-in"), "").unwrap();
+    let roles = serving.roles();
+    let workflow = "return await parallel([() => agent('a'), () => agent('b', { agentType: 'reviewer' })])";
+    for (on, said) in [
+        (r#"{"reviewer": {"provider": "claude", "login": "~/.claude-out"}}"#, "claude (~/.claude-out)"),
+        (r#"{"implementer": {"provider": "claude", "login": "~/.claude-in"}, "reviewer": {"provider": "claude", "login": "~/.claude-gone"}}"#, "the folder isn't there"),
+        (r#"{"reviewer": {"provider": "nowhere"}}"#, "no such provider"),
+        (r#"{"reviewer": {"provider": "mock", "login": "~/.claude-in"}}"#, "has no logins"),
+    ] {
+        let file = serving.write("roles-on.json", on);
+        let out = serving.run(workflow, &["--roles", &roles, "--roles-on", file.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("the role reviewer can't run on") && stderr.contains(said), "{on}: {stderr}");
+        assert_eq!(std::fs::read_dir(serving.dir.join("workflows")).unwrap().count(), 0, "{on}: no run was written down");
+    }
+    for (on, said) in [(r#"{"reviewer": {"provider": "mock", "model": "--dangerously"}}"#, "the model of reviewer"), (r#"{"reviewer": {"provider": "mock", "effort": "Lots"}}"#, "the effort of reviewer"), (r#"{"": {"provider": "mock"}}"#, "is not a role's name"), (r#"{"reviewer": {"provider": "mock", "tools": "all"}}"#, "unknown field")] {
+        let file = serving.write("roles-on.json", on);
+        let out = serving.run(workflow, &["--roles", &roles, "--roles-on", file.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("the --roles-on file") && stderr.contains(said), "{on}: {stderr}");
+    }
+    assert_eq!(std::fs::read_dir(serving.dir.join("workflows")).unwrap().count(), 0, "no run was written down");
+    assert!(serving.sessions().is_empty(), "no call started");
+
+    let file = serving.write("roles-on.json", r#"{"implementer": {"provider": "claude", "login": "~/.claude-in"}}"#);
+    let out = serving.run(workflow, &["--roles", &roles, "--roles-on", file.to_str().unwrap()]);
+    assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }]), "a signed-in login, of a role no call names: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_resume_runs_each_role_on_the_provider_it_first_ran_on_whatever_the_file_says_now() {
+    let serving = serve(&two_providers(SLOW), &[]);
+    let roles = serving.roles();
+    let on = serving.write("roles-on.json", r#"{"reviewer": {"provider": "mock-b"}}"#);
+    let workflow = "await agent('a', { agentType: 'reviewer' }); return await agent('b', { agentType: 'reviewer' })";
+    let run = cut(&serving, workflow, &["--roles", &roles, "--roles-on", on.to_str().unwrap()]);
+    std::fs::write(&on, r#"{"reviewer": {"provider": "mock"}}"#).unwrap();
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    let providers: Vec<Value> = serving.sessions().iter().map(|row| row["provider"].clone()).collect();
+    assert_eq!(providers, [json!("mock-b"), json!("mock-b")]);
+}
