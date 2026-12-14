@@ -280,11 +280,11 @@ impl Setup {
     }
 
     /// What the journal of workflow run `run` says (`workflow::journal::summary`).
-    pub(crate) fn workflow(&self, run: &str) -> Result<serde_json::Value> {
+    pub(crate) fn workflow(&self, run: &str, answers: bool) -> Result<serde_json::Value> {
         if !crate::workflow::is_run_name(run) {
             return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
         }
-        crate::workflow::journal::summary(&self.data_dir.join(crate::workflow::FOLDER).join(run)).map_err(|e| match e {
+        crate::workflow::journal::summary(&self.data_dir.join(crate::workflow::FOLDER).join(run), answers).map_err(|e| match e {
             Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::Refused(format!("{} {run} here", crate::workflow::NO_RUN)),
             e => e,
         })

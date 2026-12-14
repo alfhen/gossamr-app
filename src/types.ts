@@ -1398,6 +1398,8 @@ export interface Wave {
   resumable: boolean;
   /** Each call of its prep and its workflow, from their journals, in the order they started. */
   calls: WaveCall[];
+  /** How each pull request it made ready landed, in a repo set to "merge when all five hold", or why you merge it. */
+  landing: PrLanding[];
 }
 
 /** A call of a wave on the host. Mirrors `WaveCall` in domain/wave_host.rs. */
@@ -1417,6 +1419,15 @@ export interface WaveCall {
   /** Its provider can't hold it to its role's tools. */
   limitsNotEnforced: boolean;
   ended: boolean;
+}
+
+/** A pull request a wave made ready: merged by Gossamr, or left to you and why. */
+export interface PrLanding {
+  /** The plan entry's id. */
+  pr: string;
+  number: number | null;
+  merged: boolean;
+  said: string;
 }
 
 export interface WaveArgs {

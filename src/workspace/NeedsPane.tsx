@@ -369,6 +369,17 @@ function Decision({ need }: { need: Need }) {
   const waveId = need.target.type === "wave" ? need.target.id : null;
   const wave = useWorkstreams((s) => (waveId ? s.waves.find((w) => w.id === waveId) : undefined));
   switch (need.kind) {
+    case "waveLand":
+      return wave ? (
+        <div className="grid gap-2">
+          <WaveRows waves={[wave]} onAct={(id, action) => void useWorkstreams.getState().actOnWave(id, action)} />
+          <div>
+            <Btn tone="plain" icon="x" onClick={() => useRuns.getState().dismiss(need.key)} title="Takes this out of Needs you once you have merged them. Gossamr merges none of them.">
+              Dismiss
+            </Btn>
+          </div>
+        </div>
+      ) : null;
     case "wave":
     case "waveCut":
       return wave ? (

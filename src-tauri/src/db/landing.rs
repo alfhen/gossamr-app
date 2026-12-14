@@ -42,7 +42,7 @@ impl Db {
     }
 
     /// Records that the person landed a wave in `repo` themself. The first time is kept. Test-only on purpose: until the
-    /// wave view (H20) records your own merge of a wave, nothing in the app writes this, so every wave waits for you.
+    /// app records your own merge of a wave, nothing in it writes this, so every wave waits for you.
     #[cfg(test)]
     pub fn record_person_landing(&self, connection_id: &str, repo: &str, at: &str) -> Result<()> {
         self.conn.execute(
@@ -73,8 +73,7 @@ impl Db {
         Ok(Some(Candidate { repo: repo.to_lowercase(), number, verified_sha, verdict }))
     }
 
-    /// Records the pull request a wave asks to land. The wave view and the merge-safety session write this in H20 and H22.
-    #[cfg(test)]
+    /// Records the pull request a wave asks to land, as its workflow's journal says.
     pub fn record_landing_candidate(&self, connection_id: &str, c: &Candidate) -> Result<()> {
         let v = c.verdict.as_ref();
         self.conn.execute(

@@ -69,6 +69,9 @@ pub struct CodeService {
     /// The last failed sync per connection, and whether it was transient.
     errors: Mutex<HashMap<String, (String, bool)>>,
     syncing: Mutex<HashSet<String>>,
+    /// Connections whose host a test made fail to open, as one signed out between finding a repo and using it does.
+    #[cfg(test)]
+    unopenable: Mutex<HashSet<String>>,
 }
 
 impl CodeService {
@@ -89,6 +92,8 @@ impl CodeService {
             hosts: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
             syncing: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            unopenable: Mutex::new(HashSet::new()),
         }
     }
 
@@ -205,6 +210,10 @@ impl Core {
 
     /// The host for a connection. It asks `gh` for a token with every request.
     pub(super) async fn code_host(&self, id: &str) -> Result<Arc<dyn CodeHost>> {
+        #[cfg(test)]
+        if self.code.unopenable.lock().unwrap().contains(id) {
+            return Err(Error::CodeHost { status: 401, message: format!("{id} is signed out") });
+        }
         if let Some(h) = self.code.hosts.lock().expect("host lock poisoned").get(id) {
             return Ok(h.clone());
         }
@@ -213,6 +222,12 @@ impl Core {
         let host = (self.code.factory)(&session, credentials, self.code_db(id)?);
         self.code.hosts.lock().expect("host lock poisoned").insert(id.to_string(), host.clone());
         Ok(host)
+    }
+
+    /// Makes connection `id`'s host fail to open from now on, as one signed out after its repo was found does.
+    #[cfg(test)]
+    pub(crate) fn break_code_host(&self, id: &str) {
+        self.code.unopenable.lock().unwrap().insert(id.to_owned());
     }
 
     /// Records the account where the next launch finds it: `config.json` when its connections are live, and the index

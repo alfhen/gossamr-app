@@ -35,6 +35,7 @@ const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
   calls: [],
   forget: [],
   resumable: false,
+  landing: [],
   ...over,
 });
 const of = (waves: Wave[], runs: Run[] = []) => needs({ workstreams: [VIEW], runs, proposals: [], dismissed: new Set(), waves });
@@ -383,5 +384,32 @@ describe("a waiting wave in the Work list", () => {
     await expect(b.wavesAct("r", "stop")).rejects.toThrow("Stop this wave's agent from its run.");
     await b.wavesAct("f", "resume");
     expect((await b.wavesList())[1]).toMatchObject({ state: "running", resumable: false });
+  });
+});
+
+describe("a wave's pull requests after it landed", () => {
+  const landed = wave("done", {
+    prep: "wf-0123abcd",
+    landing: [
+      { pr: "H1", number: 12, merged: true, said: "Merged as 5a5a5a5." },
+      { pr: "H2", number: 13, merged: false, said: "You merge it: CI is green doesn't hold: ci failed." },
+    ],
+  });
+
+  it("shows each on the wave's card: merged, or what blocked it", () => {
+    const html = renderToStaticMarkup(<WaveRows waves={[landed]} onAct={vi.fn()} />);
+    expect(html).toContain('data-landed="true"');
+    expect(html).toContain("#12: Merged as 5a5a5a5.");
+    expect(html).toContain("#13: You merge it: CI is green doesn&#x27;t hold: ci failed.");
+  });
+
+  it("puts what is left to you in Needs you, with Merge left to you, until you dismiss it", () => {
+    const [need] = of([landed]);
+    expect(need).toMatchObject({ key: "land:w-done", kind: "waveLand", title: "Merge #13 yourself", why: "#13: CI is green doesn't hold: ci failed.", primary: { id: "dismiss" } });
+    expect(need.ifYouWait).toContain("Gossamr merges none of them");
+    expect(keyPlan(need, "dismiss")).toMatchObject({ type: "do" });
+    expect(needs({ workstreams: [VIEW], runs: [], proposals: [], dismissed: new Set(["land:w-done"]), waves: [landed] })).toEqual([]);
+    const all = wave("done", { prep: "wf-0123abcd", landing: [{ pr: "H1", number: 12, merged: true, said: "Merged as 5a5a5a5." }] });
+    expect(of([all])).toEqual([]);
   });
 });

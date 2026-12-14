@@ -17,6 +17,7 @@ mod watch;
 mod workflow;
 pub mod wave;
 pub mod wave_host;
+pub mod wave_landing;
 pub mod workstream;
 
 pub use doc::{Block, Doc, Inline, Mark, PLAN_HEADING, TRIAGE_HEADING};

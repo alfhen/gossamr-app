@@ -3640,6 +3640,7 @@ async fn hand_over_resume_here_after_a_take_back_the_app_missed_follows_the_sess
 
 mod codex;
 mod gemini;
+mod landing;
 mod waves;
 
 #[tokio::test]

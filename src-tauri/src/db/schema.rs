@@ -621,7 +621,10 @@ CREATE INDEX wave_calls_by_wave ON wave_calls(wave_id);";
 
 const WAVE_CALLS_LISTED: &str = "ALTER TABLE waves ADD COLUMN calls TEXT;";
 
-const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS, WAVES, WAVE_BASE, WAVE_HOST, WAVE_CALLS_LISTED];
+/// How each pull request of a wave on the host landed, as a JSON list of `PrLanding`.
+const WAVE_LANDING: &str = "ALTER TABLE waves ADD COLUMN landing TEXT;";
+
+const APP_STEPS: &[&str] = &[APP, RUNS_ON, RUN_MESSAGE_AUTHOR, RUN_PROCESS, RUN_SESSIONS, HARNESS_MOVE, HARNESS_MOVE_PROVIDER, LANDING_REPOS, WAVES, WAVE_BASE, WAVE_HOST, WAVE_CALLS_LISTED, WAVE_LANDING];
 
 const APP_TABLES: &[&str] = &["proposals", "runs", "run_events", "run_messages", "run_reports", "run_report_tokens", "pip_turns", "workstreams", "workstream_events"];
 

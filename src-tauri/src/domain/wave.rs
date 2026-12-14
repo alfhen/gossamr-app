@@ -98,6 +98,8 @@ pub struct Wave {
     pub forget_keys: Vec<String>,
     /// A wave on the host that was cut, or whose workflow failed, which Resume takes up again.
     pub resumable: bool,
+    /// How each pull request it made ready landed, in a repo set to "merge when all five hold", or why you merge it.
+    pub landing: Vec<crate::domain::wave_landing::PrLanding>,
 }
 
 /// How a wave on the host ended, as the `ended` column keeps it. All but `HostFailed` are final.
