@@ -469,7 +469,8 @@ impl Core {
         let refused = |why: String| Error::Input(format!("Gossamr didn't merge #{number}: {why}."));
         let pull = host.pull_head(&repo, number).await.map_err(|e| refused(format!("it couldn't be read: {e}")))?;
         head_holds(&pull, &verified).map_err(|(_, why)| refused(why))?;
-        let default_branch = host.default_branch_file(&repo, GATES_FILE).await.map_err(|e| refused(format!("the default branch couldn't be read: {e}")))?.branch;
+        // Only its name: the gates are the wave's own landing's to check, and your Merge goes past them.
+        let default_branch = host.default_branch(&repo).await.map_err(|e| refused(format!("the default branch couldn't be read: {e}")))?;
         if pull.base != default_branch {
             return Err(refused(format!("it merges into {}, not the default branch {default_branch}", pull.base)));
         }

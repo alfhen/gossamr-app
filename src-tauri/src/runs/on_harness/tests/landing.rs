@@ -593,3 +593,13 @@ async fn a_pull_request_the_wave_is_still_landing_says_so_and_merges_nothing() {
     assert!(busy.contains("Gossamr hasn't finished landing T02"), "{busy}");
     assert!(merges(&rig).is_empty());
 }
+
+#[tokio::test]
+async fn your_merge_reads_only_the_default_branchs_name_so_a_gates_file_too_long_to_read_doesnt_stop_it() {
+    let (_served, rig, _pipeline, wave, _repo, _connection) = waiting_for_your_first_landing().await;
+    let long = format!(r#"{{"gates": [], "note": "{}"}}"#, "x".repeat(70_000));
+    add_route(rig.fx.github_routes.as_ref().unwrap(), "/repos/acme/webshop/contents/.github/pipeline.json?ref=refs%2Fheads%2Fmain", vec![file_reply(&long)]);
+    let merged = rig.fx.core.merge_yourself(&wave.id, "T01", SHA).await.unwrap();
+    assert_eq!((merged.merged, merged.said.as_str()), (true, "You merged it as 5a5a5a."));
+    assert_eq!(merges(&rig).len(), 1);
+}
