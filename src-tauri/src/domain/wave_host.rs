@@ -234,9 +234,18 @@ pub fn run_wave_args(checked: &Map<String, Value>, repo: &str, plan: &str, plugi
         args.insert(key.into(), value.into());
     }
     if let Some(bot) = review_bot {
-        args.insert("bots".into(), format!("the review bot (login \"{bot}\")").into());
+        args.insert("bots".into(), format!("{BOTS_OPEN}{bot}{BOTS_CLOSE}").into());
     }
     Value::Object(args)
+}
+
+const BOTS_OPEN: &str = "the review bot (login \"";
+const BOTS_CLOSE: &str = "\")";
+
+/// The review bot a workflow was started with, read back from its arguments, or None when it was given none.
+pub fn review_bot_in(args: &Value) -> Option<String> {
+    let bot = args["bots"].as_str()?.strip_prefix(BOTS_OPEN)?.strip_suffix(BOTS_CLOSE)?;
+    Some(bot.to_owned())
 }
 
 /// A call of a host's workflow, as the summary of its journal lists it.
@@ -391,6 +400,8 @@ mod tests {
         assert_eq!(args.get("bots"), None, "with no review bot set, the pipeline's own stay");
         let args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", Some("shop-review[bot]"));
         assert_eq!(args["bots"], json!("the review bot (login \"shop-review[bot]\")"));
+        assert_eq!(review_bot_in(&args).as_deref(), Some("shop-review[bot]"));
+        assert_eq!(review_bot_in(&run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", None)), None);
     }
 
     #[test]

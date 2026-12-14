@@ -449,7 +449,12 @@ impl RunService {
         std::fs::DirBuilder::new().recursive(true).create(folder.join("tmp")).map_err(|e| format!("Gossamr couldn't make the wave's folder: {e}"))?;
         let root = self.pipeline_root(&tc, &folder).await?;
         let login = instance.config.config_dir.clone().filter(|_| provider != MOCK);
-        let review_bot = self.core.review_bot_of(&wave.repo).await;
+        // A workflow that started keeps the bot its arguments name, so a resume tells the host what the journal told
+        // its agents, whatever the setting is now.
+        let review_bot = match &wave.args {
+            Some(args) => wave_host::review_bot_in(args),
+            None => self.core.review_bot_of(&wave.repo).await,
+        };
         let mut env = (*tc.env).clone();
         // The host's script steps, bot-status.sh among them, read it from the host's environment.
         if let Some(bot) = &review_bot {

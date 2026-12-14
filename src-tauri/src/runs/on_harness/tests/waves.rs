@@ -472,9 +472,13 @@ async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_witho
     let cut = until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted).await;
     assert_eq!(cut.unsure, ["Bot status"], "only the step that started and did not end is put to you: {:?}", cut.said);
 
+    // A review bot named while the wave was cut is not this wave's: its agents were told of none.
+    let (connection, repo) = rig.fx.core.code_connection_for("acme/webshop").unwrap();
+    rig.fx.core.with_app_db(move |db| db.set_landing_settings(&connection, &repo, crate::inbox::landing::LandingMode::Person, Some("later-review[bot]"))).await.unwrap();
     std::fs::write(tmp.join("release"), "").unwrap();
     crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
     let done = until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+    assert_eq!(launched_bot_logins(&served), ["-", "-", "-"], "the resumed host is given no BOT_LOGINS either");
     assert!(done.unsure.is_empty());
     assert_eq!(runs_of(&tmp.join("opened.sh.count")), 1, "the step that wrote and ended is replayed from the journal, not run again");
     assert_eq!(runs_of(&tmp.join("slow.sh.count")), 2, "the unsure step runs again only on your Resume");
@@ -503,7 +507,7 @@ fn launched_bot_logins(served: &Served) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_wave_in_a_repo_with_a_review_bot_set_waits_for_and_counts_that_bot_and_tells_its_agents_of_it() {
+async fn a_wave_in_a_repo_with_a_review_bot_set_waits_for_and_counts_that_bot_and_tells_its_agents_of_it_and_a_resume_keeps_that_bot() {
     let (_repo, _, git) = bare_repo();
     let mut served = Served::idle();
     let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
@@ -527,6 +531,15 @@ async fn a_wave_in_a_repo_with_a_review_bot_set_waits_for_and_counts_that_bot_an
     let stop = rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap();
     stop.notify_one();
     until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted).await;
+
+    // The setting changed while the wave was cut: the resumed host still counts the bot the journal told its agents of.
+    let (connection, repo) = rig.fx.core.code_connection_for("acme/webshop").unwrap();
+    rig.fx.core.with_app_db(move |db| db.set_landing_settings(&connection, &repo, crate::inbox::landing::LandingMode::Person, Some("later-review[bot]"))).await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    assert!(within(std::time::Duration::from_secs(10), || async { launched().len() == 3 }).await, "{:?}", launched());
+    assert_eq!(launched()[2], "shop-review[bot]");
+    std::fs::write(rig.fx.core.data_dir().join("waves").join(&wave.id).join("tmp").join("release"), "").unwrap();
+    until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
 }
 
 #[tokio::test]
