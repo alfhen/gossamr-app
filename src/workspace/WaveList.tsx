@@ -44,8 +44,12 @@ export function actionsOf(w: Wave): [WaveAction, string][] | undefined {
 /** What a cut wave on the host leaves you: agents that may still run, unwatched, and steps that may have written. */
 export function cutText(w: Wave): string {
   if (!w.prep) return "Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.";
-  const unsure = w.unsure.length ? ` These steps may have written to GitHub before it stopped: ${w.unsure.join(", ")}. Check them there: Resume runs them again.` : "";
-  return `Interrupted. Its agents may still be running, and nothing watches or answers them until you resume it. Resume picks the wave up where it stopped.${unsure}${forgetText(w)}`;
+  return `Interrupted. Its agents may still be running, and nothing watches or answers them until you resume it. Resume picks the wave up where it stopped.${unsureText(w)}${forgetText(w)}`;
+}
+
+/** The steps that started and did not end, which may have written and which Resume runs again. */
+export function unsureText(w: Pick<Wave, "unsure">): string {
+  return w.unsure.length ? ` These steps may have written to GitHub before it stopped: ${w.unsure.join(", ")}. Check them there: Resume runs them again.` : "";
 }
 
 /** A role without its plugin's name: `agent-pr-pipeline:reviewer` reads `reviewer`. */
@@ -167,7 +171,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                   {w.said && <span data-wave-said className="selectable text-xs text-ws-ink2 [overflow-wrap:anywhere]">{w.said}</span>}
                   {prepText(w.args) && <span data-wave-prep className="selectable text-xs text-ws-ink3 [overflow-wrap:anywhere]">{prepText(w.args)}</span>}
                   {w.state === "interrupted" && <span className="text-xs text-ws-ink3">{cutText(w)}</span>}
-                  {w.state === "failed" && w.prep && w.resumable && <span className="text-xs text-ws-ink3">{HOST_FAILED}{forgetText(w)}</span>}
+                  {w.state === "failed" && w.prep && w.resumable && <span className="text-xs text-ws-ink3">{HOST_FAILED}{unsureText(w)}{forgetText(w)}</span>}
                   {w.state === "blocked" && <span className="text-xs text-ws-ink3">{w.prep ? HOST_BLOCKED : blockedText(runs.find((r) => r.id === w.runId)?.looseEnds)}</span>}
                   {actions?.length ? (
                     <span className="flex gap-2">

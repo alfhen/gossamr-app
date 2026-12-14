@@ -222,8 +222,8 @@ impl Connect for ViaSidecar {
 
     async fn host(&self) -> std::result::Result<Arc<dyn super::wave_host::Launch>, String> {
         let sidecar = self.0.as_ref().as_ref().ok_or("Gossamr has no folder for the harness.")?;
-        let (program, dir, token) = sidecar.local_host().await?;
-        Ok(Arc::new(super::wave_host::Spawned { program, dir, token }))
+        let (program, dir, token, moves, moves_at) = sidecar.local_host().await?;
+        Ok(Arc::new(super::wave_host::Spawned { program, dir, token, moves, moves_at }))
     }
 }
 

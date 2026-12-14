@@ -157,6 +157,9 @@ impl Connect for Direct {
     }
 }
 
+/// A file in the harness's folder that has every wave host refuse to start, as one does once agents moved.
+pub const REFUSE_LAUNCHES: &str = "refuse-launches";
+
 /// A wave's workflow host in the test's own process, as the harness program runs it.
 pub struct InProcess {
     pub dir: PathBuf,
@@ -165,6 +168,9 @@ pub struct InProcess {
 
 impl crate::runs::wave_host::Launch for InProcess {
     fn launch(&self, args: Vec<String>, cwd: &std::path::Path, _env: &harness::env::RunEnv) -> Result<crate::runs::wave_host::Hosted, String> {
+        if self.dir.join(REFUSE_LAUNCHES).exists() {
+            return Err(crate::runs::wave_host::AGENTS_MOVED.to_owned());
+        }
         let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
         words.extend(["--token-stdin", "--until-stdin-closes"]);
         let (command, ..) = harness::workflow::parse(&words).ok_or("not a workflow command")?;

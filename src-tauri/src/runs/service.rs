@@ -90,6 +90,9 @@ pub struct RunService {
     pub(super) terminal_grace: Duration,
     /// The agent-pr-pipeline plugin a wave runs, when a test names it; otherwise the wave's login says where it is.
     pub(super) pipeline_root: Option<PathBuf>,
+    /// While set, a wave's clean-up of its ended calls waits, as one git is slow to end does.
+    #[cfg(test)]
+    pub wave_cleanups_held: std::sync::atomic::AtomicBool,
 }
 
 fn claude_error(why: Failure) -> Error {
@@ -120,6 +123,8 @@ impl RunService {
             handing: Mutex::new(HashMap::new()),
             terminal_grace: super::on_harness::TERMINAL_STARTS_WITHIN,
             pipeline_root: None,
+            #[cfg(test)]
+            wave_cleanups_held: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

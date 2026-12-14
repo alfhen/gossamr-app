@@ -359,6 +359,14 @@ describe("a waiting wave in the Work list", () => {
     expect(cut.secondary).toEqual([{ id: "stop", label: "Stop wave" }]);
   });
 
+  it("names the steps a failed wave on the host may have written, which its Resume runs again, in Needs you and on its card", () => {
+    const failed = wave("failed", { prep: "wf-0123abcd", workflow: "wf-0123abce", resumable: true, said: "The runner stopped.", unsure: ["Open PR"] });
+    const [need] = of([failed]);
+    expect(need.ifYouWait).toContain("These steps may have written to GitHub before it stopped: Open PR. Check them there first: Resume runs them again.");
+    const html = renderToStaticMarkup(<WaveRows waves={[failed]} onAct={vi.fn()} />);
+    expect(html).toContain("These steps may have written to GitHub before it stopped: Open PR. Check them there: Resume runs them again.");
+  });
+
   it("stops a wave from its need's Stop wave, and the mock ends it for good and refuses its Resume as the desktop does", async () => {
     const act = vi.spyOn(useWorkstreams.getState(), "actOnWave").mockResolvedValue(true);
     const [need] = of([wave("interrupted", { prep: "wf-0123abcd", resumable: true })]);

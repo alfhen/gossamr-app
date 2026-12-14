@@ -614,6 +614,11 @@ impl Link {
         self.refollow(session, false).await
     }
 
+    /// Follows again a session another client of the harness started again, as a wave's host does its calls.
+    pub async fn follow_again(&self, session: &str) -> Result<(), String> {
+        self.refollow(session, false).await
+    }
+
     /// Follows again a session the harness took back while the app lost the answer: the start it missed reads as
     /// Resume here.
     pub async fn adopt(&self, session: &str) -> Result<(), String> {
