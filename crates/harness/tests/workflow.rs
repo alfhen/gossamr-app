@@ -224,11 +224,15 @@ impl Serving {
 
     /// Sends one op to the harness as a client does.
     fn op(&self, op: harness::api::Op) -> Value {
+        self.try_op(op).unwrap()
+    }
+
+    fn try_op(&self, op: harness::api::Op) -> harness::error::Result<Value> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let token = harness::auth::Token::parse(&self.token).unwrap();
             let mut client = harness::client::Client::connect(&self.dir, &token).await.unwrap();
-            client.call(op).await.unwrap()
+            client.call(op).await
         })
     }
 
@@ -1114,6 +1118,28 @@ fn a_finished_runs_calls_keep_their_worktrees_until_its_clean_up_which_keeps_one
     let out = slow.output(&["workflow", "clean-up", &run]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("has not finished"), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(slow.folders()[0].join(".git").is_file(), "a resume still needs it");
+}
+
+#[test]
+fn clean_up_removes_the_worktree_of_a_call_a_resume_forgot_too() {
+    let slow = serve(SLOW, &[]);
+    slow.github();
+    let run = cut(&slow, "return await agent('c', { label: 'cut' })", &["--repo", "acme/webshop"]);
+    let (forgotten, session) = slow.journal(&run).into_iter().find_map(|record| Some((record["session"]["key"].as_str()?.to_owned(), record["session"]["id"].as_str()?.to_owned()))).unwrap();
+    let out = slow.output(&["workflow", "resume", &run, "--forget", &forgotten]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    let folders = slow.folders();
+    assert_eq!(folders.len(), 2, "the forgotten call's session and the one the call was done in again: {folders:?}");
+    assert!(folders.iter().all(|folder| folder.join(".git").is_file()));
+    // A forgotten call's agent may run on, its answer asked of a host that is gone, until you close it.
+    if let Err(e) = slow.try_op(harness::api::Op::Close { session: session.clone() }) {
+        assert!(e.to_string().ends_with(&format!("session {session} is not running")), "{e}");
+    }
+
+    let out = slow.output(&["workflow", "clean-up", &run]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(folders.iter().all(|folder| !folder.exists()), "the forgotten call's worktree goes too: {folders:?}");
+    assert!(slow.sessions().iter().all(|row| row["cleaned"] == true));
 }
 
 #[test]

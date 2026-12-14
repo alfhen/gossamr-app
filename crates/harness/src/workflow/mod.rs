@@ -227,10 +227,11 @@ fn clean_up_line(run: &str) -> String {
     format!("harness: its calls' worktrees stay, so you can read their sessions; to remove them, `harness workflow clean-up {run} --token-stdin`")
 }
 
-/// `workflow clean-up <run>`: cleans up the session of each agent call of a run that finished, as `harness clean-up`
-/// does, which removes its worktree or role clone and drops its events' payload. Nothing is forced: a worktree that holds
-/// a change or a commit nothing else has stays, and is named with why. Refused for a run a host holds, or one that has
-/// not finished, whose resume may still need its calls' worktrees. False when one stays.
+/// `workflow clean-up <run>`: cleans up every session the run's journal names, those of forgotten calls and of a
+/// repeated call's earlier tries too, as `harness clean-up` does, which removes its worktree or role clone and drops its
+/// events' payload. Nothing is forced: a worktree that holds a change or a commit nothing else has stays, and is named
+/// with why. Refused for a run a host holds, or one that has not finished, whose resume may still need its calls'
+/// worktrees. False when one stays.
 async fn clean_up_run(client: &mut Client, runs: &Path, run: &str) -> Result<bool> {
     if !is_run_name(run) {
         return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
@@ -243,11 +244,9 @@ async fn clean_up_run(client: &mut Client, runs: &Path, run: &str) -> Result<boo
     if journal.done.is_none() {
         return Err(Error::Refused(format!("{run} has not finished, and a resume may still need its calls' worktrees: resume it to its end first")));
     }
-    let mut calls: Vec<(&String, &journal::Call)> = journal.calls.iter().filter(|(_, call)| call.session.is_some()).collect();
-    calls.sort_by_key(|(key, _)| *key);
     let mut kept = 0;
-    for (key, call) in calls {
-        let session = call.session.as_deref().unwrap_or_default();
+    for opened in &journal.opened {
+        let session = opened.id.as_str();
         let (given, running, gone) = (tokio::time::Instant::now() + AGENT_GOES, Error::Running(session.to_owned()).to_string(), Error::CleanedUp(session.to_owned()).to_string());
         let cleaned = loop {
             match client.call(Op::CleanUp { session: session.to_owned() }).await {
@@ -258,7 +257,7 @@ async fn clean_up_run(client: &mut Client, runs: &Path, run: &str) -> Result<boo
         };
         if let Err(e) = cleaned {
             kept += 1;
-            let call = call.label.as_deref().or(call.role.as_deref()).unwrap_or(key);
+            let call = opened.label.as_deref().unwrap_or(&opened.key);
             eprintln!("harness: the call {call} keeps its worktree (session {session}): {e}");
         }
     }
