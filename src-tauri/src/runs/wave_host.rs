@@ -37,7 +37,7 @@ const ADOPT_EVERY: Duration = Duration::from_secs(2);
 /// How long an ended wave waits for its calls' runs to hear that their agents stopped, before it cleans up.
 const CALLS_SETTLE: Duration = Duration::from_secs(10);
 /// How long a Stop waits for the wave's host to let go before it goes on to stop the wave's runs.
-const HOST_STOPS: Duration = Duration::from_secs(30);
+const HOST_STOPS: Duration = if cfg!(test) { Duration::from_secs(4) } else { Duration::from_secs(30) };
 /// How many of a host's last lines are kept to say why it stopped.
 const SAID_LINES: usize = 40;
 
@@ -50,6 +50,7 @@ pub const WORKSTREAM_PAUSED: &str = "You paused its workstream, so the wave stop
 pub const ONE_AGENT_STOPPED: &str = "You stopped one of its agents, so the wave stopped: its workflow would ask that agent, or another, again. A script step it had started runs to its end.";
 pub const WORKSTREAM_HELD: &str = "Gossamr paused its workstream, or couldn't read it, so the wave was cut. Resume it once the workstream runs again, or stop it.";
 const NO_JOURNAL: &str = "Its workflow never started, so there is nothing to resume. Ask Pip for a new wave.";
+pub const AGENTS_MOVED: &str = "Agents moved to your server meanwhile, and waves run on this Mac's harness only. Move them back in Settings > Harness, then try again.";
 
 /// A host started for a wave: its end, `Err` with what it said last when it stopped before the workflow ended, what
 /// stops it as a kill would, and the harness's data folder, which holds its journal.
@@ -62,6 +63,10 @@ pub struct Hosted {
 /// Starts `harness workflow <args>` in `cwd`.
 pub trait Launch: Send + Sync {
     fn launch(&self, args: Vec<String>, cwd: &Path, env: &RunEnv) -> std::result::Result<Hosted, String>;
+    /// Why no host may start now, as when agents moved since this was made.
+    fn refused(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The harness program beside the app, serving `dir`, given the client token on its stdin and nothing after it.
@@ -69,10 +74,21 @@ pub struct Spawned {
     pub program: PathBuf,
     pub dir: PathBuf,
     pub token: Token,
+    /// The count of moves of agents, and what it was when this was made: a host started after a move would run its
+    /// agents here and not where Settings sends them.
+    pub moves: tokio::sync::watch::Receiver<u64>,
+    pub moves_at: u64,
 }
 
 impl Launch for Spawned {
+    fn refused(&self) -> Option<String> {
+        (*self.moves.borrow() != self.moves_at).then(|| AGENTS_MOVED.to_owned())
+    }
+
     fn launch(&self, args: Vec<String>, cwd: &Path, env: &RunEnv) -> std::result::Result<Hosted, String> {
+        if let Some(why) = self.refused() {
+            return Err(why);
+        }
         let mut command = tokio::process::Command::new(&self.program);
         command.arg("workflow").args(&args).arg("--data").arg(&self.dir).args(["--token-stdin", "--until-stdin-closes"]);
         command.current_dir(cwd).env_clear().envs(env.clone().into_pairs()).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -213,6 +229,10 @@ impl RunService {
                 return Err(Error::Proposal(why));
             }
         };
+        if let Some(why) = place.launch.refused() {
+            self.let_go_of_host(&wave.id);
+            return Err(Error::Proposal(why));
+        }
         let prep = run_name()?;
         let script = place.folder.join("prep.js");
         if let Err(e) = std::fs::write(&script, PREP_SCRIPT) {
@@ -247,8 +267,10 @@ impl RunService {
         if !self.hosted_here(&wave.id) {
             if let Some(run) = wave.workflow.as_deref().or(wave.prep.as_deref()) {
                 if let Ok(summary) = self.summary(run).await {
-                    let ended = wave_host::calls(&summary).into_iter().filter(|call| call.ended).filter_map(|call| call.session).collect();
+                    let calls = wave_host::calls(&summary);
+                    let ended = calls.iter().filter(|call| call.ended).filter_map(|call| call.session.clone()).collect();
                     let _ = self.core.note_wave_calls_ended(ended).await;
+                    self.stop_unfollowed(&wave.id, &calls).await;
                 }
             }
             self.stop_wave_calls(&wave.id).await;
@@ -260,8 +282,11 @@ impl RunService {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             };
-            if tokio::time::timeout(HOST_STOPS, let_go).await.is_err() {
-                eprintln!("the host of wave {} hasn't stopped yet", wave.id);
+            match tokio::time::timeout(HOST_STOPS, let_go).await {
+                // A host stops its calls before it lets go; a Resume that let go on finding the wave stopped started
+                // none and stopped none.
+                Ok(()) => self.stop_wave_calls(&wave.id).await,
+                Err(_) => eprintln!("the host of wave {} hasn't stopped yet; it stops the wave's calls once it has", wave.id),
             }
         }
         (self.changed)(&wave.connection_id);
@@ -279,6 +304,19 @@ impl RunService {
         self.core.wave_ended(wave).await.ok().flatten().is_some_and(HostEnd::is_final)
     }
 
+    /// Stops each session of `calls` that has not ended and that no run follows: the app quit before it took it up, and
+    /// its agent may run on.
+    async fn stop_unfollowed(&self, wave_id: &str, calls: &[Call]) {
+        let Some(on) = &self.harness else { return };
+        let followed: std::collections::HashSet<String> = self.core.wave_call_runs(wave_id).await.unwrap_or_default().into_iter().map(|(session, _)| session).collect();
+        for session in calls.iter().filter(|call| !call.ended).filter_map(|call| call.session.as_ref()).filter(|session| !followed.contains(*session)) {
+            let _ = on.link.call(Op::Cancel { session: session.clone() }).await;
+            if let Err(e) = on.link.call(Op::Close { session: session.clone() }).await {
+                eprintln!("couldn't stop session {session} of wave {wave_id}, which no run follows: {e}");
+            }
+        }
+    }
+
     /// Stops each call of the wave whose run can still be stopped.
     async fn stop_wave_calls(&self, wave_id: &str) {
         for (_, run_id) in self.core.wave_call_runs(wave_id).await.unwrap_or_default() {
@@ -293,6 +331,10 @@ impl RunService {
     /// Removes the worktree of each call of the wave whose journal says it ended, as Clean up does: never by force, so
     /// one that holds work not pushed, or whose agent hasn't stopped, stays. `tried` keeps each one asked once.
     async fn clean_up_ended(&self, wave_id: &str, tried: &mut std::collections::HashSet<String>) {
+        #[cfg(test)]
+        while self.wave_cleanups_held.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         for (_, run_id) in self.core.wave_call_runs(wave_id).await.unwrap_or_default() {
             if tried.contains(&run_id) || self.core.is_wave_call_unended(&run_id).await {
                 continue;
@@ -480,12 +522,14 @@ impl RunService {
                     }
                 }
             };
-            self.adopt_calls(&wave.id, &run, &place).await;
+            if let Some(why) = self.adopt_calls(&wave.id, &run, &place).await {
+                cut.get_or_insert(why);
+            }
             let ended = match cut {
                 Some(why) => Err(why.to_owned()),
                 None => ended,
             };
-            match self.settle_host(&wave.id, &run, ended, &place).await {
+            match self.settle_host(&wave.id, &run, ended, cut.is_some(), &place).await {
                 Some((next, next_hosted)) => {
                     if let Some(stop) = self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&wave.id) {
                         *stop = next_hosted.stop.clone();
@@ -495,16 +539,39 @@ impl RunService {
                 None => break,
             }
         }
+        // Stopped here, by you or the guard, or ended: what still runs of it is stopped, and nothing starts it again. First,
+        // so a clean-up that is slow to end never keeps a call running.
+        let ended_for_good = self.ended_for_good(&wave.id).await;
+        if ended_for_good {
+            self.stop_wave_calls(&wave.id).await;
+        }
         if let Some(task) = cleaning.take() {
             let _ = task.await;
         }
         self.let_go_of_host(&wave.id);
-        // Stopped here, by you or the guard, or ended: what still runs of it is stopped, and nothing starts it again.
-        if self.core.wave_ended(&wave.id).await.ok().flatten().is_some_and(HostEnd::is_final) {
-            self.stop_wave_calls(&wave.id).await;
+        if ended_for_good {
             self.clean_up_calls(&wave.id).await;
         }
         (self.changed)(&wave.connection_id);
+    }
+
+    /// Follows again a call's session that the app no longer follows, as a harness that stopped leaves it, once the
+    /// host has started it again: its questions come to Needs you and the guard watches it.
+    async fn follow_again(&self, session: &str, listed: &mut Option<Value>) {
+        let Some(on) = &self.harness else { return };
+        let Ok(Some((_, follow))) = self.core.session_run(session).await else { return };
+        if !follow.closed || follow.ended {
+            return;
+        }
+        if listed.is_none() {
+            *listed = on.link.call(Op::Sessions).await.ok();
+        }
+        let running = listed.as_ref().and_then(Value::as_array).into_iter().flatten().any(|row| row["id"] == session && row["running"] == true);
+        if running {
+            if let Err(e) = on.link.follow_again(session).await {
+                eprintln!("couldn't follow session {session} again: {e}");
+            }
+        }
     }
 
     async fn summary(&self, run: &str) -> std::result::Result<Value, String> {
@@ -519,10 +586,12 @@ impl RunService {
         let (Ok(summary), Ok(Some(wave))) = (self.summary(run).await, self.core.wave_by_id(wave_id).await) else { return None };
         let config = AppConfig::load(&self.core.data_dir());
         let calls = wave_host::calls(&summary);
+        let mut listed = None;
         for mut call in calls.clone() {
             let Some(session) = call.session.clone() else { continue };
             call.runs_on = runs_on(&config, &summary, &call);
             match self.core.adopt_wave_call(&wave, &session, &call, place.clone.clone(), &place.default_branch).await {
+                Ok(None) if !call.ended => self.follow_again(&session, &mut listed).await,
                 Ok(Some(_)) => {
                     if let Some(on) = &self.harness {
                         if let Err(e) = on.link.follow(&session, 0).await {
@@ -540,10 +609,16 @@ impl RunService {
             (self.changed)(&wave.connection_id);
         }
         // Adopted all the same, so what it already started is followed, then stopped with the rest.
+        self.held(&wave).await
+    }
+
+    /// Stops the wave for good once you paused its workstream; any other pause, or a workstream it can't read, holds it,
+    /// and the answer says why.
+    async fn held(&self, wave: &Wave) -> Option<&'static str> {
         match self.core.workstream_pause(&wave.connection_id, &wave.workstream).await {
             Ok(None) => None,
             Ok(Some(PauseReason::Person)) => {
-                let _ = self.core.stop_hosted_wave(wave_id, WORKSTREAM_PAUSED).await;
+                let _ = self.core.stop_hosted_wave(&wave.id, WORKSTREAM_PAUSED).await;
                 None
             }
             Ok(Some(_)) | Err(_) => Some(WORKSTREAM_HELD),
@@ -551,7 +626,7 @@ impl RunService {
     }
 
     /// What the end of `run` means for the wave: the next host to follow, after a prep whose choice passed, or none.
-    async fn settle_host(&self, wave_id: &str, run: &str, ended: std::result::Result<(), String>, place: &Place) -> Option<(String, Hosted)> {
+    async fn settle_host(&self, wave_id: &str, run: &str, ended: std::result::Result<(), String>, held: bool, place: &Place) -> Option<(String, Hosted)> {
         let wave = self.core.wave_by_id(wave_id).await.ok().flatten()?;
         if self.core.wave_ended(wave_id).await.ok().flatten().is_some_and(HostEnd::is_final) {
             return None;
@@ -572,7 +647,7 @@ impl RunService {
             }
         };
         let done = &summary["done"];
-        if done.is_null() {
+        if summary["finished"] != true {
             let calls = wave_host::calls(&summary);
             let stopped = &summary["stopped"];
             let why = stopped["why"].as_str().map(plain_said).or(said);
@@ -590,10 +665,19 @@ impl RunService {
             return None;
         }
         if wave.prep.as_deref() == Some(run) && wave.workflow.is_none() {
+            // The prep that finished is kept: Resume hands over from it.
+            if held {
+                let _ = self.core.note_wave_end(wave_id, None, said.as_deref(), &[], &[]).await;
+                return None;
+            }
             return match self.after_prep(&wave, done, place).await {
                 Ok(next) => Some(next),
-                Err(why) => {
+                Err(NoHandover::Refused(why)) => {
                     let _ = self.core.note_wave_end(wave_id, Some(HostEnd::Failed), Some(&format!("Gossamr refused the prep's choice: {why}")), &[], &[]).await;
+                    None
+                }
+                Err(NoHandover::Later(why)) => {
+                    let _ = self.core.note_wave_end(wave_id, None, Some(&why), &[], &[]).await;
                     None
                 }
             };
@@ -604,21 +688,31 @@ impl RunService {
     }
 
     /// Checks the prep's choice, notes it on the wave, and starts the wave workflow with it.
-    async fn after_prep(&self, wave: &Wave, done: &Value, place: &Place) -> std::result::Result<(String, Hosted), String> {
-        let checked = wave_host::checked_args(done, &wave.entries, &[place.default_branch.as_str()])?;
-        let taken = self.core.branches_taken(&wave.repo, &wave_host::branches(&checked)).await.map_err(|e| e.to_string())?;
+    async fn after_prep(&self, wave: &Wave, done: &Value, place: &Place) -> std::result::Result<(String, Hosted), NoHandover> {
+        let checked = wave_host::checked_args(done, &wave.entries, &[place.default_branch.as_str()]).map_err(NoHandover::Refused)?;
+        // GitHub that couldn't answer refuses nothing: Resume asks again.
+        let taken = self.core.branches_taken(&wave.repo, &wave_host::branches(&checked)).await.map_err(|e| NoHandover::Later(e.to_string()))?;
         if !taken.is_empty() {
-            return Err(format!("{} is already a branch of {}", taken.join(", "), wave.repo));
+            return Err(NoHandover::Refused(format!("{} is already a branch of {}", taken.join(", "), wave.repo)));
         }
-        // Stopped while the branches were asked of GitHub: no workflow starts.
+        // Stopped or held while the branches were asked of GitHub: no workflow starts.
+        if let Some(why) = self.held(wave).await {
+            return Err(NoHandover::Later(why.into()));
+        }
         if self.ended_for_good(&wave.id).await {
-            return Err(YOU_STOPPED.into());
+            return Err(NoHandover::Refused(YOU_STOPPED.into()));
+        }
+        if let Some(why) = place.launch.refused() {
+            return Err(NoHandover::Later(why));
         }
         let mut args = wave_host::run_wave_args(&checked, &wave.repo, &wave.plan, &text(&place.root), &text(&place.folder.join("tmp")));
         // The pipeline files feedback about itself in its own repo, which is no part of this wave.
         args["feedback"] = false.into();
-        let workflow = run_name().map_err(|e| e.to_string())?;
-        self.core.note_wave_workflow(&wave.id, &workflow, &args).await.map_err(|e| e.to_string())?;
+        let workflow = run_name().map_err(|e| NoHandover::Later(e.to_string()))?;
+        // Noted only while it has not ended for good, so a Stop since the read above starts no workflow.
+        if !self.core.note_wave_workflow(&wave.id, &workflow, &args).await.map_err(|e| NoHandover::Later(e.to_string()))? {
+            return Err(NoHandover::Refused(YOU_STOPPED.into()));
+        }
         let mut words = vec!["run".into(), text(&place.root.join(RUN_WAVE)), "--args".into(), args.to_string(), "--run".into(), workflow.clone()];
         // The pipeline's own role definitions, for a role on a provider that can't run one as Claude does.
         words.extend(["--scripts".into(), text(&place.root.join("scripts")), "--roles".into(), text(&place.root.join("agents"))]);
@@ -626,9 +720,15 @@ impl RunService {
             words.extend(["--roles-on".into(), text(&place.roles_on())]);
         }
         words.extend(place.common(&wave.repo));
-        let hosted = place.launch.launch(words, place.cwd(), &place.env)?;
+        let hosted = place.launch.launch(words, place.cwd(), &place.env).map_err(NoHandover::Refused)?;
         Ok((workflow, hosted))
     }
+}
+
+/// Why the prep's choice started no workflow: for good, or until Resume hands over again.
+enum NoHandover {
+    Refused(String),
+    Later(String),
 }
 
 /// The login a call runs on, as Settings names it, and its model when the roles-on file gave one.
@@ -644,6 +744,18 @@ fn runs_on(config: &AppConfig, summary: &Value, call: &Call) -> Option<ModelChoi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_host_made_before_agents_moved_to_your_server_starts_nothing() {
+        let (moves, moved) = tokio::sync::watch::channel(4);
+        let spawned = Spawned { program: "/nowhere/harness".into(), dir: "/nowhere".into(), token: Token::random(), moves: moved, moves_at: 4 };
+        let started = spawned.launch(vec![], Path::new("/"), &RunEnv::from_pairs(Vec::<(String, String)>::new()));
+        assert!(started.is_err_and(|why| why.contains("didn't start")), "agents still here: it tries");
+        moves.send_modify(|n| *n += 1);
+        assert_eq!(spawned.refused().as_deref(), Some(AGENTS_MOVED));
+        let refused = spawned.launch(vec![], Path::new("/"), &RunEnv::from_pairs(Vec::<(String, String)>::new())).err();
+        assert_eq!(refused.as_deref(), Some(AGENTS_MOVED));
+    }
 
     #[test]
     fn a_hosts_last_words_are_the_persons_without_the_harnesss_own_commands() {

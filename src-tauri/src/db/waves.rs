@@ -111,6 +111,16 @@ impl Db {
         Ok(())
     }
 
+    /// Moves run `run_id` from the session it followed to `session`, the call's new one, as a call of `wave_id`.
+    pub fn rebind_wave_call(&self, run_id: &str, wave_id: &str, session: &str) -> Result<()> {
+        self.atomically(|db| {
+            db.conn.execute("DELETE FROM wave_calls WHERE run_id = ?1", [run_id])?;
+            db.conn.execute("DELETE FROM run_sessions WHERE run_id = ?1", [run_id])?;
+            db.insert_wave_call(run_id, wave_id, session)?;
+            db.bind_run_session(run_id, session)
+        })
+    }
+
     /// Notes that the call whose session is `session` ended, as its journal says.
     pub fn note_wave_call_ended(&self, session: &str) -> Result<bool> {
         Ok(self.conn.execute("UPDATE wave_calls SET ended = 1 WHERE session = ?1 AND ended = 0", [session])? == 1)
@@ -131,14 +141,14 @@ impl Db {
         Ok(changed == 1)
     }
 
-    /// Notes the wave workflow's run, and the checked arguments it was started with.
-    pub fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<()> {
-        // A Stop that came just before keeps saying why.
-        self.conn.execute(
-            "UPDATE waves SET workflow = ?2, args = ?3, said = CASE WHEN ended IS NULL OR ended = 'host_failed' THEN NULL ELSE said END WHERE id = ?1",
+    /// Notes the wave workflow's run, and the checked arguments it was started with. False when the wave ended for good,
+    /// so no workflow starts.
+    pub fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE waves SET workflow = ?2, args = ?3, said = NULL WHERE id = ?1 AND (ended IS NULL OR ended = 'host_failed')",
             params![id, workflow, args.to_string()],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Notes why a wave on the host stopped, how it ended when it did, the steps it left unfinished and the calls it
