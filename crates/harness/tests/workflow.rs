@@ -1093,7 +1093,7 @@ fn a_finished_runs_calls_keep_their_worktrees_until_its_clean_up_which_keeps_one
     let out = serving.run("return await parallel([() => agent('a', { label: 'first' }), () => agent('b', { label: 'second' })])", &["--repo", "acme/webshop"]);
     assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }]), "{}", String::from_utf8_lossy(&out.stderr));
     let run = run_name(&out);
-    let line = format!("`harness workflow clean-up {run} --token-stdin`");
+    let line = format!("`harness workflow clean-up {run} --data '{}' --token-stdin`", serving.dir.display());
     assert!(String::from_utf8_lossy(&out.stderr).contains(&line), "{}", String::from_utf8_lossy(&out.stderr));
     let folders = serving.folders();
     assert!(folders.len() == 2 && folders.iter().all(|folder| folder.join(".git").is_file()), "they stay till you clean up: {folders:?}");

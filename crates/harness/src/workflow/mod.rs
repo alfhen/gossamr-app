@@ -198,7 +198,7 @@ pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, 
     if let Some(value) = &journal.done {
         println!("{value}");
         if !tied {
-            eprintln!("{}", clean_up_line(&run));
+            eprintln!("{}", clean_up_line(&run, &dir, crate::store::default_dir().as_deref()));
         }
         return Ok(true);
     }
@@ -222,9 +222,11 @@ pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, 
     host.run(&folder).await
 }
 
-/// What a run that finished tells the person who started it by hand.
-fn clean_up_line(run: &str) -> String {
-    format!("harness: its calls' worktrees stay, so you can read their sessions; to remove them, `harness workflow clean-up {run} --token-stdin`")
+/// What a run that finished tells the person who started it by hand: with `--data` unless `data` is the folder the
+/// command finds by itself, so it reaches the harness this run used.
+fn clean_up_line(run: &str, data: &Path, default: Option<&Path>) -> String {
+    let data = if default == Some(data) { String::new() } else { format!(" --data {}", crate::fresh::quoted(data)) };
+    format!("harness: its calls' worktrees stay, so you can read their sessions; to remove them, `harness workflow clean-up {run}{data} --token-stdin`")
 }
 
 /// `workflow clean-up <run>`: cleans up every session the run's journal names, those of forgotten calls and of a
@@ -418,7 +420,7 @@ impl Host {
                         eprintln!("harness: workflow {} done, {} calls replayed from its journal", self.run, self.replayed.load(Ordering::Relaxed));
                         println!("{value}");
                         if !self.tied {
-                            eprintln!("{}", clean_up_line(&self.run));
+                            eprintln!("{}", clean_up_line(&self.run, &self.dir, crate::store::default_dir().as_deref()));
                         }
                         return Ok(true);
                     } else if let Some(why) = message["failed"].as_str() {
@@ -1163,6 +1165,15 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clean_up_line_names_the_data_folder_unless_the_command_would_find_it_by_itself() {
+        let (data, other) = (Path::new("/srv/harness data"), Path::new("/srv/default"));
+        assert!(clean_up_line("wf-0123abcd", data, Some(data)).ends_with("`harness workflow clean-up wf-0123abcd --token-stdin`"));
+        for default in [Some(other), None] {
+            assert!(clean_up_line("wf-0123abcd", data, default).ends_with("`harness workflow clean-up wf-0123abcd --data '/srv/harness data' --token-stdin`"));
+        }
+    }
 
     #[test]
     fn a_shell_word_is_read_as_bash_reads_one_quoted_as_agent_pr_pipelines_shq_quotes_it() {
