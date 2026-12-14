@@ -88,6 +88,8 @@ pub struct Wave {
     /// The steps that started and didn't finish before its host stopped, so may have written to GitHub. Resume runs
     /// them again, once you have checked them.
     pub unsure: Vec<String>,
+    /// Each call of its prep and its workflow, as their journals last said, in the order they started.
+    pub calls: Vec<crate::domain::wave_host::WaveCall>,
     #[serde(skip)]
     pub unsure_keys: Vec<String>,
     /// Calls that started and that the workflow no longer asks: Resume goes on without them.

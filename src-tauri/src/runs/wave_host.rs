@@ -583,9 +583,9 @@ impl RunService {
         on.link.call(Op::Workflow { run: run.to_owned() }).await
     }
 
-    /// Follows, as a run of the wave, each session the host opened that no run follows yet, and notes the calls that
-    /// ended. Stops the wave for good once you paused its workstream; any other pause, or a workstream it can't read,
-    /// cuts it, and the answer says why.
+    /// Follows, as a run of the wave, each session the host opened that no run follows yet, lists the calls on the
+    /// wave and notes the calls that ended. Stops the wave for good once you paused its workstream; any other pause, or
+    /// a workstream it can't read, cuts it, and the answer says why.
     async fn adopt_calls(&self, wave_id: &str, run: &str, place: &Place) -> Option<&'static str> {
         let (Ok(summary), Ok(Some(wave))) = (self.summary(run).await, self.core.wave_by_id(wave_id).await) else { return None };
         let config = AppConfig::load(&self.core.data_dir());
@@ -610,6 +610,10 @@ impl RunService {
         }
         let ended: Vec<String> = calls.iter().filter(|call| call.ended).filter_map(|call| call.session.clone()).collect();
         if let Ok(true) = self.core.note_wave_calls_ended(ended).await {
+            (self.changed)(&wave.connection_id);
+        }
+        let runs = self.core.wave_call_runs(wave_id).await.unwrap_or_default();
+        if let Ok(true) = self.core.note_wave_calls(wave_id, run, wave_host::listed(run, &calls, &config.providers, &runs)).await {
             (self.changed)(&wave.connection_id);
         }
         // Adopted all the same, so what it already started is followed, then stopped with the rest.
