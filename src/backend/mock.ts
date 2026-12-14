@@ -1823,6 +1823,7 @@ function landedWave(workstream: string): Wave {
     unsure: [],
     forget: [],
     resumable: false,
+    calls: [],
     landing: [
       { pr: "H1", number: 41, merged: true, said: "Merged as 5a5a5a5.", sha: null, blocked: null },
       { pr: "H2", number: 42, merged: false, said: "You merge it: CI is green doesn't hold: e2e failed.", sha: "c0ffee0000000000000000000000000000000042", blocked: "CI is green" },
