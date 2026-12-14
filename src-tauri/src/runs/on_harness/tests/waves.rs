@@ -362,3 +362,728 @@ async fn a_waves_workflow_that_starts_after_its_turn_reopens_the_run_and_its_end
     assert_eq!(finished.loose_ends, Some(crate::domain::LooseEnds { unreported: true, ..Default::default() }), "the finish says what it left, as a turn's end does");
     assert_eq!(wave_state(&rig, &wave).await, WaveState::Blocked, "a wave that gave no report can be resumed");
 }
+
+/// What the prep answers, and what each of the stand-in pipeline's agents answers too: the mock plays one script.
+const PREPARES: &str = r#"{"prompt": null}
+{"call": {"name": "result", "input": {"prs": [{"id": "T01", "title": "Add the cart", "branch": "feat/cart", "notes": "Build plan entry T01."}], "checks": ["cargo test"], "context": "A shop."}}}
+{"end": "done"}"#;
+
+/// A stand-in for agent-pr-pipeline: its wave workflow opens the pull request with a step that writes, builds with an
+/// agent, then waits on a slow step until the test lets it go. Each step counts its runs in the wave's temp folder.
+fn stand_in_pipeline(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join("workflows")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::create_dir_all(root.join("agents")).unwrap();
+    std::fs::write(root.join("agents/implementer.md"), "---\nname: implementer\n---\n\nYou build one plan entry.\n").unwrap();
+    std::fs::write(
+        root.join("workflows/run-wave.js"),
+        "const io = name => `PIPELINE_IO_TMP=${args.tmp} bash ${args.pluginRoot}/scripts/io.sh ${name}`\n\
+         await agentPrPipelineScript({ command: io('opened.sh'), label: 'Open PR' })\n\
+         await agent(`Build ${args.prs[0].id}`, { label: 'Implement', agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree' })\n\
+         await agentPrPipelineScript({ command: io('slow.sh'), label: 'Bot status' })\n\
+         return { prs: args.prs.map(pr => ({ id: pr.id, ready: true })) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/io.sh"),
+        "echo run >> \"$PIPELINE_IO_TMP/$1.count\"\n\
+         [ \"$1\" = opened.sh ] && sleep 0.4\n\
+         while [ \"$1\" = slow.sh ] && [ ! -e \"$PIPELINE_IO_TMP/release\" ]; do sleep 0.1; done\n\
+         echo ok\n",
+    )
+    .unwrap();
+}
+
+async fn until_wave(rig: &Rig, id: &str, what: &str, done: impl Fn(&Wave) -> bool) -> Wave {
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let wave = rig.fx.core.wave_in(&rig.fx.scope, id).await.unwrap();
+            if done(&wave) {
+                return wave;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    match waited {
+        Ok(wave) => wave,
+        Err(_) => panic!("the wave never {what}: {:?}", rig.fx.core.wave_in(&rig.fx.scope, id).await.map(|w| (w.state, w.said, w.workflow, w.unsure))),
+    }
+}
+
+fn runs_of(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+#[tokio::test]
+async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_without_repeating_a_step_that_ended() {
+    let (_repo, _, git) = bare_repo();
+    let mut served = Served::idle();
+    // The harness's own data folder, where the host keeps its journals, as the app's harness does.
+    let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
+    served.serve_on(PREPARES, 8, setup);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, MOCK, 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    repo_files(rig.fx.github_routes.as_ref().unwrap(), true, true);
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+
+    let tmp = rig.fx.core.data_dir().join("waves").join(&wave.id).join("tmp");
+    let running = until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    assert_eq!(running.state, WaveState::Running);
+    let args = running.args.clone().expect("what the prep chose is on the wave");
+    assert_eq!((&args["prs"][0]["branch"], &args["repo"], &args["feedback"]), (&serde_json::json!("feat/cart"), &serde_json::json!("acme/webshop"), &serde_json::json!(false)));
+    // Read from the journal every few seconds while the host runs.
+    let calls = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let calls = rig.fx.core.with_app_db(|db| db.wave_calls(&wave.id)).await.unwrap();
+            if calls.len() == 2 {
+                return calls;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+    let calls = calls.await.expect("the prep's agent and the build's, each followed as a run");
+    for (_, run) in &calls {
+        let run = rig.fx.core.run(run).await.unwrap().unwrap();
+        assert_eq!(run.spec.role.as_str(), crate::runs::consumer::WAVE_ROLE);
+        assert!(rig.fx.core.is_wave_run(&run.id).await, "Pip neither wakes for nor answers a wave's agent");
+        assert_eq!(rig.fx.core.wave_run(&run.id).await, None, "the guard lets it start no workflow, merge or push to the default branch");
+    }
+    // Each call that ended clean gives up its worktree, while the wave still runs.
+    for (_, run) in &calls {
+        let gone = async {
+            while rig.svc.load(run).await.unwrap().worktree_removed_at.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), gone).await.unwrap_or_else(|_| panic!("run {run} kept its worktree"));
+    }
+
+    // The app quits: its host goes with it.
+    let stop = rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap();
+    stop.notify_one();
+    let cut = until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted).await;
+    assert_eq!(cut.unsure, ["Bot status"], "only the step that started and did not end is put to you: {:?}", cut.said);
+
+    std::fs::write(tmp.join("release"), "").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    let done = until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+    assert!(done.unsure.is_empty());
+    assert_eq!(runs_of(&tmp.join("opened.sh.count")), 1, "the step that wrote and ended is replayed from the journal, not run again");
+    assert_eq!(runs_of(&tmp.join("slow.sh.count")), 2, "the unsure step runs again only on your Resume");
+    let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+}
+
+#[tokio::test]
+async fn a_prep_that_names_a_branch_the_repo_has_fails_the_wave_and_says_so_before_any_build() {
+    let (_repo, _, git) = bare_repo();
+    let mut served = Served::idle();
+    let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
+    served.serve_on(PREPARES, 8, setup);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, MOCK, 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    let routes = rig.fx.github_routes.clone().unwrap();
+    repo_files(&routes, true, true);
+    crate::codehost::github::testserver::add_route(&routes, "/repos/acme/webshop/branches/feat/cart", vec![crate::codehost::github::testserver::Reply::ok(r#"{"name": "feat/cart"}"#)]);
+    crate::codehost::github::testserver::add_route(&routes, "/repos/acme/webshop/contents/docs/goals.md?ref=refs%2Fheads%2Ffeat%2Fcart", vec![crate::codehost::github::testserver::file_reply("# Goals\n")]);
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let failed = until_wave(&rig, &wave.id, "failed", |w| w.state == WaveState::Failed).await;
+    assert_eq!(failed.said.as_deref(), Some("Gossamr refused the prep's choice: feat/cart is already a branch of acme/webshop"));
+    assert!(failed.workflow.is_none() && failed.args.is_none(), "no workflow started");
+    let tmp = rig.fx.core.data_dir().join("waves").join(&wave.id).join("tmp");
+    assert_eq!(runs_of(&tmp.join("opened.sh.count")), 0);
+}
+
+#[tokio::test]
+async fn a_role_that_cant_run_refuses_the_start_and_the_wave_says_which_and_why() {
+    let served = Served::new(PREPARES, 4);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, "claude", 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    repo_files(rig.fx.github_routes.as_ref().unwrap(), true, true);
+    crate::config::AppConfig::update(&rig.fx.core.data_dir(), |config| {
+        config.providers.push(crate::connections::ProviderInstance { id: "codex".into(), driver: crate::connections::Driver::Codex, display_name: "Codex".into(), ..crate::connections::default_claude() });
+        config.set_wave_role("reviewer", Some(&crate::model_choice::ModelChoice { instance_id: "codex".into(), model: "default".into(), effort: None })).unwrap();
+    })
+    .unwrap();
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap_err().to_string();
+    assert!(refused.starts_with("The role reviewer runs on Codex, which needs a model picked for it"), "{refused}");
+    let wave = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!((wave.state, wave.said.as_deref()), (WaveState::Proposed, Some(refused.as_str())), "it stays proposed and says why");
+    assert!(sessions(&served).await.is_empty(), "nothing ran");
+}
+
+/// A wave on the host on the mock and the fake GitHub, with the stand-in pipeline at its root, proposed.
+async fn host_wave(script: &str) -> (Served, Rig, tempfile::TempDir, std::path::PathBuf, Wave, std::path::PathBuf, tempfile::TempDir) {
+    let (repo, _, git) = bare_repo();
+    let mut served = Served::idle();
+    let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
+    served.serve_on(script, 8, setup);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, MOCK, 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    repo_files(rig.fx.github_routes.as_ref().unwrap(), true, true);
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    let tmp = rig.fx.core.data_dir().join("waves").join(&wave.id).join("tmp");
+    (served, rig, pipeline, root, wave, tmp, repo)
+}
+
+/// The run that follows the wave's build call, once it has one.
+async fn build_run(rig: &Rig, wave: &str) -> String {
+    let found = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            for (_, run) in rig.fx.core.wave_call_runs(wave).await.unwrap() {
+                if rig.fx.core.run(&run).await.unwrap().is_some_and(|r| r.spec.brief.starts_with("Implement")) {
+                    return run;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    found.await.expect("the wave's build call was followed")
+}
+
+/// Each agent waits a while before it answers, so a call is still running when the test acts.
+const PREPARES_SLOWLY: &str = r#"{"prompt": null}
+{"sleep": 2500}
+{"call": {"name": "result", "input": {"prs": [{"id": "T01", "title": "Add the cart", "branch": "feat/cart", "notes": "Build plan entry T01."}], "checks": ["cargo test"], "context": "A shop."}}}
+{"end": "done"}"#;
+
+#[tokio::test]
+async fn stopping_a_host_wave_or_its_workstream_stops_its_host_and_its_calls_and_the_workflow_starts_none_again() {
+    for by_workstream in [false, true] {
+        let (served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES_SLOWLY).await;
+        // As run-wave.js's own call(): a call that fails is asked once more, in a new session.
+        let run_wave = std::fs::read_to_string(root.join("workflows/run-wave.js")).unwrap().replace(
+            "await agent(`Build ${args.prs[0].id}`, { label: 'Implement', agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree' })",
+            "const build = () => agent(`Build ${args.prs[0].id}`, { label: 'Implement', agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree' })\ntry { await build() } catch (e) { await build() }",
+        );
+        std::fs::write(root.join("workflows/run-wave.js"), run_wave).unwrap();
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+        let building = build_run(&rig, &wave.id).await;
+        let building = rig.svc.load(&building).await.unwrap();
+        until_state(&rig, &building, RunState::Working).await;
+
+        let said = if by_workstream {
+            rig.svc.stop_workstream(&rig.fx.scope, &wave.workstream).await.unwrap();
+            crate::runs::wave_host::WORKSTREAM_STOPPED
+        } else {
+            crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+            crate::runs::wave_host::YOU_STOPPED
+        };
+        assert!(!hosted(&rig, &wave.id), "Stop returns once the host let go, so no run it stops next can be asked again");
+        let stopped = until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped).await;
+        assert_eq!((stopped.said.as_deref(), stopped.resumable), (Some(said), false));
+        until_state(&rig, &building, RunState::Stopped).await;
+        // Its call never ended, but the wave did for good: its worktree goes, as Clean up's would.
+        let gone = async {
+            while rig.svc.load(&building.id).await.unwrap().worktree_removed_at.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), gone).await.expect("the stopped call's worktree was removed");
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert_eq!(sessions(&served).await.len(), 2, "no call was started again (by_workstream {by_workstream})");
+        assert_eq!(runs_of(&tmp.join("slow.sh.count")), 0, "the workflow went no further");
+        let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err();
+        assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+    }
+}
+
+fn hosted(rig: &Rig, wave: &str) -> bool {
+    rig.fx.core.hosting.lock().unwrap().contains_key(wave)
+}
+
+#[tokio::test]
+async fn a_host_whose_workflow_fails_ends_the_wave_failed_with_why_and_you_can_end_it_or_resume_it_until_its_journal_is_gone() {
+    for journal_gone in [false, true] {
+        let (served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES).await;
+        let run_wave = std::fs::read_to_string(root.join("workflows/run-wave.js")).unwrap();
+        std::fs::write(root.join("workflows/run-wave.js"), format!("if ((await import('node:fs')).existsSync(`${{args.tmp}}/fail`)) throw new Error('no prs to build')\n{run_wave}")).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("fail"), "").unwrap();
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+        let failed = until_wave(&rig, &wave.id, "failed", |w| w.state == WaveState::Failed && !hosted(&rig, &w.id)).await;
+        assert!(failed.said.as_deref().is_some_and(|said| said.contains("no prs to build")), "{:?}", failed.said);
+        assert!(failed.resumable, "a workflow that failed runs again from what finished on your Resume");
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+        let again = until_wave(&rig, &wave.id, "failed again", |w| w.state == WaveState::Failed && !hosted(&rig, &w.id)).await;
+        assert!(again.resumable);
+
+        if journal_gone {
+            std::fs::remove_dir_all(served.dir.join(harness::workflow::FOLDER).join(again.workflow.as_deref().unwrap())).unwrap();
+            crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+            let gone = until_wave(&rig, &wave.id, "ended", |w| w.state == WaveState::Failed && !w.resumable && !hosted(&rig, &w.id)).await;
+            assert!(gone.said.as_deref().is_some_and(|said| said.contains("nothing to resume")), "{:?}", gone.said);
+        } else {
+            crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+            let ended = until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped).await;
+            assert!(!ended.resumable, "ended by hand, for good");
+        }
+        let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err();
+        assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+    }
+}
+
+#[tokio::test]
+async fn a_wave_whose_changed_workflow_no_longer_asks_a_step_that_started_puts_it_to_you_and_resume_goes_on_without_it() {
+    let (_served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted && !hosted(&rig, &w.id)).await;
+
+    let run_wave = std::fs::read_to_string(root.join("workflows/run-wave.js")).unwrap().replace("await agentPrPipelineScript({ command: io('slow.sh'), label: 'Bot status' })\n", "");
+    std::fs::write(root.join("workflows/run-wave.js"), run_wave).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    let asked = until_wave(&rig, &wave.id, "asked to forget", |w| !w.forget.is_empty() && !hosted(&rig, &w.id)).await;
+    assert_eq!((asked.state, asked.forget.as_slice(), asked.unsure.as_slice(), asked.resumable), (WaveState::Interrupted, ["Bot status".to_owned()].as_slice(), [].as_slice(), true));
+
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    let done = until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+    assert!(done.forget.is_empty());
+    assert_eq!(runs_of(&tmp.join("slow.sh.count")), 1, "the forgotten step never ran again");
+}
+
+#[tokio::test]
+async fn a_hosts_session_is_followed_as_soon_as_its_journal_names_it() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    // The build's session opens a moment after its workflow's host starts, while the step before it runs.
+    let wf = until_wave(&rig, &wave.id, "started its workflow", |w| w.workflow.is_some()).await.workflow.unwrap();
+    let journal = served.dir.join(harness::workflow::FOLDER).join(&wf).join("journal.jsonl");
+    let named = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if std::fs::read_to_string(&journal).unwrap_or_default().lines().any(|line| line.starts_with("{\"session\"")) {
+                return std::time::Instant::now();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    let named = named.await.expect("the journal named the build's session");
+    build_run(&rig, &wave.id).await;
+    let after = named.elapsed();
+    assert!(after < std::time::Duration::from_millis(800), "followed {after:?} after the journal named it");
+}
+
+#[tokio::test]
+async fn a_host_call_that_begins_to_merge_is_stopped_on_sight_and_ends_its_wave_for_good() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(MERGES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let stopped = until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped && !hosted(&rig, &w.id)).await;
+    assert_eq!((stopped.said.as_deref(), stopped.resumable, stopped.workflow.as_deref()), (Some(WAVE_MERGES), false, None));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(sessions(&served).await.len(), 1, "nothing of the wave started again");
+    let refused = crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+}
+
+#[tokio::test]
+async fn a_stop_while_the_prep_hands_over_to_the_workflow_starts_no_workflow() {
+    let (served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    // Asking GitHub whether the prep's branch is new takes a while, as it can.
+    let asked = "/repos/acme/webshop/branches/feat/cart";
+    rig.fx.github_route(asked, vec![crate::codehost::github::testserver::Reply::status(404, r#"{"message": "Not Found"}"#).after(std::time::Duration::from_secs(3))]);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let handing_over = async {
+        while !rig.fx.github_seen().iter().any(|(_, target)| target == asked) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), handing_over).await.expect("the prep ended and its branch was asked of GitHub");
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+    let stopped = until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped && !hosted(&rig, &w.id)).await;
+    assert_eq!(stopped.said.as_deref(), Some(crate::runs::wave_host::YOU_STOPPED));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(runs_of(&tmp.join("opened.sh.count")), 0, "the workflow never ran");
+    assert_eq!(stopped.workflow, None, "nor was it started");
+    assert_eq!(sessions(&served).await.len(), 1, "only the prep's agent ran");
+}
+
+#[tokio::test]
+async fn stopping_one_agent_of_a_host_wave_stops_the_wave_for_good_so_its_workflow_asks_none_again() {
+    let (served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES_SLOWLY).await;
+    // As run-wave.js's own call(): a call that fails is asked once more, in a new session.
+    let run_wave = std::fs::read_to_string(root.join("workflows/run-wave.js")).unwrap().replace(
+        "await agent(`Build ${args.prs[0].id}`, { label: 'Implement', agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree' })",
+        "const build = () => agent(`Build ${args.prs[0].id}`, { label: 'Implement', agentType: 'agent-pr-pipeline:implementer', isolation: 'worktree' })\ntry { await build() } catch (e) { await build() }",
+    );
+    std::fs::write(root.join("workflows/run-wave.js"), run_wave).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+    until_state(&rig, &building, RunState::Working).await;
+    rig.svc.stop(&building.id).await.unwrap();
+    let stopped = until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped && !hosted(&rig, &w.id)).await;
+    assert_eq!((stopped.said.as_deref(), stopped.resumable), (Some(crate::runs::wave_host::ONE_AGENT_STOPPED), false));
+    until_state(&rig, &building, RunState::Stopped).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(sessions(&served).await.len(), 2, "no call was asked again");
+    assert_eq!(runs_of(&tmp.join("slow.sh.count")), 0, "the workflow went no further");
+}
+
+#[tokio::test]
+async fn a_pause_gossamr_made_cuts_a_host_wave_for_you_to_resume_and_your_own_pause_stops_it_for_good() {
+    for by_you in [false, true] {
+        let (_served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(PREPARES_SLOWLY).await;
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+        let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+        until_state(&rig, &building, RunState::Working).await;
+        let reason = if by_you { crate::domain::workstream::PauseReason::Person } else { crate::domain::workstream::PauseReason::Ceiling };
+        rig.fx.core.pause_workstream(&rig.fx.scope, &wave.workstream, reason, crate::domain::Actor::Person).await.unwrap();
+        let held = until_wave(&rig, &wave.id, "was held", |w| w.state != WaveState::Running && !hosted(&rig, &w.id)).await;
+        let expected = if by_you { (WaveState::Stopped, crate::runs::wave_host::WORKSTREAM_PAUSED, false) } else { (WaveState::Interrupted, crate::runs::wave_host::WORKSTREAM_HELD, true) };
+        assert_eq!((held.state, held.said.as_deref().unwrap_or_default(), held.resumable), expected, "by you {by_you}");
+    }
+}
+
+#[tokio::test]
+async fn a_host_whose_runner_dies_ends_the_wave_failed_and_your_resume_goes_on() {
+    let (_served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    let run_wave = std::fs::read_to_string(root.join("workflows/run-wave.js")).unwrap();
+    std::fs::write(root.join("workflows/run-wave.js"), format!("if ((await import('node:fs')).existsSync(`${{args.tmp}}/die`)) process.exit(3)\n{run_wave}")).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("die"), "").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let failed = until_wave(&rig, &wave.id, "failed", |w| w.state == WaveState::Failed && !hosted(&rig, &w.id)).await;
+    assert!(failed.said.as_deref().is_some_and(|said| said.contains("runner stopped before the workflow ended")), "{:?}", failed.said);
+    assert!(failed.resumable, "a runner that died runs again from what finished on your Resume");
+
+    std::fs::remove_file(tmp.join("die")).unwrap();
+    std::fs::write(tmp.join("release"), "").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    until_wave(&rig, &wave.id, "finished", |w| w.state == WaveState::Done).await;
+}
+
+#[tokio::test]
+async fn a_wave_whose_unfinished_steps_file_changed_puts_it_to_you_to_go_on_without() {
+    let (_served, rig, _pipeline, root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted && !hosted(&rig, &w.id)).await;
+
+    let io = std::fs::read_to_string(root.join("scripts/io.sh")).unwrap();
+    std::fs::write(root.join("scripts/io.sh"), format!("{io}# changed\n")).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    let asked = until_wave(&rig, &wave.id, "asked to forget", |w| !w.forget.is_empty() && !hosted(&rig, &w.id)).await;
+    assert_eq!((asked.state, asked.forget.as_slice(), asked.resumable), (WaveState::Interrupted, ["Bot status".to_owned()].as_slice(), true));
+    assert!(asked.said.as_deref().is_some_and(|said| said.contains("changed since it started")), "{:?}", asked.said);
+    assert_eq!(runs_of(&tmp.join("slow.sh.count")), 1, "the changed step did not run");
+}
+
+#[tokio::test]
+async fn clean_up_waits_for_a_waves_call_to_end_and_never_removes_a_worktree_with_work_in_it() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(PREPARES_SLOWLY).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+    let building = until_state(&rig, &building, RunState::Working).await;
+    let refused = rig.svc.cleanup(&building.id).await.unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_CALL_CLEANUP);
+
+    let session = building.harness_session.clone().unwrap();
+    let listed = sessions(&served).await.into_iter().find(|row| row["id"] == session.as_str()).unwrap();
+    let worktree = std::path::PathBuf::from(listed["cwd"].as_str().unwrap());
+    std::fs::write(worktree.join("notes.txt"), "not committed\n").unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+    until_wave(&rig, &wave.id, "stopped", |w| w.state == WaveState::Stopped && !hosted(&rig, &w.id)).await;
+    until_state(&rig, &building, RunState::Stopped).await;
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(worktree.join("notes.txt").exists(), "the worktree with work in it stays");
+    assert_eq!(rig.svc.load(&building.id).await.unwrap().worktree_removed_at, None);
+    // Once the wave ended for good, Clean up takes it, and refuses as git would.
+    match rig.svc.cleanup(&building.id).await.unwrap() {
+        crate::runs::cleanup::Cleanup::Refused { .. } => {}
+        other => panic!("cleaned up a worktree with work in it: {other:?}"),
+    }
+    assert!(worktree.join("notes.txt").exists());
+}
+
+#[tokio::test]
+async fn a_second_start_at_the_same_time_changes_nothing_of_the_wave_the_first_started() {
+    let (_served, rig, _pipeline, root, wave, _tmp, _repo) = host_wave(PREPARES_SLOWLY).await;
+    // One Start's check of the goals document is answered a second late. By then the other started the wave, and the
+    // pipeline lost a script: a Start that went on that far would say so on the wave the other started.
+    use crate::codehost::github::testserver::{add_route, file_reply};
+    let late = file_reply("# Goals\n").after(std::time::Duration::from_secs(1));
+    add_route(rig.fx.github_routes.as_ref().unwrap(), "/repos/acme/webshop/contents/docs/goals.md?ref=refs%2Fheads%2Fmain", vec![file_reply("# Goals\n"), late]);
+    let lose_a_script = async {
+        until_wave(&rig, &wave.id, "started", |w| w.state == WaveState::Running).await;
+        std::fs::rename(root.join("scripts/io.sh"), root.join("scripts/io.sh.kept")).unwrap();
+    };
+    let (first, second, ()) = tokio::join!(
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start),
+        crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start),
+        lose_a_script
+    );
+    assert_eq!((first.is_ok() as u8) + (second.is_ok() as u8), 1, "one Start starts it: {first:?} {second:?}");
+    let now = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!((now.state, now.said), (WaveState::Running, None));
+    assert!(hosted(&rig, &wave.id), "its host goes on");
+}
+
+#[tokio::test]
+async fn a_wave_that_ends_for_good_while_its_host_runs_stops_the_host_without_being_told() {
+    let (_served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    // As a Stop that told a host that had already given way to the next: only the wave says so.
+    rig.fx.core.note_wave_end(&wave.id, Some(crate::domain::wave::HostEnd::Stopped), Some(crate::runs::wave_host::YOU_STOPPED), &[], &[]).await.unwrap();
+    let stopped = until_wave(&rig, &wave.id, "let go", |w| !hosted(&rig, &w.id)).await;
+    assert_eq!((stopped.state, stopped.said.as_deref()), (WaveState::Stopped, Some(crate::runs::wave_host::YOU_STOPPED)));
+}
+
+#[tokio::test]
+async fn a_stop_while_a_resume_finds_its_place_starts_no_host() {
+    let (_served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted && !hosted(&rig, &w.id)).await;
+
+    // The app's git answers late while the resume finds the wave's place, and the Stop comes then.
+    let bin = rig.fx.dir.join("bin");
+    std::fs::rename(bin.join("git"), bin.join("git.real")).unwrap();
+    let late = "#!/bin/sh\nhere=$(dirname \"$FAKE_GIT_LOG\")\nif [ -f \"$here/.late\" ]; then touch \"$here/.asked\"; sleep 2; fi\nexec \"$(dirname \"$0\")/git.real\" \"$@\"\n";
+    std::fs::write(bin.join("git"), late).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    harness::repo::testing::wait_until_executable(&bin.join("git"));
+    std::fs::write(rig.fx.dir.join(".late"), "").unwrap();
+    let resume = tokio::spawn({
+        let (core, svc, id) = (rig.fx.core.clone(), rig.svc.clone(), wave.id.clone());
+        async move { crate::runs::waves::act(&core, &svc, &id, WaveAction::Resume).await }
+    });
+    let asked = async {
+        while !rig.fx.dir.join(".asked").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), asked).await.expect("the resume asked git");
+    std::fs::remove_file(rig.fx.dir.join(".late")).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+
+    let refused = resume.await.unwrap().unwrap_err();
+    assert_eq!(refused.to_string(), crate::runs::wave_host::WAVE_ENDED);
+    let stopped = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!((stopped.state, stopped.said.as_deref(), hosted(&rig, &wave.id)), (WaveState::Stopped, Some(crate::runs::wave_host::YOU_STOPPED), false));
+}
+
+/// Each agent works a long while before it answers, so the build is still running while the test cuts and stops.
+const WORKS_LONG: &str = r#"{"prompt": null}
+{"sleep": 15000}
+{"call": {"name": "result", "input": {"prs": [{"id": "T01", "title": "Add the cart", "branch": "feat/cart", "notes": "Build plan entry T01."}], "checks": ["cargo test"], "context": "A shop."}}}
+{"end": "done"}"#;
+
+/// A host wave cut while its build runs on, as when the app quits: the build's run and its session.
+async fn cut_while_building(rig: &Rig, wave: &Wave) -> (Run, String) {
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(rig, &wave.id).await).await.unwrap();
+    let building = until_state(rig, &building, RunState::Working).await;
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted && !hosted(rig, &w.id)).await;
+    let session = building.harness_session.clone().unwrap();
+    (building, session)
+}
+
+async fn running(served: &Served, session: &str) -> bool {
+    sessions(served).await.iter().any(|row| row["id"] == session && row["running"] == true)
+}
+
+async fn within<F: std::future::Future<Output = bool>>(limit: std::time::Duration, check: impl Fn() -> F) -> bool {
+    let until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < until {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_stop_that_waited_on_a_resume_which_let_go_stops_the_waves_calls_itself() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(WORKS_LONG).await;
+    let (building, session) = cut_while_building(&rig, &wave).await;
+    assert!(running(&served, &session).await, "a cut leaves its agent running");
+    // As a Resume that claimed the wave and lets go once it reads the wave stopped, having started nothing.
+    rig.fx.core.hosting.lock().unwrap().insert(wave.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+    let letting_go = tokio::spawn({
+        let (core, id) = (rig.fx.core.clone(), wave.id.clone());
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            core.hosting.lock().unwrap().remove(&id);
+        }
+    });
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+    letting_go.await.unwrap();
+    assert!(within(std::time::Duration::from_secs(5), || async { rig.svc.load(&building.id).await.unwrap().state == RunState::Stopped }).await, "its call was stopped");
+    assert!(!running(&served, &session).await);
+}
+
+#[tokio::test]
+async fn a_stop_with_no_host_stops_a_session_the_app_never_took_up() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(WORKS_LONG).await;
+    let (_, session) = cut_while_building(&rig, &wave).await;
+    // As when the app quit after the journal named the session and before it was taken up as a run of the wave.
+    let store = rusqlite::Connection::open(rig.fx.core.data_dir().join("app.sqlite")).unwrap();
+    assert_eq!(store.execute("DELETE FROM wave_calls WHERE session = ?1", [&session]).unwrap(), 1);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+    assert!(within(std::time::Duration::from_secs(5), || async { !running(&served, &session).await }).await, "its agent was stopped");
+}
+
+#[tokio::test]
+async fn a_host_whose_clean_up_is_slow_stops_its_calls_before_it_waits_for_it() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(WORKS_LONG).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+    let building = until_state(&rig, &building, RunState::Working).await;
+    let session = building.harness_session.clone().unwrap();
+    rig.svc.wave_cleanups_held.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The host starts its next clean-up within a couple of seconds, and it waits.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Stop).await.unwrap();
+    assert!(within(std::time::Duration::from_secs(3), || async { !running(&served, &session).await }).await, "its call was stopped while the clean-up waits");
+    rig.svc.wave_cleanups_held.store(false, std::sync::atomic::Ordering::SeqCst);
+    until_wave(&rig, &wave.id, "let go", |w| !hosted(&rig, &w.id)).await;
+}
+
+#[tokio::test]
+async fn a_hold_gossamr_made_while_the_prep_hands_over_starts_no_workflow_and_resume_hands_over_once_it_lifts() {
+    let (_served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    let asked = "/repos/acme/webshop/branches/feat/cart";
+    let not_found = || crate::codehost::github::testserver::Reply::status(404, r#"{"message": "Not Found"}"#);
+    rig.fx.github_route(asked, vec![not_found().after(std::time::Duration::from_secs(3))]);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let handing_over = async {
+        while !rig.fx.github_seen().iter().any(|(_, target)| target == asked) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), handing_over).await.expect("the prep ended and its branch was asked of GitHub");
+    rig.fx.core.pause_workstream(&rig.fx.scope, &wave.workstream, crate::domain::workstream::PauseReason::Ceiling, crate::domain::Actor::Person).await.unwrap();
+    let held = until_wave(&rig, &wave.id, "was held", |w| w.state != WaveState::Running && !hosted(&rig, &w.id)).await;
+    assert_eq!((held.state, held.said.as_deref(), held.resumable, held.workflow.as_deref()), (WaveState::Interrupted, Some(crate::runs::wave_host::WORKSTREAM_HELD), true, None));
+    assert_eq!(runs_of(&tmp.join("opened.sh.count")), 0, "the workflow never ran");
+
+    rig.fx.github_route(asked, vec![not_found()]);
+    rig.fx.core.resume_workstream(&rig.fx.scope, &wave.workstream).await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+}
+
+#[tokio::test]
+async fn a_branch_github_couldnt_check_leaves_the_wave_for_you_to_resume_and_resume_hands_over() {
+    let (_served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    let asked = "/repos/acme/webshop/branches/feat/cart";
+    rig.fx.github_route(asked, vec![crate::codehost::github::testserver::Reply::status(502, r#"{"message": "Bad Gateway"}"#)]);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let cut = until_wave(&rig, &wave.id, "stopped", |w| w.state != WaveState::Running && !hosted(&rig, &w.id)).await;
+    assert_eq!((cut.state, cut.resumable, cut.workflow.as_deref()), (WaveState::Interrupted, true, None));
+    assert!(cut.said.as_deref().is_some_and(|said| said.contains("couldn't check that feat/cart is a new branch")), "{:?}", cut.said);
+
+    rig.fx.github_route(asked, vec![crate::codehost::github::testserver::Reply::status(404, r#"{"message": "Not Found"}"#)]);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+}
+
+#[tokio::test]
+async fn a_prep_that_answered_nothing_fails_the_wave_for_good_and_says_why() {
+    let (_served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave("{\"prompt\": null}\n{\"say\": \"Nothing to do.\"}\n{\"end\": \"done\"}").await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let ended = until_wave(&rig, &wave.id, "ended", |w| w.state != WaveState::Running && !hosted(&rig, &w.id)).await;
+    println!("the prep that answered nothing: {:?} {:?}", ended.state, ended.said);
+    assert_eq!((ended.state, ended.resumable), (WaveState::Failed, false), "{:?}", ended.said);
+    assert!(ended.said.as_deref().is_some_and(|said| said.contains("gave no arguments")), "{:?}", ended.said);
+}
+
+#[tokio::test]
+async fn a_call_a_harness_restart_cut_is_followed_again_once_the_waves_resume_starts_it_again() {
+    let (_repo, _, git) = bare_repo();
+    let mut served = Served::idle();
+    let dir = served.dir.clone();
+    let setup = || harness::work::Setup::new(Some(git.home.clone()), dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
+    // A resume starts past the turn it was in: the second is the one the host's carry on starts.
+    served.serve_on(&format!("{WORKS_LONG}\n{WORKS_LONG}"), 8, setup());
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, MOCK, 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    repo_files(rig.fx.github_routes.as_ref().unwrap(), true, true);
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+    let building = until_state(&rig, &building, RunState::Working).await;
+    let session = building.harness_session.clone().unwrap();
+
+    served.shut_down().await;
+    let cut = until_wave(&rig, &wave.id, "was cut", |w| w.state != WaveState::Running && !hosted(&rig, &w.id)).await;
+    println!("after the harness stopped: {:?} {:?}", cut.state, cut.said);
+    served.serve_drivers(vec![("mock".into(), std::sync::Arc::new(served.mock()) as std::sync::Arc<dyn harness::driver::Driver>)], 8, setup).await;
+    until_detail(&rig, &building, crate::runs::consumer::CUT).await;
+    let closed = |rig: &Rig| {
+        let (core, session) = (rig.fx.core.clone(), session.clone());
+        async move { core.session_run(&session).await.unwrap().is_some_and(|(_, follow)| follow.closed) }
+    };
+    assert!(closed(&rig).await, "a harness that stopped leaves the app not following it");
+
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    assert!(within(std::time::Duration::from_secs(10), || async { running(&served, &session).await }).await, "the host started it again");
+    assert!(within(std::time::Duration::from_secs(5), || async { !closed(&rig).await }).await, "and the app follows it again");
+    until_state(&rig, &building, RunState::Working).await;
+}
+
+#[tokio::test]
+async fn a_stop_while_an_ending_host_waits_on_its_clean_up_stops_the_waves_calls_once_it_lets_go() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(WORKS_LONG).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+    let building = until_state(&rig, &building, RunState::Working).await;
+    let session = building.harness_session.clone().unwrap();
+    rig.svc.wave_cleanups_held.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    // Cut, as when the app quits: the host ends, not for good, and waits on its clean-up.
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.said.is_some()).await;
+    assert!(hosted(&rig, &wave.id), "still waiting on its clean-up");
+    // As the guard's stop: a host is here, so it leaves the wave's other calls to it.
+    assert!(rig.fx.core.stop_hosted_wave(&wave.id, WAVE_MERGES).await.unwrap());
+    rig.svc.wave_cleanups_held.store(false, std::sync::atomic::Ordering::SeqCst);
+    until_wave(&rig, &wave.id, "let go", |w| !hosted(&rig, &w.id)).await;
+    assert!(within(std::time::Duration::from_secs(5), || async { !running(&served, &session).await }).await, "the build was stopped");
+}
+
+#[tokio::test]
+async fn a_workflow_host_that_couldnt_start_leaves_the_prep_to_resume_and_the_wave_keeps_no_workflow() {
+    let (served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    let asked = "/repos/acme/webshop/branches/feat/cart";
+    rig.fx.github_route(asked, vec![crate::codehost::github::testserver::Reply::status(404, r#"{"message": "Not Found"}"#).after(std::time::Duration::from_secs(2))]);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let handing_over = async {
+        while !rig.fx.github_seen().iter().any(|(_, target)| target == asked) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), handing_over).await.expect("the prep ended and its branch was asked of GitHub");
+    let refuse = served.dir.join(crate::runs::link::served::REFUSE_LAUNCHES);
+    std::fs::write(&refuse, "").unwrap();
+    let held = until_wave(&rig, &wave.id, "stopped", |w| w.state != WaveState::Running && !hosted(&rig, &w.id)).await;
+    assert_eq!((held.state, held.said.as_deref(), held.resumable, held.workflow.as_deref(), held.args.is_none()), (WaveState::Interrupted, Some(crate::runs::wave_host::AGENTS_MOVED), true, None, true));
+
+    std::fs::remove_file(&refuse).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+}

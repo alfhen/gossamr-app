@@ -151,6 +151,53 @@ impl Connect for Direct {
     async fn connect(&self) -> Result<Client, String> {
         Client::connect(&self.dir, &self.token).await.map_err(|e| e.to_string())
     }
+
+    async fn host(&self) -> Result<Arc<dyn crate::runs::wave_host::Launch>, String> {
+        Ok(Arc::new(InProcess { dir: self.dir.clone(), token: self.token.clone() }))
+    }
+}
+
+/// A file in the harness's folder that has every wave host refuse to start, as one does once agents moved.
+pub const REFUSE_LAUNCHES: &str = "refuse-launches";
+
+/// A wave's workflow host in the test's own process, as the harness program runs it.
+pub struct InProcess {
+    pub dir: PathBuf,
+    pub token: Token,
+}
+
+impl crate::runs::wave_host::Launch for InProcess {
+    fn launch(&self, args: Vec<String>, cwd: &std::path::Path, _env: &harness::env::RunEnv) -> Result<crate::runs::wave_host::Hosted, String> {
+        if self.dir.join(REFUSE_LAUNCHES).exists() {
+            return Err(crate::runs::wave_host::AGENTS_MOVED.to_owned());
+        }
+        let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
+        words.extend(["--token-stdin", "--until-stdin-closes"]);
+        let (command, ..) = harness::workflow::parse(&words).ok_or("not a workflow command")?;
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let (dir, token, cwd, gone) = (self.dir.clone(), self.token.clone(), cwd.to_owned(), stop.clone());
+        let (said, says) = tokio::sync::oneshot::channel();
+        // On a runtime of its own, dropped at a stop as a process that exits drops all it holds: the journal's lock
+        // and the steps still running go with it, unfinished.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let ended = runtime.block_on(async move {
+                tokio::select! {
+                    ended = harness::workflow::execute_in(command, &dir, token, &cwd, Arc::new(tokio::sync::Notify::new())) => Some(ended),
+                    () = gone.notified() => None,
+                }
+            });
+            runtime.shutdown_background();
+            let _ = said.send(match ended {
+                Some(Ok(true)) => Ok(()),
+                Some(Ok(false)) => Err("The workflow stopped.".to_owned()),
+                Some(Err(e)) => Err(e.to_string()),
+                None => Err("The workflow host was stopped.".to_owned()),
+            });
+        });
+        let ended = tokio::spawn(async move { says.await.unwrap_or_else(|_| Err("The workflow host went.".to_owned())) });
+        Ok(crate::runs::wave_host::Hosted { ended, stop, data: self.dir.clone() })
+    }
 }
 
 /// `Direct`, as the harness on your server is reached: none of this Mac's folders or CLIs are its.

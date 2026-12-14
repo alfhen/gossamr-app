@@ -88,6 +88,11 @@ pub struct RunService {
     /// changes it: Terminal never opens beside the agent a take back starts.
     pub(super) handing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(super) terminal_grace: Duration,
+    /// The agent-pr-pipeline plugin a wave runs, when a test names it; otherwise the wave's login says where it is.
+    pub(super) pipeline_root: Option<PathBuf>,
+    /// While set, a wave's clean-up of its ended calls waits, as one git is slow to end does.
+    #[cfg(test)]
+    pub wave_cleanups_held: std::sync::atomic::AtomicBool,
 }
 
 fn claude_error(why: Failure) -> Error {
@@ -117,7 +122,16 @@ impl RunService {
             opened_terminal: Mutex::new(HashMap::new()),
             handing: Mutex::new(HashMap::new()),
             terminal_grace: super::on_harness::TERMINAL_STARTS_WITHIN,
+            pipeline_root: None,
+            #[cfg(test)]
+            wave_cleanups_held: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_pipeline_root(mut self, root: PathBuf) -> Self {
+        self.pipeline_root = Some(root);
+        self
     }
 
     #[cfg(test)]

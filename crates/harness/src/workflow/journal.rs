@@ -98,6 +98,18 @@ pub enum Record {
     /// The person said to go on without what the journal knew of a call that started and did not end (`--forget`).
     Forget { key: String },
     Done { value: Value },
+    /// Why a start of the host stopped before the workflow ended: `failed` when the workflow itself failed, and
+    /// `forget`, the calls it can go on only without (`--forget`). Not written for a stop from outside (a kill, a
+    /// closed stdin), which a resume simply goes on from.
+    Stopped {
+        why: String,
+        #[serde(default)]
+        failed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        forget: Vec<String>,
+    },
+    /// A later start of the host: what the last one stopped on no longer holds.
+    Resumed,
 }
 
 /// What the journal says of one call.
@@ -124,12 +136,14 @@ pub struct Journal {
     pub header: Header,
     pub calls: HashMap<String, Call>,
     pub done: Option<Value>,
+    /// Whether the last start stopped as failed, and the calls it can go on only without.
+    stopped: Option<(bool, Vec<String>)>,
 }
 
 impl Journal {
     pub fn create(dir: &Path, header: Header) -> Result<Journal> {
         let file = locked(OpenOptions::new().create_new(true).append(true).mode(0o600).open(dir.join(FILE))?)?;
-        let journal = Journal { file: Mutex::new(file), header: header.clone(), calls: HashMap::new(), done: None };
+        let journal = Journal { file: Mutex::new(file), header: header.clone(), calls: HashMap::new(), done: None, stopped: None };
         journal.write(&Record::Run(header))?;
         Ok(journal)
     }
@@ -141,13 +155,22 @@ impl Journal {
         // Read under the lock, so a host that held it until now has written all it will.
         let file = locked(OpenOptions::new().append(true).open(&path)?)?;
         let bytes = std::fs::read(&path)?;
-        let Some(Read { header, calls, done, .. }) = read(&bytes) else {
+        let Some(Read { header, calls, done, stopped, .. }) = read(&bytes) else {
             return Err(crate::error::Error::Refused(format!("{} does not start with its run", path.display())));
         };
         if bytes.last().is_some_and(|last| *last != b'\n') {
             (&file).write_all(b"\n")?;
         }
-        Ok(Journal { file: Mutex::new(file), header, calls, done })
+        let stopped = stopped.map(|stopped| (stopped["failed"] == true, stopped["forget"].as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_owned)).collect()));
+        Ok(Journal { file: Mutex::new(file), header, calls, done, stopped })
+    }
+
+    /// Writes down why a resume was refused before it began, so the journal says this, not why the last start
+    /// stopped; what that start left, failed or with calls to forget, still holds. Answers the refusal.
+    pub fn refused(&self, e: crate::error::Error) -> crate::error::Error {
+        let (failed, forget) = self.stopped.clone().unwrap_or_default();
+        let _ = self.write(&Record::Stopped { why: e.to_string(), failed, forget });
+        e
     }
 
     pub fn write(&self, record: &Record) -> Result<()> {
@@ -165,7 +188,7 @@ impl Journal {
 fn read(bytes: &[u8]) -> Option<Read> {
     let mut records = bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Record>(line).ok());
     let Some(Record::Run(header)) = records.next() else { return None };
-    let (mut calls, mut done, mut order) = (HashMap::<String, Call>::new(), None, vec![]);
+    let (mut calls, mut done, mut order, mut stopped) = (HashMap::<String, Call>::new(), None, vec![], None);
     for record in records {
         match record {
             Record::Run(_) => {}
@@ -183,10 +206,16 @@ fn read(bytes: &[u8]) -> Option<Read> {
             Record::End { key, value } => calls.entry(key).or_default().end = Some(value),
             Record::Forget { key } => drop(calls.remove(&key)),
             Record::Done { value } => done = Some(value),
+            Record::Stopped { why, failed, forget } => stopped = Some(serde_json::json!({ "why": why, "failed": failed, "forget": forget })),
+            Record::Resumed => stopped = None,
         }
     }
     order.retain(|key| calls.contains_key(key));
-    Some(Read { header, calls, done, order })
+    // A resume that wrote its forgets and stopped before `Resumed` left them asked: one already gone is asked no more.
+    if let Some(forget) = stopped.as_mut().and_then(|stopped| stopped["forget"].as_array_mut()) {
+        forget.retain(|key| key.as_str().is_some_and(|key| calls.contains_key(key)));
+    }
+    Some(Read { header, calls, done, order, stopped })
 }
 
 struct Read {
@@ -194,6 +223,7 @@ struct Read {
     calls: HashMap<String, Call>,
     done: Option<Value>,
     order: Vec<String>,
+    stopped: Option<Value>,
 }
 
 /// What a client is told of the run in `dir`: its provider, login, repo and roles, each call in the order it started
@@ -203,7 +233,7 @@ struct Read {
 pub fn summary(dir: &Path) -> Result<Value> {
     let path = dir.join(FILE);
     let bytes = std::fs::read(&path)?;
-    let Read { header, mut calls, done, order } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
+    let Read { header, mut calls, done, order, stopped } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
     let calls: Vec<Value> = order
         .into_iter()
         .filter_map(|key| {
@@ -220,7 +250,10 @@ pub fn summary(dir: &Path) -> Result<Value> {
         "repo": header.repo,
         "roles_on": header.roles_on,
         "calls": calls,
+        // Apart from `done`, which a workflow that answered nothing ends with too.
+        "finished": done.is_some(),
         "done": done,
+        "stopped": stopped,
     }))
 }
 
@@ -318,5 +351,30 @@ mod tests {
         assert_eq!(reopened(dir.path()).done, Some(json!(1)), "a record after the cut line is read");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_resume_that_stopped_after_its_forgets_leaves_only_the_calls_not_forgotten_to_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::create(dir.path(), header()).unwrap();
+        for key in ["k-1", "k-2"] {
+            journal.write(&Record::Start { key: key.into(), kind: "script".into(), label: None, digest: None, place: None, role: None }).unwrap();
+        }
+        journal.write(&Record::Stopped { why: "changed".into(), failed: true, forget: vec!["k-1".into(), "k-2".into()] }).unwrap();
+        journal.write(&Record::Forget { key: "k-1".into() }).unwrap();
+        drop(journal);
+        let stopped = summary(dir.path()).unwrap()["stopped"].clone();
+        assert_eq!(stopped, json!({ "why": "changed", "failed": true, "forget": ["k-2"] }));
+        assert_eq!(reopened(dir.path()).stopped, Some((true, vec!["k-2".to_owned()])));
+    }
+
+    #[test]
+    fn a_workflow_that_answered_nothing_reads_finished_and_one_that_runs_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::create(dir.path(), header()).unwrap();
+        let read = || summary(dir.path()).unwrap();
+        assert_eq!((&read()["finished"], &read()["done"]), (&json!(false), &Value::Null));
+        journal.write(&Record::Done { value: Value::Null }).unwrap();
+        assert_eq!((&read()["finished"], &read()["done"]), (&json!(true), &Value::Null));
     }
 }

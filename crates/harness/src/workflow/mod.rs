@@ -31,7 +31,7 @@ use crate::auth::Token;
 use crate::client::{Client, Push};
 use crate::driver::Permissions;
 use crate::error::{Error, Result};
-use crate::event::{BackgroundKind, Body, Event, FailKind, TurnEnd};
+use crate::event::{BackgroundKind, Body, ClosedBy, Event, FailKind, TurnEnd};
 use crate::provider::Provider;
 use crate::providers::{Asked, Standing};
 use crate::repo::random_hex;
@@ -58,12 +58,15 @@ pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    Run { script: PathBuf, args: Value, provider: String, login: Option<String>, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf>, roles_on: Option<PathBuf>, tied: bool },
+    Run { script: PathBuf, args: Value, provider: String, login: Option<String>, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf>, roles_on: Option<PathBuf>, tied: bool, name: Option<String> },
     Resume { run: String, repeat: Vec<String>, forget: Vec<String>, tied: bool },
 }
 
+/// What the harness says of a workflow run whose journal was never made: a client can't resume it.
+pub const NO_RUN: &str = "no workflow run";
+
 /// `workflow run <script> [--args <json>] [--provider <name>] [--login <folder>] [--permissions ask|auto] [--repo
-/// <owner/name>] [--roles <folder>] [--scripts <folder>] [--roles-on <file>]` or `workflow resume <run> [--repeat
+/// <owner/name>] [--roles <folder>] [--scripts <folder>] [--roles-on <file>] [--run <name>]` or `workflow resume <run> [--repeat
 /// <call>]... [--forget <call>]...`, each with `--data`, `--token-stdin` and `--until-stdin-closes`, which needs it.
 pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
     let (mut data, mut token_stdin, mut tied, mut flags, mut rest) = (None, false, false, vec![], vec![]);
@@ -86,7 +89,7 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
     };
     let command = match rest.as_slice() {
         _ if tied && !token_stdin => return None,
-        ["run", script] if known(&["--args", "--provider", "--login", "--permissions", "--repo", "--roles", "--scripts", "--roles-on"]) => Command::Run {
+        ["run", script] if known(&["--args", "--provider", "--login", "--permissions", "--repo", "--roles", "--scripts", "--roles-on", "--run"]) => Command::Run {
             script: script.into(),
             args: once("--args")?.map(serde_json::from_str).transpose().ok()?.unwrap_or(Value::Null),
             provider: once("--provider")?.unwrap_or("claude").to_owned(),
@@ -101,6 +104,7 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
             scripts: once("--scripts")?.map(PathBuf::from),
             roles_on: once("--roles-on")?.map(PathBuf::from),
             tied,
+            name: once("--run")?.map(str::to_owned),
         },
         ["resume", run] if known(&["--repeat", "--forget"]) => {
             let named = |name: &str| flags.iter().filter(|(flag, _)| *flag == name).map(|(_, call)| (*call).to_owned()).collect();
@@ -120,10 +124,6 @@ pub fn is_run_name(run: &str) -> bool {
 pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool) -> Result<bool> {
     let dir = data.or_else(crate::store::default_dir).ok_or_else(|| Error::Refused("no data folder: set HARNESS_DATA".into()))?;
     let token = crate::cli::read_token(token_stdin)?;
-    // The harness must be there and know the token before anything is written down.
-    let mut client = Client::connect(&dir, &token).await?;
-    let runs = dir.join(FOLDER);
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&runs)?;
     let gone = Arc::new(tokio::sync::Notify::new());
     if matches!(command, Command::Run { tied: true, .. } | Command::Resume { tied: true, .. }) {
         let gone = gone.clone();
@@ -133,9 +133,23 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
             gone.notify_one();
         });
     }
+    execute_in(command, &dir, token, &std::env::current_dir()?, gone).await
+}
+
+/// `execute` with what it would read from the process given: the data folder, the token, the folder a new run runs in,
+/// and what tells it to stop as a kill would.
+pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, gone: Arc<tokio::sync::Notify>) -> Result<bool> {
+    let dir = dir.to_owned();
+    // The harness must be there and know the token before anything is written down.
+    let mut client = Client::connect(&dir, &token).await?;
+    let runs = dir.join(FOLDER);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&runs)?;
     let (run, journal, repeat) = match command {
-        Command::Run { script, args, provider, login, permissions, repo, roles, scripts, roles_on, .. } => {
-            let cwd = std::env::current_dir()?;
+        Command::Run { script, args, provider, login, permissions, repo, roles, scripts, roles_on, name, .. } => {
+            if name.as_deref().is_some_and(|name| !is_run_name(name)) {
+                return Err(Error::Refused("--run must be wf- and 8 hex digits".into()));
+            }
+            let cwd = cwd.to_owned();
             let absolute = |path: PathBuf| cwd.join(path);
             let script = absolute(script).canonicalize().map_err(|e| Error::Refused(format!("the workflow script: {e}")))?;
             let roles_on = roles_on.map(|path| read_roles_on(&absolute(path))).transpose()?.unwrap_or_default();
@@ -143,8 +157,11 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
             if !unless_gone(&gone, check_logins(&mut client, &header)).await? {
                 return Ok(false);
             }
-            let run = format!("wf-{}", random_hex(8));
-            std::fs::DirBuilder::new().mode(0o700).create(runs.join(&run))?;
+            let run = name.unwrap_or_else(|| format!("wf-{}", random_hex(8)));
+            std::fs::DirBuilder::new().mode(0o700).create(runs.join(&run)).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Error::Refused(format!("there is a workflow run {run} already")),
+                _ => e.into(),
+            })?;
             (run.clone(), Journal::create(&runs.join(&run), header)?, HashSet::new())
         }
         Command::Resume { run, repeat, forget, .. } => {
@@ -152,17 +169,20 @@ pub async fn execute(command: Command, data: Option<PathBuf>, token_stdin: bool)
                 return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
             }
             let mut journal = Journal::open(&runs.join(&run)).map_err(|e| Error::Refused(format!("no journal of {run}: {e}")))?;
-            if !unless_gone(&gone, check_logins(&mut client, &journal.header)).await? {
-                return Ok(false);
+            match unless_gone(&gone, check_logins(&mut client, &journal.header)).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e) => return Err(journal.refused(e)),
             }
             // All checked before any is written, so a mistyped key forgets none.
             if let Some(key) = forget.iter().find(|key| !journal.calls.get(*key).is_some_and(|call| call.started && call.end.is_none())) {
-                return Err(Error::Refused(format!("{key} is no call of {run} that started and did not end")));
+                return Err(journal.refused(Error::Refused(format!("{key} is no call of {run} that started and did not end"))));
             }
             for key in forget.into_iter().collect::<std::collections::BTreeSet<_>>() {
                 journal.write(&Record::Forget { key: key.clone() })?;
                 journal.calls.remove(&key);
             }
+            journal.write(&Record::Resumed)?;
             (run, journal, repeat.into_iter().collect())
         }
     };
@@ -227,15 +247,15 @@ struct Host {
 
 enum Answer {
     Value(Value),
-    /// The workflow stops here and asks the person, for this reason.
-    Stop(String),
+    /// The workflow stops here and asks the person, for this reason, and the call it can go on only without.
+    Stop(String, Option<String>),
 }
 
 /// Where an answered call's reply, a stop, and the end of each call go.
 #[derive(Clone)]
 struct Back {
     replies: mpsc::UnboundedSender<Value>,
-    stops: mpsc::UnboundedSender<String>,
+    stops: mpsc::UnboundedSender<(String, Option<String>)>,
     finished: mpsc::UnboundedSender<()>,
 }
 
@@ -278,11 +298,16 @@ impl Host {
                 }
             }
         });
-        let (stops, mut stopped) = mpsc::unbounded_channel::<String>();
+        let (stops, mut stopped) = mpsc::unbounded_channel::<(String, Option<String>)>();
         let (finished, mut ended) = mpsc::unbounded_channel::<()>();
         let back = Back { replies, stops, finished };
         let _ = back.replies.send(json!({ "args": self.journal.header.args, "nonce": self.nonce }));
         let outcome = self.drive(&mut lines, &back, &mut stopped, &mut ended).await;
+        // Once the workflow ends or stops, a call still waiting for its slot, or about to open, opens nothing.
+        self.agents.close();
+        if let Err(e) = &outcome {
+            let _ = self.journal.write(&Record::Stopped { why: e.to_string(), failed: true, forget: vec![] });
+        }
         let _ = back.replies.send(Value::Null);
         // Bounded, as a runner that hangs at its end still lets the host end; what it wrote last is not lost.
         if tokio::time::timeout(RUNNER_EXIT, child.wait()).await.is_ok() {
@@ -296,7 +321,7 @@ impl Host {
         self: &Arc<Self>,
         lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         back: &Back,
-        stopped: &mut mpsc::UnboundedReceiver<String>,
+        stopped: &mut mpsc::UnboundedReceiver<(String, Option<String>)>,
         ended: &mut mpsc::UnboundedReceiver<()>,
     ) -> Result<bool> {
         let mut keys = Keys::default();
@@ -309,6 +334,13 @@ impl Host {
         loop {
             let waiting = !unmatched.is_empty() && !held.is_empty() && answering == 0;
             tokio::select! {
+                // First: once its client let go, no line the runner wrote since starts another call.
+                biased;
+                // As a kill: each agent's session goes on in the harness, and a resume follows it.
+                () = self.gone.notified() => {
+                    eprintln!("harness: workflow {} stopped: its stdin closed; `harness workflow resume {}` goes on from here", self.run, self.run);
+                    return Ok(false);
+                }
                 line = lines.next_line() => {
                     quiet = tokio::time::Instant::now() + settle();
                     let Some(line) = line? else { return Err(Error::Said("the workflow's runner stopped before the workflow ended".into())) };
@@ -330,6 +362,7 @@ impl Host {
                         println!("{value}");
                         return Ok(true);
                     } else if let Some(why) = message["failed"].as_str() {
+                        self.journal.write(&Record::Stopped { why: why.to_owned(), failed: true, forget: vec![] })?;
                         eprintln!("harness: workflow {} failed: {why}\nharness: what finished is kept; `harness workflow resume {}` runs it again from there", self.run, self.run);
                         return Ok(false);
                     } else if let Some(id) = message.as_object_mut().and_then(|fields| fields.remove("call")) {
@@ -354,13 +387,9 @@ impl Host {
                     answering -= 1;
                     quiet = tokio::time::Instant::now() + settle();
                 }
-                Some(why) = stopped.recv() => {
+                Some((why, forget)) = stopped.recv() => {
+                    self.journal.write(&Record::Stopped { why: why.clone(), failed: false, forget: forget.into_iter().collect() })?;
                     eprintln!("harness: workflow {} stopped: {why}", self.run);
-                    return Ok(false);
-                }
-                // As a kill: each agent's session goes on in the harness, and a resume follows it.
-                () = self.gone.notified() => {
-                    eprintln!("harness: workflow {} stopped: its stdin closed; `harness workflow resume {}` goes on from here", self.run, self.run);
                     return Ok(false);
                 }
                 // Nothing is being answered and the runner has said nothing for a while: it waits on a call that waits.
@@ -374,6 +403,10 @@ impl Host {
         let mut calls: Vec<String> = unmatched.iter().map(|key| self.journal.calls[key].label.as_ref().map_or_else(|| key.clone(), |label| format!("{label} ({key})"))).collect();
         calls.sort();
         let run = &self.run;
+        let mut forget: Vec<String> = unmatched.iter().cloned().collect();
+        forget.sort();
+        let why = format!("it no longer asks {}, which started in an earlier start of this run and did not end", calls.join(", "));
+        let _ = self.journal.write(&Record::Stopped { why, failed: false, forget });
         eprintln!(
             "harness: workflow {run} stopped: it no longer asks {}, which started in an earlier start of this run and did not end. \
              An agent's session may still run, and a script step may already have written to GitHub. Check what each did; to go on \
@@ -386,8 +419,8 @@ impl Host {
     async fn answer(self: Arc<Self>, id: Value, key: String, request: Value, back: &Back) {
         let reply = match self.call(&key, &request).await {
             Ok(Answer::Value(value)) => json!({ "reply": id, "value": value }),
-            Ok(Answer::Stop(why)) => {
-                let _ = back.stops.send(why);
+            Ok(Answer::Stop(why, forget)) => {
+                let _ = back.stops.send((why, forget));
                 return;
             }
             Err(e) => {
@@ -419,18 +452,24 @@ impl Host {
                 let (run, shown) = (&self.run, if pipeline { "io.sh" } else { request["path"].as_str().unwrap_or_default() });
                 let step = label.clone().map_or_else(|| format!("script {shown}"), |label| format!("{label} (script {shown})"));
                 if known.started && opts["safeToRepeat"] != true && !self.repeat.contains(key) {
-                    return Ok(Answer::Stop(format!(
-                        "the step {step} started in an earlier start of this run and did not finish, so it may already have written to GitHub. \
-                         Check what it did; to run it again, `harness workflow resume {run} --repeat {key} --token-stdin`"
-                    )));
+                    return Ok(Answer::Stop(
+                        format!(
+                            "the step {step} started in an earlier start of this run and did not finish, so it may already have written to GitHub. \
+                             Check what it did; to run it again, `harness workflow resume {run} --repeat {key} --token-stdin`"
+                        ),
+                        None,
+                    ));
                 }
                 let path = if pipeline { self.pipeline_io(request)? } else { self.pinned(request)? };
                 let digest = Sha256::digest(std::fs::read(&path)?).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
                 if known.started && known.digest.as_ref().is_some_and(|was| *was != digest) {
-                    return Ok(Answer::Stop(format!(
-                        "the file of the step {step} changed since it started in an earlier start of this run, so running it again would not \
-                         repeat that step. Put it back, or run the changed one as a new step with `harness workflow resume {run} --forget {key} --token-stdin`"
-                    )));
+                    return Ok(Answer::Stop(
+                        format!(
+                            "the file of the step {step} changed since it started in an earlier start of this run, so running it again would not \
+                             repeat that step. Put it back, or run the changed one as a new step with `harness workflow resume {run} --forget {key} --token-stdin`"
+                        ),
+                        Some(key.to_owned()),
+                    ));
                 }
                 start(if pipeline { "pipeline" } else { "script" }, Some(digest), None)?;
                 let value = if pipeline { self.pipeline(request).await? } else { self.script(&path, request).await? };
@@ -502,7 +541,7 @@ impl Host {
                 }
                 Ok(Answer::Value(value))
             }
-            Err(e) => Ok(Answer::Stop(format!("{e}; `harness workflow resume {} --token-stdin` goes on with this call, of session {session}", self.run))),
+            Err(e) => Ok(Answer::Stop(format!("{e}; `harness workflow resume {} --token-stdin` goes on with this call, of session {session}", self.run), None)),
         }
     }
 
@@ -512,6 +551,9 @@ impl Host {
     /// whether it is new.
     async fn open(&self, client: &mut Client, key: &str, request: &Value, place: &str) -> Result<(String, bool, bool)> {
         let (open, held) = self.open_op(client, request, place).await?;
+        if self.agents.is_closed() {
+            return Err(Error::ShutDown);
+        }
         let asked = match &open {
             Op::Open { provider, login, .. } => (Some(provider.clone()), login.clone()),
             _ => (None, None),
@@ -580,6 +622,10 @@ impl Host {
                 followed.see(session, event, false);
             })
             .await?;
+        // Neither carried on nor asked again in a new session, even when it was stopped before its prompt came.
+        if followed.stopped {
+            return Err(Error::Said(format!("session {session} was stopped before its work ended, so it is not carried on")));
+        }
         // An agent that never named its session did nothing and cannot be resumed, as a role stopped for its definition.
         if !running && !started {
             return Ok(None);
@@ -953,6 +999,8 @@ struct Followed {
     failed: Option<String>,
     /// Someone cancelled the turn: no answer, and no "carry on", which would undo the cancel.
     cancelled: bool,
+    /// Someone stopped the session or took it to Terminal: it is never resumed, which would undo that.
+    stopped: bool,
     seen: u64,
 }
 
@@ -990,7 +1038,9 @@ impl Followed {
                     self.failed = Some(format!("{reason} ({kind:?})"));
                 }
             }
-            Body::Started { .. } | Body::Prompted { .. } | Body::TurnStarted => (self.ended, self.failed, self.cancelled) = (false, None, false),
+            Body::Closed { by: ClosedBy::Stop | ClosedBy::HandOver } => self.stopped = true,
+            Body::Started { .. } => (self.ended, self.failed, self.cancelled, self.stopped) = (false, None, false, false),
+            Body::Prompted { .. } | Body::TurnStarted => (self.ended, self.failed, self.cancelled) = (false, None, false),
             _ => {}
         }
     }
@@ -999,7 +1049,7 @@ impl Followed {
 /// Follows the session's events until a turn the agent ended has settled with no question open and no background task
 /// running, and answers the last `result`, or null. A turn the provider failed or the harness cut (a stop, a shutdown,
 /// a killed agent) is no end: the call fails unanswered. `resumable`: the session was prompted in an earlier start; if
-/// it no longer runs and has not ended, it is resumed once with "carry on".
+/// it no longer runs and has not ended, it is resumed once with "carry on", unless someone stopped it.
 async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut resumable: bool) -> Result<Value> {
     let mut refused = String::new();
     loop {
@@ -1008,6 +1058,9 @@ async fn follow(client: &mut Client, session: &str, mut followed: Followed, mut 
         }
         if followed.cancelled {
             return Err(Error::Said(format!("the turn of session {session} was cancelled; to go on, send it what to do with `harness send {session} <text> --token-stdin`")));
+        }
+        if followed.stopped {
+            return Err(Error::Said(format!("session {session} was stopped before its work ended, so it is not carried on")));
         }
         let settled = followed.ended && !followed.asks.values().any(|(question, _)| *question) && !followed.background;
         let push = if settled {
@@ -1057,7 +1110,7 @@ mod tests {
     #[test]
     fn run_and_resume_take_their_flags_once_and_anything_else_is_refused() {
         let (command, data, token) = parse(&["run", "w.js", "--args", "{\"a\":1}", "--provider", "mock", "--login", "/l", "--scripts", "s", "--data", "d", "--token-stdin"]).unwrap();
-        let expected = Command::Run { script: "w.js".into(), args: json!({"a": 1}), provider: "mock".into(), login: Some("/l".into()), permissions: Permissions::Ask, repo: None, roles: None, scripts: Some("s".into()), roles_on: None, tied: false };
+        let expected = Command::Run { script: "w.js".into(), args: json!({"a": 1}), provider: "mock".into(), login: Some("/l".into()), permissions: Permissions::Ask, repo: None, roles: None, scripts: Some("s".into()), roles_on: None, tied: false, name: None };
         assert_eq!((command, data, token), (expected, Some("d".into()), true));
         let (command, ..) = parse(&["resume", "wf-0123abcd", "--repeat", "k-1", "--forget", "k-3", "--repeat", "k-2"]).unwrap();
         assert_eq!(command, Command::Resume { run: "wf-0123abcd".into(), repeat: vec!["k-1".into(), "k-2".into()], forget: vec!["k-3".into()], tied: false });
@@ -1066,7 +1119,7 @@ mod tests {
         let (command, ..) = parse(&["run", "w.js"]).unwrap();
         assert!(matches!(command, Command::Run { provider, args: Value::Null, .. } if provider == "claude"));
         assert!(matches!(parse(&["run", "w.js", "--permissions", "auto"]), Some((Command::Run { permissions: Permissions::Auto, .. }, ..))));
-        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"], &["run", "w.js", "--until-stdin-closes"], &["run", "w.js", "--login", "a", "--login", "b"]] {
+        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"], &["run", "w.js", "--until-stdin-closes"], &["run", "w.js", "--login", "a", "--login", "b"], &["resume", "wf-0123abcd", "--run", "wf-00000000"]] {
             assert_eq!(parse(wrong), None, "{wrong:?}");
         }
     }

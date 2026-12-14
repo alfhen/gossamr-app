@@ -15,7 +15,7 @@ const picker = (page: Page, role: string) => page.getByRole("button", { name: ne
 test("every wave role starts on the wave's own login, takes a login, model and effort of its own, and goes back", async ({ page }) => {
   await openApp(page, QUERY);
   await openSettings(page);
-  await expect(section(page)).toContainText("Waves don't use these yet, so every role still runs on the wave's own login.");
+  await expect(section(page)).toContainText("A role whose login is off runs on the wave's own; one that can't run where you put it stops the wave's start, and the wave says which.");
   await expect(section(page).locator("[data-wave-role]")).toHaveCount(21);
   await expect(picker(page, "implementer")).toHaveAccessibleName("implementer runs on The wave's own login");
   await expect(row(page, "reviewer").getByRole("combobox")).toHaveCount(0);

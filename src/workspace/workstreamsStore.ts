@@ -275,7 +275,7 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
     resume: (id) => ok("Couldn't resume the workstream", (b) => b.workstreamsResume(id)),
 
     async actOnWave(id, action) {
-      const failed = { start: "Couldn't start the wave", decline: "Couldn't decline the wave", resume: "Couldn't resume the wave" }[action];
+      const failed = { start: "Couldn't start the wave", decline: "Couldn't decline the wave", resume: "Couldn't resume the wave", stop: "Couldn't stop the wave" }[action];
       return (await act(failed, (b) => b.wavesAct(id, action))).ok;
     },
 

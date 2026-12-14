@@ -1,10 +1,9 @@
-//! The person's Start, Decline and Resume of a wave, as the `waves_act` command does them.
+//! The person's Start, Decline, Resume and Stop of a wave, as the `waves_act` command does them.
 
 use std::sync::Arc;
 
 use super::service::RunService;
-use crate::agent::AgentDriver;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::inbox::Core;
 
 #[derive(serde::Deserialize, Clone, Copy, Debug)]
@@ -13,6 +12,8 @@ pub enum WaveAction {
     Start,
     Decline,
     Resume,
+    /// Ends a wave on the host for good: running, cut or failed.
+    Stop,
 }
 
 /// Does `action` to wave `id` for the person, and returns its account. Start checks the goals document and gates file
@@ -22,15 +23,22 @@ pub async fn act(core: &Core, runs: &Arc<RunService>, id: &str, action: WaveActi
     match action {
         WaveAction::Start => {
             let wave = core.wave_to_start(&scope, id).await?;
-            let plan = runs.plan(&wave.repo, "", &format!("wave {}", wave.entries.join(" "))).await.map_err(Error::Proposal)?;
-            let run = core.start_wave(&scope, &wave, plan).await?;
-            runs.clone().begin(run.id).await?;
+            runs.start_wave_on_host(&scope, &wave).await?;
         }
         WaveAction::Decline => core.decline_wave(&scope, id).await?,
-        WaveAction::Resume => {
-            let (run, message) = core.wave_to_resume(&scope, id).await?;
-            runs.message_for_the_person(&run, message).await?;
-        }
+        // A wave started before the host was one agent, and resumes as it did.
+        WaveAction::Resume => match core.wave_in(&scope, id).await? {
+            wave if wave.on_host() => runs.resume_wave_on_host(&scope, &wave).await?,
+            _ => {
+                let (run, message) = core.wave_to_resume(&scope, id).await?;
+                runs.message_for_the_person(&run, message).await?;
+            }
+        },
+        // A wave started as one agent is stopped as its agent is, from its run.
+        WaveAction::Stop => match core.wave_in(&scope, id).await? {
+            wave if wave.on_host() => runs.stop_wave_on_host(&wave, super::wave_host::YOU_STOPPED).await?,
+            _ => return Err(crate::error::Error::Proposal("Stop this wave's agent from its run.".into())),
+        },
     }
     Ok(scope.connection_id)
 }

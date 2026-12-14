@@ -336,6 +336,8 @@ fn a_host_stopped_between_a_scripts_effect_and_its_journal_entry_does_not_repeat
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("the file of the step post the comment (script comment.sh) changed since it started"));
     assert_eq!(serving.effects(), 1, "a changed file is not the step that started");
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], &stopped["forget"]), (&json!(false), &json!([key])), "the journal says which call to go on without: {stopped}");
 
     serving.script("comment.sh", &format!("echo posted >> effects\n{KILL_ONCE}"));
     serving.write("workflow.js", "return (await script('comment.sh', ['43'], { label: 'post the comment' })).exitCode");
@@ -565,12 +567,15 @@ fn a_call_whose_label_changed_after_a_kill_is_still_the_step_that_started_and_on
     serving.write("workflow.js", "return (await script('comment.sh', ['43'], { label: 'post the comment' })).exitCode");
 
     let key = stderr.split("it no longer asks post comment (").nth(1).and_then(|rest| rest.split(')').next()).unwrap().to_owned();
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], &stopped["forget"]), (&json!(false), &json!([key])), "a client reads which call to forget: {stopped}");
     let out = serving.output(&["workflow", "resume", &run, "--forget", &key, "--forget", "0000000000000000-1"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("0000000000000000-1 is no call of"));
     assert!(!serving.journal(&run).iter().any(|record| record.get("forget").is_some()), "a mistyped key forgets none of them");
     let out = serving.output(&["workflow", "resume", &run, "--forget", &key]);
     assert_eq!(printed(&out), json!(0));
+    assert_eq!(serving.workflow(&run).unwrap()["stopped"], json!(null), "the start that went on clears it");
     assert_eq!(std::fs::read_to_string(serving.work().join("effects")).unwrap(), "posted 42\nposted 43\n", "on the person's word it goes on without it");
 }
 
@@ -1116,6 +1121,18 @@ fn a_tied_host_whose_stdin_closes_while_its_logins_are_checked_writes_and_starts
 }
 
 #[test]
+fn a_run_takes_the_name_its_client_chose_once_and_only_a_run_name() {
+    let serving = serve(ANSWERS, &[]);
+    let out = serving.run("return 1", &["--run", "wf-0123abcd"]);
+    assert_eq!((run_name(&out), printed(&out)), ("wf-0123abcd".to_owned(), json!(1)));
+    for (name, said) in [("wf-0123abcd", "there is a workflow run wf-0123abcd already"), ("wf-../x", "--run must be wf- and 8 hex digits")] {
+        let out = serving.run("return 2", &["--run", name]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(said), "{name}: {out:?}");
+    }
+    assert_eq!(serving.journal("wf-0123abcd").iter().filter(|record| record.get("done").is_some()).count(), 1, "the first run's journal is untouched");
+}
+
+#[test]
 fn a_host_tied_to_its_stdin_stops_as_a_kill_stops_it_when_that_closes_and_the_resume_follows_its_agent() {
     let serving = serve(SLOW, &[]);
     let script = serving.write("workflow.js", "return await agent('slow')");
@@ -1338,4 +1355,85 @@ fn a_resume_runs_each_role_on_the_provider_it_first_ran_on_whatever_the_file_say
     assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
     let providers: Vec<Value> = serving.sessions().iter().map(|row| row["provider"].clone()).collect();
     assert_eq!(providers, [json!("mock-b"), json!("mock-b")]);
+}
+
+#[test]
+fn a_workflow_that_fails_says_so_in_its_journal_and_a_resume_clears_it() {
+    let serving = serve(ANSWERS, &[]);
+    std::fs::write(serving.work().join("gate"), "").unwrap();
+    let out = serving.run("const fs = await import('node:fs'); if (fs.existsSync('gate')) throw new Error('no prs'); return 'went on'", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let run = run_name(&out);
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], stopped["why"].as_str().is_some_and(|why| why.contains("no prs"))), (&json!(true), true), "{stopped}");
+
+    // A resume refused before it began says why in the journal, and the run is still one that failed.
+    let refused = serving.output(&["workflow", "resume", &run, "--forget", "agent-9"]);
+    assert!(!refused.status.success());
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], stopped["why"].as_str().is_some_and(|why| why.contains("agent-9 is no call"))), (&json!(true), true), "{stopped}");
+
+    std::fs::remove_file(serving.work().join("gate")).unwrap();
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!("went on"));
+    let summary = serving.workflow(&run).unwrap();
+    assert_eq!((&summary["stopped"], &summary["done"]), (&json!(null), &json!("went on")));
+}
+
+#[test]
+fn a_runner_that_dies_stops_the_workflow_as_failed_in_its_journal_and_a_resume_goes_on() {
+    let serving = serve(ANSWERS, &[]);
+    std::fs::write(serving.work().join("gate"), "").unwrap();
+    let out = serving.run("const fs = await import('node:fs'); if (fs.existsSync('gate')) process.exit(3); return 'went on'", &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let run = run_name(&out);
+    let stopped = &serving.workflow(&run).unwrap()["stopped"];
+    assert_eq!((&stopped["failed"], stopped["why"].as_str().is_some_and(|why| why.contains("runner stopped before the workflow ended"))), (&json!(true), true), "{stopped}");
+
+    std::fs::remove_file(serving.work().join("gate")).unwrap();
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!("went on"));
+}
+
+#[test]
+fn a_call_carried_over_from_an_earlier_start_whose_session_someone_stopped_is_never_resumed() {
+    let long = "{\"prompt\": null}\n{\"sleep\": 8000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let serving = serve(long, &[]);
+    let script = serving.write("workflow.js", "return await agent('slow')");
+    let mut host = serving.spawn(&["workflow", "run", script.to_str().unwrap(), "--provider", "mock"]);
+    let session = serving.prompted();
+    host.kill().unwrap();
+    let run = run_name(&finished(host));
+
+    // The resume follows the session, whose turn still runs, and then someone stops it.
+    let resumed = serving.spawn(&["workflow", "resume", &run]);
+    let started = Instant::now();
+    while !serving.journal(&run).contains(&json!("resumed")) {
+        assert!(started.elapsed() < Duration::from_secs(60), "the host never resumed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    serving.op(harness::api::Op::Close { session: session.clone() });
+    let out = finished(resumed);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("was stopped before its work ended, so it is not carried on"), "{stderr}");
+    assert!(!serving.events(&session).iter().any(|event| event["type"] == "prompted" && event["text"] == "carry on"), "the stopped agent was not told to carry on");
+    assert_eq!(serving.sessions()[0]["running"], false);
+    assert_eq!(serving.sessions().len(), 1, "nor asked again in a new session");
+    assert!(!serving.journal(&run).iter().any(|record| record.get("end").is_some()));
+}
+
+#[test]
+fn a_call_whose_session_someone_stopped_before_its_prompt_is_not_asked_again_in_a_new_session() {
+    let slow = "{\"prompt\": null}\n{\"sleep\": 3000}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
+    let serving = serve(slow, &["--turn-limit", "1"]);
+    let (mut host, _, waiting) = one_running_one_waiting(&serving);
+    host.kill().unwrap();
+    let run = run_name(&finished(host));
+    serving.op(harness::api::Op::Close { session: waiting.clone() });
+
+    let out = serving.output(&["workflow", "resume", &run]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains(&format!("session {waiting} was stopped before its work ended, so it is not carried on")), "{stderr}");
+    assert_eq!(serving.sessions().len(), 2, "no session opened in its place");
 }

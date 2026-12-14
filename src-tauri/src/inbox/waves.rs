@@ -7,10 +7,8 @@ use chrono::Utc;
 use super::landing::GATES_FILE;
 use super::Core;
 use crate::auth::Scope;
-use crate::config::AppConfig;
-use crate::connections::Driver;
-use crate::domain::wave::{checked_base, checked_plan, wave_brief, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
-use crate::domain::{Actor, ClonePlan, Role, Run, WorkstreamEvent};
+use crate::domain::wave::{checked_base, checked_plan, HostEnd, Wave, WaveState, GOALS_FILE, RESUME_BLOCKED, RESUME_WAVE};
+use crate::domain::{Actor, Role, Run, WorkstreamEvent};
 use crate::error::{Error, Result};
 use crate::proposals;
 
@@ -77,6 +75,15 @@ impl Core {
             run_id: None,
             proposed_at: Utc::now(),
             decided_at: None,
+            prep: None,
+            workflow: None,
+            args: None,
+            said: None,
+            unsure: vec![],
+            unsure_keys: vec![],
+            forget: vec![],
+            forget_keys: vec![],
+            resumable: false,
         };
         let connection_id = scope.connection_id.clone();
         self.with_app_db_atomically_for(scope, |db| {
@@ -94,6 +101,19 @@ impl Core {
         self.with_app_db_for(scope, |db| {
             let mut waves = db.waves(&connection_id)?;
             for w in waves.iter_mut().filter(|w| w.state == WaveState::Running) {
+                if w.on_host() {
+                    // A wave on the host runs while this app hosts it; one with no host here and no end was cut.
+                    let hosted = self.hosting.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&w.id);
+                    let ended = db.wave_ended(&w.id)?;
+                    w.state = match ended {
+                        Some(end) if end.is_final() => end.state(),
+                        _ if hosted => WaveState::Running,
+                        Some(end) => end.state(),
+                        None => WaveState::Interrupted,
+                    };
+                    w.resumable = !hosted && ended.is_none_or(|end| !end.is_final());
+                    continue;
+                }
                 let run = match &w.run_id {
                     Some(id) => db.run(id)?,
                     None => None,
@@ -157,11 +177,11 @@ impl Core {
         Ok(wave)
     }
 
-    /// The person starts a proposed wave: its agent is queued in the wave's workstream, on the clone `plan` found, in a
-    /// worktree cut from the wave's base when it has one. Starting it twice queues one agent.
-    /// A wave needs Claude's Workflow tool and the `run-wave` skill, so it is refused when its agent would run on another
-    /// provider. A login that was removed is let through: its run waits for you to pick another, as any run does.
-    pub async fn start_wave(&self, scope: &Scope, wave: &Wave, plan: ClonePlan) -> Result<Run> {
+    /// How a wave started before the workflow host: one agent queued in the wave's workstream, on the clone `plan`
+    /// found, which runs the `run-wave` skill. Such waves still resume as they did; the tests make one to resume.
+    #[cfg(test)]
+    pub async fn start_wave(&self, scope: &Scope, wave: &Wave, plan: crate::domain::ClonePlan) -> Result<Run> {
+        use crate::{config::AppConfig, connections::Driver, domain::wave::wave_brief, domain::ClonePlan};
         let default_branch = plan.base.clone();
         let plan = ClonePlan { base: wave.base.clone().unwrap_or(plan.base), ..plan };
         let ask = super::PipRunAsk { role: Role::parse(crate::runs::consumer::WAVE_ROLE).map_err(refuse)?, brief: wave_brief(&wave.repo, &wave.plan, &wave.entries, wave.base.as_deref()), pr: None };
@@ -192,6 +212,187 @@ impl Core {
             Ok(run)
         })
         .await
+    }
+
+    /// The person starts a proposed wave on the workflow host: notes the name of its prep's run and the default branch,
+    /// which none of its agents may push to. Refused when it was started or declined meanwhile.
+    pub async fn start_wave_on_host(&self, scope: &Scope, wave: &Wave, prep: &str, default_branch: &str) -> Result<()> {
+        let now = Utc::now();
+        let (connection_id, ws, repo, id) = (scope.connection_id.clone(), wave.workstream.clone(), wave.repo.clone(), wave.id.clone());
+        let _removal = self.draft_gate.lock().await;
+        self.with_app_db_atomically_for(scope, |db| {
+            super::workstreams::require_startable(db, &connection_id, &ws, None)?;
+            if !db.start_wave_on_host(&id, prep, now)? {
+                return Err(refuse("This wave was already started or declined."));
+            }
+            db.note_wave_default_branch(&id, default_branch)?;
+            db.append_workstream_event(&WorkstreamEvent::new(&ws, Actor::Person, "wave_started", now).detail(repo))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// What the agents of a workstream run on, when it names its own.
+    pub async fn workstream_agents(&self, scope: &Scope, ws: &str) -> Result<Option<crate::model_choice::ModelChoice>> {
+        self.with_app_db_for(scope, |db| Ok(db.workstream(ws)?.and_then(|w| w.agents_model))).await
+    }
+
+    pub async fn wave_by_id(&self, id: &str) -> Result<Option<Wave>> {
+        self.with_app_db(|db| db.wave(id)).await
+    }
+
+    /// Notes the wave workflow's run and its checked arguments, the said of the prep, or how the host ended.
+    pub async fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<bool> {
+        self.with_app_db(|db| db.note_wave_workflow(id, workflow, args)).await
+    }
+
+    pub async fn forget_wave_workflow(&self, id: &str, workflow: &str) -> Result<()> {
+        self.with_app_db(|db| db.forget_wave_workflow(id, workflow)).await
+    }
+
+    pub async fn note_wave_end(&self, id: &str, end: Option<HostEnd>, said: Option<&str>, unsure: &[(String, String)], forget: &[(String, String)]) -> Result<()> {
+        self.with_app_db(|db| db.note_wave_end(id, end, said, unsure, forget)).await
+    }
+
+    pub async fn wave_ended(&self, id: &str) -> Result<Option<HostEnd>> {
+        self.with_app_db(|db| db.wave_ended(id)).await
+    }
+
+    /// Ends a wave on the host for good as stopped, saying why, and stops its host here: the host lets go of its calls,
+    /// so none is started again. The host's follower stops the calls still running. False when it had ended already.
+    pub async fn stop_hosted_wave(&self, id: &str, said: &str) -> Result<bool> {
+        let stopped = self
+            .with_app_db(|db| {
+                if db.wave_ended(id)?.is_some_and(HostEnd::is_final) {
+                    return Ok(false);
+                }
+                db.note_wave_end(id, Some(HostEnd::Stopped), Some(said), &[], &[])?;
+                Ok(true)
+            })
+            .await?;
+        if let Some(stop) = self.hosting.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+            stop.notify_one();
+        }
+        Ok(stopped)
+    }
+
+    /// Why workstream `ws` is paused, if it is. One that is gone is an error.
+    pub async fn workstream_pause(&self, connection_id: &str, ws: &str) -> Result<Option<crate::domain::workstream::PauseReason>> {
+        let scope = self.scope_of(connection_id).await?;
+        let read = self.with_app_db_for(&scope, |db| db.workstream(ws)?.map(|w| w.paused_reason).ok_or_else(|| Error::Proposal("The wave's workstream is gone.".into())));
+        read.await
+    }
+
+    /// The waves of workstream `ws` that run on the host and have not ended for good.
+    pub async fn live_host_waves(&self, scope: &Scope, ws: &str) -> Result<Vec<Wave>> {
+        let waves = self.waves_in(scope).await?;
+        Ok(waves.into_iter().filter(|w| w.workstream == ws && w.on_host() && matches!(w.state, WaveState::Running | WaveState::Interrupted) || w.workstream == ws && w.resumable).collect())
+    }
+
+    /// The wave on the host whose call session `session` is, if any.
+    pub async fn wave_of_session(&self, session: &str) -> Result<Option<String>> {
+        let read = self.with_app_db(|db| Ok(match db.session_run(session)? {
+            Some((run, _)) => db.wave_of_call(&run)?,
+            None => None,
+        }));
+        read.await
+    }
+
+    /// The wave on the host that run `run_id` follows a call of, while it hasn't ended for good.
+    pub async fn live_wave_of_call(&self, run_id: &str) -> Option<Wave> {
+        let read = self.with_app_db(|db| {
+            let Some(id) = db.wave_of_call(run_id)? else { return Ok(None) };
+            if db.wave_ended(&id)?.is_some_and(HostEnd::is_final) {
+                return Ok(None);
+            }
+            db.wave(&id)
+        });
+        read.await.ok().flatten()
+    }
+
+    /// The runs that follow the wave's calls, by session.
+    pub async fn wave_call_runs(&self, id: &str) -> Result<Vec<(String, String)>> {
+        self.with_app_db(|db| db.wave_calls(id)).await
+    }
+
+    /// Notes each call of a wave whose journal says it ended; true when one had not been noted before.
+    pub async fn note_wave_calls_ended(&self, sessions: Vec<String>) -> Result<bool> {
+        self.with_app_db(move |db| {
+            let mut any = false;
+            for session in &sessions {
+                any |= db.note_wave_call_ended(session)?;
+            }
+            Ok(any)
+        })
+        .await
+    }
+
+    /// Stores a run that follows `session`, a call of wave `wave`'s workflow host, in the wave's workstream, unless one
+    /// does already. It is a wave's: Pip neither wakes for it nor can answer or message it, and the guard lets it start
+    /// no workflow, merge or push to the default branch.
+    pub async fn adopt_wave_call(&self, wave: &Wave, session: &str, call: &crate::domain::wave_host::Call, clone_path: std::path::PathBuf, base: &str) -> Result<Option<Run>> {
+        let scope = self.scope_of(&wave.connection_id).await?;
+        let spec = crate::domain::RunSpec {
+            role: Role::parse(crate::runs::consumer::WAVE_ROLE).map_err(refuse)?,
+            repo: wave.repo.clone(),
+            clone_path,
+            base: base.into(),
+            name: call.place.clone().unwrap_or_else(|| session.to_owned()),
+            brief: call.brief(),
+            ticket: None,
+            site: None,
+            ticket_block: None,
+            pr: None,
+            pr_sha: None,
+            report: false,
+            workstream: Some(wave.workstream.clone()),
+            earlier: Default::default(),
+        };
+        let now = Utc::now();
+        let mut run = Run::queued(proposals::new_id()?, String::new(), wave.connection_id.clone(), None, spec, now);
+        run.state = crate::domain::RunState::Working;
+        run.launched_at = Some(now);
+        run.runs_on = call.runs_on.clone();
+        let (wave_id, session, key) = (wave.id.clone(), session.to_owned(), format!("wave-call:{session}"));
+        self.with_app_db_atomically_for(&scope, |db| {
+            let calls = db.wave_calls(&wave_id)?;
+            if calls.iter().any(|(known, _)| *known == session) {
+                return Ok(None);
+            }
+            // A new session in the place of one that never began, which the harness opened after a restart: the run that
+            // followed that one follows this one, and keeps what it showed.
+            for (_, known) in &calls {
+                if db.wave_call_ended(known)? == Some(false) && db.run(known)?.is_some_and(|known| known.spec.name == run.spec.name) {
+                    db.rebind_wave_call(known, &wave_id, &session)?;
+                    let mut taken = db.run(known)?.ok_or_else(|| Error::Proposal("that run no longer exists".into()))?;
+                    (taken.state, taken.ended_at) = (crate::domain::RunState::Working, None);
+                    db.save_run(&taken)?;
+                    return Ok(Some(taken));
+                }
+            }
+            let (run, fresh) = db.insert_started_run(&run, &key)?;
+            if fresh {
+                db.insert_wave_call(&run.id, &wave_id, &session)?;
+                db.bind_run_session(&run.id, &session)?;
+            }
+            Ok(fresh.then_some(run))
+        })
+        .await
+    }
+
+    /// Which of `branches` `repo` has already, asked of GitHub one by one.
+    pub async fn branches_taken(&self, repo: &str, branches: &[String]) -> Result<Vec<String>> {
+        let (id, repo) = self.code_connection_for(repo)?;
+        let host = self.code_host(&id).await?;
+        let mut taken = vec![];
+        for branch in branches {
+            match host.branch_file(&repo, branch, GOALS_FILE).await {
+                Ok(_) => taken.push(branch.clone()),
+                Err(Error::CodeHost { status: 404, .. }) => {}
+                Err(e) => return Err(refuse(format!("Gossamr couldn't check that {branch} is a new branch of {repo}: {e}"))),
+            }
+        }
+        Ok(taken)
     }
 
     pub async fn decline_wave(&self, scope: &Scope, id: &str) -> Result<()> {
@@ -233,9 +434,28 @@ impl Core {
         self.with_app_db(|db| db.wave_default_branch(run_id)).await
     }
 
-    /// Whether run `run_id` is a wave's agent, or none when the waves can't be read.
+    /// Whether run `run_id` is a wave's agent, or none when the waves can't be read. A call of a wave's workflow host
+    /// is none too: it may start no workflow, merge or push to the default branch, as one the guard can't place.
     pub async fn wave_run(&self, run_id: &str) -> Option<bool> {
-        self.with_app_db(|db| db.is_wave_run(run_id)).await.ok()
+        let read = self.with_app_db(|db| Ok(match db.wave_of_call(run_id)? {
+            Some(_) => None,
+            None => Some(db.is_wave_run(run_id)?),
+        }));
+        read.await.ok().flatten()
+    }
+
+    /// Whether run `run_id` follows a call of a wave's workflow host that its journal doesn't say ended, whose worktree
+    /// a resume may still need. Once the wave ends for good no resume comes, so none is. One that can't be told counts
+    /// as one.
+    pub async fn is_wave_call_unended(&self, run_id: &str) -> bool {
+        let read = self.with_app_db(|db| {
+            if db.wave_call_ended(run_id)? != Some(false) {
+                return Ok(false);
+            }
+            let Some(wave) = db.wave_of_call(run_id)? else { return Ok(true) };
+            Ok(!db.wave_ended(&wave)?.is_some_and(HostEnd::is_final))
+        });
+        read.await.unwrap_or(true)
     }
 }
 
@@ -266,6 +486,10 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{harness_files, repo_files};
     use super::*;
+    use crate::config::AppConfig;
+    use crate::connections::Driver;
+    use crate::domain::wave::wave_brief;
+    use crate::domain::ClonePlan;
     use crate::inbox::testing::fixture_watching;
 
     #[tokio::test]
@@ -328,6 +552,41 @@ mod tests {
         let kept = fx.core.wave_in(&fx.scope, &wave.id).await.unwrap();
         assert_eq!((kept.state, kept.base.as_deref()), (WaveState::Proposed, Some("harness")), "the wave and its base are kept for when it can");
         assert!(fx.core.runs_in(&fx.scope, &crate::domain::RunQuery::default()).await.unwrap().is_empty(), "Start queued nothing");
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_new_session_took_the_place_of_one_that_never_began_is_followed_by_the_same_run() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".to_string()], None, "Ready.").await.unwrap();
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        let call = crate::domain::wave_host::Call { key: "k-1".into(), kind: "agent".into(), label: Some("Implement".into()), place: Some("wf-0123abcd-k1".into()), ..Default::default() };
+        let first = fx.core.adopt_wave_call(&wave, "s1", &call, clone.clone(), "main").await.unwrap().expect("followed");
+        let again = fx.core.adopt_wave_call(&wave, "s2", &call, clone.clone(), "main").await.unwrap().expect("the new session is followed");
+        assert_eq!(again.id, first.id, "by the same run, not a second one in the same worktree");
+        assert_eq!((again.harness_session.as_deref(), again.state), (Some("s2"), crate::domain::RunState::Working));
+        assert_eq!(fx.core.wave_call_runs(&wave.id).await.unwrap(), [("s2".to_owned(), first.id.clone())]);
+        assert_eq!(fx.core.session_run("s2").await.unwrap().map(|(run, _)| run), Some(first.id.clone()));
+        assert_eq!(fx.core.session_run("s1").await.unwrap(), None);
+        assert!(fx.core.adopt_wave_call(&wave, "s2", &call, clone, "main").await.unwrap().is_none(), "once");
+    }
+
+    #[tokio::test]
+    async fn a_workflow_is_noted_only_on_a_wave_that_has_not_ended_for_good() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let entries = vec!["H1. Cart".to_string()];
+        let propose = || fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &entries, None, "Ready.");
+        let (held, stopped) = (propose().await.unwrap(), propose().await.unwrap());
+        fx.core.note_wave_end(&held.id, Some(HostEnd::HostFailed), Some("the runner died"), &[], &[]).await.unwrap();
+        assert!(fx.core.note_wave_workflow(&held.id, "wf-0123abcd", &serde_json::json!({})).await.unwrap());
+        assert_eq!(fx.core.wave_in(&fx.scope, &held.id).await.unwrap().workflow.as_deref(), Some("wf-0123abcd"));
+        assert!(fx.core.stop_hosted_wave(&stopped.id, "You stopped it.").await.unwrap());
+        assert!(!fx.core.note_wave_workflow(&stopped.id, "wf-0123abce", &serde_json::json!({})).await.unwrap(), "a Stop just before starts no workflow");
+        let kept = fx.core.wave_in(&fx.scope, &stopped.id).await.unwrap();
+        assert_eq!((kept.workflow, kept.said.as_deref()), (None, Some("You stopped it.")));
     }
 
     #[tokio::test]

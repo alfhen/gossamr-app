@@ -39,6 +39,10 @@ pub trait Connect: Send + Sync {
     }
     /// The calls agents wait on, on the harness they leave, were answered: the move can go on.
     fn left(&self) {}
+    /// What starts a wave's workflow host, beside this harness.
+    async fn host(&self) -> Result<Arc<dyn super::wave_host::Launch>, String> {
+        Err("This harness can't run a wave's workflow.".into())
+    }
 }
 
 /// Answers a run's call of a tool the app declared: the output, and whether it is an error.
@@ -417,6 +421,11 @@ impl Link {
         });
     }
 
+    /// What starts a wave's workflow host on the harness agents run on.
+    pub async fn host(&self) -> Result<Arc<dyn super::wave_host::Launch>, String> {
+        self.inner.connect.host().await
+    }
+
     pub fn permissions(&self) -> AgentPermissions {
         *self.inner.permissions.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -602,6 +611,11 @@ impl Link {
             }).await;
             return Err(why);
         }
+        self.refollow(session, false).await
+    }
+
+    /// Follows again a session another client of the harness started again, as a wave's host does its calls.
+    pub async fn follow_again(&self, session: &str) -> Result<(), String> {
         self.refollow(session, false).await
     }
 
@@ -1421,8 +1435,22 @@ impl Inner {
         }
     }
 
-    /// Stops `session` for what it began, as a Stop does, and says why on the run.
+    /// Stops `session` for what it began, as a Stop does, and says why on the run. A call of a wave on the host ends
+    /// the wave first: its host lets go before the call fails, so the workflow starts it again in no new session, and
+    /// the wave's other calls are stopped with it.
     async fn stop_on_sight(&self, session: &str, why: &str) {
+        if let Ok(Some(wave)) = self.core.wave_of_session(session).await {
+            let hosted = self.core.hosting.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&wave);
+            if let Err(e) = self.core.stop_hosted_wave(&wave, why).await {
+                eprintln!("couldn't stop wave {wave} for what session {session} began: {e}");
+            }
+            // A host here stops the rest once it has let go; with none, nothing else would.
+            if !hosted {
+                for (other, _) in self.core.wave_call_runs(&wave).await.unwrap_or_default().into_iter().filter(|(other, _)| other != session) {
+                    self.interrupt(&other).await;
+                }
+            }
+        }
         let noted = self.core.apply_session(session, |run, follow| {
             follow.stop_asked = true;
             run.last_detail = Some(why.to_owned());
@@ -1431,7 +1459,11 @@ impl Inner {
         if let Err(e) = noted.await {
             eprintln!("couldn't note the stop of session {session}: {e}");
         }
-        // The running call is interrupted at once, before the close and its grace.
+        self.interrupt(session).await;
+    }
+
+    /// Interrupts the running call of `session` at once, before the close and its grace, and closes it.
+    async fn interrupt(&self, session: &str) {
         let closed = match self.connect.connect().await {
             Ok(mut client) => {
                 let _ = client.call(Op::Cancel { session: session.to_owned() }).await;

@@ -1405,6 +1405,15 @@ async fn a_waves_question_permission_or_stop_wakes_no_pip_and_its_end_does() {
         run_id: Some(run.into()),
         proposed_at: Utc::now(),
         decided_at: Some(Utc::now()),
+        prep: None,
+        workflow: None,
+        args: None,
+        said: None,
+        unsure: vec![],
+        unsure_keys: vec![],
+        forget: vec![],
+        forget_keys: vec![],
+        resumable: false,
     };
     let asking = t.run("r1", "wave", RunState::NeedsAnswer, |r| r.ended_at = None).await;
     let permission = t.run("r2", "wave", RunState::NeedsPermission, |r| r.ended_at = None).await;

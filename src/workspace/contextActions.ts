@@ -52,6 +52,8 @@ export const contextDeps: ContextDeps = {
         return go(plan("approve"));
       case "dismiss":
         return go(plan("dismiss"));
+      case "stop":
+        return need.target.type === "wave" ? void useWorkstreams.getState().actOnWave(need.target.id, "stop") : openNeed(need);
       case "edit":
         return openNeed(need, { edit: true });
       case "answer":

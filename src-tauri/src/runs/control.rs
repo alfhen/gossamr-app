@@ -48,7 +48,7 @@ fn withdrawable(run: &Run) -> bool {
     run.state == RunState::Queued && run.harness_session.is_none()
 }
 
-fn can_stop(state: RunState) -> bool {
+pub(crate) fn can_stop(state: RunState) -> bool {
     matches!(state, RunState::Working | RunState::NeedsAnswer | RunState::NeedsPermission | RunState::SystemBlocked)
 }
 
@@ -286,6 +286,16 @@ impl RunService {
     /// hasn't launched, waiting for a slot or not, has no session yet, so it is withdrawn: marked stopped before it
     /// started, without asking the harness anything (the person's Cancel).
     pub async fn stop(&self, run_id: &str) -> Result<Run> {
+        // A call of a wave on the host is stopped with its wave: alone, its workflow would ask it, or another, again.
+        if let Some(wave) = self.core.live_wave_of_call(run_id).await {
+            if let Err(e) = self.stop_wave_on_host(&wave, super::wave_host::ONE_AGENT_STOPPED).await {
+                eprintln!("couldn't stop wave {} of run {run_id}: {e}", wave.id);
+            }
+            let run = self.load(run_id).await?;
+            if !can_stop(run.state) {
+                return Ok(run);
+            }
+        }
         self.stop_as(run_id, Actor::Person).await
     }
 
@@ -313,6 +323,12 @@ impl RunService {
     /// starting them on its own.
     pub async fn stop_workstream(&self, scope: &Scope, id: &str) -> Result<StopAll> {
         let ws = self.core.pause_workstream(scope, id, PauseReason::Person, Actor::Person).await?;
+        // Its waves' hosts first, so no call of theirs is started again once its run is stopped.
+        for wave in self.core.live_host_waves(scope, &ws.id).await? {
+            if let Err(e) = self.stop_wave_on_host(&wave, super::wave_host::WORKSTREAM_STOPPED).await {
+                eprintln!("couldn't stop wave {} of workstream {}: {e}", wave.id, ws.id);
+            }
+        }
         let runs = self.core.runs_in(scope, &RunQuery { workstream: Some(ws.id.clone()), ..Default::default() }).await?;
         let mut tally = StopAll::default();
         for run in runs.iter().filter(|r| can_stop(r.state)) {

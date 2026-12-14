@@ -148,6 +148,11 @@ impl Core {
 
     /// Each wave role's login and model, and why it couldn't run there now. With `set`, saves that role's choice first,
     /// checked as an agent's would be; `None` puts the role back on the wave's own login.
+    /// The roles of a wave on `own` that run elsewhere, from Settings > Wave roles, or which one can't run and why.
+    pub fn wave_roles_on(&self, own: crate::connections::Driver) -> std::result::Result<Vec<model_choice::RoleOn>, String> {
+        model_choice::roles_on(&AppConfig::load(&self.data_dir), &self.codex_models.found(), |p| self.agents_standing(p), own)
+    }
+
     pub fn wave_roles(&self, set: Option<WaveRoleSet>) -> Result<Vec<WaveRole>> {
         let found = self.codex_models.found();
         if let Some(set) = set {

@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension, Row};
 
 use super::Db;
-use crate::domain::wave::{Wave, WaveState};
+use crate::domain::wave::{HostEnd, Wave, WaveState};
 use crate::error::Result;
 
 /// A started wave's state is read from its run, so it is stored as `started`.
@@ -26,6 +26,8 @@ fn wave(r: &Row<'_>) -> rusqlite::Result<Wave> {
         "declined" => WaveState::Declined,
         _ => WaveState::Running,
     };
+    let pairs = |at: usize| -> rusqlite::Result<Vec<(String, String)>> { Ok(r.get::<_, Option<String>>(at)?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()) };
+    let (unsure, forget) = (pairs(16)?, pairs(17)?);
     Ok(Wave {
         id: r.get(0)?,
         connection_id: r.get(1)?,
@@ -39,15 +41,25 @@ fn wave(r: &Row<'_>) -> rusqlite::Result<Wave> {
         proposed_at: parse_at(&r.get::<_, String>(9)?),
         decided_at: r.get::<_, Option<String>>(10)?.as_deref().map(parse_at),
         base: r.get(11)?,
+        prep: r.get(12)?,
+        workflow: r.get(13)?,
+        args: r.get::<_, Option<String>>(14)?.and_then(|args| serde_json::from_str(&args).ok()),
+        said: r.get(15)?,
+        unsure: unsure.iter().map(|(_, label)| label.clone()).collect(),
+        unsure_keys: unsure.into_iter().map(|(key, _)| key).collect(),
+        forget: forget.iter().map(|(_, label)| label.clone()).collect(),
+        forget_keys: forget.into_iter().map(|(key, _)| key).collect(),
+        resumable: false,
     })
 }
 
-const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base";
+const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base, prep, workflow, args, said, unsure, forget";
 
 impl Db {
     pub fn insert_wave(&self, w: &Wave) -> Result<()> {
         self.conn.execute(
-            &format!("INSERT INTO waves ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
+            "INSERT INTO waves (id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![w.id, w.connection_id, w.workstream, w.repo, w.plan, serde_json::to_string(&w.entries)?, w.why, stored(w.state), w.run_id, w.proposed_at.to_rfc3339(), w.decided_at.map(|d| d.to_rfc3339()), w.base],
         )?;
         Ok(())
@@ -70,14 +82,96 @@ impl Db {
         Ok(())
     }
 
-    /// The default branch noted for the wave run `run_id` is the agent of, when it has a base.
+    /// The default branch noted for the wave run `run_id` is the agent or a session of, when it has a base.
     pub fn wave_default_branch(&self, run_id: &str) -> Result<Option<String>> {
-        Ok(self.conn.query_row("SELECT default_branch FROM waves WHERE run_id = ?1", [run_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+        let query = "SELECT default_branch FROM waves WHERE run_id = ?1 OR id = (SELECT wave_id FROM wave_calls WHERE run_id = ?1)";
+        Ok(self.conn.query_row(query, [run_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
-    /// Whether run `run_id` is a wave's agent.
+    /// Whether run `run_id` is a wave's agent, or one of the sessions of a wave on the host.
     pub fn is_wave_run(&self, run_id: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT 1 FROM waves WHERE run_id = ?1", [run_id], |_| Ok(())).optional()?.is_some())
+        let wave = self.conn.query_row("SELECT 1 FROM waves WHERE run_id = ?1", [run_id], |_| Ok(())).optional()?.is_some();
+        Ok(wave || self.wave_of_call(run_id)?.is_some())
+    }
+
+    /// The wave on the host whose session run `run_id` follows.
+    pub fn wave_of_call(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT wave_id FROM wave_calls WHERE run_id = ?1", [run_id], |r| r.get(0)).optional()?)
+    }
+
+    /// The sessions of a wave on the host that a run follows, and their runs.
+    pub fn wave_calls(&self, wave_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT session, run_id FROM wave_calls WHERE wave_id = ?1")?;
+        let rows = stmt.query_map([wave_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn insert_wave_call(&self, run_id: &str, wave_id: &str, session: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO wave_calls (run_id, wave_id, session) VALUES (?1, ?2, ?3)", params![run_id, wave_id, session])?;
+        Ok(())
+    }
+
+    /// Moves run `run_id` from the session it followed to `session`, the call's new one, as a call of `wave_id`.
+    pub fn rebind_wave_call(&self, run_id: &str, wave_id: &str, session: &str) -> Result<()> {
+        self.atomically(|db| {
+            db.conn.execute("DELETE FROM wave_calls WHERE run_id = ?1", [run_id])?;
+            db.conn.execute("DELETE FROM run_sessions WHERE run_id = ?1", [run_id])?;
+            db.insert_wave_call(run_id, wave_id, session)?;
+            db.bind_run_session(run_id, session)
+        })
+    }
+
+    /// Notes that the call whose session is `session` ended, as its journal says.
+    pub fn note_wave_call_ended(&self, session: &str) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE wave_calls SET ended = 1 WHERE session = ?1 AND ended = 0", [session])? == 1)
+    }
+
+    /// Whether the call run `run_id` follows has ended, as its journal said; None when it follows no wave's call.
+    pub fn wave_call_ended(&self, run_id: &str) -> Result<Option<bool>> {
+        Ok(self.conn.query_row("SELECT ended FROM wave_calls WHERE run_id = ?1", [run_id], |r| r.get::<_, bool>(0)).optional()?)
+    }
+
+    /// Settles a proposed wave as started on the host, with the name of its prep's run. False when it was no longer
+    /// proposed.
+    pub fn start_wave_on_host(&self, id: &str, prep: &str, at: DateTime<Utc>) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE waves SET state = 'started', prep = ?2, decided_at = ?3, said = NULL WHERE id = ?1 AND state = 'proposed'",
+            params![id, prep, at.to_rfc3339()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Notes the wave workflow's run, and the checked arguments it was started with. False when the wave ended for good,
+    /// so no workflow starts.
+    pub fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE waves SET workflow = ?2, args = ?3, said = NULL WHERE id = ?1 AND (ended IS NULL OR ended = 'host_failed')",
+            params![id, workflow, args.to_string()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Takes back the wave workflow's run `workflow`, whose host never started.
+    pub fn forget_wave_workflow(&self, id: &str, workflow: &str) -> Result<()> {
+        self.conn.execute("UPDATE waves SET workflow = NULL, args = NULL WHERE id = ?1 AND workflow = ?2", params![id, workflow])?;
+        Ok(())
+    }
+
+    /// Notes why a wave on the host stopped, how it ended when it did, the steps it left unfinished and the calls it
+    /// can go on only without, each as `[key, label]`. Nothing changes a wave that ended for good.
+    pub fn note_wave_end(&self, id: &str, end: Option<HostEnd>, said: Option<&str>, unsure: &[(String, String)], forget: &[(String, String)]) -> Result<()> {
+        let (unsure, forget) = (serde_json::to_string(unsure)?, serde_json::to_string(forget)?);
+        self.conn.execute(
+            "UPDATE waves SET ended = ?2, said = ?3, unsure = ?4, forget = ?5 WHERE id = ?1 AND (ended IS NULL OR ended = 'host_failed')",
+            params![id, end.map(HostEnd::as_str), said, unsure, forget],
+        )?;
+        Ok(())
+    }
+
+    /// How a wave on the host ended, or why its last host stopped when its workflow failed.
+    pub fn wave_ended(&self, id: &str) -> Result<Option<HostEnd>> {
+        let ended = self.conn.query_row("SELECT ended FROM waves WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+        Ok(ended.as_deref().and_then(HostEnd::parse))
     }
 
     /// Settles a proposed wave as declined, or as started on `run_id`. False when it was no longer proposed.

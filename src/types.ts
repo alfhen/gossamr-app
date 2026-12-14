@@ -1364,9 +1364,9 @@ export interface DevLinksChanged {
 /** Who merges a wave's pull requests in a repo: you ("person"), or Gossamr when all five landing conditions hold. */
 export type LandingMode = "person" | "allFive";
 
-/** A wave: one agent runs agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Pip proposes; only you start one. */
+/** A wave: agent-pr-pipeline's wave workflow on plan entries of a repo, up to open pull requests. Pip proposes; only you start one. */
 export type WaveState = "proposed" | "declined" | "running" | "interrupted" | "stopped" | "blocked" | "done" | "failed";
-export type WaveAction = "start" | "decline" | "resume";
+export type WaveAction = "start" | "decline" | "resume" | "stop";
 
 export interface Wave {
   id: string;
@@ -1383,6 +1383,24 @@ export interface Wave {
   runId: string | null;
   proposedAt: string;
   decidedAt: string | null;
+  /** On the harness's workflow host: its prep's run, then its workflow's. Both are null for a wave started as one agent. */
+  prep: string | null;
+  workflow: string | null;
+  /** What the prep chose for the pipeline, once Gossamr checked it: shown before the first build. */
+  args: WaveArgs | null;
+  /** Why it was refused, failed or stopped. */
+  said: string | null;
+  /** Steps its host left unfinished, which may have written to GitHub. Resume runs them again. */
+  unsure: string[];
+  /** Calls that started but its changed workflow no longer asks for. Resume goes on without them. */
+  forget: string[];
+  /** Whether Resume wave can pick it up: a wave on the host that hasn't ended for good and whose host isn't running. */
+  resumable: boolean;
+}
+
+export interface WaveArgs {
+  prs?: { id: string; title: string; branch: string }[];
+  checks?: string[];
 }
 
 /** A repo's landing settings. Waves wait for you there until `personLandedAt` is set. */

@@ -88,6 +88,9 @@ impl RunService {
         }
         let _one_at_a_time = Cleaning(self, run_id.to_owned());
         let run = self.load(run_id).await?;
+        if self.core.is_wave_call_unended(run_id).await {
+            return Err(refuse(super::wave_host::WAVE_CALL_CLEANUP));
+        }
         let worktree_pending = run.worktree_removed_at.is_none();
         if !worktree_pending && run.leftover_sessions().is_empty() {
             return Err(refuse("This run's worktree is already removed."));

@@ -28,11 +28,46 @@ const ACTIONS: Partial<Record<WaveState, [WaveAction, string][]>> = {
   blocked: [["resume", "Resume wave"]],
 };
 
-/** A wave with a base can't be started yet (`WAVE_BASE_NOT_YET`), so it is offered no Start. */
-function actionsOf(w: Wave): [WaveAction, string][] | undefined {
+/**
+ * A wave with a base can't be started yet (`WAVE_BASE_NOT_YET`), so it is offered no Start. A blocked wave on the host has
+ * ended. A wave on the host can be stopped for good while it runs or can be resumed, and one that failed can be resumed.
+ */
+export function actionsOf(w: Wave): [WaveAction, string][] | undefined {
+  if (w.prep && w.state === "blocked") return undefined;
+  if (w.prep && w.state === "running") return [["stop", "Stop wave"]];
+  if (w.prep && w.state === "failed") return w.resumable ? [["resume", "Resume wave"], ["stop", "Stop wave"]] : undefined;
+  if (w.prep && w.state === "interrupted") return [["resume", "Resume wave"], ["stop", "Stop wave"]];
   const all = ACTIONS[w.state];
   return w.base ? all?.filter(([action]) => action !== "start") : all;
 }
+
+/** What a cut wave on the host leaves you: agents that may still run, unwatched, and steps that may have written. */
+export function cutText(w: Wave): string {
+  if (!w.prep) return "Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.";
+  return `Interrupted. Its agents may still be running, and nothing watches or answers them until you resume it. Resume picks the wave up where it stopped.${unsureText(w)}${forgetText(w)}`;
+}
+
+/** The steps that started and did not end, which may have written and which Resume runs again. */
+export function unsureText(w: Pick<Wave, "unsure">): string {
+  return w.unsure.length ? ` These steps may have written to GitHub before it stopped: ${w.unsure.join(", ")}. Check them there: Resume runs them again.` : "";
+}
+
+/** The calls a changed workflow no longer asks for, which Resume drops. */
+export function forgetText(w: Pick<Wave, "forget">): string {
+  return w.forget.length ? ` Its workflow changed and no longer asks for these steps that started: ${w.forget.join(", ")}. Check what they did: Resume goes on without them.` : "";
+}
+
+/** What a failed wave on the host can still do: run its workflow again from what finished. */
+export const HOST_FAILED = "Resume runs its workflow again from what finished; Stop wave ends it for good.";
+
+/** What the prep chose, before the first build: each pull request's branch and the checks. */
+export function prepText(args: Wave["args"]): string | null {
+  if (!args?.prs?.length) return null;
+  const prs = args.prs.map((pr) => `${pr.id} on ${pr.branch}`).join(", ");
+  return `The prep chose ${prs}${args.checks?.length ? `, checked with ${args.checks.join("; ")}` : ""}.`;
+}
+
+export const HOST_BLOCKED = "Some of its pull requests aren't ready. Its workflow ended, so ask Pip for a new wave for what is left.";
 
 /** Why a blocked wave stopped, by its run's loose ends, and what Resume does then. */
 export function blockedText(ends: Run["looseEnds"] | undefined): string {
@@ -85,12 +120,15 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                       {notYet} {w.why} It goes as far as open pull requests; you merge. Gossamr stops it if it starts a merge or a push to {waveGuarded(w.base)}, but only while the app runs and only for what it can see: only branch protection on {waveGuarded(w.base)}, with a required review and no direct pushes, makes that certain.
                     </span>
                   )}
-                  {w.state === "interrupted" && <span className="text-xs text-ws-ink3">Nothing is sent to its agent until you resume it. Resume picks the wave up where it stopped.</span>}
-                  {w.state === "blocked" && <span className="text-xs text-ws-ink3">{blockedText(runs.find((r) => r.id === w.runId)?.looseEnds)}</span>}
+                  {w.said && <span data-wave-said className="selectable text-xs text-ws-ink2 [overflow-wrap:anywhere]">{w.said}</span>}
+                  {prepText(w.args) && <span data-wave-prep className="selectable text-xs text-ws-ink3 [overflow-wrap:anywhere]">{prepText(w.args)}</span>}
+                  {w.state === "interrupted" && <span className="text-xs text-ws-ink3">{cutText(w)}</span>}
+                  {w.state === "failed" && w.prep && w.resumable && <span className="text-xs text-ws-ink3">{HOST_FAILED}{unsureText(w)}{forgetText(w)}</span>}
+                  {w.state === "blocked" && <span className="text-xs text-ws-ink3">{w.prep ? HOST_BLOCKED : blockedText(runs.find((r) => r.id === w.runId)?.looseEnds)}</span>}
                   {actions?.length ? (
                     <span className="flex gap-2">
                       {actions.map(([action, label], i) => (
-                        <Button key={action} size="sm" variant={i === 0 && action !== "decline" ? "primary" : "plain"} onClick={() => onAct(w.id, action)}>
+                        <Button key={action} size="sm" variant={i === 0 && action !== "decline" && action !== "stop" ? "primary" : "plain"} onClick={() => onAct(w.id, action)}>
                           {label}
                         </Button>
                       ))}
