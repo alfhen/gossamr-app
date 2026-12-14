@@ -367,7 +367,7 @@ mod tests {
         journal.write(&Record::Stopped { why: "changed".into(), failed: true, forget: vec!["k-1".into(), "k-2".into()] }).unwrap();
         journal.write(&Record::Forget { key: "k-1".into() }).unwrap();
         drop(journal);
-        let stopped = summary(dir.path()).unwrap()["stopped"].clone();
+        let stopped = summary(dir.path(), false).unwrap()["stopped"].clone();
         assert_eq!(stopped, json!({ "why": "changed", "failed": true, "forget": ["k-2"] }));
         assert_eq!(reopened(dir.path()).stopped, Some((true, vec!["k-2".to_owned()])));
     }
@@ -376,7 +376,7 @@ mod tests {
     fn a_workflow_that_answered_nothing_reads_finished_and_one_that_runs_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::create(dir.path(), header()).unwrap();
-        let read = || summary(dir.path()).unwrap();
+        let read = || summary(dir.path(), false).unwrap();
         assert_eq!((&read()["finished"], &read()["done"]), (&json!(false), &Value::Null));
         journal.write(&Record::Done { value: Value::Null }).unwrap();
         assert_eq!((&read()["finished"], &read()["done"]), (&json!(true), &Value::Null));
