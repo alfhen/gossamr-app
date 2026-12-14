@@ -437,6 +437,8 @@ async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_witho
     let prep = running.prep.clone().unwrap();
     let args = running.args.clone().expect("what the prep chose is on the wave");
     assert_eq!((&args["prs"][0]["branch"], &args["repo"], &args["feedback"]), (&serde_json::json!("feat/cart"), &serde_json::json!("acme/webshop"), &serde_json::json!(false)));
+    assert_eq!(args.get("bots"), None, "a repo with no review bot set keeps the pipeline's own");
+    assert_eq!(launched_bot_logins(&served), ["-", "-"], "the prep's host and the workflow's, neither given BOT_LOGINS");
     // Read from the journal every few seconds while the host runs.
     let calls = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -494,6 +496,37 @@ async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_witho
     for call in done.calls.iter().filter(|c| c.kind == "agent") {
         assert!(calls.iter().any(|(session, run)| Some(session) == call.session.as_ref() && Some(run) == call.run_id.as_ref()), "{call:?} names the run that follows it");
     }
+}
+
+fn launched_bot_logins(served: &Served) -> Vec<String> {
+    std::fs::read_to_string(served.dir.join(crate::runs::link::served::LAUNCHED_BOT_LOGINS)).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+#[tokio::test]
+async fn a_wave_in_a_repo_with_a_review_bot_set_waits_for_and_counts_that_bot_and_tells_its_agents_of_it() {
+    let (_repo, _, git) = bare_repo();
+    let mut served = Served::idle();
+    let setup = harness::work::Setup::new(Some(git.home.clone()), served.dir.clone()).with_shell_env(crate::runs::env::RunEnv::from_pairs(git.env.clone()));
+    served.serve_on(PREPARES, 8, setup);
+    let pipeline = tempfile::tempdir().unwrap();
+    let root = pipeline.path().canonicalize().unwrap();
+    stand_in_pipeline(&root);
+    let rig = on_harness_tuned(&served, MOCK, 6, crate::runs::on_harness::CATCH_UP_TAKES_UP_TO, std::time::Duration::ZERO, |svc| svc.with_pipeline_root(root.clone())).await;
+    repo_files(rig.fx.github_routes.as_ref().unwrap(), true, true);
+    let (connection, repo) = rig.fx.core.code_connection_for("acme/webshop").unwrap();
+    rig.fx.core.with_app_db(move |db| db.set_landing_settings(&connection, &repo, crate::inbox::landing::LandingMode::Person, Some("shop-review[bot]"))).await.unwrap();
+    let ws = rig.fx.core.open_workstream(&rig.fx.scope, None, Some("Release 2".into())).await.unwrap();
+    let wave = rig.fx.core.propose_wave(&rig.fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["T01. Cart".into()], None, "Ready to build.").await.unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+
+    let running = until_wave(&rig, &wave.id, "started its workflow", |w| w.args.is_some()).await;
+    assert_eq!(running.args.unwrap()["bots"], serde_json::json!("the review bot (login \"shop-review[bot]\")"));
+    let launched = || launched_bot_logins(&served);
+    assert!(within(std::time::Duration::from_secs(10), || async { launched().len() == 2 }).await, "{:?}", launched());
+    assert_eq!(launched(), ["shop-review[bot]", "shop-review[bot]"], "the prep's host and the workflow's, whose script steps read BOT_LOGINS");
+    let stop = rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap();
+    stop.notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.state == WaveState::Interrupted).await;
 }
 
 #[tokio::test]

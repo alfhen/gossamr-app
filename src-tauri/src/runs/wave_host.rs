@@ -171,6 +171,8 @@ struct Place {
     clone: PathBuf,
     default_branch: String,
     root: PathBuf,
+    /// The repo's review bot from its landing settings, which the pipeline then waits for and counts.
+    review_bot: Option<String>,
 }
 
 impl Place {
@@ -447,7 +449,13 @@ impl RunService {
         std::fs::DirBuilder::new().recursive(true).create(folder.join("tmp")).map_err(|e| format!("Gossamr couldn't make the wave's folder: {e}"))?;
         let root = self.pipeline_root(&tc, &folder).await?;
         let login = instance.config.config_dir.clone().filter(|_| provider != MOCK);
-        let place = Place { launch, provider, login, permissions: on.link.permissions(), env: (*tc.env).clone(), folder, clone: plan.path, default_branch: plan.base, root };
+        let review_bot = self.core.review_bot_of(&wave.repo).await;
+        let mut env = (*tc.env).clone();
+        // The host's script steps, bot-status.sh among them, read it from the host's environment.
+        if let Some(bot) = &review_bot {
+            env.set(wave_host::BOT_LOGINS, bot);
+        }
+        let place = Place { launch, provider, login, permissions: on.link.permissions(), env, folder, clone: plan.path, default_branch: plan.base, root, review_bot };
         // On the mock every role runs on the mock, which has no logins.
         if place.provider != MOCK && wave.prep.is_none() {
             let roles = self.core.wave_roles_on(Driver::Claude)?;
@@ -734,7 +742,7 @@ impl RunService {
         if let Some(why) = place.launch.refused() {
             return Err(NoHandover::Later(why));
         }
-        let mut args = wave_host::run_wave_args(&checked, &wave.repo, &wave.plan, &text(&place.root), &text(&place.folder.join("tmp")));
+        let mut args = wave_host::run_wave_args(&checked, &wave.repo, &wave.plan, &text(&place.root), &text(&place.folder.join("tmp")), place.review_bot.as_deref());
         // The pipeline files feedback about itself in its own repo, which is no part of this wave.
         args["feedback"] = false.into();
         let script = tokio::fs::read_to_string(place.root.join(RUN_WAVE)).await.map_err(|e| NoHandover::Refused(format!("Gossamr couldn't read {RUN_WAVE}: {e}")))?;
