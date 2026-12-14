@@ -246,6 +246,10 @@ impl Core {
         self.with_app_db(|db| db.note_wave_workflow(id, workflow, args)).await
     }
 
+    pub async fn forget_wave_workflow(&self, id: &str, workflow: &str) -> Result<()> {
+        self.with_app_db(|db| db.forget_wave_workflow(id, workflow)).await
+    }
+
     pub async fn note_wave_end(&self, id: &str, end: Option<HostEnd>, said: Option<&str>, unsure: &[(String, String)], forget: &[(String, String)]) -> Result<()> {
         self.with_app_db(|db| db.note_wave_end(id, end, said, unsure, forget)).await
     }

@@ -1045,3 +1045,45 @@ async fn a_call_a_harness_restart_cut_is_followed_again_once_the_waves_resume_st
     assert!(within(std::time::Duration::from_secs(5), || async { !closed(&rig).await }).await, "and the app follows it again");
     until_state(&rig, &building, RunState::Working).await;
 }
+
+#[tokio::test]
+async fn a_stop_while_an_ending_host_waits_on_its_clean_up_stops_the_waves_calls_once_it_lets_go() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(WORKS_LONG).await;
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let building = rig.svc.load(&build_run(&rig, &wave.id).await).await.unwrap();
+    let building = until_state(&rig, &building, RunState::Working).await;
+    let session = building.harness_session.clone().unwrap();
+    rig.svc.wave_cleanups_held.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    // Cut, as when the app quits: the host ends, not for good, and waits on its clean-up.
+    rig.fx.core.hosting.lock().unwrap().get(&wave.id).cloned().unwrap().notify_one();
+    until_wave(&rig, &wave.id, "was cut", |w| w.said.is_some()).await;
+    assert!(hosted(&rig, &wave.id), "still waiting on its clean-up");
+    // As the guard's stop: a host is here, so it leaves the wave's other calls to it.
+    assert!(rig.fx.core.stop_hosted_wave(&wave.id, WAVE_MERGES).await.unwrap());
+    rig.svc.wave_cleanups_held.store(false, std::sync::atomic::Ordering::SeqCst);
+    until_wave(&rig, &wave.id, "let go", |w| !hosted(&rig, &w.id)).await;
+    assert!(within(std::time::Duration::from_secs(5), || async { !running(&served, &session).await }).await, "the build was stopped");
+}
+
+#[tokio::test]
+async fn a_workflow_host_that_couldnt_start_leaves_the_prep_to_resume_and_the_wave_keeps_no_workflow() {
+    let (served, rig, _pipeline, _root, wave, tmp, _repo) = host_wave(PREPARES).await;
+    let asked = "/repos/acme/webshop/branches/feat/cart";
+    rig.fx.github_route(asked, vec![crate::codehost::github::testserver::Reply::status(404, r#"{"message": "Not Found"}"#).after(std::time::Duration::from_secs(2))]);
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
+    let handing_over = async {
+        while !rig.fx.github_seen().iter().any(|(_, target)| target == asked) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), handing_over).await.expect("the prep ended and its branch was asked of GitHub");
+    let refuse = served.dir.join(crate::runs::link::served::REFUSE_LAUNCHES);
+    std::fs::write(&refuse, "").unwrap();
+    let held = until_wave(&rig, &wave.id, "stopped", |w| w.state != WaveState::Running && !hosted(&rig, &w.id)).await;
+    assert_eq!((held.state, held.said.as_deref(), held.resumable, held.workflow.as_deref(), held.args.is_none()), (WaveState::Interrupted, Some(crate::runs::wave_host::AGENTS_MOVED), true, None, true));
+
+    std::fs::remove_file(&refuse).unwrap();
+    crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
+    until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
+}

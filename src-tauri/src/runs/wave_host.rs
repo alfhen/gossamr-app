@@ -549,7 +549,11 @@ impl RunService {
             let _ = task.await;
         }
         self.let_go_of_host(&wave.id);
-        if ended_for_good {
+        // Read again: a Stop while it waited, as the guard's, found a host here and left the calls to it.
+        if self.ended_for_good(&wave.id).await {
+            if !ended_for_good {
+                self.stop_wave_calls(&wave.id).await;
+            }
             self.clean_up_calls(&wave.id).await;
         }
         (self.changed)(&wave.connection_id);
@@ -720,8 +724,16 @@ impl RunService {
             words.extend(["--roles-on".into(), text(&place.roles_on())]);
         }
         words.extend(place.common(&wave.repo));
-        let hosted = place.launch.launch(words, place.cwd(), &place.env).map_err(NoHandover::Refused)?;
-        Ok((workflow, hosted))
+        match place.launch.launch(words, place.cwd(), &place.env) {
+            Ok(hosted) => Ok((workflow, hosted)),
+            // Nothing of it started: the wave keeps no workflow, and Resume hands over from the prep again.
+            Err(why) => {
+                if let Err(e) = self.core.forget_wave_workflow(&wave.id, &workflow).await {
+                    eprintln!("couldn't take back workflow {workflow} of wave {}: {e}", wave.id);
+                }
+                Err(NoHandover::Later(why))
+            }
+        }
     }
 }
 

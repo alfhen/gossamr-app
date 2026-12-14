@@ -151,6 +151,12 @@ impl Db {
         Ok(changed == 1)
     }
 
+    /// Takes back the wave workflow's run `workflow`, whose host never started.
+    pub fn forget_wave_workflow(&self, id: &str, workflow: &str) -> Result<()> {
+        self.conn.execute("UPDATE waves SET workflow = NULL, args = NULL WHERE id = ?1 AND workflow = ?2", params![id, workflow])?;
+        Ok(())
+    }
+
     /// Notes why a wave on the host stopped, how it ended when it did, the steps it left unfinished and the calls it
     /// can go on only without, each as `[key, label]`. Nothing changes a wave that ended for good.
     pub fn note_wave_end(&self, id: &str, end: Option<HostEnd>, said: Option<&str>, unsure: &[(String, String)], forget: &[(String, String)]) -> Result<()> {
