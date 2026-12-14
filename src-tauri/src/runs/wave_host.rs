@@ -579,6 +579,25 @@ impl RunService {
         }
     }
 
+    /// After a restart: lists on each wave on the host that no host here runs the calls its journals hold, so its card
+    /// shows what ran before the app stopped. Reads the journals only: it follows and starts nothing.
+    pub async fn list_unhosted_wave_calls(&self) {
+        let Ok(waves) = self.core.all_waves().await else { return };
+        let config = AppConfig::load(&self.core.data_dir());
+        for wave in waves.iter().filter(|wave| wave.prep.is_some() && !self.hosted_here(&wave.id)) {
+            let runs = self.core.wave_call_runs(&wave.id).await.unwrap_or_default();
+            let mut changed = false;
+            for run in [wave.prep.as_deref(), wave.workflow.as_deref()].into_iter().flatten() {
+                let Ok(summary) = self.summary(run).await else { continue };
+                let calls = wave_host::listed(run, &wave_host::calls(&summary), &config.providers, &runs);
+                changed |= matches!(self.core.note_wave_calls(&wave.id, run, calls).await, Ok(true));
+            }
+            if changed {
+                (self.changed)(&wave.connection_id);
+            }
+        }
+    }
+
     async fn summary(&self, run: &str) -> std::result::Result<Value, String> {
         let on = self.harness.as_ref().ok_or("Gossamr has no harness.")?;
         on.link.call(Op::Workflow { run: run.to_owned(), answers: false }).await

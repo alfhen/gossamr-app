@@ -72,8 +72,15 @@ export function callState(c: Pick<WaveCall, "ended">, wave: WaveState): string {
   return wave === "stopped" ? "stopped" : "didn't end";
 }
 
+/** What a call's agent can do from the wave: open while it is on Agents, restore once archived, nothing once deleted. */
+export function callAgent(runId: string | null | undefined, runs: readonly Pick<Run, "id">[], archived: readonly Pick<Run, "id">[]): "open" | "restore" | null {
+  if (!runId) return null;
+  if (runs.some((r) => r.id === runId)) return "open";
+  return archived.some((r) => r.id === runId) ? "restore" : null;
+}
+
 /** Each call of a wave on the host, from the journals: its role, provider and login, and its agent's run. */
-function WaveCalls({ calls, state }: { calls: readonly WaveCall[]; state: WaveState }) {
+function WaveCalls({ calls, state, runs, archived }: { calls: readonly WaveCall[]; state: WaveState; runs: readonly Run[]; archived: readonly Run[] }) {
   if (!calls.length) return null;
   return (
     <details data-wave-calls className="text-xs text-ws-ink3">
@@ -88,9 +95,14 @@ function WaveCalls({ calls, state }: { calls: readonly WaveCall[]; state: WaveSt
               </span>
             )}
             <span>{callState(c, state)}</span>
-            {c.runId && (
+            {callAgent(c.runId, runs, archived) === "open" && (
               <button type="button" data-wave-call-run={c.runId} onClick={() => useRuns.getState().openRun(c.runId!)} className="text-ws-ink2 underline decoration-ws-sep2 underline-offset-2 hover:bg-ws-hover">
                 Open agent
+              </button>
+            )}
+            {callAgent(c.runId, runs, archived) === "restore" && (
+              <button type="button" data-wave-call-restore={c.runId} onClick={() => void useRuns.getState().restore(c.runId!)} className="text-ws-ink2 underline decoration-ws-sep2 underline-offset-2 hover:bg-ws-hover">
+                Restore agent
               </button>
             )}
           </li>
@@ -130,6 +142,7 @@ export function blockedText(ends: Run["looseEnds"] | undefined): string {
  */
 export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[]; onAct(id: string, action: WaveAction): void; needs?: readonly Need[] }) {
   const runs = useRuns((s) => s.runs);
+  const archived = useRuns((s) => s.archived);
   if (!waves.length) return null;
   return (
     <section aria-label="Waves" className="grid gap-1.5">
@@ -154,7 +167,7 @@ export function WaveRows({ waves, onAct, needs = [] }: { waves: readonly Wave[];
                 )}{" "}
                 · <span className="text-ws-ink3">{STATE[w.state]}</span>
               </span>
-              <WaveCalls calls={w.calls} state={w.state} />
+              <WaveCalls calls={w.calls} state={w.state} runs={runs} archived={archived} />
               {need ? (
                 <span>
                   {notYet && <span className="block text-xs text-ws-ink3">{notYet}</span>}
