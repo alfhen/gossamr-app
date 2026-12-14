@@ -376,7 +376,8 @@ impl RunService {
     }
 
     /// The person's Resume of a wave on the host that was cut: its prep's or its workflow's own resume, which follows
-    /// the sessions it had open. The steps it left unfinished, which the wave listed for the person to check, run again.
+    /// the sessions it had open. The steps it left unfinished, which the wave listed for the person to check, run again;
+    /// one safe to repeat the wave doesn't list, and the resume runs it again by itself.
     pub async fn resume_wave_on_host(self: &Arc<Self>, scope: &Scope, wave: &Wave) -> Result<()> {
         if self.core.wave_ended(&wave.id).await?.is_some_and(HostEnd::is_final) {
             return Err(Error::Proposal(WAVE_ENDED.into()));
@@ -688,7 +689,7 @@ impl RunService {
                 .collect();
             let end = (stopped["failed"] == true).then_some(HostEnd::HostFailed);
             // A call to forget is put to you as that, not as a step to run again.
-            let unsure: Vec<_> = wave_host::unsure(&calls).into_iter().filter(|(key, _)| !forget.iter().any(|(gone, _)| gone == key)).collect();
+            let unsure: Vec<_> = wave_host::unsure(&calls, stopped).into_iter().filter(|(key, _)| !forget.iter().any(|(gone, _)| gone == key)).collect();
             let _ = self.core.note_wave_end(wave_id, end, why.as_deref(), &unsure, &forget).await;
             return None;
         }

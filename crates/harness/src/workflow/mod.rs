@@ -3,13 +3,13 @@
 //! each `agent()` is a session there, under the harness's limit on turns at once. A run keeps its journal in
 //! `<data>/workflows/<run>`. `harness workflow resume <run>` replays each call that finished, follows each agent call
 //! that had started in its own session, and runs a script step that had started but not ended again only if the
-//! workflow marked it safe to repeat (`safeToRepeat`) or the person says so (`--repeat`): such a step may already have
-//! written to GitHub. With `--repo` every agent works in a worktree of the harness's own clone, never in the run's
-//! folder, whether or not its call asks for one. `--login` is the run's own login, for a call that names none. With
-//! `--roles-on` each role runs on the provider and login a file names, all checked before the first call. With
-//! `--until-stdin-closes` the host stops, as a kill stops it, once its stdin closes: the app that started it is gone.
-//! The workflow and its scripts are the person's own code, run with their credentials: `--scripts` keeps the journal's
-//! script steps to known files and is no boundary.
+//! workflow marked it safe to repeat (`safeToRepeat`), when it started and now, or the person says so (`--repeat`):
+//! such a step may already have written to GitHub. With `--repo` every agent works in a worktree of the harness's own
+//! clone, never in the run's folder, whether or not its call asks for one. `--login` is the run's own login, for a call
+//! that names none. With `--roles-on` each role runs on the provider and login a file names, all checked before the
+//! first call. With `--until-stdin-closes` the host stops, as a kill stops it, once its stdin closes: the app that
+//! started it is gone. The workflow and its scripts are the person's own code, run with their credentials: `--scripts`
+//! keeps the journal's script steps to known files and is no boundary.
 
 pub mod journal;
 
@@ -247,15 +247,16 @@ struct Host {
 
 enum Answer {
     Value(Value),
-    /// The workflow stops here and asks the person, for this reason, and the call it can go on only without.
-    Stop(String, Option<String>),
+    /// The workflow stops here and asks the person, for this reason: the call it can go on only without, or the step
+    /// it can go on with only once the person says to run it again.
+    Stop { why: String, forget: Option<String>, repeat: Option<String> },
 }
 
 /// Where an answered call's reply, a stop, and the end of each call go.
 #[derive(Clone)]
 struct Back {
     replies: mpsc::UnboundedSender<Value>,
-    stops: mpsc::UnboundedSender<(String, Option<String>)>,
+    stops: mpsc::UnboundedSender<(String, Option<String>, Option<String>)>,
     finished: mpsc::UnboundedSender<()>,
 }
 
@@ -298,7 +299,7 @@ impl Host {
                 }
             }
         });
-        let (stops, mut stopped) = mpsc::unbounded_channel::<(String, Option<String>)>();
+        let (stops, mut stopped) = mpsc::unbounded_channel::<(String, Option<String>, Option<String>)>();
         let (finished, mut ended) = mpsc::unbounded_channel::<()>();
         let back = Back { replies, stops, finished };
         let _ = back.replies.send(json!({ "args": self.journal.header.args, "nonce": self.nonce }));
@@ -306,7 +307,7 @@ impl Host {
         // Once the workflow ends or stops, a call still waiting for its slot, or about to open, opens nothing.
         self.agents.close();
         if let Err(e) = &outcome {
-            let _ = self.journal.write(&Record::Stopped { why: e.to_string(), failed: true, forget: vec![] });
+            let _ = self.journal.write(&Record::Stopped { why: e.to_string(), failed: true, forget: vec![], repeat: vec![] });
         }
         let _ = back.replies.send(Value::Null);
         // Bounded, as a runner that hangs at its end still lets the host end; what it wrote last is not lost.
@@ -321,7 +322,7 @@ impl Host {
         self: &Arc<Self>,
         lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         back: &Back,
-        stopped: &mut mpsc::UnboundedReceiver<(String, Option<String>)>,
+        stopped: &mut mpsc::UnboundedReceiver<(String, Option<String>, Option<String>)>,
         ended: &mut mpsc::UnboundedReceiver<()>,
     ) -> Result<bool> {
         let mut keys = Keys::default();
@@ -362,7 +363,7 @@ impl Host {
                         println!("{value}");
                         return Ok(true);
                     } else if let Some(why) = message["failed"].as_str() {
-                        self.journal.write(&Record::Stopped { why: why.to_owned(), failed: true, forget: vec![] })?;
+                        self.journal.write(&Record::Stopped { why: why.to_owned(), failed: true, forget: vec![], repeat: vec![] })?;
                         eprintln!("harness: workflow {} failed: {why}\nharness: what finished is kept; `harness workflow resume {}` runs it again from there", self.run, self.run);
                         return Ok(false);
                     } else if let Some(id) = message.as_object_mut().and_then(|fields| fields.remove("call")) {
@@ -387,8 +388,8 @@ impl Host {
                     answering -= 1;
                     quiet = tokio::time::Instant::now() + settle();
                 }
-                Some((why, forget)) = stopped.recv() => {
-                    self.journal.write(&Record::Stopped { why: why.clone(), failed: false, forget: forget.into_iter().collect() })?;
+                Some((why, forget, repeat)) = stopped.recv() => {
+                    self.journal.write(&Record::Stopped { why: why.clone(), failed: false, forget: forget.into_iter().collect(), repeat: repeat.into_iter().collect() })?;
                     eprintln!("harness: workflow {} stopped: {why}", self.run);
                     return Ok(false);
                 }
@@ -406,7 +407,7 @@ impl Host {
         let mut forget: Vec<String> = unmatched.iter().cloned().collect();
         forget.sort();
         let why = format!("it no longer asks {}, which started in an earlier start of this run and did not end", calls.join(", "));
-        let _ = self.journal.write(&Record::Stopped { why, failed: false, forget });
+        let _ = self.journal.write(&Record::Stopped { why, failed: false, forget, repeat: vec![] });
         eprintln!(
             "harness: workflow {run} stopped: it no longer asks {}, which started in an earlier start of this run and did not end. \
              An agent's session may still run, and a script step may already have written to GitHub. Check what each did; to go on \
@@ -419,8 +420,8 @@ impl Host {
     async fn answer(self: Arc<Self>, id: Value, key: String, request: Value, back: &Back) {
         let reply = match self.call(&key, &request).await {
             Ok(Answer::Value(value)) => json!({ "reply": id, "value": value }),
-            Ok(Answer::Stop(why, forget)) => {
-                let _ = back.stops.send((why, forget));
+            Ok(Answer::Stop { why, forget, repeat }) => {
+                let _ = back.stops.send((why, forget, repeat));
                 return;
             }
             Err(e) => {
@@ -442,36 +443,43 @@ impl Host {
         let opts = &request["opts"];
         let label = opts["label"].as_str().map(str::to_owned);
         let role = (request["kind"] == "agent").then(|| opts["agentType"].as_str().map(str::to_owned)).flatten();
-        let start = |kind: &str, digest: Option<String>, place: Option<String>| self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest, place, role: role.clone() });
+        let start = |kind: &str, digest: Option<String>, place: Option<String>, safe: Option<bool>| {
+            self.journal.write(&Record::Start { key: key.to_owned(), kind: kind.to_owned(), label: label.clone(), digest, place, role: role.clone(), safe })
+        };
         match request["kind"].as_str() {
             Some("agent") => {
-                self.agent(key, request, known, |place| start("agent", None, Some(place.to_owned()))).await
+                self.agent(key, request, known, |place| start("agent", None, Some(place.to_owned()), None)).await
             }
             kind @ (Some("script") | Some("pipeline")) => {
                 let pipeline = kind == Some("pipeline");
                 let (run, shown) = (&self.run, if pipeline { "io.sh" } else { request["path"].as_str().unwrap_or_default() });
                 let step = label.clone().map_or_else(|| format!("script {shown}"), |label| format!("{label} (script {shown})"));
-                if known.started && opts["safeToRepeat"] != true && !self.repeat.contains(key) {
-                    return Ok(Answer::Stop(
-                        format!(
+                let safe = opts["safeToRepeat"] == true;
+                // Safe to repeat only while both the start that ran it and the workflow now say so. A journal from
+                // before that was written down doesn't say, and the workflow's word alone holds, as it did then.
+                if known.started && !(safe && known.safe_to_repeat != Some(false)) && !self.repeat.contains(key) {
+                    return Ok(Answer::Stop {
+                        why: format!(
                             "the step {step} started in an earlier start of this run and did not finish, so it may already have written to GitHub. \
                              Check what it did; to run it again, `harness workflow resume {run} --repeat {key} --token-stdin`"
                         ),
-                        None,
-                    ));
+                        forget: None,
+                        repeat: Some(key.to_owned()),
+                    });
                 }
                 let path = if pipeline { self.pipeline_io(request)? } else { self.pinned(request)? };
                 let digest = Sha256::digest(std::fs::read(&path)?).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
                 if known.started && known.digest.as_ref().is_some_and(|was| *was != digest) {
-                    return Ok(Answer::Stop(
-                        format!(
+                    return Ok(Answer::Stop {
+                        why: format!(
                             "the file of the step {step} changed since it started in an earlier start of this run, so running it again would not \
                              repeat that step. Put it back, or run the changed one as a new step with `harness workflow resume {run} --forget {key} --token-stdin`"
                         ),
-                        Some(key.to_owned()),
-                    ));
+                        forget: Some(key.to_owned()),
+                        repeat: None,
+                    });
                 }
-                start(if pipeline { "pipeline" } else { "script" }, Some(digest), None)?;
+                start(if pipeline { "pipeline" } else { "script" }, Some(digest), None, Some(safe))?;
                 let value = if pipeline { self.pipeline(request).await? } else { self.script(&path, request).await? };
                 self.journal.write(&Record::End { key: key.to_owned(), value: value.clone() })?;
                 Ok(Answer::Value(value))
@@ -541,7 +549,7 @@ impl Host {
                 }
                 Ok(Answer::Value(value))
             }
-            Err(e) => Ok(Answer::Stop(format!("{e}; `harness workflow resume {} --token-stdin` goes on with this call, of session {session}", self.run), None)),
+            Err(e) => Ok(Answer::Stop { why: format!("{e}; `harness workflow resume {} --token-stdin` goes on with this call, of session {session}", self.run), forget: None, repeat: None }),
         }
     }
 

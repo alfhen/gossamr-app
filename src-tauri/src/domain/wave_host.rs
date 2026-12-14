@@ -254,6 +254,9 @@ pub struct Call {
     pub limits_not_enforced: bool,
     #[serde(default)]
     pub ended: bool,
+    /// Whether a script step was marked safe to repeat when it started; None from an older harness, which is not known.
+    #[serde(default)]
+    pub safe_to_repeat: Option<bool>,
     /// The login it runs on, as the app knows it, once found.
     #[serde(skip)]
     pub runs_on: Option<crate::model_choice::ModelChoice>,
@@ -330,10 +333,17 @@ pub fn calls(summary: &Value) -> Vec<Call> {
     summary["calls"].as_array().into_iter().flatten().filter_map(|call| serde_json::from_value(call.clone()).ok()).collect()
 }
 
-/// The steps a stopped host left unfinished that may have written to GitHub, as `[key, label]`: every script and
-/// pipeline step that started and did not end. An agent's call is followed again by the resume.
-pub fn unsure(calls: &[Call]) -> Vec<(String, String)> {
-    calls.iter().filter(|call| call.kind != "agent" && !call.ended).map(|call| (call.key.clone(), call.label.clone().unwrap_or_else(|| call.key.clone()))).collect()
+/// The steps a stopped host left unfinished that may have written to GitHub and that a resume runs again only on the
+/// person's word, as `[key, label]`: every script and pipeline step that started and did not end, but one whose start
+/// the journal marks safe to repeat, which the resume runs again by itself, unless the host stopped on it (the summary's
+/// `stopped.repeat`) because the workflow no longer says so. An agent's call is followed again by the resume.
+pub fn unsure(calls: &[Call], stopped: &Value) -> Vec<(String, String)> {
+    let refused = |key: &str| stopped["repeat"].as_array().is_some_and(|keys| keys.iter().any(|refused| refused == key));
+    calls
+        .iter()
+        .filter(|call| call.kind != "agent" && !call.ended && (call.safe_to_repeat != Some(true) || refused(&call.key)))
+        .map(|call| (call.key.clone(), call.label.clone().unwrap_or_else(|| call.key.clone())))
+        .collect()
 }
 
 /// Whether the workflow's answer says each pull request is ready: none refused, blocked or left unready.
@@ -481,7 +491,23 @@ mod tests {
         ] });
         let calls = calls(&summary);
         assert_eq!(calls[0].brief(), "Implement T01 (agent-pr-pipeline:implementer)");
-        assert_eq!(unsure(&calls), [("pipeline-1".to_owned(), "Open PR".to_owned()), ("script-1".to_owned(), "script-1".to_owned())]);
+        assert_eq!(unsure(&calls, &Value::Null), [("pipeline-1".to_owned(), "Open PR".to_owned()), ("script-1".to_owned(), "script-1".to_owned())]);
+    }
+
+    #[test]
+    fn a_step_its_start_marked_safe_to_repeat_is_not_put_to_you_unless_the_host_stopped_on_it_and_one_an_older_harness_wrote_is() {
+        let summary = json!({ "calls": [
+            { "key": "script-1", "kind": "script", "label": "Count", "ended": false, "safe_to_repeat": true },
+            { "key": "script-2", "kind": "script", "label": "Post", "ended": false, "safe_to_repeat": false },
+            { "key": "pipeline-1", "kind": "pipeline", "label": "Open PR", "ended": false },
+            { "key": "pipeline-2", "kind": "pipeline", "label": "Bot status", "ended": false, "safe_to_repeat": null },
+        ] });
+        let calls = calls(&summary);
+        let keys = |stopped: Value| unsure(&calls, &stopped).into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+        assert_eq!(keys(Value::Null), ["script-2", "pipeline-1", "pipeline-2"]);
+        // As an older harness's stop says it: no `repeat`.
+        assert_eq!(keys(json!({ "why": "cut", "failed": false, "forget": [] })), ["script-2", "pipeline-1", "pipeline-2"]);
+        assert_eq!(keys(json!({ "why": "no longer safe", "failed": false, "forget": [], "repeat": ["script-1"] })), ["script-1", "script-2", "pipeline-1", "pipeline-2"]);
     }
 
     #[test]
