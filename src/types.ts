@@ -1428,6 +1428,10 @@ export interface PrLanding {
   number: number | null;
   merged: boolean;
   said: string;
+  /** The head the wave verified, kept for your own Merge: the only commit it merges at. Null when none was kept. */
+  sha: string | null;
+  /** The landing condition that didn't hold, when one didn't: what your Merge goes past. */
+  blocked: string | null;
 }
 
 export interface WaveArgs {

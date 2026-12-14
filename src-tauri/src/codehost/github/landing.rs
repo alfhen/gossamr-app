@@ -82,6 +82,8 @@ impl GithubHost {
             changed_files: pull.changed_files,
             head_branch: pull.head.name,
             head_repo: pull.head.repo.map(|repo| repo.full_name),
+            merged: pull.merged_at.is_some(),
+            merge_commit: pull.merge_commit_sha,
         })
     }
 

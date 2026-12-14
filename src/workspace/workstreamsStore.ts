@@ -31,6 +31,8 @@ interface WorkstreamsState {
   waves: Wave[];
   /** You start, decline or resume wave `id`. False when it couldn't, with a toast saying why. */
   actOnWave(id: string, action: WaveAction): Promise<boolean>;
+  /** Your own Merge of a wave's pull request at `sha`, the verified head you confirmed. */
+  mergeWavePr(id: string, pr: string, sha: string): Promise<boolean>;
   init(backend: Backend): void;
   dispose(): void;
   refresh(): Promise<void>;
@@ -277,6 +279,10 @@ export const useWorkstreams = create<WorkstreamsState>()((set, get) => {
     async actOnWave(id, action) {
       const failed = { start: "Couldn't start the wave", decline: "Couldn't decline the wave", resume: "Couldn't resume the wave", stop: "Couldn't stop the wave" }[action];
       return (await act(failed, (b) => b.wavesAct(id, action))).ok;
+    },
+
+    async mergeWavePr(id, pr, sha) {
+      return (await act("Couldn't merge it", (b) => b.waveMerge(id, pr, sha))).ok;
     },
 
     async dismissAsk(id) {

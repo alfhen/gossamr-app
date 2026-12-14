@@ -522,6 +522,16 @@ async fn waves_act(app: AppHandle, core: State<'_, CoreState>, runs: State<'_, R
     Ok(())
 }
 
+/// Your own Merge of a wave's pull request at the head the wave verified, `sha`, which you confirmed. Only the person
+/// reaches this: Pip and agents have no tool for it, and only its success records that you have landed a wave.
+#[tauri::command]
+async fn wave_merge(app: AppHandle, core: State<'_, CoreState>, id: String, pr: String, sha: String) -> Result<domain::wave_landing::PrLanding> {
+    let scope = core.wave_scope(&id).await?;
+    let merged = core.merge_yourself(&id, &pr, &sha).await;
+    workstreams_changed(&app, &scope.connection_id);
+    merged
+}
+
 /// The accounts `gh` is signed in as on github.com, for the Connect GitHub sheet.
 #[tauri::command]
 async fn github_gh_accounts(core: State<'_, CoreState>) -> Result<probe::GhAccounts> {
@@ -1270,6 +1280,7 @@ pub fn run() {
             landing_settings,
             waves_list,
             waves_act,
+            wave_merge,
             set_landing_settings,
             github_gh_accounts,
             github_open_login,

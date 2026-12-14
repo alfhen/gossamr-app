@@ -6,7 +6,7 @@ use rusqlite::{params, OptionalExtension};
 
 use super::Db;
 use crate::error::Result;
-use crate::inbox::landing::{Candidate, LandingMode, RepoLanding, Verdict};
+use crate::inbox::landing::{Candidate, Landed, LandingMode, RepoLanding, Verdict};
 
 /// A stored mode this build doesn't know is "I merge".
 fn mode_of(stored: &str) -> LandingMode {
@@ -41,16 +41,27 @@ impl Db {
         Ok(())
     }
 
-    /// Records that the person landed a wave in `repo` themself. The first time is kept. Test-only on purpose: until the
-    /// app records your own merge of a wave, nothing in it writes this, so every wave waits for you.
-    #[cfg(test)]
-    pub fn record_person_landing(&self, connection_id: &str, repo: &str, at: &str) -> Result<()> {
+    /// Records that the person landed a wave in the repo `landed` names themself. The first time is kept. Only your own
+    /// Merge of a wave's pull request in Gossamr makes a `Landed` (`Core::merge_yourself`), once GitHub says it merged.
+    pub fn record_person_landing(&self, connection_id: &str, landed: &Landed, at: &str) -> Result<()> {
+        let repo = landed.repo();
         self.conn.execute(
             "INSERT INTO landing_repos (connection_id, repo, mode, person_landed_at) VALUES (?1, lower(?2), 'person', ?3)
              ON CONFLICT(connection_id, repo) DO UPDATE SET person_landed_at = coalesce(person_landed_at, ?3)",
             params![connection_id, repo, at],
         )?;
         Ok(())
+    }
+
+    /// Makes the next record of your landing fail, as a full disk or a locked file would.
+    #[cfg(test)]
+    pub fn break_person_landing(&self) {
+        self.conn
+            .execute_batch(
+                "CREATE TRIGGER no_landing_insert BEFORE INSERT ON landing_repos BEGIN SELECT RAISE(FAIL, 'disk I/O error'); END;
+                 CREATE TRIGGER no_landing_update BEFORE UPDATE ON landing_repos BEGIN SELECT RAISE(FAIL, 'disk I/O error'); END;",
+            )
+            .unwrap();
     }
 
     /// The verified commit and verdict recorded for a pull request, if a wave recorded any.

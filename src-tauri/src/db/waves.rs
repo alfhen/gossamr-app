@@ -189,6 +189,20 @@ impl Db {
         Ok(())
     }
 
+    /// How one pull request of the wave landed, replacing what was kept for it and leaving the others as they are, so
+    /// the wave's own landing and your Merge never undo each other's outcome.
+    pub fn note_pr_landing(&self, id: &str, entry: &crate::domain::wave_landing::PrLanding) -> Result<()> {
+        let kept: Option<String> = self.conn.query_row("SELECT landing FROM waves WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+        let mut landing: Vec<crate::domain::wave_landing::PrLanding> = kept.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        match landing.iter_mut().find(|l| l.pr == entry.pr) {
+            // A merge is for good: an outcome written from an older read never undoes it.
+            Some(kept) if kept.merged && !entry.merged => {}
+            Some(kept) => *kept = entry.clone(),
+            None => landing.push(entry.clone()),
+        }
+        self.note_wave_landing(id, &landing)
+    }
+
     /// How a wave on the host ended, or why its last host stopped when its workflow failed.
     pub fn wave_ended(&self, id: &str) -> Result<Option<HostEnd>> {
         let ended = self.conn.query_row("SELECT ended FROM waves WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();

@@ -1,6 +1,9 @@
+import { isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { Button } from "../components/Button";
 import { describe, expect, it, vi } from "vitest";
 import { MockBackend } from "../backend/mock";
+import { GITHUB_CONNECTION } from "../backend/mockGithub";
 import { needs, wavesWaitingSaid } from "../lib/needs";
 import { WAVE_BASE_NOT_YET } from "../lib/waveBase";
 import type { Run, Wave, WaveState, WorkstreamView } from "../types";
@@ -9,7 +12,7 @@ import { AgentsScreen, type AgentsActions } from "./AgentsView";
 import { contextDeps } from "./contextActions";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
-import { actionsOf, blockedText, callState, callText, cutText, HOST_BLOCKED, HOST_FAILED, prepText, WaveRows } from "./WaveList";
+import { actionsOf, blockedText, callState, callText, cutText, HOST_BLOCKED, HOST_FAILED, LandingRowView, prepText, WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 
 const base = new MockBackend().runs.list()[0];
@@ -38,6 +41,7 @@ const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
   landing: [],
   ...over,
 });
+const SHA = "c0ffee0000000000000000000000000000000001";
 const of = (waves: Wave[], runs: Run[] = []) => needs({ workstreams: [VIEW], runs, proposals: [], dismissed: new Set(), waves });
 
 describe("waves in Needs you", () => {
@@ -391,8 +395,8 @@ describe("a wave's pull requests after it landed", () => {
   const landed = wave("done", {
     prep: "wf-0123abcd",
     landing: [
-      { pr: "H1", number: 12, merged: true, said: "Merged as 5a5a5a5." },
-      { pr: "H2", number: 13, merged: false, said: "You merge it: CI is green doesn't hold: ci failed." },
+      { pr: "H1", number: 12, merged: true, said: "Merged as 5a5a5a5.", sha: SHA, blocked: null },
+      { pr: "H2", number: 13, merged: false, said: "You merge it: CI is green doesn't hold: ci failed.", sha: SHA, blocked: "CI is green" },
     ],
   });
 
@@ -406,10 +410,83 @@ describe("a wave's pull requests after it landed", () => {
   it("puts what is left to you in Needs you, with Merge left to you, until you dismiss it", () => {
     const [need] = of([landed]);
     expect(need).toMatchObject({ key: "land:w-done", kind: "waveLand", title: "Merge #13 yourself", why: "#13: CI is green doesn't hold: ci failed.", primary: { id: "dismiss" } });
-    expect(need.ifYouWait).toContain("Gossamr merges none of them");
+    expect(need.ifYouWait).toContain("Gossamr merges none of them. Merge each here at the head the wave verified: only a merge here counts as you landing a wave in acme/webshop.");
     expect(keyPlan(need, "dismiss")).toMatchObject({ type: "do" });
     expect(needs({ workstreams: [VIEW], runs: [], proposals: [], dismissed: new Set(["land:w-done"]), waves: [landed] })).toEqual([]);
-    const all = wave("done", { prep: "wf-0123abcd", landing: [{ pr: "H1", number: 12, merged: true, said: "Merged as 5a5a5a5." }] });
+    const all = wave("done", { prep: "wf-0123abcd", landing: [{ pr: "H1", number: 12, merged: true, said: "Merged as 5a5a5a5.", sha: SHA, blocked: null }] });
     expect(of([all])).toEqual([]);
+  });
+
+  it("offers your own Merge only for one not merged whose verified head Gossamr kept, and asks you to confirm that head", () => {
+    const row = (landing: Wave["landing"][number], asking = false) =>
+      renderToStaticMarkup(<LandingRowView landing={landing} asking={asking} busy={false} onAsk={vi.fn()} onCancel={vi.fn()} onConfirm={vi.fn()} />);
+    const [merged, left] = landed.landing;
+    expect(row(left)).toContain('data-wave-merge="H2"');
+    expect(row(left)).toContain(">Merge #13<");
+    expect(row(merged)).not.toContain("data-wave-merge");
+    expect(row({ ...left, sha: null })).not.toContain("data-wave-merge");
+    expect(row({ ...left, number: null })).not.toContain("data-wave-merge");
+    const asking = row(left, true);
+    expect(asking).toContain('aria-label="Merge #13"');
+    expect(asking).toContain("c0ffee0</code>, the head its test agent reported as passing?");
+    expect(asking).toContain("“CI is green” doesn&#x27;t hold for it.");
+    expect(asking).toContain("Gossamr squash-merges it only while that is still its head and it merges into the default branch.");
+    expect(row({ ...left, blocked: null }, true)).not.toContain("data-merge-blocked");
+    expect(asking).toContain(">Yes, merge #13<");
+    expect(asking).not.toContain("data-wave-merge");
+    expect(renderToStaticMarkup(<WaveRows waves={[landed]} onAct={vi.fn()} />)).toContain('data-wave-merge="H2"');
+  });
+
+  it("are merged by the mock only at the verified head, and only that records your landing in the repo", async () => {
+    const b = new MockBackend();
+    b.waves = [structuredClone(landed)];
+    await expect(b.waveMerge("w-done", "H2", "d00d")).rejects.toThrow("isn't the verified head");
+    await expect(b.waveMerge("w-done", "H1", SHA)).rejects.toThrow("doesn't wait for your merge");
+    b.waves[0].landing[1].sha = null;
+    await expect(b.waveMerge("w-done", "H2", SHA)).rejects.toThrow("kept no verified head");
+    expect(await b.landingSettings(GITHUB_CONNECTION)).toEqual([]);
+    b.waves[0].landing[1].sha = SHA;
+    expect(await b.waveMerge("w-done", "H2", SHA)).toMatchObject({ merged: true, said: "You merged it as 1000000.", blocked: null });
+    expect((await b.landingSettings(GITHUB_CONNECTION))[0]).toMatchObject({ repo: "acme/webshop", mode: "person" });
+    expect((await b.landingSettings(GITHUB_CONNECTION))[0].personLandedAt).not.toBeNull();
+    expect(of(await b.wavesList())).toEqual([]);
+  });
+
+  it("says in Needs you where each can be merged: here where Merge is offered, on GitHub for the rest", () => {
+    const left = landed.landing[1];
+    const none = { ...left, pr: "H3", number: 14, sha: null, blocked: null };
+    expect(of([wave("done", { prep: "wf-1", landing: [none] })])[0].ifYouWait).toBe("Gossamr merges none of them. Merge them on GitHub, which doesn't count as you landing a wave in acme/webshop.");
+    expect(of([wave("done", { prep: "wf-1", landing: [left, none] })])[0].ifYouWait).toBe(
+      "Gossamr merges none of them. Merge #13 here at the head the wave verified: only a merge here counts as you landing a wave in acme/webshop. Merge the rest on GitHub.",
+    );
+  });
+
+  it("are in the mock opened with mockWaves=landing, so the sample shows Merge", async () => {
+    const b = new MockBackend({ waves: "landing" });
+    const [w] = await b.wavesList();
+    expect(w.landing.map((l) => [l.pr, l.merged, !!l.sha])).toEqual([["H1", true, false], ["H2", false, true], ["H3", false, false]]);
+    expect(renderToStaticMarkup(<WaveRows waves={[w]} onAct={vi.fn()} />).match(/data-wave-merge=/g)).toHaveLength(1);
+    expect(await new MockBackend().wavesList()).toEqual([]);
+  });
+
+  it("asks with Cancel focused, as a plain choice, and a held key never confirms the merge", () => {
+    const buttons: { props: Record<string, unknown> }[] = [];
+    const walk = (node: unknown): void => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!isValidElement(node)) return;
+      const props = node.props as Record<string, unknown>;
+      if (node.type === Button) buttons.push({ props });
+      walk(props.children);
+    };
+    walk(LandingRowView({ landing: landed.landing[1], asking: true, busy: false, onAsk: vi.fn(), onCancel: vi.fn(), onConfirm: vi.fn() }));
+    const [yes, cancel] = buttons;
+    expect(yes.props.children).toBe("Yes, merge #13");
+    expect([yes.props.autoFocus, yes.props.variant, cancel.props.autoFocus]).toEqual([undefined, "plain", true]);
+    const held = { repeat: true, preventDefault: vi.fn() };
+    (yes.props.onKeyDown as (e: typeof held) => void)(held);
+    expect(held.preventDefault).toHaveBeenCalled();
+    const pressed = { repeat: false, preventDefault: vi.fn() };
+    (yes.props.onKeyDown as (e: typeof pressed) => void)(pressed);
+    expect(pressed.preventDefault).not.toHaveBeenCalled();
   });
 });

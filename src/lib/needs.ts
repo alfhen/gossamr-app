@@ -1,4 +1,4 @@
-import { type ConnectionInfo, type Intent, type ItemRef, type Proposal, type Run, type Wave, type WorkstreamView } from "../types";
+import { type ConnectionInfo, type Intent, type ItemRef, type PrLanding, type Proposal, type Run, type Wave, type WorkstreamView } from "../types";
 import { leftUnfinished, looseEndsSaid, permissionRequest, unfinishedKey } from "../workspace/agentsLogic";
 import { openPermissions, permissionWants, requestOrdinal, subjectLine } from "../workspace/permissionLogic";
 import { failureHelp, resetSaid } from "../workspace/failureHelp";
@@ -560,7 +560,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         kind: "waveLand",
         title: one ? `Merge ${one.number ? `#${one.number}` : one.pr} yourself` : `Merge ${yours.length} pull requests yourself`,
         why: clip(yours.map((l) => `${l.number ? `#${l.number}` : l.pr}: ${l.said.replace(/^You merge it: /, "")}`).join(" "), 300),
-        ifYouWait: `Gossamr merges none of them. Merge each on GitHub when you're ready, then dismiss this.`,
+        ifYouWait: landWait(w, yours),
         at: w.decidedAt ?? w.proposedAt,
         primary: action("dismiss", "Dismiss"),
         secondary: [],
@@ -597,6 +597,18 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
 
 /** The need of a wave's pull requests left to you; Dismiss keeps it out of Needs you. */
 export const landKey = (w: Pick<Wave, "id">) => `land:${w.id}`;
+
+/** Whether your own Merge is offered for `l`: not merged, and Gossamr kept the head the wave verified. */
+export const mergeable = (l: PrLanding): l is PrLanding & { number: number; sha: string } => !l.merged && !!l.number && !!l.sha;
+
+/** What waits on you for a wave's pull requests left to you: Merge here where it is offered, GitHub for the rest. */
+function landWait(w: Wave, yours: readonly PrLanding[]): string {
+  const here = yours.filter(mergeable);
+  const counts = `only a merge here counts as you landing a wave in ${w.repo}`;
+  if (!here.length) return `Gossamr merges none of them. Merge them on GitHub, which doesn't count as you landing a wave in ${w.repo}.`;
+  if (here.length === yours.length) return `Gossamr merges none of them. Merge each here at the head the wave verified: ${counts}.`;
+  return `Gossamr merges none of them. Merge ${here.map((l) => `#${l.number}`).join(", ")} here at the head the wave verified: ${counts}. Merge the rest on GitHub.`;
+}
 
 /** Why a blocked wave stopped, by its run's loose ends: a report that says blocked, or none. */
 /** What waits on a cut wave's Resume: on the host, its agents' questions and the steps that may have written. */

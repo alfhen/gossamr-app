@@ -1134,6 +1134,24 @@ mod tests {
         assert_eq!(r.drafts().await.len(), 2, "a move on it and a comment on a ticket are still drafted");
     }
 
+    /// Your own Merge records that you have landed a wave, which lets "merge when all five hold" merge by itself, so
+    /// neither Pip nor an agent may reach a merge or that record, under any name.
+    #[tokio::test]
+    async fn no_tool_of_pips_or_the_agents_merges_or_records_a_landing() {
+        let agents: Vec<String> = crate::agent::agent_tools::client_tools().into_iter().map(|t| t.name).collect();
+        let pips = tool_names();
+        for name in pips.iter().chain(&agents) {
+            for word in ["merge", "land"] {
+                assert!(!name.contains(word), "{name}");
+            }
+        }
+        let r = rig().await;
+        for name in ["wave_merge", "merge_yourself", "record_person_landing", "merge_pull_request", "land"] {
+            let args = json!({ "id": "w-1", "pr": "T01", "sha": "c0ffee0000000000000000000000000000000001" });
+            assert!(r.err(name, args).await.contains("Unknown tool"), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn a_run_that_has_ended_gets_nothing() {
         let r = rig().await;
