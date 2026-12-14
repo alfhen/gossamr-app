@@ -220,7 +220,7 @@ impl Setup {
     /// made again, unless it holds anything (`role_clones::unsaved`).
     pub async fn prepare(&self, repo: &str, base: Option<&str>, branch: &str, named: impl Fn(&Work) -> Result<bool>) -> Result<Prepared> {
         let home = self.work_root_home().ok_or_else(|| Error::Refused("the harness doesn't know the home folder, so it has no work root".into()))?;
-        let git = self.git();
+        let git = self.git().making_worktrees();
         let lock = lock_repo(home, repo).await.map_err(|e| self.clone_refused(e))?;
         remove_stale_temps(&git, home, repo).await;
         let ensured = ensure_clone(&git, home, repo, true).await.map_err(|e| self.clone_refused(e))?;

@@ -140,10 +140,21 @@ pub struct Call {
     pub end: Option<Value>,
 }
 
+/// A session the journal ever named, with its call's key and that call's label when it had one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    pub id: String,
+    pub key: String,
+    pub label: Option<String>,
+}
+
 pub struct Journal {
     file: Mutex<File>,
     pub header: Header,
     pub calls: HashMap<String, Call>,
+    /// Every session a `Session` record names, once each and in the order first named: those of forgotten calls and of
+    /// a repeated call's earlier tries too, which `calls` no longer holds.
+    pub opened: Vec<Opened>,
     pub done: Option<Value>,
     /// Whether the last start stopped as failed, the calls it can go on only without, and the steps it can go on with
     /// only once the person says to run them again.
@@ -153,7 +164,7 @@ pub struct Journal {
 impl Journal {
     pub fn create(dir: &Path, header: Header) -> Result<Journal> {
         let file = locked(OpenOptions::new().create_new(true).append(true).mode(0o600).open(dir.join(FILE))?)?;
-        let journal = Journal { file: Mutex::new(file), header: header.clone(), calls: HashMap::new(), done: None, stopped: None };
+        let journal = Journal { file: Mutex::new(file), header: header.clone(), calls: HashMap::new(), opened: vec![], done: None, stopped: None };
         journal.write(&Record::Run(header))?;
         Ok(journal)
     }
@@ -165,7 +176,7 @@ impl Journal {
         // Read under the lock, so a host that held it until now has written all it will.
         let file = locked(OpenOptions::new().append(true).open(&path)?)?;
         let bytes = std::fs::read(&path)?;
-        let Some(Read { header, calls, done, stopped, .. }) = read(&bytes) else {
+        let Some(Read { header, calls, opened, done, stopped, .. }) = read(&bytes) else {
             return Err(crate::error::Error::Refused(format!("{} does not start with its run", path.display())));
         };
         if bytes.last().is_some_and(|last| *last != b'\n') {
@@ -173,7 +184,7 @@ impl Journal {
         }
         let keys = |list: &Value| list.as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_owned)).collect();
         let stopped = stopped.map(|stopped| (stopped["failed"] == true, keys(&stopped["forget"]), keys(&stopped["repeat"])));
-        Ok(Journal { file: Mutex::new(file), header, calls, done, stopped })
+        Ok(Journal { file: Mutex::new(file), header, calls, opened, done, stopped })
     }
 
     /// Writes down why a resume was refused before it began, so the journal says this, not why the last start
@@ -200,6 +211,7 @@ fn read(bytes: &[u8]) -> Option<Read> {
     let mut records = bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice::<Record>(line).ok());
     let Some(Record::Run(header)) = records.next() else { return None };
     let (mut calls, mut done, mut order, mut stopped) = (HashMap::<String, Call>::new(), None, vec![], None);
+    let (mut opened, mut labels) = (Vec::<Opened>::new(), HashMap::<String, Option<String>>::new());
     for record in records {
         match record {
             Record::Run(_) => {}
@@ -207,10 +219,14 @@ fn read(bytes: &[u8]) -> Option<Read> {
                 if !calls.contains_key(&key) {
                     order.push(key.clone());
                 }
+                labels.insert(key.clone(), label.clone());
                 let call = calls.entry(key).or_default();
                 (call.started, call.kind, call.label, call.digest, call.place, call.role, call.safe_to_repeat) = (true, kind, label, digest, place, role, safe);
             }
             Record::Session { key, id, limits_not_enforced, provider, login } => {
+                if !opened.iter().any(|o| o.id == id) {
+                    opened.push(Opened { id: id.clone(), key: key.clone(), label: None });
+                }
                 let call = calls.entry(key).or_default();
                 (call.session, call.limits_not_enforced, call.provider, call.login) = (Some(id), limits_not_enforced, provider, login);
             }
@@ -222,18 +238,22 @@ fn read(bytes: &[u8]) -> Option<Read> {
         }
     }
     order.retain(|key| calls.contains_key(key));
+    for o in &mut opened {
+        o.label = labels.get(&o.key).cloned().flatten();
+    }
     // A resume that wrote its forgets and stopped before `Resumed` left them asked: one already gone is asked no more.
     for list in ["forget", "repeat"] {
         if let Some(keys) = stopped.as_mut().and_then(|stopped| stopped[list].as_array_mut()) {
             keys.retain(|key| key.as_str().is_some_and(|key| calls.contains_key(key)));
         }
     }
-    Some(Read { header, calls, done, order, stopped })
+    Some(Read { header, calls, opened, done, order, stopped })
 }
 
 struct Read {
     header: Header,
     calls: HashMap<String, Call>,
+    opened: Vec<Opened>,
     done: Option<Value>,
     order: Vec<String>,
     stopped: Option<Value>,
@@ -247,7 +267,7 @@ struct Read {
 pub fn summary(dir: &Path, answers: bool) -> Result<Value> {
     let path = dir.join(FILE);
     let bytes = std::fs::read(&path)?;
-    let Read { header, mut calls, done, order, stopped } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
+    let Read { header, mut calls, done, order, stopped, .. } = read(&bytes).ok_or_else(|| crate::error::Error::Refused(format!("{} does not start with its run", path.display())))?;
     let calls: Vec<Value> = order
         .into_iter()
         .filter_map(|key| {
