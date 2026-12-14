@@ -504,6 +504,13 @@ impl Core {
         Ok(entry)
     }
 
+    /// The review bot set for `repo`, for a wave there to wait for and count. None when none is set or it can't be read,
+    /// which leaves the pipeline's own bots.
+    pub async fn review_bot_of(&self, repo: &str) -> Option<String> {
+        let (connection_id, repo) = self.code_connection_for(repo).ok()?;
+        self.with_app_db(move |db| db.repo_landing(&connection_id, &repo)).await.ok()?.review_bot
+    }
+
     /// The landing settings of the repos of GitHub connection `connection_id` that have any.
     pub async fn landing_settings(&self, connection_id: &str) -> Result<Vec<RepoLanding>> {
         self.code.session(connection_id)?;

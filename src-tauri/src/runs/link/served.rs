@@ -159,6 +159,9 @@ impl Connect for Direct {
 
 /// A file in the harness's folder that has every wave host refuse to start, as one does once agents moved.
 pub const REFUSE_LAUNCHES: &str = "refuse-launches";
+/// A file in the harness's folder with a line for each host started: the `BOT_LOGINS` it was given, or `-`. The host
+/// runs in the test's own process, whose environment no launch can set.
+pub const LAUNCHED_BOT_LOGINS: &str = "launched-bot-logins";
 
 /// A wave's workflow host in the test's own process, as the harness program runs it.
 pub struct InProcess {
@@ -167,10 +170,13 @@ pub struct InProcess {
 }
 
 impl crate::runs::wave_host::Launch for InProcess {
-    fn launch(&self, args: Vec<String>, cwd: &std::path::Path, _env: &harness::env::RunEnv) -> Result<crate::runs::wave_host::Hosted, String> {
+    fn launch(&self, args: Vec<String>, cwd: &std::path::Path, env: &harness::env::RunEnv) -> Result<crate::runs::wave_host::Hosted, String> {
         if self.dir.join(REFUSE_LAUNCHES).exists() {
             return Err(crate::runs::wave_host::AGENTS_MOVED.to_owned());
         }
+        let bots = env.get(crate::domain::wave_host::BOT_LOGINS).map_or("-".into(), |b| b.to_string_lossy().into_owned());
+        let mut noted = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(LAUNCHED_BOT_LOGINS)).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut noted, format!("{bots}\n").as_bytes()).map_err(|e| e.to_string())?;
         let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
         words.extend(["--token-stdin", "--until-stdin-closes"]);
         let (command, ..) = harness::workflow::parse(&words).ok_or("not a workflow command")?;

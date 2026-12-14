@@ -11,6 +11,8 @@ return await agent(args.prompt, { label: 'Prepare the wave', isolation: 'worktre
 /// The plugin whose workflow a wave runs, and that workflow's file in it.
 pub const PIPELINE: &str = "agent-pr-pipeline";
 pub const RUN_WAVE: &str = "workflows/run-wave.js";
+/// What the pipeline's bot scripts read for the review bots they wait for and count.
+pub const BOT_LOGINS: &str = "BOT_LOGINS";
 
 const PR_ID_CHARS: usize = 20;
 const TITLE_CHARS: usize = 120;
@@ -224,13 +226,26 @@ pub fn no_landing_step(args: &Value, workflow: &str) -> Result<(), String> {
     }
 }
 
-/// `run-wave.js`'s arguments: the checked ones, with what only Gossamr sets put over them.
-pub fn run_wave_args(checked: &Map<String, Value>, repo: &str, plan: &str, plugin_root: &str, tmp: &str) -> Value {
+/// `run-wave.js`'s arguments: the checked ones, with what only Gossamr sets put over them. With the repo's review bot,
+/// the agents are told of that bot in place of the pipeline's own two.
+pub fn run_wave_args(checked: &Map<String, Value>, repo: &str, plan: &str, plugin_root: &str, tmp: &str, review_bot: Option<&str>) -> Value {
     let mut args = checked.clone();
     for (key, value) in [("repo", repo), ("plan", plan), ("goals", super::wave::GOALS_FILE), ("pluginRoot", plugin_root), ("tmp", tmp)] {
         args.insert(key.into(), value.into());
     }
+    if let Some(bot) = review_bot {
+        args.insert("bots".into(), format!("{BOTS_OPEN}{bot}{BOTS_CLOSE}").into());
+    }
     Value::Object(args)
+}
+
+const BOTS_OPEN: &str = "the review bot (login \"";
+const BOTS_CLOSE: &str = "\")";
+
+/// The review bot a workflow was started with, read back from its arguments, or None when it was given none.
+pub fn review_bot_in(args: &Value) -> Option<String> {
+    let bot = args["bots"].as_str()?.strip_prefix(BOTS_OPEN)?.strip_suffix(BOTS_CLOSE)?;
+    Some(bot.to_owned())
 }
 
 /// A call of a host's workflow, as the summary of its journal lists it.
@@ -380,8 +395,13 @@ mod tests {
         expected["context"] = json!(format!("{CONTEXT_OPEN}\nA shop.\nNo network in tests.\n{CONTEXT_CLOSE}"));
         assert_eq!(Value::Object(checked.clone()), expected);
         assert_eq!(branches(&checked), ["feat/cart", "fix/checkout-flow"]);
-        let args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w");
+        let args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", None);
         assert_eq!((&args["repo"], &args["goals"], &args["pluginRoot"]), (&json!("acme/webshop"), &json!("docs/goals.md"), &json!("/plugins/app")));
+        assert_eq!(args.get("bots"), None, "with no review bot set, the pipeline's own stay");
+        let args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", Some("shop-review[bot]"));
+        assert_eq!(args["bots"], json!("the review bot (login \"shop-review[bot]\")"));
+        assert_eq!(review_bot_in(&args).as_deref(), Some("shop-review[bot]"));
+        assert_eq!(review_bot_in(&run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", None)), None);
     }
 
     #[test]
@@ -442,7 +462,7 @@ mod tests {
         let pipeline = concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/harness/tests/agent-pr-pipeline/");
         let script = std::fs::read_to_string(format!("{pipeline}{RUN_WAVE}")).unwrap();
         let checked = checked_args(&good(), &entries(), &["main"]).unwrap();
-        let mut args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w");
+        let mut args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", None);
         args["feedback"] = false.into();
         assert_eq!(no_landing_step(&args, &script), Ok(()));
         for script in LANDING_SCRIPTS {
