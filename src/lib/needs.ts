@@ -587,7 +587,7 @@ export function needs({ workstreams, runs, proposals, dismissed, pausedAt, title
         : w.state === "blocked"
           ? { ...base, ...(run ? { runId: run.id } : {}), group: "unblock", kind: "waveCut", title: "A wave is blocked", why: `The wave building ${what} ${waveBlockedSaid(run)}`, ifYouWait: "Nothing is sent to it until you resume it; it stays here until you resume or dismiss it.", at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: run ? [action("dismiss", "Dismiss")] : [] }
           : failed
-            ? { ...base, group: "unblock", kind: "waveCut", title: "A wave failed", why: `The wave building ${what} failed.${w.said ? ` ${clip(w.said, 200)}` : ""}`, ifYouWait: `Nothing runs until you resume it. Resume runs its workflow again from what finished; Stop wave ends it for good.${waveForget(w)}`, at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: [action("stop", "Stop wave")] }
+            ? { ...base, group: "unblock", kind: "waveCut", title: "A wave failed", why: `The wave building ${what} failed.${w.said ? ` ${clip(w.said, 200)}` : ""}`, ifYouWait: `Nothing runs until you resume it. Resume runs its workflow again from what finished; Stop wave ends it for good.${waveUnsure(w)}${waveForget(w)}`, at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: [action("stop", "Stop wave")] }
             : { ...base, group: "unblock", kind: "waveCut", title: "A wave was cut short", why: `The wave building ${what} stopped before it ended.${w.prep ? " Its agents may still be running." : ""}${w.said ? ` ${clip(w.said, 200)}` : ""}`, ifYouWait: waveCutWait(w), at: w.decidedAt ?? w.proposedAt, primary: action("resume", "Resume wave"), secondary: w.prep ? [action("stop", "Stop wave")] : [] },
     );
   }
@@ -614,8 +614,12 @@ function landWait(w: Wave, yours: readonly PrLanding[]): string {
 /** What waits on a cut wave's Resume: on the host, its agents' questions and the steps that may have written. */
 function waveCutWait(w: Wave): string {
   if (!w.prep) return "Nothing is sent to it until you resume it.";
-  const unsure = w.unsure.length ? ` These steps may have written to GitHub before it stopped: ${w.unsure.join(", ")}. Check them there first: Resume runs them again.` : "";
-  return `Nothing watches or answers its agents until you resume it.${unsure}${waveForget(w)}`;
+  return `Nothing watches or answers its agents until you resume it.${waveUnsure(w)}${waveForget(w)}`;
+}
+
+/** The steps that started and did not end, which may have written and which Resume runs again. */
+function waveUnsure(w: Wave): string {
+  return w.unsure.length ? ` These steps may have written to GitHub before it stopped: ${w.unsure.join(", ")}. Check them there first: Resume runs them again.` : "";
 }
 
 /** The steps a changed workflow no longer asks for, which Resume drops. */

@@ -84,6 +84,7 @@ impl Core {
             forget: vec![],
             forget_keys: vec![],
             resumable: false,
+            calls: vec![],
             landing: vec![],
         };
         let connection_id = scope.connection_id.clone();
@@ -243,8 +244,12 @@ impl Core {
     }
 
     /// Notes the wave workflow's run and its checked arguments, the said of the prep, or how the host ended.
-    pub async fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<()> {
+    pub async fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<bool> {
         self.with_app_db(|db| db.note_wave_workflow(id, workflow, args)).await
+    }
+
+    pub async fn forget_wave_workflow(&self, id: &str, workflow: &str) -> Result<()> {
+        self.with_app_db(|db| db.forget_wave_workflow(id, workflow)).await
     }
 
     pub async fn note_wave_end(&self, id: &str, end: Option<HostEnd>, said: Option<&str>, unsure: &[(String, String)], forget: &[(String, String)]) -> Result<()> {
@@ -293,6 +298,22 @@ impl Core {
             None => None,
         }));
         read.await
+    }
+
+    /// Keeps the calls of `run`, the prep's or the workflow's, as the wave lists them, beside the other run's. False
+    /// when nothing changed.
+    pub async fn note_wave_calls(&self, id: &str, run: &str, calls: Vec<crate::domain::wave_host::WaveCall>) -> Result<bool> {
+        self.with_app_db(|db| {
+            let Some(wave) = db.wave(id)? else { return Ok(false) };
+            let mut all: Vec<_> = wave.calls.iter().filter(|call| call.run != run).cloned().collect();
+            all.extend(calls);
+            if all == wave.calls {
+                return Ok(false);
+            }
+            db.note_wave_calls(id, &all)?;
+            Ok(true)
+        })
+        .await
     }
 
     /// The wave on the host that run `run_id` follows a call of, while it hasn't ended for good.
@@ -352,8 +373,20 @@ impl Core {
         run.runs_on = call.runs_on.clone();
         let (wave_id, session, key) = (wave.id.clone(), session.to_owned(), format!("wave-call:{session}"));
         self.with_app_db_atomically_for(&scope, |db| {
-            if db.wave_calls(&wave_id)?.iter().any(|(known, _)| *known == session) {
+            let calls = db.wave_calls(&wave_id)?;
+            if calls.iter().any(|(known, _)| *known == session) {
                 return Ok(None);
+            }
+            // A new session in the place of one that never began, which the harness opened after a restart: the run that
+            // followed that one follows this one, and keeps what it showed.
+            for (_, known) in &calls {
+                if db.wave_call_ended(known)? == Some(false) && db.run(known)?.is_some_and(|known| known.spec.name == run.spec.name) {
+                    db.rebind_wave_call(known, &wave_id, &session)?;
+                    let mut taken = db.run(known)?.ok_or_else(|| Error::Proposal("that run no longer exists".into()))?;
+                    (taken.state, taken.ended_at) = (crate::domain::RunState::Working, None);
+                    db.save_run(&taken)?;
+                    return Ok(Some(taken));
+                }
             }
             let (run, fresh) = db.insert_started_run(&run, &key)?;
             if fresh {
@@ -537,6 +570,41 @@ mod tests {
         let kept = fx.core.wave_in(&fx.scope, &wave.id).await.unwrap();
         assert_eq!((kept.state, kept.base.as_deref()), (WaveState::Proposed, Some("harness")), "the wave and its base are kept for when it can");
         assert!(fx.core.runs_in(&fx.scope, &crate::domain::RunQuery::default()).await.unwrap().is_empty(), "Start queued nothing");
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_new_session_took_the_place_of_one_that_never_began_is_followed_by_the_same_run() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let wave = fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &["H1. Cart".to_string()], None, "Ready.").await.unwrap();
+        let clone = fx.home.join("Gossamr/agents/acme/webshop");
+        let call = crate::domain::wave_host::Call { key: "k-1".into(), kind: "agent".into(), label: Some("Implement".into()), place: Some("wf-0123abcd-k1".into()), ..Default::default() };
+        let first = fx.core.adopt_wave_call(&wave, "s1", &call, clone.clone(), "main").await.unwrap().expect("followed");
+        let again = fx.core.adopt_wave_call(&wave, "s2", &call, clone.clone(), "main").await.unwrap().expect("the new session is followed");
+        assert_eq!(again.id, first.id, "by the same run, not a second one in the same worktree");
+        assert_eq!((again.harness_session.as_deref(), again.state), (Some("s2"), crate::domain::RunState::Working));
+        assert_eq!(fx.core.wave_call_runs(&wave.id).await.unwrap(), [("s2".to_owned(), first.id.clone())]);
+        assert_eq!(fx.core.session_run("s2").await.unwrap().map(|(run, _)| run), Some(first.id.clone()));
+        assert_eq!(fx.core.session_run("s1").await.unwrap(), None);
+        assert!(fx.core.adopt_wave_call(&wave, "s2", &call, clone, "main").await.unwrap().is_none(), "once");
+    }
+
+    #[tokio::test]
+    async fn a_workflow_is_noted_only_on_a_wave_that_has_not_ended_for_good() {
+        let fx = fixture_watching(&["acme/webshop"]).await;
+        repo_files(fx.github_routes.as_ref().unwrap(), true, true);
+        let ws = fx.core.open_workstream(&fx.scope, None, Some("Release 2".into())).await.unwrap();
+        let entries = vec!["H1. Cart".to_string()];
+        let propose = || fx.core.propose_wave(&fx.scope, &ws.id, "acme/webshop", "docs/plan.md", &entries, None, "Ready.");
+        let (held, stopped) = (propose().await.unwrap(), propose().await.unwrap());
+        fx.core.note_wave_end(&held.id, Some(HostEnd::HostFailed), Some("the runner died"), &[], &[]).await.unwrap();
+        assert!(fx.core.note_wave_workflow(&held.id, "wf-0123abcd", &serde_json::json!({})).await.unwrap());
+        assert_eq!(fx.core.wave_in(&fx.scope, &held.id).await.unwrap().workflow.as_deref(), Some("wf-0123abcd"));
+        assert!(fx.core.stop_hosted_wave(&stopped.id, "You stopped it.").await.unwrap());
+        assert!(!fx.core.note_wave_workflow(&stopped.id, "wf-0123abce", &serde_json::json!({})).await.unwrap(), "a Stop just before starts no workflow");
+        let kept = fx.core.wave_in(&fx.scope, &stopped.id).await.unwrap();
+        assert_eq!((kept.workflow, kept.said.as_deref()), (None, Some("You stopped it.")));
     }
 
     #[tokio::test]

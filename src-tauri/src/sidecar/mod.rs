@@ -457,12 +457,15 @@ impl Sidecar {
     /// What a wave's workflow host needs: the harness program, the data folder it serves and the client token. Refused
     /// while agents run on your server: the host is a process on this Mac that reaches its harness through that
     /// folder, so its agents would run here and not where Settings sends them.
-    pub async fn local_host(&self) -> Result<(PathBuf, PathBuf, Token), String> {
+    /// With the count of moves, a move still being tried included, as it was when agents were here.
+    pub async fn local_host(&self) -> Result<(PathBuf, PathBuf, Token, tokio::sync::watch::Receiver<u64>, u64), String> {
         let mut inner = self.work.lock().await;
         if let Some(away) = self.away(&mut inner) {
             return Err(format!("Waves run on this Mac's harness only, and agents run on {} now. Move them back to this Mac in Settings > Harness first.", away.server.host));
         }
-        Ok((self.program.clone(), self.dir.clone(), self.local_token(&mut inner)?))
+        let moves = self.tries.subscribe();
+        let at = *moves.borrow();
+        Ok((self.program.clone(), self.dir.clone(), self.local_token(&mut inner)?, moves, at))
     }
 
     fn away(&self, inner: &mut Inner) -> Option<Away> {

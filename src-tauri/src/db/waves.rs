@@ -50,11 +50,12 @@ fn wave(r: &Row<'_>) -> rusqlite::Result<Wave> {
         forget: forget.iter().map(|(_, label)| label.clone()).collect(),
         forget_keys: forget.into_iter().map(|(key, _)| key).collect(),
         resumable: false,
-        landing: r.get::<_, Option<String>>(18)?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
+        calls: r.get::<_, Option<String>>(18)?.and_then(|calls| serde_json::from_str(&calls).ok()).unwrap_or_default(),
+        landing: r.get::<_, Option<String>>(19)?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
     })
 }
 
-const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base, prep, workflow, args, said, unsure, forget, landing";
+const COLUMNS: &str = "id, connection_id, workstream, repo, plan, entries, why, state, run_id, proposed_at, decided_at, base, prep, workflow, args, said, unsure, forget, calls, landing";
 
 impl Db {
     pub fn insert_wave(&self, w: &Wave) -> Result<()> {
@@ -112,6 +113,16 @@ impl Db {
         Ok(())
     }
 
+    /// Moves run `run_id` from the session it followed to `session`, the call's new one, as a call of `wave_id`.
+    pub fn rebind_wave_call(&self, run_id: &str, wave_id: &str, session: &str) -> Result<()> {
+        self.atomically(|db| {
+            db.conn.execute("DELETE FROM wave_calls WHERE run_id = ?1", [run_id])?;
+            db.conn.execute("DELETE FROM run_sessions WHERE run_id = ?1", [run_id])?;
+            db.insert_wave_call(run_id, wave_id, session)?;
+            db.bind_run_session(run_id, session)
+        })
+    }
+
     /// Notes that the call whose session is `session` ended, as its journal says.
     pub fn note_wave_call_ended(&self, session: &str) -> Result<bool> {
         Ok(self.conn.execute("UPDATE wave_calls SET ended = 1 WHERE session = ?1 AND ended = 0", [session])? == 1)
@@ -132,13 +143,19 @@ impl Db {
         Ok(changed == 1)
     }
 
-    /// Notes the wave workflow's run, and the checked arguments it was started with.
-    pub fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<()> {
-        // A Stop that came just before keeps saying why.
-        self.conn.execute(
-            "UPDATE waves SET workflow = ?2, args = ?3, said = CASE WHEN ended IS NULL OR ended = 'host_failed' THEN NULL ELSE said END WHERE id = ?1",
+    /// Notes the wave workflow's run, and the checked arguments it was started with. False when the wave ended for good,
+    /// so no workflow starts.
+    pub fn note_wave_workflow(&self, id: &str, workflow: &str, args: &serde_json::Value) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE waves SET workflow = ?2, args = ?3, said = NULL WHERE id = ?1 AND (ended IS NULL OR ended = 'host_failed')",
             params![id, workflow, args.to_string()],
         )?;
+        Ok(changed == 1)
+    }
+
+    /// Takes back the wave workflow's run `workflow`, whose host never started.
+    pub fn forget_wave_workflow(&self, id: &str, workflow: &str) -> Result<()> {
+        self.conn.execute("UPDATE waves SET workflow = NULL, args = NULL WHERE id = ?1 AND workflow = ?2", params![id, workflow])?;
         Ok(())
     }
 
@@ -150,6 +167,12 @@ impl Db {
             "UPDATE waves SET ended = ?2, said = ?3, unsure = ?4, forget = ?5 WHERE id = ?1 AND (ended IS NULL OR ended = 'host_failed')",
             params![id, end.map(HostEnd::as_str), said, unsure, forget],
         )?;
+        Ok(())
+    }
+
+    /// Keeps what the journals list of the wave's calls.
+    pub fn note_wave_calls(&self, id: &str, calls: &[crate::domain::wave_host::WaveCall]) -> Result<()> {
+        self.conn.execute("UPDATE waves SET calls = ?2 WHERE id = ?1", params![id, serde_json::to_string(calls)?])?;
         Ok(())
     }
 

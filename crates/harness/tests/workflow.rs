@@ -1092,8 +1092,40 @@ fn the_runs_own_login_goes_to_each_call_on_its_provider_that_names_none_and_is_c
 
     args.push("~/.claude-in");
     let out = serving.output(&args);
-    let ran: Vec<Value> = serving.journal(&run_name(&out)).into_iter().filter_map(|record| record.get("session").map(|session| json!([session["provider"], session["login"]]))).collect();
+    let run = run_name(&out);
+    let ran: Vec<Value> = serving.journal(&run).into_iter().filter_map(|record| record.get("session").map(|session| json!([session["provider"], session["login"]]))).collect();
     assert_eq!(ran, [json!(["mock", null]), json!(["claude", "~/.claude-in"])], "{}", String::from_utf8_lossy(&out.stderr));
+
+    std::fs::remove_file(home.join(".claude-in/signed-in")).unwrap();
+    let out = serving.output(&["workflow", "resume", &run]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains("can't run on claude (~/.claude-in)") && stderr.contains("This attempt started no new call"), "a resume's calls started before: {stderr}");
+}
+
+#[test]
+fn a_tied_host_whose_stdin_closes_while_its_logins_are_checked_writes_and_starts_nothing() {
+    let serving = serve(ANSWERS, &[]);
+    let home = serving.tmp.path().join("home");
+    harness::testing::fake_cli(
+        &home.join(".local/bin/claude"),
+        "[ \"$1\" = --version ] && { echo '2.1.332 (Claude Code)'; exit 0; }\n\
+         sleep 30\n\
+         echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"someone@example.invalid\"}'",
+    );
+    std::fs::create_dir_all(home.join(".claude-in")).unwrap();
+    let script = serving.write("workflow.js", "return await agent('a')");
+    let mut host = serving.command(&["workflow", "run", script.to_str().unwrap(), "--provider", "claude", "--login", "~/.claude-in", "--until-stdin-closes"]).spawn().unwrap();
+    let mut stdin = host.stdin.take().unwrap();
+    writeln!(stdin, "{}", serving.token).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let closed = Instant::now();
+    drop(stdin);
+    let out = finished(host);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(closed.elapsed() < Duration::from_secs(10), "it stopped without waiting for the check: {stderr}");
+    assert!(!out.status.success() && stderr.contains("its stdin closed before its logins were checked"), "{stderr}");
+    assert_eq!(std::fs::read_dir(serving.dir.join("workflows")).map_or(0, Iterator::count), 0, "no run was written down");
+    assert!(serving.sessions().is_empty());
 }
 
 #[test]
@@ -1167,6 +1199,21 @@ fn a_resume_goes_on_in_the_worktree_the_call_had_and_makes_no_second_one_even_wh
         assert_eq!(serving.sessions().len(), 1, "the same session");
         assert_eq!(std::fs::read_dir(serving.worktrees()).unwrap().count(), 1, "the same worktree");
     }
+}
+
+#[test]
+fn a_session_found_in_its_calls_place_is_written_down_with_the_login_it_was_opened_on() {
+    let serving = serve(SLOW, &[]);
+    serving.github();
+    let run = cut(&serving, "return await agent('a', { isolation: 'worktree' })", &["--repo", "acme/webshop"]);
+    unwritten(&serving, &run);
+    // As if it was opened on another login than the one this open asks for, which the script no longer names.
+    let store = rusqlite::Connection::open(serving.dir.join("harness.sqlite")).unwrap();
+    assert_eq!(store.execute("UPDATE sessions SET login = '~/.opened-on'", []).unwrap(), 1);
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(printed(&out), json!({ "ok": true }), "{}", String::from_utf8_lossy(&out.stderr));
+    let written: Vec<Value> = serving.journal(&run).into_iter().filter_map(|record| record.get("session").map(|session| json!([session["provider"], session["login"]]))).collect();
+    assert_eq!(written, [json!(["mock", "~/.opened-on"])], "the found session's, not what this open asked for");
 }
 
 #[test]

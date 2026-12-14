@@ -1396,8 +1396,29 @@ export interface Wave {
   forget: string[];
   /** Whether Resume wave can pick it up: a wave on the host that hasn't ended for good and whose host isn't running. */
   resumable: boolean;
+  /** Each call of its prep and its workflow, from their journals, in the order they started. */
+  calls: WaveCall[];
   /** How each pull request it made ready landed, in a repo set to "merge when all five hold", or why you merge it. */
   landing: PrLanding[];
+}
+
+/** A call of a wave on the host. Mirrors `WaveCall` in domain/wave_host.rs. */
+export interface WaveCall {
+  /** The prep's or the workflow's run. */
+  run: string;
+  key: string;
+  /** `agent`, or a step that runs no agent. */
+  kind: string;
+  label: string | null;
+  role: string | null;
+  /** The provider's label, and the login as Settings names it. */
+  provider: string | null;
+  login: string | null;
+  session: string | null;
+  runId: string | null;
+  /** Its provider can't hold it to its role's tools. */
+  limitsNotEnforced: boolean;
+  ended: boolean;
 }
 
 /** A pull request a wave made ready: merged by Gossamr, or left to you and why. */

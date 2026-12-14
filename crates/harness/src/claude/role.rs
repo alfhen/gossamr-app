@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 /// How long `claude plugin list` has to say where a plugin is. It took 0.6 s on 2.1.332.
-const PLUGINS_WITHIN: Duration = Duration::from_secs(20);
+const PLUGINS_WITHIN: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(20) };
 
 /// The longest definition passed on the command line: one argument may hold 128 KiB on Linux.
 const DEFINITION_MAX: usize = 100 << 10;
@@ -144,12 +144,21 @@ fn plugins(places: &Places) -> Option<Vec<Value>> {
         let _ = stdout.read_to_end(&mut bytes);
         let _ = said.send(bytes);
     });
+    let deadline = std::time::Instant::now() + PLUGINS_WITHIN;
     let bytes = says.recv_timeout(PLUGINS_WITHIN).ok();
-    if bytes.is_none() {
-        let _ = child.kill();
-    }
-    let ended = child.wait().ok()?;
-    serde_json::from_slice(&bytes.filter(|_| ended.success())?).ok()
+    // One deadline for its output and its exit: one that closes its output and goes on is killed too.
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(ended)) => break Some(ended),
+            Ok(None) if bytes.is_some() && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    serde_json::from_slice(&bytes.filter(|_| ended.is_some_and(|ended| ended.success()))?).ok()
 }
 
 /// What `--agents` is given for the definition in `text`, or None when it lists no tools.
@@ -437,6 +446,17 @@ mod tests {
         assert!(ask("plug:reviewer").unwrap_err().contains("manifest"));
         let refused = definition("plug:reviewer", &own(), &Places { claude: Path::new("/nowhere/claude"), env: &env, cwd: tmp.path() });
         assert!(refused.unwrap_err().contains("did not say where"));
+    }
+
+    #[test]
+    fn a_claude_that_closes_its_output_and_goes_on_is_given_up_on_by_the_same_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = crate::testing::fake_cli(&tmp.path().join("claude"), "exec >&-\nexec sleep 30");
+        let env = [("PATH".into(), "/usr/bin:/bin".into())];
+        let asked = std::time::Instant::now();
+        let refused = plugin_folder("plug", &Places { claude: &program, env: &env, cwd: tmp.path() }).unwrap_err();
+        assert!(refused.contains("did not say where"), "{refused}");
+        assert!(asked.elapsed() < PLUGINS_WITHIN + Duration::from_secs(2), "gave up after {:?}", asked.elapsed());
     }
 
     #[test]

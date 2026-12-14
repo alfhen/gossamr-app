@@ -1564,6 +1564,11 @@ export class MockBackend implements Backend {
       wave.workflow = "wf-0000a002";
       wave.args = { prs: wave.entries.map((e, n) => ({ id: `W${n + 1}`, title: e, branch: `feat/${e.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}` })), checks: ["pnpm test"] };
       wave.said = null;
+      const usual = { provider: "Claude", login: "Claude", session: null, runId: null, limitsNotEnforced: false };
+      wave.calls = [
+        { ...usual, run: wave.prep, key: "agent-1", kind: "agent", label: "Prepare the wave", role: null, ended: true },
+        { ...usual, run: wave.workflow, key: "agent-1", kind: "agent", label: "Implement", role: "agent-pr-pipeline:implementer", ended: false },
+      ];
     }
     if (action === "start") wave.resumable = false;
     if (action === "resume") Object.assign(wave, { unsure: [], forget: [], said: null, resumable: false });

@@ -211,6 +211,10 @@ fn read(bytes: &[u8]) -> Option<Read> {
         }
     }
     order.retain(|key| calls.contains_key(key));
+    // A resume that wrote its forgets and stopped before `Resumed` left them asked: one already gone is asked no more.
+    if let Some(forget) = stopped.as_mut().and_then(|stopped| stopped["forget"].as_array_mut()) {
+        forget.retain(|key| key.as_str().is_some_and(|key| calls.contains_key(key)));
+    }
     Some(Read { header, calls, done, order, stopped })
 }
 
@@ -250,6 +254,8 @@ pub fn summary(dir: &Path, answers: bool) -> Result<Value> {
         "repo": header.repo,
         "roles_on": header.roles_on,
         "calls": calls,
+        // Apart from `done`, which a workflow that answered nothing ends with too.
+        "finished": done.is_some(),
         "done": done,
         "stopped": stopped,
     }))
@@ -349,5 +355,30 @@ mod tests {
         assert_eq!(reopened(dir.path()).done, Some(json!(1)), "a record after the cut line is read");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_resume_that_stopped_after_its_forgets_leaves_only_the_calls_not_forgotten_to_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::create(dir.path(), header()).unwrap();
+        for key in ["k-1", "k-2"] {
+            journal.write(&Record::Start { key: key.into(), kind: "script".into(), label: None, digest: None, place: None, role: None }).unwrap();
+        }
+        journal.write(&Record::Stopped { why: "changed".into(), failed: true, forget: vec!["k-1".into(), "k-2".into()] }).unwrap();
+        journal.write(&Record::Forget { key: "k-1".into() }).unwrap();
+        drop(journal);
+        let stopped = summary(dir.path(), false).unwrap()["stopped"].clone();
+        assert_eq!(stopped, json!({ "why": "changed", "failed": true, "forget": ["k-2"] }));
+        assert_eq!(reopened(dir.path()).stopped, Some((true, vec!["k-2".to_owned()])));
+    }
+
+    #[test]
+    fn a_workflow_that_answered_nothing_reads_finished_and_one_that_runs_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::create(dir.path(), header()).unwrap();
+        let read = || summary(dir.path(), false).unwrap();
+        assert_eq!((&read()["finished"], &read()["done"]), (&json!(false), &Value::Null));
+        journal.write(&Record::Done { value: Value::Null }).unwrap();
+        assert_eq!((&read()["finished"], &read()["done"]), (&json!(true), &Value::Null));
     }
 }

@@ -251,6 +251,8 @@ pub struct Call {
     #[serde(default)]
     pub login: Option<String>,
     #[serde(default)]
+    pub limits_not_enforced: bool,
+    #[serde(default)]
     pub ended: bool,
     /// The login it runs on, as the app knows it, once found.
     #[serde(skip)]
@@ -267,6 +269,60 @@ impl Call {
             (None, None) => self.key.clone(),
         }
     }
+}
+
+/// A call of a wave's prep or workflow as the wave lists it: what it is, its role, where it runs and as whom.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveCall {
+    /// The prep's or the workflow's run, which `key` is unique in.
+    pub run: String,
+    pub key: String,
+    /// `agent`, or a step that runs no agent: `script` or `pipeline`.
+    pub kind: String,
+    pub label: Option<String>,
+    pub role: Option<String>,
+    /// The provider's label, and the login as Settings names it.
+    pub provider: Option<String>,
+    pub login: Option<String>,
+    pub session: Option<String>,
+    pub run_id: Option<String>,
+    /// Its role's tools are not held on its provider, so it works in a worktree of its own.
+    pub limits_not_enforced: bool,
+    pub ended: bool,
+}
+
+/// What a login folder is called in Settings: the name of the instance on it, else the provider's usual login.
+pub fn login_name(providers: &[crate::connections::ProviderInstance], provider: &str, login: Option<&str>) -> Option<String> {
+    let instance = providers.iter().find(|p| p.driver.name() == provider && p.config.config_dir.as_deref() == login);
+    match (instance, login) {
+        (Some(instance), _) => Some(instance.display_name.clone()),
+        (None, None) => Some("its usual login".into()),
+        (None, Some(_)) => Some("a login Gossamr doesn't know".into()),
+    }
+}
+
+/// The calls of `run` as the wave lists them, with the run that follows each session.
+pub fn listed(run: &str, calls: &[Call], providers: &[crate::connections::ProviderInstance], runs: &[(String, String)]) -> Vec<WaveCall> {
+    calls
+        .iter()
+        .map(|call| {
+            let provider = call.provider.as_deref();
+            WaveCall {
+                run: run.to_owned(),
+                key: call.key.clone(),
+                kind: call.kind.clone(),
+                label: call.label.clone(),
+                role: call.role.clone(),
+                provider: provider.map(|name| harness::provider::Provider::named(name).map_or(name, |p| p.label()).to_owned()),
+                login: provider.and_then(|name| login_name(providers, name, call.login.as_deref())),
+                session: call.session.clone(),
+                run_id: call.session.as_ref().and_then(|s| runs.iter().find(|(session, _)| session == s)).map(|(_, run)| run.clone()),
+                limits_not_enforced: call.limits_not_enforced,
+                ended: call.ended,
+            }
+        })
+        .collect()
 }
 
 /// The calls of a journal's summary, in the order they started.

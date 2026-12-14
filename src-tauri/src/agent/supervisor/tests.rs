@@ -1414,6 +1414,7 @@ async fn a_waves_question_permission_or_stop_wakes_no_pip_and_its_end_does() {
         forget: vec![],
         forget_keys: vec![],
         resumable: false,
+        calls: vec![],
         landing: vec![],
     };
     let asking = t.run("r1", "wave", RunState::NeedsAnswer, |r| r.ended_at = None).await;

@@ -12,7 +12,7 @@ import { AgentsScreen, type AgentsActions } from "./AgentsView";
 import { contextDeps } from "./contextActions";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
-import { actionsOf, blockedText, cutText, HOST_BLOCKED, HOST_FAILED, LandingRowView, prepText, WaveRows } from "./WaveList";
+import { actionsOf, blockedText, callState, callText, cutText, HOST_BLOCKED, HOST_FAILED, LandingRowView, prepText, WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 
 const base = new MockBackend().runs.list()[0];
@@ -35,6 +35,7 @@ const wave = (state: WaveState, over: Partial<Wave> = {}): Wave => ({
   args: null,
   said: null,
   unsure: [],
+  calls: [],
   forget: [],
   resumable: false,
   landing: [],
@@ -316,6 +317,28 @@ describe("a waiting wave in the Work list", () => {
     await b.wavesAct("w-proposed", "start");
     const started = (await b.wavesList()).find((w) => w.id === "w-proposed");
     expect(started?.args?.prs?.map((pr) => pr.branch)).toEqual(["feat/h1-cart", "feat/h2-pay"]);
+    expect(started?.calls.map((c) => c.label)).toEqual(["Prepare the wave", "Implement"]);
+  });
+
+  it("lists each call of a wave on the host with its role, provider and login, marks one whose limits aren't enforced, and opens its agent", () => {
+    const call = { run: "wf-0123abce", session: "s-1", ended: false, limitsNotEnforced: false };
+    const calls = [
+      { ...call, key: "agent-1", kind: "agent", label: "Review", role: "agent-pr-pipeline:reviewer", provider: "Codex", login: "Work", runId: "r-7", limitsNotEnforced: true },
+      { ...call, key: "pipeline-1", kind: "pipeline", label: "Open PR", role: null, provider: null, login: null, session: null, runId: null, ended: true },
+    ];
+    expect(calls.map(callText)).toEqual(["Review (reviewer), on Codex, Work", "Open PR, a step"]);
+    const interrupted = wave("interrupted", { prep: "wf-0123abcd", workflow: "wf-0123abce", calls });
+    for (const html of [renderToStaticMarkup(<WaveRows waves={[interrupted]} onAct={vi.fn()} />), renderToStaticMarkup(<WaveRows waves={[interrupted]} needs={of([interrupted])} onAct={vi.fn()} />)]) {
+      expect(html).toContain("Agents and steps (2)");
+      expect(html.match(/data-limits-not-enforced/g)).toHaveLength(1);
+      expect(html).toContain('data-wave-call-run="r-7"');
+      expect(html).toContain("Limits not enforced");
+      expect(html).toContain("didn&#x27;t end");
+      expect(html).not.toContain(">running<");
+    }
+    expect([wave("running"), wave("stopped"), wave("failed"), wave("interrupted")].map((w) => callState({ ended: false }, w.state))).toEqual(["running", "stopped", "didn't end", "didn't end"]);
+    expect(callState({ ended: true }, "running")).toBe("ended");
+    expect(renderToStaticMarkup(<WaveRows waves={[wave("running")]} onAct={vi.fn()} />)).not.toContain("Agents and steps");
   });
 
   it("offers Stop wave on a wave on the host while it runs, is cut or failed and can resume, and none once it ended for good", () => {
@@ -339,6 +362,14 @@ describe("a waiting wave in the Work list", () => {
     for (const said of [HOST_FAILED, "Resume wave", "Stop wave", "Bot status"]) expect(html).toContain(said.replace("'", "&#x27;"));
     const [cut] = of([wave("interrupted", { prep: "wf-0123abcd", resumable: true })]);
     expect(cut.secondary).toEqual([{ id: "stop", label: "Stop wave" }]);
+  });
+
+  it("names the steps a failed wave on the host may have written, which its Resume runs again, in Needs you and on its card", () => {
+    const failed = wave("failed", { prep: "wf-0123abcd", workflow: "wf-0123abce", resumable: true, said: "The runner stopped.", unsure: ["Open PR"] });
+    const [need] = of([failed]);
+    expect(need.ifYouWait).toContain("These steps may have written to GitHub before it stopped: Open PR. Check them there first: Resume runs them again.");
+    const html = renderToStaticMarkup(<WaveRows waves={[failed]} onAct={vi.fn()} />);
+    expect(html).toContain("These steps may have written to GitHub before it stopped: Open PR. Check them there: Resume runs them again.");
   });
 
   it("stops a wave from its need's Stop wave, and the mock ends it for good and refuses its Resume as the desktop does", async () => {
