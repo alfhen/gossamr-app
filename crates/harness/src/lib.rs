@@ -113,6 +113,7 @@ pub const USAGE: &str = "usage: harness --version
        harness token new
        harness workflow run <script.js> [--args <json>] [--provider <name>] [--login <folder>] [--permissions ask|auto] [--repo <owner/name>] [--roles <folder>] [--scripts <folder>] [--roles-on <file>] [--run <wf-name>] [--until-stdin-closes]
        harness workflow resume <run> [--repeat <call>]... [--forget <call>]... [--until-stdin-closes]
+       harness workflow clean-up <run>
   On a server, before its first serve, the token a client on another machine proves:
        harness token first [--data <folder>]
   One place to keep the token is a Keychain item that trusts no app; check that reading it asks you first:

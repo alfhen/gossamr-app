@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1080,6 +1080,40 @@ fn in_a_run_with_a_repo_every_agent_works_in_a_worktree_of_its_own_in_the_work_h
         assert!(folder.file_name().unwrap().to_str().unwrap().starts_with(&run) && folder.join(".git").is_file(), "{folder:?}");
     }
     assert!(!serving.role_clones().exists(), "the run's folder is not cloned");
+}
+
+#[test]
+fn a_finished_runs_calls_keep_their_worktrees_until_its_clean_up_which_keeps_one_holding_work_and_refuses_a_run_not_finished() {
+    let serving = serve(ANSWERS, &[]);
+    serving.github();
+    let out = serving.run("return await parallel([() => agent('a', { label: 'first' }), () => agent('b', { label: 'second' })])", &["--repo", "acme/webshop"]);
+    assert_eq!(printed(&out), json!([{ "ok": true }, { "ok": true }]), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = run_name(&out);
+    let line = format!("`harness workflow clean-up {run} --token-stdin`");
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&line), "{}", String::from_utf8_lossy(&out.stderr));
+    let folders = serving.folders();
+    assert!(folders.len() == 2 && folders.iter().all(|folder| folder.join(".git").is_file()), "they stay till you clean up: {folders:?}");
+    std::fs::write(folders[0].join("draft.txt"), "not committed").unwrap();
+
+    let out = serving.output(&["workflow", "clean-up", &run]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let kept = serving.sessions().into_iter().find(|row| Path::new(row["cwd"].as_str().unwrap()) == folders[0]).unwrap();
+    assert!(stderr.contains(&format!("keeps its worktree (session {})", kept["id"].as_str().unwrap())), "named: {stderr}");
+    assert!(folders[0].join("draft.txt").is_file() && kept["cleaned"] == false, "work nothing else has stays");
+    assert!(!folders[1].exists(), "the other call's worktree went");
+    std::fs::remove_file(folders[0].join("draft.txt")).unwrap();
+    let out = serving.output(&["workflow", "clean-up", &run]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!folders[0].exists() && serving.sessions().iter().all(|row| row["cleaned"] == true));
+    assert_eq!(serving.workflow(&run).unwrap()["done"], json!([{ "ok": true }, { "ok": true }]), "the journal keeps the answers");
+
+    let slow = serve(SLOW, &[]);
+    slow.github();
+    let run = cut(&slow, "return await agent('c')", &["--repo", "acme/webshop"]);
+    let out = slow.output(&["workflow", "clean-up", &run]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("has not finished"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(slow.folders()[0].join(".git").is_file(), "a resume still needs it");
 }
 
 #[test]

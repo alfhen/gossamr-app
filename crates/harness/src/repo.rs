@@ -21,6 +21,9 @@ use crate::fresh::{agents_root, contained, is_work_path, newest_clone_per_owner,
 /// test suite runs hundreds of tests at once on a loaded runner, where a plain `git remote get-url` has taken longer,
 /// so tests give `Git::with_read_limit` a longer one rather than fail on the machine's load.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// What the reads that make a call's worktree may take. Many agents of a workflow start at once, and on a machine that
+/// busy a plain `git branch --list` has taken longer than `GIT_TIMEOUT`, which refused the worktree.
+pub const WORKTREE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// `git worktree remove` and `git branch -d` write. Killing one partway leaves a half-deleted worktree that git then refuses to remove.
 const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const WORD_LIMIT: usize = 16;
@@ -89,6 +92,12 @@ impl Git {
     /// The same git with `limit` for each command that reads, in place of `GIT_TIMEOUT`.
     pub fn with_read_limit(self, limit: Duration) -> Self {
         Self { read_limit: limit, ..self }
+    }
+
+    /// The same git with at least `WORKTREE_READ_TIMEOUT` for each command that reads, for making a worktree.
+    pub fn making_worktrees(self) -> Self {
+        let limit = self.read_limit.max(WORKTREE_READ_TIMEOUT);
+        self.with_read_limit(limit)
     }
 
     /// Trimmed stdout, or `None` when git fails, times out or can't start.
@@ -213,6 +222,11 @@ impl Git {
     /// Makes the worktree at `worktree` on a new `branch` from `start`. Refuses a folder or a branch that exists, except
     /// the worktree of an earlier try at this launch: that one is on `branch`, still at `start`, with nothing changed.
     pub async fn add_worktree(&self, clone: &Path, worktree: &Path, branch: &str, start: &str) -> Result<(), String> {
+        let git = self.clone().making_worktrees();
+        git.add_worktree_reading_slowly(clone, worktree, branch, start).await
+    }
+
+    async fn add_worktree_reading_slowly(&self, clone: &Path, worktree: &Path, branch: &str, start: &str) -> Result<(), String> {
         let folder = worktree.symlink_metadata().is_ok();
         let branch_there = self.branch_exists(clone, branch).await?;
         if folder || branch_there {
@@ -592,7 +606,8 @@ case "$*" in
   "branch --format=%(refname:short)") cat "$dir/.fake-branches" 2>/dev/null ;;
   "worktree prune") ;;
   "worktree remove -- "*) [ ! -f "$dir/.fake-worktree-dirty" ] || { echo "fatal: '$4' contains modified or untracked files, use --force to delete it" >&2; exit 128; }; rm -rf "$4" ;;
-  "branch --list --format=%(refname:short) -- "*) cat "$dir/.fake-branches" 2>/dev/null | grep -Fx -- "$5"; true ;;
+  "worktree add --no-track -b "*) mkdir -p "$7" ;;
+  "branch --list --format=%(refname:short) -- "*) [ -f "$dir/.fake-slow-reads" ] && sleep 1; cat "$dir/.fake-branches" 2>/dev/null | grep -Fx -- "$5"; true ;;
   "rev-parse --verify --quiet refs/remotes/origin/"*) echo abc ;;
   "rev-list --count refs/heads/"*" --not --remotes --") cat "$dir/.fake-unpushed" 2>/dev/null || echo 0 ;;
   "rev-parse --verify --quiet "*) exit 1 ;;
@@ -715,6 +730,20 @@ mod tests {
         std::fs::write(clone.join(".fake-pushurl-fails"), "").unwrap();
         assert!(git.origin_or_why(&clone).await.is_err_and(|why| why.contains("push URL couldn't be read")));
         assert_eq!(git.origin(&clone).await, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_is_made_when_its_reads_take_longer_than_the_usual_limit_as_on_a_busy_machine() {
+        let dir = scratch("busy");
+        let git = fake_git(&dir).with_read_limit(Duration::from_millis(200));
+        let clone = dir.join("webshop");
+        clone_with_origin(&clone, "https://github.com/acme/webshop.git");
+        std::fs::write(clone.join(".fake-slow-reads"), "").unwrap();
+        assert!(git.branch_exists(&clone, "feat/cart").await.is_err_and(|why| why.starts_with("git took longer than")), "slower than the usual limit");
+        let worktree = dir.join("webshop+worktrees").join("feat-cart");
+        assert_eq!(git.add_worktree(&clone, &worktree, "feat/cart", "origin/main").await, Ok(()));
+        assert!(worktree.is_dir());
         let _ = std::fs::remove_dir_all(dir);
     }
 

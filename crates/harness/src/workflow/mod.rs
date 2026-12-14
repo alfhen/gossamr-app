@@ -52,6 +52,8 @@ const OUTPUT_MAX: u64 = 1 << 20;
 const SCRIPT_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long the runner has to exit once the workflow is over and its stdin is closed.
 const RUNNER_EXIT: Duration = Duration::from_secs(10);
+/// How long a finished call's agent may take to go before `workflow clean-up` gives up on its session.
+const AGENT_GOES: Duration = Duration::from_secs(30);
 pub const CARRY_ON: &str = "carry on";
 /// What the journal and the person are told of a session whose provider cannot hold it to its role's tool limits.
 pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
@@ -60,6 +62,7 @@ pub const LIMITS_NOT_ENFORCED: &str = "limits not enforced";
 pub enum Command {
     Run { script: PathBuf, args: Value, provider: String, login: Option<String>, permissions: Permissions, repo: Option<String>, roles: Option<PathBuf>, scripts: Option<PathBuf>, roles_on: Option<PathBuf>, tied: bool, name: Option<String> },
     Resume { run: String, repeat: Vec<String>, forget: Vec<String>, tied: bool },
+    CleanUp { run: String },
 }
 
 /// What the harness says of a workflow run whose journal was never made: a client can't resume it.
@@ -67,7 +70,8 @@ pub const NO_RUN: &str = "no workflow run";
 
 /// `workflow run <script> [--args <json>] [--provider <name>] [--login <folder>] [--permissions ask|auto] [--repo
 /// <owner/name>] [--roles <folder>] [--scripts <folder>] [--roles-on <file>] [--run <name>]` or `workflow resume <run> [--repeat
-/// <call>]... [--forget <call>]...`, each with `--data`, `--token-stdin` and `--until-stdin-closes`, which needs it.
+/// <call>]... [--forget <call>]...`, each with `--data`, `--token-stdin` and `--until-stdin-closes`, which needs it, or
+/// `workflow clean-up <run>` with `--data` and `--token-stdin`.
 pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
     let (mut data, mut token_stdin, mut tied, mut flags, mut rest) = (None, false, false, vec![], vec![]);
     let mut words = words.iter().copied();
@@ -110,6 +114,7 @@ pub fn parse(words: &[&str]) -> Option<(Command, Option<PathBuf>, bool)> {
             let named = |name: &str| flags.iter().filter(|(flag, _)| *flag == name).map(|(_, call)| (*call).to_owned()).collect();
             Command::Resume { run: (*run).to_owned(), repeat: named("--repeat"), forget: named("--forget"), tied }
         }
+        ["clean-up", run] if flags.is_empty() && !tied => Command::CleanUp { run: (*run).to_owned() },
         _ => return None,
     };
     Some((command, data, token_stdin))
@@ -144,7 +149,9 @@ pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, 
     let mut client = Client::connect(&dir, &token).await?;
     let runs = dir.join(FOLDER);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&runs)?;
+    let tied = matches!(command, Command::Run { tied: true, .. } | Command::Resume { tied: true, .. });
     let (run, journal, repeat) = match command {
+        Command::CleanUp { run } => return clean_up_run(&mut client, &runs, &run).await,
         Command::Run { script, args, provider, login, permissions, repo, roles, scripts, roles_on, name, .. } => {
             if name.as_deref().is_some_and(|name| !is_run_name(name)) {
                 return Err(Error::Refused("--run must be wf- and 8 hex digits".into()));
@@ -190,6 +197,9 @@ pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, 
     eprintln!("harness: workflow {run}");
     if let Some(value) = &journal.done {
         println!("{value}");
+        if !tied {
+            eprintln!("{}", clean_up_line(&run));
+        }
         return Ok(true);
     }
     let folder = runs.join(&run);
@@ -207,8 +217,53 @@ pub async fn execute_in(command: Command, dir: &Path, token: Token, cwd: &Path, 
         holds_roles: std::sync::Mutex::new(BTreeMap::new()),
         replayed: AtomicUsize::new(0),
         gone,
+        tied,
     });
     host.run(&folder).await
+}
+
+/// What a run that finished tells the person who started it by hand.
+fn clean_up_line(run: &str) -> String {
+    format!("harness: its calls' worktrees stay, so you can read their sessions; to remove them, `harness workflow clean-up {run} --token-stdin`")
+}
+
+/// `workflow clean-up <run>`: cleans up the session of each agent call of a run that finished, as `harness clean-up`
+/// does, which removes its worktree or role clone and drops its events' payload. Nothing is forced: a worktree that holds
+/// a change or a commit nothing else has stays, and is named with why. Refused for a run a host holds, or one that has
+/// not finished, whose resume may still need its calls' worktrees. False when one stays.
+async fn clean_up_run(client: &mut Client, runs: &Path, run: &str) -> Result<bool> {
+    if !is_run_name(run) {
+        return Err(Error::Refused(format!("{run} is not a workflow run's name, which is wf- and 8 hex digits")));
+    }
+    // Held while it cleans up, so no host starts the run meanwhile.
+    let journal = Journal::open(&runs.join(run)).map_err(|e| match e {
+        Error::Refused(why) => Error::Refused(format!("{run}: {why}")),
+        e => Error::Refused(format!("no journal of {run}: {e}")),
+    })?;
+    if journal.done.is_none() {
+        return Err(Error::Refused(format!("{run} has not finished, and a resume may still need its calls' worktrees: resume it to its end first")));
+    }
+    let mut calls: Vec<(&String, &journal::Call)> = journal.calls.iter().filter(|(_, call)| call.session.is_some()).collect();
+    calls.sort_by_key(|(key, _)| *key);
+    let mut kept = 0;
+    for (key, call) in calls {
+        let session = call.session.as_deref().unwrap_or_default();
+        let (given, running, gone) = (tokio::time::Instant::now() + AGENT_GOES, Error::Running(session.to_owned()).to_string(), Error::CleanedUp(session.to_owned()).to_string());
+        let cleaned = loop {
+            match client.call(Op::CleanUp { session: session.to_owned() }).await {
+                Err(Error::Said(why)) if why.ends_with(&running) && tokio::time::Instant::now() < given => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(Error::Said(why)) if why.ends_with(&gone) => break Ok(()),
+                cleaned => break cleaned.map(drop),
+            }
+        };
+        if let Err(e) = cleaned {
+            kept += 1;
+            let call = call.label.as_deref().or(call.role.as_deref()).unwrap_or(key);
+            eprintln!("harness: the call {call} keeps its worktree (session {session}): {e}");
+        }
+    }
+    eprintln!("harness: workflow {run} cleaned up{}", if kept == 0 { String::new() } else { format!(", but for {kept} calls whose worktrees stay") });
+    Ok(kept == 0)
 }
 
 /// Waits on the check of the logins, unless the stdin of a host tied to it closes first: then false, and the host stops
@@ -243,6 +298,8 @@ struct Host {
     replayed: AtomicUsize,
     /// Told once the stdin of a host started with `--until-stdin-closes` has closed.
     gone: Arc<tokio::sync::Notify>,
+    /// Started by the app (`--until-stdin-closes`), which cleans up the sessions of a run's calls itself.
+    tied: bool,
 }
 
 enum Answer {
@@ -361,6 +418,9 @@ impl Host {
                         self.journal.write(&Record::Done { value: value.clone() })?;
                         eprintln!("harness: workflow {} done, {} calls replayed from its journal", self.run, self.replayed.load(Ordering::Relaxed));
                         println!("{value}");
+                        if !self.tied {
+                            eprintln!("{}", clean_up_line(&self.run));
+                        }
                         return Ok(true);
                     } else if let Some(why) = message["failed"].as_str() {
                         self.journal.write(&Record::Stopped { why: why.to_owned(), failed: true, forget: vec![], repeat: vec![] })?;
@@ -1124,10 +1184,11 @@ mod tests {
         assert_eq!(command, Command::Resume { run: "wf-0123abcd".into(), repeat: vec!["k-1".into(), "k-2".into()], forget: vec!["k-3".into()], tied: false });
         assert!(matches!(parse(&["run", "w.js", "--until-stdin-closes", "--token-stdin"]), Some((Command::Run { tied: true, .. }, None, true))));
         assert!(matches!(parse(&["resume", "wf-0123abcd", "--token-stdin", "--until-stdin-closes"]), Some((Command::Resume { tied: true, .. }, None, true))));
+        assert_eq!(parse(&["clean-up", "wf-0123abcd", "--token-stdin"]), Some((Command::CleanUp { run: "wf-0123abcd".into() }, None, true)));
         let (command, ..) = parse(&["run", "w.js"]).unwrap();
         assert!(matches!(command, Command::Run { provider, args: Value::Null, .. } if provider == "claude"));
         assert!(matches!(parse(&["run", "w.js", "--permissions", "auto"]), Some((Command::Run { permissions: Permissions::Auto, .. }, ..))));
-        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"], &["run", "w.js", "--until-stdin-closes"], &["run", "w.js", "--login", "a", "--login", "b"], &["resume", "wf-0123abcd", "--run", "wf-00000000"]] {
+        for wrong in [&["run"][..], &["run", "w.js", "--args", "{"], &["run", "w.js", "--provider", "a", "--provider", "b"], &["run", "w.js", "--repeat", "k"], &["resume", "r", "--args", "1"], &["walk", "w.js"], &["run", "w.js", "--data"], &["run", "w.js", "--permissions", "always"], &["resume", "r", "--roles-on", "f"], &["run", "w.js", "--roles-on", "a", "--roles-on", "b"], &["run", "w.js", "--until-stdin-closes"], &["run", "w.js", "--login", "a", "--login", "b"], &["resume", "wf-0123abcd", "--run", "wf-00000000"], &["clean-up", "wf-0123abcd", "--forget", "k"], &["clean-up", "wf-0123abcd", "--token-stdin", "--until-stdin-closes"]] {
             assert_eq!(parse(wrong), None, "{wrong:?}");
         }
     }
