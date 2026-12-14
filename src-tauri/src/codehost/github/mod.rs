@@ -315,6 +315,10 @@ impl CodeHost for GithubHost {
         self.landing_branch_file(repo, branch, path).await
     }
 
+    async fn default_branch(&self, repo: &str) -> Result<String> {
+        self.landing_default_branch(repo).await
+    }
+
     async fn merge(&self, cleared: &Cleared) -> Result<crate::codehost::Merge> {
         self.landing_merge(cleared).await
     }

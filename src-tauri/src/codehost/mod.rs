@@ -262,6 +262,8 @@ pub trait CodeHost: Send + Sync {
     async fn checks_at(&self, repo: &str, sha: &str) -> Result<Checks>;
     async fn submitted_reviews(&self, repo: &str, number: u64) -> Result<Vec<SubmittedReview>>;
     async fn default_branch_file(&self, repo: &str, path: &str) -> Result<DefaultBranchFile>;
+    /// The repo's default branch, with none of its files.
+    async fn default_branch(&self, repo: &str) -> Result<String>;
     /// `path` on `branch`, which must exist: a wave's base when it is not the default branch.
     async fn branch_file(&self, repo: &str, branch: &str, path: &str) -> Result<DefaultBranchFile>;
 

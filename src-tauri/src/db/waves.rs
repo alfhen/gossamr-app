@@ -192,7 +192,9 @@ impl Db {
     /// How one pull request of the wave landed, replacing what was kept for it and leaving the others as they are, so
     /// the wave's own landing and your Merge never undo each other's outcome.
     pub fn note_pr_landing(&self, id: &str, entry: &crate::domain::wave_landing::PrLanding) -> Result<()> {
-        let kept: Option<String> = self.conn.query_row("SELECT landing FROM waves WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+        // Read and written under the write lock, so another app process's outcome is never written over from an older read.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let kept: Option<String> = tx.query_row("SELECT landing FROM waves WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
         let mut landing: Vec<crate::domain::wave_landing::PrLanding> = kept.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         match landing.iter_mut().find(|l| l.pr == entry.pr) {
             // A merge is for good: an outcome written from an older read never undoes it.
@@ -200,7 +202,9 @@ impl Db {
             Some(kept) => *kept = entry.clone(),
             None => landing.push(entry.clone()),
         }
-        self.note_wave_landing(id, &landing)
+        self.note_wave_landing(id, &landing)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// How a wave on the host ended, or why its last host stopped when its workflow failed.
@@ -225,5 +229,36 @@ impl Db {
     pub fn lose_waves(&self) -> Result<()> {
         self.conn.execute_batch("DROP TABLE waves")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::wave_landing::PrLanding;
+
+    fn landed(pr: &str, merged: bool) -> PrLanding {
+        PrLanding { pr: pr.into(), number: Some(41), merged, said: if merged { "Merged.".into() } else { "You merge it.".into() }, sha: None, blocked: None }
+    }
+
+    #[test]
+    fn a_landing_noted_while_another_process_writes_one_keeps_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.sqlite");
+        let db = Db::open_app(&path).unwrap();
+        db.conn
+            .execute("INSERT INTO waves (id, connection_id, workstream, repo, plan, entries, why, state, proposed_at) VALUES ('w', 'c', 'ws', 'acme/shop', 'p.md', '[]', '', 'done', '')", [])
+            .unwrap();
+        // The other process holds the write lock while this one notes its outcome.
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let noting = std::thread::spawn(move || db.note_pr_landing("w", &landed("H1", true)).map(|()| db));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        other.execute("UPDATE waves SET landing = ?1 WHERE id = 'w'", [serde_json::to_string(&[landed("H2", true)]).unwrap()]).unwrap();
+        other.execute_batch("COMMIT").unwrap();
+        let db = noting.join().unwrap().unwrap();
+        let mut kept: Vec<_> = db.wave("w").unwrap().unwrap().landing.into_iter().map(|l| (l.pr, l.merged)).collect();
+        kept.sort();
+        assert_eq!(kept, [("H1".to_owned(), true), ("H2".to_owned(), true)], "the other process's merge is kept");
     }
 }

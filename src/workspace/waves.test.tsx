@@ -12,7 +12,7 @@ import { AgentsScreen, type AgentsActions } from "./AgentsView";
 import { contextDeps } from "./contextActions";
 import { keyPlan } from "./needsActions";
 import { useRuns } from "./runsStore";
-import { actionsOf, blockedText, callState, callText, cutText, HOST_BLOCKED, HOST_FAILED, LandingRowView, prepText, WaveRows } from "./WaveList";
+import { actionsOf, blockedText, callAgent, callState, callText, cutText, HOST_BLOCKED, HOST_FAILED, LandingRowView, prepText, WaveRows } from "./WaveList";
 import { useWorkstreams } from "./workstreamsStore";
 
 const base = new MockBackend().runs.list()[0];
@@ -331,7 +331,6 @@ describe("a waiting wave in the Work list", () => {
     for (const html of [renderToStaticMarkup(<WaveRows waves={[interrupted]} onAct={vi.fn()} />), renderToStaticMarkup(<WaveRows waves={[interrupted]} needs={of([interrupted])} onAct={vi.fn()} />)]) {
       expect(html).toContain("Agents and steps (2)");
       expect(html.match(/data-limits-not-enforced/g)).toHaveLength(1);
-      expect(html).toContain('data-wave-call-run="r-7"');
       expect(html).toContain("Limits not enforced");
       expect(html).toContain("didn&#x27;t end");
       expect(html).not.toContain(">running<");
@@ -339,6 +338,18 @@ describe("a waiting wave in the Work list", () => {
     expect([wave("running"), wave("stopped"), wave("failed"), wave("interrupted")].map((w) => callState({ ended: false }, w.state))).toEqual(["running", "stopped", "didn't end", "didn't end"]);
     expect(callState({ ended: true }, "running")).toBe("ended");
     expect(renderToStaticMarkup(<WaveRows waves={[wave("running")]} onAct={vi.fn()} />)).not.toContain("Agents and steps");
+  });
+
+  it("opens a call's agent while it is on Agents, offers Restore once it is archived, and nothing once it is deleted", () => {
+    const r7 = [{ id: "r-7" }];
+    expect(callAgent("r-7", r7, [])).toBe("open");
+    expect(callAgent("r-7", [], r7)).toBe("restore");
+    expect(callAgent("r-7", [], [])).toBeNull();
+    expect(callAgent(null, r7, r7)).toBeNull();
+    const call = { run: "wf-0123abce", key: "agent-1", kind: "agent", label: "Review", role: null, provider: null, login: null, session: "s-1", runId: "r-7", limitsNotEnforced: false, ended: true };
+    const deleted = renderToStaticMarkup(<WaveRows waves={[wave("done", { prep: "wf-0123abcd", workflow: "wf-0123abce", calls: [call] })]} onAct={vi.fn()} />);
+    expect(deleted).toContain("Review");
+    expect(deleted).not.toMatch(/data-wave-call-(run|restore)/);
   });
 
   it("offers Stop wave on a wave on the host while it runs, is cut or failed and can resume, and none once it ended for good", () => {

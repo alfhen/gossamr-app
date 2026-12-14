@@ -1230,6 +1230,7 @@ pub fn run() {
                     wire::changed(&harness_handle, wire::Topic::Harness, "");
                     sweeping.move_to_harness().await;
                     sweeping.sweep_harness().await;
+                    sweeping.list_unhosted_wave_calls().await;
                     sweeping.carry_on_at_each_start(starts).await;
                 }
             });

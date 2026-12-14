@@ -127,8 +127,13 @@ impl GithubHost {
 
     /// `path` on the default branch, named as `refs/heads/<branch>` so a tag of the same name can't stand in for it.
     pub(super) async fn landing_default_file(&self, repo: &str, path: &str) -> Result<DefaultBranchFile> {
+        let branch = self.landing_default_branch(repo).await?;
+        self.file_on(repo, branch, path).await
+    }
+
+    pub(super) async fn landing_default_branch(&self, repo: &str) -> Result<String> {
         let (found, _): (DefaultBranch, _) = self.api.json(&format!("/repos/{repo}")).await?;
-        self.file_on(repo, found.default_branch, path).await
+        Ok(found.default_branch)
     }
 
     /// `path` on `branch`. The branch is looked up first, because GitHub answers a file on a missing branch with the

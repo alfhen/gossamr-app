@@ -1104,3 +1104,22 @@ async fn a_workflow_host_that_couldnt_start_leaves_the_prep_to_resume_and_the_wa
     crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Resume).await.unwrap();
     until_wave(&rig, &wave.id, "reached its slow step", |_| runs_of(&tmp.join("slow.sh.count")) == 1).await;
 }
+
+#[tokio::test]
+async fn after_a_restart_a_cut_waves_card_lists_the_calls_its_journals_hold_without_a_resume() {
+    let (served, rig, _pipeline, _root, wave, _tmp, _repo) = host_wave(WORKS_LONG).await;
+    let (building, session) = cut_while_building(&rig, &wave).await;
+    // As when the app quit after the journal named the build and before the card listed it.
+    let store = rusqlite::Connection::open(rig.fx.core.data_dir().join("app.sqlite")).unwrap();
+    assert_eq!(store.execute("UPDATE waves SET calls = NULL WHERE id = ?1", [&wave.id]).unwrap(), 1);
+    assert!(rig.fx.core.wave_by_id(&wave.id).await.unwrap().unwrap().calls.is_empty());
+
+    rig.svc.list_unhosted_wave_calls().await;
+    let listed = rig.fx.core.wave_in(&rig.fx.scope, &wave.id).await.unwrap();
+    assert_eq!(listed.state, WaveState::Interrupted, "nothing resumed");
+    assert!(!hosted(&rig, &wave.id));
+    let build = listed.calls.iter().find(|c| c.session.as_deref() == Some(session.as_str())).expect("the build is listed");
+    assert_eq!(build.run_id.as_deref(), Some(building.id.as_str()));
+    assert!(listed.calls.iter().any(|c| c.run == listed.prep.clone().unwrap()), "and the prep's call");
+    assert!(running(&served, &session).await, "its agent is left as it was");
+}
