@@ -357,6 +357,56 @@ fn a_host_stopped_between_a_scripts_effect_and_its_journal_entry_does_not_repeat
 }
 
 #[test]
+fn a_step_runs_again_by_itself_only_while_its_start_and_the_workflow_both_mark_it_safe_and_an_older_journal_keeps_the_workflows_word() {
+    let serving = serve(ANSWERS, &[]);
+    let once = |marker: &str| format!("echo posted >> effects\nif [ ! -e {marker} ]; then touch {marker}; kill -9 $PPID; exit 0; fi");
+    let asks = |safe: bool| format!("return (await script('post.sh', [], {{ label: 'post', safeToRepeat: {safe} }})).exitCode");
+    let journal_of = |run: &str| serving.dir.join("workflows").join(run).join("journal.jsonl");
+    let start_of = |run: &str| serving.journal(run).into_iter().find_map(|record| record.get("start").cloned()).unwrap();
+
+    // Marked safe when it started, and no longer.
+    serving.script("post.sh", &once("m1"));
+    let out = serving.run(&asks(true), &[]);
+    killed(&out);
+    let run = run_name(&out);
+    let start = start_of(&run);
+    assert_eq!(start["safe"], json!(true), "{start}");
+    serving.write("workflow.js", &asks(false));
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("may already have written to GitHub"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serving.effects(), 1, "the workflow no longer says it is safe");
+    let key = start["key"].as_str().unwrap().to_owned();
+    assert_eq!(serving.workflow(&run).unwrap()["stopped"]["repeat"], json!([key]), "the journal says which step waits for the person's word");
+    serving.write("workflow.js", &asks(true));
+    assert_eq!(printed(&serving.output(&["workflow", "resume", &run])), json!(0));
+    assert_eq!(serving.effects(), 2, "safe again, by both, so run again by itself");
+
+    // Not marked safe when it started, and marked so now.
+    serving.script("post.sh", &once("m2"));
+    let out = serving.run(&asks(false), &[]);
+    killed(&out);
+    let run = run_name(&out);
+    assert_eq!(start_of(&run)["safe"], json!(false));
+    serving.write("workflow.js", &asks(true));
+    let out = serving.output(&["workflow", "resume", &run]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(serving.effects(), 3, "the step that ran was not said to be safe");
+
+    // An older harness's journal has no `safe`: the workflow's word holds, as it did then.
+    serving.script("post.sh", &once("m3"));
+    let out = serving.run(&asks(true), &[]);
+    killed(&out);
+    let run = run_name(&out);
+    let text = std::fs::read_to_string(journal_of(&run)).unwrap();
+    assert_eq!(text.matches(",\"safe\":true").count(), 1, "{text}");
+    std::fs::write(journal_of(&run), text.replace(",\"safe\":true", "")).unwrap();
+    assert_eq!(serving.workflow(&run).unwrap()["calls"][0]["safe_to_repeat"], Value::Null);
+    assert_eq!(printed(&serving.output(&["workflow", "resume", &run])), json!(0));
+    assert_eq!(serving.effects(), 5, "run again by itself");
+}
+
+#[test]
 fn an_agent_call_that_had_started_is_followed_in_its_own_session_after_the_host_is_killed() {
     let slow = "{\"prompt\": null}\n{\"sleep\": 1500}\n{\"call\": {\"name\": \"result\", \"input\": {\"ok\": true}}}\n{\"end\": \"done\"}\n";
     let serving = serve(slow, &[]);

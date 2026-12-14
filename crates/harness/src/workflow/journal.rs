@@ -71,6 +71,8 @@ pub enum Record {
     /// `place`: what an agent call's worktree or clone is named, drawn before either is made, so a resume finds the
     /// session that works in it even when the host was killed before it wrote that session down.
     /// `role`: an agent call's agent type.
+    /// `safe`: whether the workflow marked a script step safe to repeat (`safeToRepeat`) when it started. A journal
+    /// from before this was written down has none, which is not known.
     Start {
         key: String,
         kind: String,
@@ -82,6 +84,8 @@ pub enum Record {
         place: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safe: Option<bool>,
     },
     /// The session an agent call opened, before its prompt is sent, and the provider and login it runs on.
     Session {
@@ -98,8 +102,9 @@ pub enum Record {
     /// The person said to go on without what the journal knew of a call that started and did not end (`--forget`).
     Forget { key: String },
     Done { value: Value },
-    /// Why a start of the host stopped before the workflow ended: `failed` when the workflow itself failed, and
-    /// `forget`, the calls it can go on only without (`--forget`). Not written for a stop from outside (a kill, a
+    /// Why a start of the host stopped before the workflow ended: `failed` when the workflow itself failed,
+    /// `forget`, the calls it can go on only without (`--forget`), and `repeat`, the steps it can go on with only once
+    /// the person says to run them again (`--repeat`). Not written for a stop from outside (a kill, a
     /// closed stdin), which a resume simply goes on from.
     Stopped {
         why: String,
@@ -107,6 +112,8 @@ pub enum Record {
         failed: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         forget: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repeat: Vec<String>,
     },
     /// A later start of the host: what the last one stopped on no longer holds.
     Resumed,
@@ -127,6 +134,8 @@ pub struct Call {
     pub provider: Option<String>,
     pub login: Option<String>,
     pub limits_not_enforced: bool,
+    /// A script step's `safe`, as its start wrote it down.
+    pub safe_to_repeat: Option<bool>,
     #[serde(skip)]
     pub end: Option<Value>,
 }
@@ -136,8 +145,9 @@ pub struct Journal {
     pub header: Header,
     pub calls: HashMap<String, Call>,
     pub done: Option<Value>,
-    /// Whether the last start stopped as failed, and the calls it can go on only without.
-    stopped: Option<(bool, Vec<String>)>,
+    /// Whether the last start stopped as failed, the calls it can go on only without, and the steps it can go on with
+    /// only once the person says to run them again.
+    stopped: Option<(bool, Vec<String>, Vec<String>)>,
 }
 
 impl Journal {
@@ -161,15 +171,16 @@ impl Journal {
         if bytes.last().is_some_and(|last| *last != b'\n') {
             (&file).write_all(b"\n")?;
         }
-        let stopped = stopped.map(|stopped| (stopped["failed"] == true, stopped["forget"].as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_owned)).collect()));
+        let keys = |list: &Value| list.as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_owned)).collect();
+        let stopped = stopped.map(|stopped| (stopped["failed"] == true, keys(&stopped["forget"]), keys(&stopped["repeat"])));
         Ok(Journal { file: Mutex::new(file), header, calls, done, stopped })
     }
 
     /// Writes down why a resume was refused before it began, so the journal says this, not why the last start
     /// stopped; what that start left, failed or with calls to forget, still holds. Answers the refusal.
     pub fn refused(&self, e: crate::error::Error) -> crate::error::Error {
-        let (failed, forget) = self.stopped.clone().unwrap_or_default();
-        let _ = self.write(&Record::Stopped { why: e.to_string(), failed, forget });
+        let (failed, forget, repeat) = self.stopped.clone().unwrap_or_default();
+        let _ = self.write(&Record::Stopped { why: e.to_string(), failed, forget, repeat });
         e
     }
 
@@ -192,12 +203,12 @@ fn read(bytes: &[u8]) -> Option<Read> {
     for record in records {
         match record {
             Record::Run(_) => {}
-            Record::Start { key, kind, label, digest, place, role } => {
+            Record::Start { key, kind, label, digest, place, role, safe } => {
                 if !calls.contains_key(&key) {
                     order.push(key.clone());
                 }
                 let call = calls.entry(key).or_default();
-                (call.started, call.kind, call.label, call.digest, call.place, call.role) = (true, kind, label, digest, place, role);
+                (call.started, call.kind, call.label, call.digest, call.place, call.role, call.safe_to_repeat) = (true, kind, label, digest, place, role, safe);
             }
             Record::Session { key, id, limits_not_enforced, provider, login } => {
                 let call = calls.entry(key).or_default();
@@ -206,14 +217,16 @@ fn read(bytes: &[u8]) -> Option<Read> {
             Record::End { key, value } => calls.entry(key).or_default().end = Some(value),
             Record::Forget { key } => drop(calls.remove(&key)),
             Record::Done { value } => done = Some(value),
-            Record::Stopped { why, failed, forget } => stopped = Some(serde_json::json!({ "why": why, "failed": failed, "forget": forget })),
+            Record::Stopped { why, failed, forget, repeat } => stopped = Some(serde_json::json!({ "why": why, "failed": failed, "forget": forget, "repeat": repeat })),
             Record::Resumed => stopped = None,
         }
     }
     order.retain(|key| calls.contains_key(key));
     // A resume that wrote its forgets and stopped before `Resumed` left them asked: one already gone is asked no more.
-    if let Some(forget) = stopped.as_mut().and_then(|stopped| stopped["forget"].as_array_mut()) {
-        forget.retain(|key| key.as_str().is_some_and(|key| calls.contains_key(key)));
+    for list in ["forget", "repeat"] {
+        if let Some(keys) = stopped.as_mut().and_then(|stopped| stopped[list].as_array_mut()) {
+            keys.retain(|key| key.as_str().is_some_and(|key| calls.contains_key(key)));
+        }
     }
     Some(Read { header, calls, done, order, stopped })
 }
@@ -331,10 +344,10 @@ mod tests {
     fn a_journal_read_back_knows_each_calls_start_session_and_end_and_ignores_a_line_cut_short() {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::create(dir.path(), header()).unwrap();
-        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: Some("a".into()), digest: None, place: None, role: None }).unwrap();
+        journal.write(&Record::Start { key: "k-1".into(), kind: "agent".into(), label: Some("a".into()), digest: None, place: None, role: None, safe: None }).unwrap();
         journal.write(&Record::Session { key: "k-1".into(), id: "s1".into(), limits_not_enforced: false, provider: None, login: None }).unwrap();
-        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: Some("d".into()), place: None, role: None }).unwrap();
-        journal.write(&Record::Start { key: "k-3".into(), kind: "script".into(), label: None, digest: None, place: None, role: None }).unwrap();
+        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: Some("d".into()), place: None, role: None, safe: None }).unwrap();
+        journal.write(&Record::Start { key: "k-3".into(), kind: "script".into(), label: None, digest: None, place: None, role: None, safe: None }).unwrap();
         journal.write(&Record::Forget { key: "k-3".into() }).unwrap();
         journal.write(&Record::End { key: "k-2".into(), value: json!({"exitCode": 0}) }).unwrap();
         drop(journal);
@@ -362,14 +375,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::create(dir.path(), header()).unwrap();
         for key in ["k-1", "k-2"] {
-            journal.write(&Record::Start { key: key.into(), kind: "script".into(), label: None, digest: None, place: None, role: None }).unwrap();
+            journal.write(&Record::Start { key: key.into(), kind: "script".into(), label: None, digest: None, place: None, role: None, safe: None }).unwrap();
         }
-        journal.write(&Record::Stopped { why: "changed".into(), failed: true, forget: vec!["k-1".into(), "k-2".into()] }).unwrap();
+        journal.write(&Record::Stopped { why: "changed".into(), failed: true, forget: vec!["k-1".into(), "k-2".into()], repeat: vec!["k-1".into()] }).unwrap();
         journal.write(&Record::Forget { key: "k-1".into() }).unwrap();
         drop(journal);
         let stopped = summary(dir.path(), false).unwrap()["stopped"].clone();
-        assert_eq!(stopped, json!({ "why": "changed", "failed": true, "forget": ["k-2"] }));
-        assert_eq!(reopened(dir.path()).stopped, Some((true, vec!["k-2".to_owned()])));
+        assert_eq!(stopped, json!({ "why": "changed", "failed": true, "forget": ["k-2"], "repeat": [] }));
+        assert_eq!(reopened(dir.path()).stopped, Some((true, vec!["k-2".to_owned()], vec![])));
+    }
+
+    #[test]
+    fn a_script_step_says_whether_its_start_was_safe_to_repeat_and_one_an_older_harness_wrote_says_it_is_not_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::create(dir.path(), header()).unwrap();
+        journal.write(&Record::Start { key: "k-1".into(), kind: "script".into(), label: None, digest: None, place: None, role: None, safe: Some(true) }).unwrap();
+        journal.write(&Record::Start { key: "k-2".into(), kind: "script".into(), label: None, digest: None, place: None, role: None, safe: Some(false) }).unwrap();
+        journal.write(&Record::Stopped { why: "unsure".into(), failed: false, forget: vec![], repeat: vec!["k-2".into()] }).unwrap();
+        drop(journal);
+        // As an older harness wrote them: a start with no `safe`, a stop with no `repeat`.
+        let older = "{\"start\":{\"key\":\"k-3\",\"kind\":\"pipeline\",\"label\":\"Open PR\",\"digest\":\"d\",\"place\":null}}\n{\"stopped\":{\"why\":\"cut\",\"failed\":false}}\n";
+        OpenOptions::new().append(true).open(dir.path().join(FILE)).unwrap().write_all(older.as_bytes()).unwrap();
+        let read = summary(dir.path(), false).unwrap();
+        let safe: Vec<_> = read["calls"].as_array().unwrap().iter().map(|call| (call["key"].clone(), call["safe_to_repeat"].clone())).collect();
+        assert_eq!(safe, [(json!("k-1"), json!(true)), (json!("k-2"), json!(false)), (json!("k-3"), Value::Null)]);
+        assert_eq!(read["stopped"], json!({ "why": "cut", "failed": false, "forget": [], "repeat": [] }));
+        let journal = reopened(dir.path());
+        assert_eq!((journal.calls["k-3"].safe_to_repeat, journal.calls["k-3"].started, journal.stopped.clone()), (None, true, Some((false, vec![], vec![]))));
     }
 
     #[test]
