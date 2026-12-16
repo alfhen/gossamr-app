@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 const HARNESS: &str = env!("CARGO_BIN_EXE_harness");
 /// The commit of agent-pr-pipeline the submodule pins, which this test patches.
-const PINNED: &str = "2a2c875557dee36ab3b76a61a3e56c31731a79cb";
+const PINNED: &str = "d8a16c90ff822d82725e6bce0400e1892ddaaec0";
 const MARK: &str = "<<the simulated answer>>";
 /// An agent that runs as the person's definition of its role, and answers what its prompt says.
 const MOCK: &str = "{\"capabilities\": {\"holds_roles\": true}}\n{\"prompt\": null}\n{\"result_from_prompt\": \"<<the simulated answer>>\"}\n{\"end\": \"done\"}\n";
@@ -20,22 +20,25 @@ const MOCK: &str = "{\"capabilities\": {\"holds_roles\": true}}\n{\"prompt\": nu
 /// Each patch is a part of the simulation's source and what takes its place; each part must be there exactly once.
 fn patches(pipeline: &Path) -> Vec<(String, String)> {
     let url = |rel: &str| format!("file://{}", pipeline.join(rel).display());
+    // The simulation gets each answer at once, as from its own fakes, whose order some cases count on (a review's head
+    // is that of its check, which runs beside it); the host's session for it is checked once the run ends.
     let host_agent = format!(
         "const viaHost = async (prompt, o, answer) => {{\n  \
            const opts = {{ label: o.label, agentType: o.agentType, model: o.model, effort: o.effort }}\n  \
            const sent = answer === undefined ? null : JSON.parse(JSON.stringify(answer))\n  \
-           const got = await globalThis.simHost.agent(`${{prompt}}\\n\\n{MARK}${{JSON.stringify({{ answer: sent }})}}`, opts)\n  \
+           const asked = globalThis.simHost.agent(`${{prompt}}\\n\\n{MARK}${{JSON.stringify({{ answer: sent }})}}`, opts)\n  \
            // Kept aside rather than thrown, which the wave could catch as an agent that died.\n  \
-           if (!isDeepStrictEqual(got == null ? null : got.answer, sent)) globalThis.simHost.differ.push(o.label)\n  \
+           globalThis.simHost.pending.push(asked.then(got => {{ if (!isDeepStrictEqual(got == null ? null : got.answer, sent)) globalThis.simHost.differ.push(o.label) }}, () => globalThis.simHost.differ.push(o.label)))\n  \
            return answer\n\
          }}\n\
-         const agent = async (prompt, o) => {{\n  const out = ioWrap(o.label, await viaHost(prompt, o, await agentRaw(prompt, o)))"
+         const agent = async (prompt, o) => {{\n"
     );
     vec![
         ("import.meta.url".into(), format!("'{}'", url("test/sim-pipeline.mjs"))),
         ("from './cksum.mjs'".into(), format!("from '{}'", url("test/cksum.mjs"))),
         ("import assert from 'node:assert/strict'".into(), "import assert from 'node:assert/strict'\nimport { isDeepStrictEqual } from 'node:util'".into()),
-        ("const agent = async (prompt, o) => {\n  const out = ioWrap(o.label, await agentRaw(prompt, o))".into(), host_agent),
+        ("const agent = async (prompt, o) => {\n".into(), host_agent),
+        ("  const out = ioWrap(o.label, await agentRaw(prompt, o))".into(), "  const out = ioWrap(o.label, await viaHost(prompt, o, await agentRaw(prompt, o)))".into()),
         ("const parallel = async thunks => Promise.all(thunks.map(t => t().catch(() => null)))".into(), "const parallel = thunks => globalThis.simHost.parallel(thunks)".into()),
     ]
 }
@@ -108,7 +111,7 @@ fn simulate(filter: &str) -> Vec<String> {
     let tmp = tempfile::tempdir().unwrap();
     let sim = tmp.path().join("sim.mjs");
     std::fs::write(&sim, patched(&pipeline)).unwrap();
-    let workflow = "globalThis.simHost = { agent, parallel, differ: [] }\nawait import(args.sim)\n\
+    let workflow = "globalThis.simHost = { agent, parallel, differ: [], pending: [] }\nawait import(args.sim)\nawait Promise.all(globalThis.simHost.pending)\n\
          if (globalThis.simHost.differ.length) throw new Error(`the host answered otherwise than the simulation said: ${globalThis.simHost.differ}`)\n\
          return 'simulated'\n";
     let args = serde_json::json!({ "sim": format!("file://{}", sim.display()) }).to_string();
@@ -151,7 +154,7 @@ fn every_case_of_the_pipelines_simulation_passes_with_every_agent_call_a_session
 }
 
 #[test]
-fn the_io_command_run_wave_builds_with_its_folder_shell_quoted_runs_the_pinned_io_sh_through_the_hook() {
+fn the_io_commands_run_wave_builds_with_its_folder_shell_quoted_run_the_pinned_io_sh_through_the_hook_one_script_or_a_batch() {
     let pipeline = pipeline();
     let wave = std::fs::read_to_string(pipeline.join("workflows/run-wave.js")).unwrap();
     // ioCall's own quoting and command line, taken from the pinned script rather than written again here.
@@ -160,7 +163,9 @@ fn the_io_command_run_wave_builds_with_its_folder_shell_quoted_runs_the_pinned_i
         assert_eq!(found.len(), 1, "{pattern}");
         found[0].to_owned()
     };
-    let (shq, command) = (line(r"(?m)^const shq = .*$"), line(r"(?m)^ *const command = `PIPELINE_IO_TMP=.*`$"));
+    let shq = line(r"(?m)^const shq = .*$");
+    let command = format!("const command = {}", line(r"`PIPELINE_IO_TMP=[^`]*/scripts/io\.sh \$\{script\} \$\{args\}`"));
+    let batch = line(r"(?m)^ *const command = `PIPELINE_IO_TMP=.*--batch.*`$");
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap().join("plugin");
     std::fs::create_dir_all(root.join("scripts")).unwrap();
@@ -172,7 +177,9 @@ fn the_io_command_run_wave_builds_with_its_folder_shell_quoted_runs_the_pinned_i
         "{shq}\nconst ioCommand = (TMP, PLUGIN_ROOT, script, args) => {{\n{command}\nreturn command\n}}\n\
          const command = ioCommand(args.tmp, args.root, 'say-args.sh', `${{shq('o/r')}} ${{shq(\"it's 41\")}}`)\n\
          const printed = await agentPrPipelineScript({{ command, label: 'io:Q1#put', phase: 'Open', write: {{ path: `${{args.tmp}}/brief.md`, text: 'the brief' }} }})\n\
-         return {{ command, printed }}\n"
+         const ioBatch = (TMP, PLUGIN_ROOT, steps) => {{\n{batch}\nreturn command\n}}\n\
+         const batched = await agentPrPipelineScript({{ command: ioBatch(args.tmp, args.root, [{{ script: 'say-args.sh', args: shq('o/r') }}, {{ script: 'say-args.sh', args: `${{shq(\"it's\")}} 7` }}]), label: 'io:Q1#end', phase: 'Bots' }})\n\
+         return {{ command, printed, batched }}\n"
     );
     let args = serde_json::json!({ "tmp": io_tmp, "root": root }).to_string();
     let scripts = root.join("scripts");
@@ -182,6 +189,7 @@ fn the_io_command_run_wave_builds_with_its_folder_shell_quoted_runs_the_pinned_i
     assert!(answered["command"].as_str().unwrap().starts_with("PIPELINE_IO_TMP='"), "{answered}");
     assert_eq!(answered["printed"], "pipeline-io: begin\n<o/r><it's 41>\npipeline-io: exit 0\n");
     assert_eq!(std::fs::read_to_string(io_tmp.join("brief.md")).unwrap(), "the brief");
+    assert_eq!(answered["batched"], "pipeline-io: begin 1/2\n<o/r>\npipeline-io: exit 1/2 0\npipeline-io: begin 2/2\n<it's><7>\npipeline-io: exit 2/2 0\n", "{answered}");
 }
 
 /// A new field in a role there fails here first, rather than in a wave.
@@ -200,5 +208,5 @@ fn pipeline_sim_each_role_of_agent_pr_pipeline_can_run_as_its_definition_and_mos
             definition(&role, &["mcp__e1__result".into()], &Places { claude: &claude, env: &env, cwd: tmp.path() }).unwrap_or_else(|why| panic!("{why}")).is_some()
         })
         .collect();
-    assert_eq!((given.len(), given.iter().filter(|given| **given).count()), (21, 15));
+    assert_eq!((given.len(), given.iter().filter(|given| **given).count()), (21, 20), "every role but qa lists its tools");
 }
