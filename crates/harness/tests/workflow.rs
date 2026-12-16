@@ -1033,7 +1033,7 @@ fn agent_pr_pipelines_hook_runs_a_batch_only_when_every_script_of_it_is_named_pl
     let serving = serve(ANSWERS, &[]);
     let given = serving.pipeline_args();
     let workflow = "const io = `PIPELINE_IO_TMP=${args.tmp} bash ${args.io} --batch`\n\
-        const ran = await agentPrPipelineScript({ command: `${io} bot-status.sh o/r 7 ';;' wait-ci.sh o/r 7 1`, label: 'io:C1#end' })\n\
+        const ran = await agentPrPipelineScript({ command: `${io} bot-status.sh o/r 7 ';;' gate-files.sh o/r --head fix/issue!1#2 ';;' wait-ci.sh o/r 7 1`, label: 'io:C1#end' })\n\
         const refused = []\n\
         for (const batch of [\"bot-status.sh o/r ';;' ../wait-ci.sh o/r\", \"bot-status.sh o/r ';;' sub/wait-ci.sh\", \"bot-status.sh o/r ';;' ';;' wait-ci.sh o/r\", \"bot-status.sh o/r ';;'\", \"';;' wait-ci.sh o/r\", '']) {\n\
           try { await agentPrPipelineScript({ command: `${io} ${batch}`.trim(), label: 'other' }); refused.push('ran') } catch (e) { refused.push(e.message.includes('agentPrPipelineScript() runs only')) }\n\

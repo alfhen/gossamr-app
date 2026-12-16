@@ -925,7 +925,8 @@ impl Host {
 }
 
 /// The first shell word of `text` and what follows its space, as bash reads a word of plain characters, `'...'` and
-/// `\x`, as agent-pr-pipeline's `shq` quotes one. None for a word with any other shell syntax in it, or none at all.
+/// `\x`, as agent-pr-pipeline's `shq` quotes one. `!` and a `#` inside a word are plain to a non-interactive bash, and
+/// a branch name it writes unquoted may hold them. None for a word with any other shell syntax in it, or none at all.
 fn shell_word(text: &str) -> Option<(String, &str)> {
     let (mut word, mut chars) = (String::new(), text.char_indices());
     while let Some((at, c)) = chars.next() {
@@ -938,7 +939,9 @@ fn shell_word(text: &str) -> Option<(String, &str)> {
                 }
             },
             '\\' => word.push(chars.next()?.1),
-            c if c.is_ascii_alphanumeric() || "/._-=+,:@%".contains(c) => word.push(c),
+            c if c.is_ascii_alphanumeric() || "/._-=+,:@%!".contains(c) => word.push(c),
+            // At a word's start it begins a comment.
+            '#' if at > 0 => word.push(c),
             _ => return None,
         }
     }
@@ -1193,7 +1196,9 @@ mod tests {
         assert_eq!(shell_word("PIPELINE_IO_TMP='/tmp/a b'\\''c' bash x"), Some(("PIPELINE_IO_TMP=/tmp/a b'c".to_owned(), "bash x")));
         assert_eq!(shell_word("bash"), Some(("bash".to_owned(), "")));
         assert_eq!(shell_word("/p/io.sh quick-brief.sh 'o/r' 41"), Some(("/p/io.sh".to_owned(), "quick-brief.sh 'o/r' 41")));
-        for refused in ["", " bash", "a;b c", "$(x) c", "'open", "a\\", "\"a\" b", "a`b`"] {
+        assert_eq!(shell_word("--head fix/issue!1#2 ';;'"), Some(("--head".to_owned(), "fix/issue!1#2 ';;'")));
+        assert_eq!(shell_word("fix/issue!1#2 x"), Some(("fix/issue!1#2".to_owned(), "x")), "a branch name as bash reads it unquoted");
+        for refused in ["", " bash", "a;b c", "$(x) c", "'open", "a\\", "\"a\" b", "a`b`", "#x", "a&b", "a|b", "a{b,c}", "a*"] {
             assert_eq!(shell_word(refused), None, "{refused}");
         }
     }
