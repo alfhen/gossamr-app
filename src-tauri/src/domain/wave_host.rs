@@ -227,7 +227,8 @@ pub fn no_landing_step(args: &Value, workflow: &str) -> Result<(), String> {
 }
 
 /// `run-wave.js`'s arguments: the checked ones, with what only Gossamr sets put over them. With the repo's review bot,
-/// the agents are told of that bot in place of the pipeline's own two.
+/// the agents are told of that bot in place of the pipeline's own two, and the bot waiter waits for it (`botLogins`,
+/// which a pipeline from before 0.12.0 ignores).
 pub fn run_wave_args(checked: &Map<String, Value>, repo: &str, plan: &str, plugin_root: &str, tmp: &str, review_bot: Option<&str>) -> Value {
     let mut args = checked.clone();
     for (key, value) in [("repo", repo), ("plan", plan), ("goals", super::wave::GOALS_FILE), ("pluginRoot", plugin_root), ("tmp", tmp)] {
@@ -235,6 +236,7 @@ pub fn run_wave_args(checked: &Map<String, Value>, repo: &str, plan: &str, plugi
     }
     if let Some(bot) = review_bot {
         args.insert("bots".into(), format!("{BOTS_OPEN}{bot}{BOTS_CLOSE}").into());
+        args.insert("botLogins".into(), serde_json::json!([bot]));
     }
     Value::Object(args)
 }
@@ -397,9 +399,10 @@ mod tests {
         assert_eq!(branches(&checked), ["feat/cart", "fix/checkout-flow"]);
         let args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", None);
         assert_eq!((&args["repo"], &args["goals"], &args["pluginRoot"]), (&json!("acme/webshop"), &json!("docs/goals.md"), &json!("/plugins/app")));
-        assert_eq!(args.get("bots"), None, "with no review bot set, the pipeline's own stay");
+        assert_eq!((args.get("bots"), args.get("botLogins")), (None, None), "with no review bot set, the pipeline's own stay");
         let args = run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", Some("shop-review[bot]"));
         assert_eq!(args["bots"], json!("the review bot (login \"shop-review[bot]\")"));
+        assert_eq!(args["botLogins"], json!(["shop-review[bot]"]));
         assert_eq!(review_bot_in(&args).as_deref(), Some("shop-review[bot]"));
         assert_eq!(review_bot_in(&run_wave_args(&checked, "acme/webshop", "docs/plan.md", "/plugins/app", "/tmp/w", None)), None);
     }
