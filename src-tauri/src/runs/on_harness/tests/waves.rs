@@ -437,7 +437,7 @@ async fn a_wave_on_the_host_preps_then_runs_the_pipeline_and_a_cut_resumes_witho
     let prep = running.prep.clone().unwrap();
     let args = running.args.clone().expect("what the prep chose is on the wave");
     assert_eq!((&args["prs"][0]["branch"], &args["repo"], &args["feedback"]), (&serde_json::json!("feat/cart"), &serde_json::json!("acme/webshop"), &serde_json::json!(false)));
-    assert_eq!(args.get("bots"), None, "a repo with no review bot set keeps the pipeline's own");
+    assert_eq!((args.get("bots"), args.get("botLogins")), (None, None), "a repo with no review bot set keeps the pipeline's own");
     assert_eq!(launched_bot_logins(&served), ["-", "-"], "the prep's host and the workflow's, neither given BOT_LOGINS");
     // Read from the journal every few seconds while the host runs.
     let calls = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -524,7 +524,9 @@ async fn a_wave_in_a_repo_with_a_review_bot_set_waits_for_and_counts_that_bot_an
     crate::runs::waves::act(&rig.fx.core, &rig.svc, &wave.id, WaveAction::Start).await.unwrap();
 
     let running = until_wave(&rig, &wave.id, "started its workflow", |w| w.args.is_some()).await;
-    assert_eq!(running.args.unwrap()["bots"], serde_json::json!("the review bot (login \"shop-review[bot]\")"));
+    let args = running.args.unwrap();
+    assert_eq!(args["bots"], serde_json::json!("the review bot (login \"shop-review[bot]\")"));
+    assert_eq!(args["botLogins"], serde_json::json!(["shop-review[bot]"]), "the bot waiter waits for that bot");
     let launched = || launched_bot_logins(&served);
     assert!(within(std::time::Duration::from_secs(10), || async { launched().len() == 2 }).await, "{:?}", launched());
     assert_eq!(launched(), ["shop-review[bot]", "shop-review[bot]"], "the prep's host and the workflow's, whose script steps read BOT_LOGINS");

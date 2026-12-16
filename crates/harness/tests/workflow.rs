@@ -1029,6 +1029,24 @@ fn agent_pr_pipelines_hook_answers_null_without_running_when_its_file_cannot_be_
 }
 
 #[test]
+fn agent_pr_pipelines_hook_runs_a_batch_only_when_every_script_of_it_is_named_plainly() {
+    let serving = serve(ANSWERS, &[]);
+    let given = serving.pipeline_args();
+    let workflow = "const io = `PIPELINE_IO_TMP=${args.tmp} bash ${args.io} --batch`\n\
+        const ran = await agentPrPipelineScript({ command: `${io} gate-files.sh o/r --head fix/issue!1#2+a@b,c%d=e:f ';;' bot-status.sh o/r 7 ';;' gate-files.sh o/r --head fix/issue!1#2+a@b,c%d=e:f`, label: 'io:C1#end' })\n\
+        const refused = []\n\
+        for (const batch of [\"bot-status.sh o/r ';;' ../wait-ci.sh o/r\", \"bot-status.sh o/r ';;' sub/wait-ci.sh\", \"bot-status.sh o/r ';;' ';;' wait-ci.sh o/r\", \"bot-status.sh o/r ';;'\", \"';;' wait-ci.sh o/r\", '', \"gate-files.sh o/r --head fix/$x ';;' wait-ci.sh o/r\", \"bot-status.sh o/r ';;' gate-files.sh o/r --head fix/a;b\"]) {\n\
+          try { await agentPrPipelineScript({ command: `${io} ${batch}`.trim(), label: 'other' }); refused.push('ran') } catch (e) { refused.push(e.message.includes('agentPrPipelineScript() runs only')) }\n\
+        }\n\
+        return { ran, refused }";
+    let out = serving.run(workflow, &["--args", &given]);
+    let printed = printed(&out);
+    assert_eq!(printed["ran"], json!("marker=1 name=--batch arg=gate-files.sh\nsaid\n"), "a branch name in both segments: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(printed["refused"], json!([true, true, true, true, true, true, true, true]), "a bad second script, an empty or a last `;;`, `--batch` alone, and a `$` or `;` in a branch");
+    assert_eq!(serving.effects(), 1);
+}
+
+#[test]
 fn agent_pr_pipelines_hook_step_cut_before_its_journal_entry_runs_again_only_on_repeat() {
     let serving = serve(ANSWERS, &[]);
     let given = serving.pipeline_args();
