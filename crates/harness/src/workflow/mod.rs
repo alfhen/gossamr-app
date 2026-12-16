@@ -816,11 +816,12 @@ impl Host {
     }
 
     /// The `io.sh` an `agentPrPipelineScript()` step's command runs, which must be the one in the run's --scripts
-    /// folder: the command is `PIPELINE_IO_TMP=<folder> bash <scripts>/io.sh <name>.sh <args>`, as agent-pr-pipeline's
-    /// `run-wave.js` writes it. Its arguments are shell words, so this keeps the journal's steps to that file and is
-    /// no boundary: the workflow is the person's own code.
+    /// folder: the command is `PIPELINE_IO_TMP=<folder> bash <scripts>/io.sh <name>.sh <args>`, or its batch form
+    /// `... io.sh --batch <name>.sh <args> ';;' <name>.sh <args> ...`, as agent-pr-pipeline's `run-wave.js` writes it.
+    /// Its arguments are shell words, so this keeps the journal's steps to that file and is no boundary: the workflow
+    /// is the person's own code.
     fn pipeline_io(&self, request: &Value) -> Result<PathBuf> {
-        let refused = || Error::Refused("agentPrPipelineScript() runs only `PIPELINE_IO_TMP=<folder> bash <scripts>/io.sh <name>.sh ...`, with the run's --scripts folder as <scripts>".into());
+        let refused = || Error::Refused("agentPrPipelineScript() runs only `PIPELINE_IO_TMP=<folder> bash <scripts>/io.sh <name>.sh ...` or its `--batch` form, with the run's --scripts folder as <scripts>".into());
         let mut rest = request["command"].as_str().unwrap_or_default();
         let mut words = vec![];
         while words.len() < 4 {
@@ -830,7 +831,19 @@ impl Host {
         }
         let named = |word: &str| word.ends_with(".sh") && word.len() > 3 && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         let tmp = words[0].strip_prefix("PIPELINE_IO_TMP=");
-        if !tmp.is_some_and(|folder| folder.starts_with('/')) || words[1] != "bash" || !named(&words[3]) {
+        let scripts_named = if words[3] == "--batch" {
+            let mut batch = vec![];
+            while !rest.is_empty() {
+                let (word, after) = shell_word(rest).ok_or_else(refused)?;
+                batch.push(word);
+                rest = after;
+            }
+            // Each script of the batch, between its `;;` words: none empty, none at the end.
+            batch.split(|word| word == ";;").all(|segment| segment.first().is_some_and(|script| named(script)))
+        } else {
+            named(&words[3])
+        };
+        if !tmp.is_some_and(|folder| folder.starts_with('/')) || words[1] != "bash" || !scripts_named {
             return Err(refused());
         }
         let root = self.journal.header.scripts.as_ref().ok_or_else(refused)?.canonicalize().map_err(|_| refused())?;
