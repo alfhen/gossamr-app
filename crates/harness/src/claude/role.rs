@@ -181,6 +181,9 @@ fn passed(text: &str, own: &[String], from: From) -> Result<Option<Value>, Strin
         let cannot = || format!("its definition sets `{key}` in a way the harness can't pass on");
         let value = match (key.as_str(), &field) {
             ("name", _) => continue,
+            // How long Claude keeps the role's prompt cache, which gives it no tool or permission: the role runs with
+            // the default cache time. Any other key under `experimental` may matter, so it refuses the role.
+            ("experimental", Field::Other(text)) if text.strip_prefix("cacheTtl: ").is_some_and(|ttl| !ttl.is_empty() && !ttl.contains(char::is_whitespace)) => continue,
             ("hooks" | "mcpServers" | "permissionMode" | "initialPrompt", _) if from == From::Plugin => {
                 return Err(format!("its definition sets `{key}`, which Claude ignores in a plugin's agent and would not ignore from the harness"));
             }
@@ -375,9 +378,17 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_time_under_experimental_is_left_out_and_the_rest_is_passed_whole() {
+        let passed = given("tools: Read\nexperimental:\n  cacheTtl: 1h\nmodel: opus", From::Plugin).unwrap().unwrap();
+        assert_eq!(passed.get("experimental"), None, "the role runs with the default cache time");
+        assert_eq!((&passed["model"], &passed["tools"][0]), (&json!("opus"), &json!("Read")));
+    }
+
+    #[test]
     fn a_field_the_harness_cannot_pass_on_refuses_the_role_and_is_named() {
         for (field, value) in [
-            ("hooks", "\n  Stop:\n    - x: y"), ("mcpServers", "\n  - slack"), ("experimental", "\n  cacheTtl: 1h"), ("newField", " yes"),
+            ("hooks", "\n  Stop:\n    - x: y"), ("mcpServers", "\n  - slack"), ("experimental", "\n  newKey: on"), ("experimental", "\n  cacheTtl: 1h\n  newKey: on"),
+            ("experimental", " {cacheTtl: 1h}"), ("experimental", "\n  cacheTtl:\n    a: b"), ("newField", " yes"),
             ("maxTurns", " many"), ("background", " maybe"), ("disallowedTools", " *x"), ("skills", "\n  a: b"), ("model", " |\n  opus"), ("effort", " low\n  high"),
         ] {
             let refused = given(&format!("tools: Read\n{field}:{value}"), From::File).expect_err(field);
